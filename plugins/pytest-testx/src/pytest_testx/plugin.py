@@ -1,0 +1,225 @@
+"""TestX NG Open Run Protocol v1.2 pytest11 自动发现插件。
+
+本地开发未注入 TESTX_API_URL / TESTX_RUN_TOKEN / TESTX_TASK_ID 时完全静默无开销；
+由 PZAgent 调度启动时自动完成：
+1. `--testx-collect` 收集并注册用例队列（`/cases:register`）；
+2. `TESTX_BATCH_CASES_FILE` / `TESTX_RETRY_TARGETS_FILE` 自动接管目标用例列表；
+3. 实时上报用例 `running` 与终态（`/cases:batch`），支持进程硬崩溃精准定责；
+4. 开启分片产物时在 `pytest_unconfigure` 自动打包上传 Allure 结果分片；
+5. 收到 `401`/`409` token 吊销时优雅早停 pytest 会话。
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import pytest
+
+from pytest_testx.client import OpenRunClient
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _read_lines(path_str: str) -> List[str]:
+    if not path_str:
+        return []
+    path = Path(path_str)
+    if not path.is_file():
+        return []
+    return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+class TestXOpenRunPlugin:
+    """挂载到 pytest pluginmanager 的 TestX 执行上报插件。"""
+
+    def __init__(
+        self,
+        client: OpenRunClient,
+        collect_mode: bool,
+        role: str,
+        batch_id: str,
+        allure_dir: Optional[Path] = None,
+    ) -> None:
+        self.client = client
+        self.collect_mode = collect_mode
+        self.role = role
+        self.batch_id = batch_id
+        self.allure_dir = allure_dir
+        self._pending_buffer: List[Dict[str, Any]] = []
+        self._seen_terminal: Dict[str, str] = {}
+        self._counts = {"passed": 0, "failed": 0, "error": 0, "skipped": 0}
+
+    def _flush(self) -> None:
+        if not self._pending_buffer:
+            return
+        chunk = self._pending_buffer
+        self._pending_buffer = []
+        self.client.upsert_cases(chunk, batch_id=self.batch_id)
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        if self.collect_mode:
+            items = [{"case_key": item.nodeid, "display_name": item.name} for item in session.items]
+            self.client.register_cases(items)
+            return
+        if not self.batch_id and session.items:
+            pending = [
+                {"case_key": item.nodeid, "display_name": item.name, "status": "pending"}
+                for item in session.items
+            ]
+            for i in range(0, len(pending), 200):
+                self.client.upsert_cases(pending[i : i + 200])
+
+    def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
+        """用例真正开始执行时立刻上报 running，供平台在进程硬崩溃或看门狗强杀时精准定责。"""
+        if self.collect_mode or self.client.revoked:
+            return
+        self._flush()
+        self.client.upsert_cases(
+            [
+                {
+                    "case_key": nodeid,
+                    "display_name": nodeid.split("::")[-1],
+                    "status": "running",
+                    "started_at": _utc_now_iso(),
+                }
+            ],
+            batch_id=self.batch_id,
+        )
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if self.collect_mode:
+            return
+        status: Optional[str] = None
+        if report.when == "call":
+            if report.passed:
+                status = "passed"
+            elif report.failed:
+                status = "failed"
+            elif report.skipped:
+                status = "skipped"
+        elif report.when == "setup":
+            if report.skipped:
+                status = "skipped"
+            elif report.failed:
+                status = "error"
+        elif report.when == "teardown" and report.failed:
+            status = "error"
+
+        if not status:
+            return
+        if report.nodeid in self._seen_terminal and status != "error":
+            return
+        self._seen_terminal[report.nodeid] = status
+        self._counts[status] = self._counts.get(status, 0) + 1
+
+        err_msg = ""
+        if report.failed:
+            err_msg = str(getattr(report, "longreprtext", "") or report.longrepr)[:8000]
+
+        self._pending_buffer.append(
+            {
+                "case_key": report.nodeid,
+                "display_name": report.nodeid.split("::")[-1],
+                "status": status,
+                "execution_time": round(float(getattr(report, "duration", 0.0) or 0.0), 4),
+                "completed_at": _utc_now_iso(),
+                "error_message": err_msg,
+            }
+        )
+        if len(self._pending_buffer) >= 20:
+            self._flush()
+
+    def pytest_runtest_teardown(self, item: pytest.Item) -> None:
+        if self.client.revoked:
+            item.session.shouldstop = "TestX run_token revoked"
+
+    def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+        if self.collect_mode:
+            return
+        self._flush()
+        # 仅单机无后置聚合时主动调 /finish；batch_worker 与聚合阶段由平台状态机收敛。
+        if self.role == "standalone" and not self.batch_id and not self.allure_dir and not self.client.revoked:
+            total = sum(self._counts.values())
+            summary = (
+                f"共 {total} 条用例：通过 {self._counts['passed']}，"
+                f"失败 {self._counts['failed']}，错误 {self._counts['error']}，跳过 {self._counts['skipped']}"
+            )
+            status = "completed" if exitstatus in (0, 1, 5) else "error"
+            self.client.finish(status=status, summary=summary)
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_unconfigure(self, config: pytest.Config) -> None:
+        # 在 allure-pytest 完整落盘后打包上传当前批次的 Allure 结果分片 zip
+        if self.collect_mode or not self.allure_dir or not self.allure_dir.is_dir() or self.client.revoked:
+            return
+        files = [p for p in self.allure_dir.rglob("*") if p.is_file()]
+        if not files:
+            return
+        shard_name = f"{self.batch_id or 'standalone'}-allure-results.zip"
+        with tempfile.TemporaryDirectory(prefix="pytest-testx-shard-") as td:
+            zip_path = Path(td) / shard_name
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for file_path in files:
+                    zf.write(file_path, arcname=file_path.relative_to(self.allure_dir).as_posix())
+            self.client.upload_shard("allure_results", zip_path, shard_name, batch_id=self.batch_id)
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    group = parser.getgroup("testx", "TestX NG Open Run Protocol integration")
+    group.addoption(
+        "--testx-collect",
+        action="store_true",
+        default=False,
+        help="将收集到的用例注册到 TestX 平台原生 xrun 用例队列（/cases:register）",
+    )
+    group.addoption(
+        "--testx-allure-shard",
+        action="store_true",
+        default=False,
+        help="测试结束后自动打包上传 allure-results 分片到 TestX 平台",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    api_url = os.environ.get("TESTX_API_URL", "").strip()
+    token = os.environ.get("TESTX_RUN_TOKEN", "").strip()
+    task_id = os.environ.get("TESTX_TASK_ID", "").strip()
+    if not (api_url and token and task_id):
+        return
+
+    # 避免重复注册（例如旧项目同时手动传入 -p pytest_testx 时）
+    if config.pluginmanager.has_plugin("testx_open_run"):
+        return
+
+    collect_mode = bool(config.getoption("--testx-collect", False))
+    role = os.environ.get("TESTX_ROLE", "standalone").strip().lower() or "standalone"
+    batch_id = os.environ.get("TESTX_BATCH_ID", "").strip()
+
+    if not collect_mode:
+        batch_targets = _read_lines(os.environ.get("TESTX_BATCH_CASES_FILE", ""))
+        retry_targets = _read_lines(os.environ.get("TESTX_RETRY_TARGETS_FILE", ""))
+        selected = batch_targets or retry_targets
+        if selected:
+            config.args[:] = selected
+
+    enable_shards = bool(config.getoption("--testx-allure-shard", False)) or (
+        os.environ.get("TESTX_ENABLE_SHARDS", "").strip() == "1"
+    )
+    allure_dir: Optional[Path] = None
+    if not collect_mode and enable_shards:
+        raw_allure = getattr(config.option, "allure_report_dir", None) or os.environ.get("TESTX_ALLURE_SHARD_DIR", "")
+        if raw_allure:
+            allure_dir = Path(str(raw_allure))
+
+    client = OpenRunClient(api_url, token, task_id)
+    config.pluginmanager.register(
+        TestXOpenRunPlugin(client, collect_mode, role, batch_id, allure_dir=allure_dir),
+        name="testx_open_run",
+    )

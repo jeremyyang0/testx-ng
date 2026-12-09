@@ -8,6 +8,8 @@ web/dist/
 examples/*/node_modules/
 examples/*/test-results/
 examples/*/playwright-report/
+plugins/*/dist/
+*.egg-info/
 **/__pycache__/
 *.py[cod]
 .pytest_cache/
