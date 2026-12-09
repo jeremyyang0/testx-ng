@@ -103,7 +103,7 @@ export function AppLayout() {
             </div>
             <div className="flex min-w-0 flex-col group-data-[collapsible=icon]:hidden">
               <span className="truncate text-sm font-semibold tracking-tight">TestX NG</span>
-              <span className="truncate text-[11px] text-muted-foreground">Open Run v1.3 · M5</span>
+              <span className="truncate text-[11px] text-muted-foreground">Open Run v1.3</span>
             </div>
           </Link>
         </SidebarHeader>

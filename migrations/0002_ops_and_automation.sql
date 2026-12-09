@@ -1,4 +1,4 @@
--- TestX NG M5 生产执行域基建增量迁移脚本（幂等可执行）
+-- TestX NG 生产运维与自动化基建增量迁移脚本（幂等可执行）
 -- 包含：加密 Git 凭据、项目凭据绑定、终态通知 Webhook、可复用执行模板与定时任务。
 
 CREATE TABLE IF NOT EXISTS git_credentials (

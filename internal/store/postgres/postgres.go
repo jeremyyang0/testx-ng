@@ -55,7 +55,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.InitCoreSQL); err != nil {
 		return err
 	}
-	_, err := s.pool.Exec(ctx, migrations.M5OpsSQL)
+	_, err := s.pool.Exec(ctx, migrations.OpsAndAutomationSQL)
 	return err
 }
 

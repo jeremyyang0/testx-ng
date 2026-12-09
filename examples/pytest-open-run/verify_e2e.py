@@ -1,5 +1,5 @@
 """端到端闭环验证脚本（零第三方依赖）：
-启动 1 个真实 Go `NG/testx` + 2 个真实 Rust `NG/pzagent`，实测 5 个 M1 黄金场景：
+启动 1 个真实 Go `NG/testx` + 2 个真实 Rust `NG/pzagent`，实测核心黄金场景：
 1. huma/v2 实时 /openapi.yaml 校验；
 2. 零插件裸跑 pytest（退出码兜底 + SQLite WAL 实时日志）；
 3. 平台原生 xrun 2 机分布式 pytest（首机 t=0 收集 → 2 机 batch_worker 抢占 → 用例明细聚合 → 自动终态收敛）；
@@ -478,7 +478,7 @@ def main() -> int:
             f"(type={wd_cases['test_hang_for_watchdog']['error_type']}), 后续用例 test_after_hang 无损 passed"
         )
 
-        print("\n=== 全部 8 项 M1 + 抗崩溃/看门狗 端到端闭环验证 PASSED ===")
+        print("\n=== 全部 8 项核心执行 + 抗崩溃/看门狗 端到端闭环验证 PASSED ===")
         return 0
     finally:
         for p in procs:

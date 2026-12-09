@@ -38,7 +38,7 @@ func (s *Store) DeleteProject(_ context.Context, id string) error {
 	return nil
 }
 
-// --- M5: Git Credentials ---
+// --- Git Credentials ---
 
 func (s *Store) CreateGitCredential(_ context.Context, cred domain.GitCredential) (domain.GitCredential, error) {
 	s.mu.Lock()
@@ -87,7 +87,7 @@ func (s *Store) DeleteGitCredential(_ context.Context, id string) error {
 	return nil
 }
 
-// --- M5: Notification Webhooks ---
+// --- Notification Webhooks ---
 
 func (s *Store) CreateWebhook(_ context.Context, hook domain.NotificationWebhook) (domain.NotificationWebhook, error) {
 	s.mu.Lock()
@@ -143,7 +143,7 @@ func (s *Store) DeleteWebhook(_ context.Context, id string) error {
 	return nil
 }
 
-// --- M5: Task Templates ---
+// --- Task Templates ---
 
 func (s *Store) CreateTemplate(_ context.Context, tpl domain.TaskTemplate) (domain.TaskTemplate, error) {
 	s.mu.Lock()

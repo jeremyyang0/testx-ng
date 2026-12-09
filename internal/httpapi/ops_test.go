@@ -39,7 +39,7 @@ func buildTestZIP(t *testing.T, files map[string]string) []byte {
 	return buf.Bytes()
 }
 
-func TestM5BackendFullSuite(t *testing.T) {
+func TestOpsAndSecurityFullSuite(t *testing.T) {
 	ctx := context.Background()
 	repo := memory.New()
 	tokens := service.NewTokenService(repo)
@@ -281,7 +281,7 @@ func TestM5BackendFullSuite(t *testing.T) {
 		t.Fatal("timed out waiting for terminal webhook notification")
 	}
 
-	// 5. PZAgent M4 运维反向代理验证（维护开关 + NDJSON 流式调试）
+	// 5. PZAgent 运维反向代理验证（维护开关 + NDJSON 流式调试）
 	mockAgent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/agent/maintenance":

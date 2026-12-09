@@ -39,7 +39,7 @@ func NewRouter(deps Dependencies) http.Handler {
 	r.Use(authMiddleware(deps.Auth))
 
 	cfg := huma.DefaultConfig("TestX NG Execution Core", "1.3.0")
-	cfg.Info.Description = "TestX 新一代中心化框架管理、平台原生 xrun 用例队列编排、M5 生产执行基建与开放 HTTP 执行接入内核（Go + chi + huma/v2）。"
+	cfg.Info.Description = "TestX 新一代中心化框架管理、平台原生 xrun 用例队列编排、生产运维基建与开放 HTTP 执行接入内核（Go + chi + huma/v2）。"
 	cfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
 		"runTokenAuth": {
 			Type:         "http",
@@ -59,7 +59,7 @@ func NewRouter(deps Dependencies) http.Handler {
 	registerTaskRoutes(r, api, deps.Bridge)
 	registerAgentBridgeRoutes(api, deps.Bridge)
 	registerOpenRunRoutes(r, api, deps.OpenRuns, deps.Tokens)
-	registerM5Routes(r, api, deps)
+	registerOpsRoutes(r, api, deps)
 	mountWebSPA(r, deps.WebDistDir)
 
 	return r

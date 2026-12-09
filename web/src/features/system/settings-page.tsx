@@ -104,7 +104,7 @@ export default function SettingsPage() {
     <div className="mx-auto max-w-6xl space-y-5">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">凭据、通知与安全</h1>
-        <p className="text-sm text-muted-foreground">M5 平台安全基线：AES-256-GCM Git 凭据管理、多通道终态通知与 JWT 鉴权状态</p>
+        <p className="text-sm text-muted-foreground">平台安全基线：AES-256-GCM Git 凭据管理、多通道终态通知与 JWT 鉴权状态</p>
       </div>
 
       <Tabs defaultValue="git">

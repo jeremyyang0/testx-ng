@@ -71,20 +71,20 @@ type Store interface {
 	AppendLogBatch(ctx context.Context, batch domain.LogBatch) (ackSequence int64, err error)
 	ListLogsByTask(ctx context.Context, taskID string) ([]domain.LogBatch, error)
 
-	// M5: Git Credentials
+	// Git Credentials
 	CreateGitCredential(ctx context.Context, cred domain.GitCredential) (domain.GitCredential, error)
 	GetGitCredential(ctx context.Context, id string) (domain.GitCredential, error)
 	ListGitCredentials(ctx context.Context) ([]domain.GitCredential, error)
 	DeleteGitCredential(ctx context.Context, id string) error
 
-	// M5: Notification Webhooks
+	// Notification Webhooks
 	CreateWebhook(ctx context.Context, hook domain.NotificationWebhook) (domain.NotificationWebhook, error)
 	UpdateWebhook(ctx context.Context, hook domain.NotificationWebhook) (domain.NotificationWebhook, error)
 	GetWebhook(ctx context.Context, id string) (domain.NotificationWebhook, error)
 	ListWebhooks(ctx context.Context) ([]domain.NotificationWebhook, error)
 	DeleteWebhook(ctx context.Context, id string) error
 
-	// M5: Task Templates & Cron
+	// Task Templates & Cron
 	CreateTemplate(ctx context.Context, tpl domain.TaskTemplate) (domain.TaskTemplate, error)
 	UpdateTemplate(ctx context.Context, tpl domain.TaskTemplate) (domain.TaskTemplate, error)
 	GetTemplate(ctx context.Context, id string) (domain.TaskTemplate, error)

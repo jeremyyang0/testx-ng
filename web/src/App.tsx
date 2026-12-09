@@ -41,7 +41,7 @@ export default function App() {
         <Route path="/test/framework" element={<FrameworksPage />} />
         <Route path="/project/management" element={<ProjectsPage />} />
         <Route path="/system/settings" element={<SettingsPage />} />
-        {/* 兼容旧 M2 短路径 */}
+        {/* 兼容短路径别名 */}
         <Route path="/tasks" element={<Navigate to="/test/execution" replace />} />
         <Route path="/machines" element={<Navigate to="/test/machines" replace />} />
         <Route path="/frameworks" element={<Navigate to="/test/framework" replace />} />

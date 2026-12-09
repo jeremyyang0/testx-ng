@@ -39,7 +39,7 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 	return nil
 }
 
-// --- M5: Git Credentials ---
+// --- Git Credentials ---
 
 func (s *Store) CreateGitCredential(ctx context.Context, cred domain.GitCredential) (domain.GitCredential, error) {
 	err := s.pool.QueryRow(ctx, `
@@ -114,7 +114,7 @@ func (s *Store) DeleteGitCredential(ctx context.Context, id string) error {
 	return nil
 }
 
-// --- M5: Notification Webhooks ---
+// --- Notification Webhooks ---
 
 func (s *Store) CreateWebhook(ctx context.Context, hook domain.NotificationWebhook) (domain.NotificationWebhook, error) {
 	eventsJSON, _ := json.Marshal(hook.Events)
@@ -206,7 +206,7 @@ func (s *Store) DeleteWebhook(ctx context.Context, id string) error {
 	return nil
 }
 
-// --- M5: Task Templates ---
+// --- Task Templates ---
 
 func (s *Store) CreateTemplate(ctx context.Context, tpl domain.TaskTemplate) (domain.TaskTemplate, error) {
 	osJSON, _ := json.Marshal(tpl.TargetOSTypes)

@@ -14,7 +14,7 @@ import (
 	"testx/internal/service"
 )
 
-// registerMachineOpsProxyRoutes 将平台管理面的测试机运维操作透传至对应机器的 Rust PZAgent (M4 控制面)。
+// registerMachineOpsProxyRoutes 将平台管理面的测试机运维操作透传至对应机器的 Rust PZAgent 控制面。
 func registerMachineOpsProxyRoutes(r *chi.Mux, bridge *service.BridgeService) {
 	shortClient := &http.Client{Timeout: 30 * time.Second}
 	streamClient := &http.Client{Timeout: 0} // 远程调试流式 NDJSON 与大文件下载不设总超时

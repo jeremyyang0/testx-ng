@@ -135,7 +135,7 @@ export default function MachinesPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">测试机池与运维控制台</h1>
           <p className="text-sm text-muted-foreground">
-            统一资源池管理，直连 Rust PZAgent M4 控制面（维护闸门 / NDJSON 远程终端 / 流式文件 / 原子自升级）
+            统一资源池管理，直连 Rust PZAgent 控制面（维护闸门 / NDJSON 远程终端 / 流式文件 / 原子自升级）
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={() => refetch()} disabled={isFetching}>
@@ -156,7 +156,7 @@ export default function MachinesPage() {
                 <TableHead>状态 / 屏幕</TableHead>
                 <TableHead>CPU / 内存 / 磁盘</TableHead>
                 <TableHead>最近心跳</TableHead>
-                <TableHead className="text-right">M4 运维操作</TableHead>
+                <TableHead className="text-right">运维操作</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>

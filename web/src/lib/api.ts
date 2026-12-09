@@ -87,7 +87,7 @@ export const api = {
     request<Project>(`/api/v1/projects/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(p) }),
   deleteProject: (id: string) => request<void>(`/api/v1/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  // Machines & M4 Ops Proxy
+  // Machines & Agent Ops Proxy
   listMachines: () => request<{ items: Machine[] }>('/api/v1/machines').then((r) => r.items || []),
   setMachineMaintenance: (code: string, enabled: boolean, reason?: string) =>
     request<{ maintenance: boolean; reason?: string; active_operations: number }>(
@@ -174,7 +174,7 @@ export const api = {
     return `/api/v1/tasks/${encodeURIComponent(taskId)}/shards/${encodeURIComponent(shardId)}/download${suffix}`
   },
 
-  // M5 Templates & Cron
+  // Templates & Cron
   listTemplates: () => request<{ items: TaskTemplate[] }>('/api/v1/templates').then((r) => r.items || []),
   createTemplate: (tpl: Omit<TaskTemplate, 'id'>) =>
     request<TaskTemplate>('/api/v1/templates', { method: 'POST', body: JSON.stringify(tpl) }),
@@ -187,7 +187,7 @@ export const api = {
       body: JSON.stringify({ name: name || '' }),
     }),
 
-  // M5 Git Credentials
+  // Git Credentials
   listGitCredentials: () => request<{ items: GitCredential[] }>('/api/v1/git-credentials').then((r) => r.items || []),
   createGitCredential: (body: {
     name: string
@@ -199,7 +199,7 @@ export const api = {
   deleteGitCredential: (id: string) =>
     request<void>(`/api/v1/git-credentials/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  // M5 Notification Webhooks
+  // Notification Webhooks
   listWebhooks: () => request<{ items: NotificationWebhook[] }>('/api/v1/webhooks').then((r) => r.items || []),
   createWebhook: (body: Omit<NotificationWebhook, 'id'>) =>
     request<NotificationWebhook>('/api/v1/webhooks', { method: 'POST', body: JSON.stringify(body) }),

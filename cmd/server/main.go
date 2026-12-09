@@ -35,7 +35,7 @@ func main() {
 		}
 		defer pgStore.Close()
 		repo = pgStore
-		logger.Info("已连接 PostgreSQL 存储并完成核心及 M5 迁移")
+		logger.Info("已连接 PostgreSQL 存储并完成数据库迁移")
 	} else {
 		repo = memory.New()
 		logger.Info("未配置 TESTX_DATABASE_URL，使用内存仓储启动（适合本地联调与验证）")

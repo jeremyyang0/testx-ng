@@ -55,7 +55,7 @@ func authMiddleware(auth *service.AuthService) func(http.Handler) http.Handler {
 	}
 }
 
-func registerM5Routes(
+func registerOpsRoutes(
 	r *chi.Mux,
 	api huma.API,
 	deps Dependencies,
