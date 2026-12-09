@@ -15,11 +15,14 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
@@ -97,13 +100,57 @@ class _OpenRunClient:
     def finish(self, status: str, summary: str) -> None:
         self._request("POST", "/finish", {"status": status, "summary": summary})
 
+    def upload_shard(self, kind: str, zip_path: Path, shard_name: str, batch_id: str = "") -> None:
+        if self.revoked or not zip_path.is_file():
+            return
+        fields: List[Tuple[str, str]] = [("kind", kind), ("shard_name", shard_name)]
+        if batch_id:
+            fields.append(("batch_id", batch_id))
+        boundary = f"----PytestTestX{uuid.uuid4().hex}"
+        chunks: List[bytes] = []
+        for k, v in fields:
+            chunks.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+                f"{v}\r\n".encode("utf-8")
+            )
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{shard_name}"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+        )
+        chunks.append(zip_path.read_bytes())
+        chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+        req = urllib.request.Request(
+            f"{self.base_url}/runs/{self.task_id}/shards",
+            data=b"".join(chunks),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60):
+                pass
+        except Exception as exc:
+            print(f"[pytest_testx] upload_shard failed: {exc}", file=sys.stderr)
+
 
 class _TestXPlugin:
-    def __init__(self, client: _OpenRunClient, collect_mode: bool, role: str, batch_id: str) -> None:
+    def __init__(
+        self,
+        client: _OpenRunClient,
+        collect_mode: bool,
+        role: str,
+        batch_id: str,
+        allure_dir: Optional[Path] = None,
+    ) -> None:
         self.client = client
         self.collect_mode = collect_mode
         self.role = role
         self.batch_id = batch_id
+        self.allure_dir = allure_dir
         self._pending_buffer: List[Dict[str, Any]] = []
         self._seen_terminal: Dict[str, str] = {}
         self._counts = {"passed": 0, "failed": 0, "error": 0, "skipped": 0}
@@ -199,8 +246,8 @@ class _TestXPlugin:
         if self.collect_mode:
             return
         self._flush()
-        # 仅单机 owner 主动调 /finish；batch_worker 每个子批次只报用例结果，由平台在队列全部终态时统一收敛。
-        if self.role == "standalone" and not self.batch_id and not self.client.revoked:
+        # 仅单机 owner（且未启用后置聚合分片）主动调 /finish；batch_worker 由平台在队列全部终态时收敛。
+        if self.role == "standalone" and not self.batch_id and not self.allure_dir and not self.client.revoked:
             total = sum(self._counts.values())
             summary = (
                 f"共 {total} 条用例：通过 {self._counts['passed']}，"
@@ -208,6 +255,22 @@ class _TestXPlugin:
             )
             status = "completed" if exitstatus in (0, 1, 5) else "error"
             self.client.finish(status=status, summary=summary)
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_unconfigure(self, config: pytest.Config) -> None:
+        # 在 allure-pytest 完整落盘后打包上传当前批次的 Allure 结果分片 zip
+        if self.collect_mode or not self.allure_dir or not self.allure_dir.is_dir() or self.client.revoked:
+            return
+        files = [p for p in self.allure_dir.rglob("*") if p.is_file()]
+        if not files:
+            return
+        shard_name = f"{self.batch_id or 'standalone'}-allure-results.zip"
+        with tempfile.TemporaryDirectory(prefix="pytest-testx-shard-") as td:
+            zip_path = Path(td) / shard_name
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for f in files:
+                    zf.write(f, arcname=f.relative_to(self.allure_dir).as_posix())
+            self.client.upload_shard("allure_results", zip_path, shard_name, batch_id=self.batch_id)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -238,5 +301,14 @@ def pytest_configure(config: pytest.Config) -> None:
         if selected:
             config.args[:] = selected
 
+    allure_dir: Optional[Path] = None
+    if not collect_mode and os.environ.get("TESTX_ENABLE_SHARDS", "").strip() == "1":
+        raw_allure = getattr(config.option, "allure_report_dir", None) or os.environ.get("TESTX_ALLURE_SHARD_DIR", "")
+        if raw_allure:
+            allure_dir = Path(str(raw_allure))
+
     client = _OpenRunClient(api_url, token, task_id)
-    config.pluginmanager.register(_TestXPlugin(client, collect_mode, role, batch_id), name="testx_open_run")
+    config.pluginmanager.register(
+        _TestXPlugin(client, collect_mode, role, batch_id, allure_dir=allure_dir),
+        name="testx_open_run",
+    )

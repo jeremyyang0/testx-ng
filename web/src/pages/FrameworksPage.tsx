@@ -170,10 +170,10 @@ const PRESETS: Record<string, Partial<FrameworkFormState>> = {
       { key: 'target', label: 'Spec 测试文件', field_type: 'string', default_value: 'tests/browser.spec.mjs' },
     ],
   },
-  markrunner: {
-    name: 'markrunner-open',
-    display_name: 'MarkRunner (Open Run v1.2 + Allure 聚合)',
-    description: 'MarkRunner 直连平台原生 xrun 队列，支持多机 Allure 分片上传、后置自动聚合与失败免收集重跑',
+  pytest_allure: {
+    name: 'pytest-allure-xrun',
+    display_name: 'Pytest (+ Allure 自动聚合)',
+    description: '标准 pytest Open Run v1.2 插件（适用于原生 pytest 及 markrunner 等全部 pytest 系框架），支持多机 Allure 分片上传与后置自动聚合',
     capabilities: {
       case_results: true,
       case_retry: true,
@@ -182,18 +182,18 @@ const PRESETS: Record<string, Partial<FrameworkFormState>> = {
       shard_artifacts: true,
       custom_coordinator: false,
     },
-    collect_default: 'markrunner open-run --collect -p {{params.path}}',
-    run_default: 'markrunner open-run --run',
-    aggregate_default: 'markrunner open-run --aggregate',
+    collect_default: 'python -m pytest --collect-only --testx-collect -q -p pytest_testx {{params.target}}',
+    run_default: 'python -m pytest -q -p pytest_testx --alluredir=./tmp-allure-results',
+    aggregate_default: 'python aggregate_allure.py',
     max_batch_size: 10,
     heartbeat_interval_seconds: 15,
     active_case_stall_seconds: 300,
-    env_text: 'PYTHONUNBUFFERED=1\nMARKRUNNER_USE_PZPROC=1',
-    clear_params_text: 'keywords, tags',
+    env_text: 'PYTHONUNBUFFERED=1\nTESTX_ENABLE_SHARDS=1',
+    clear_params_text: 'keywords, markers',
     params: [
-      { key: 'path', label: '用例路径 (-p)', field_type: 'string', default_value: 'tests/' },
+      { key: 'target', label: '测试目标路径', field_type: 'string', default_value: 'tests/' },
       { key: 'keywords', label: '关键字 (-k)', field_type: 'string' },
-      { key: 'tags', label: '标签 (-m)', field_type: 'string' },
+      { key: 'markers', label: '标签 (-m)', field_type: 'string' },
     ],
   },
 };
@@ -507,10 +507,10 @@ export function FrameworksPage() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => applyPreset('markrunner')}
+                      onClick={() => applyPreset('pytest_allure')}
                       className="rounded-lg bg-white px-3 py-1.5 text-xs font-medium text-violet-700 shadow-2xs ring-1 ring-violet-200 hover:bg-violet-50"
                     >
-                      MarkRunner (+ Allure 聚合)
+                      Pytest (+ Allure 自动聚合)
                     </button>
                   </div>
                 </div>
@@ -654,7 +654,7 @@ export function FrameworksPage() {
                       type="text"
                       value={form.aggregate_default}
                       onChange={(e) => setForm({ ...form, aggregate_default: e.target.value })}
-                      placeholder="如 markrunner open-run --aggregate"
+                      placeholder="如 python aggregate_allure.py"
                       className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
                     />
                   </div>
@@ -717,7 +717,7 @@ export function FrameworksPage() {
                       type="text"
                       value={form.aggregate_default}
                       onChange={(e) => setForm({ ...form, aggregate_default: e.target.value })}
-                      placeholder="如 markrunner open-run --aggregate"
+                      placeholder="如 python aggregate_allure.py"
                       className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
                     />
                   </div>
