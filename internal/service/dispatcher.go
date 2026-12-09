@@ -23,12 +23,28 @@ import (
 type Dispatcher struct {
 	repo             store.Store
 	tokens           *TokenService
+	credentials      *CredentialService
+	notifier         *NotifierService
 	openAPIBaseURL   string
 	heartbeatTimeout time.Duration
 	httpClient       *http.Client
 	logger           *slog.Logger
 	wakeCh           chan struct{}
 	reconcileMu      sync.Mutex
+}
+
+func (d *Dispatcher) SetCredentials(c *CredentialService) {
+	d.credentials = c
+}
+
+func (d *Dispatcher) SetNotifier(n *NotifierService) {
+	d.notifier = n
+}
+
+func (d *Dispatcher) notifyTerminal(ctx context.Context, task domain.Task) {
+	if d.notifier != nil {
+		d.notifier.NotifyTaskTerminal(ctx, task)
+	}
 }
 
 func NewDispatcher(
@@ -192,6 +208,7 @@ func (d *Dispatcher) reapStaleMachines(ctx context.Context) {
 			task.CompletedAt = &now
 			_ = d.repo.UpdateTask(ctx, task)
 			_ = d.tokens.RevokeTask(ctx, task.ID, "heartbeat_timeout")
+			d.notifyTerminal(ctx, task)
 		}
 	}
 }
@@ -219,6 +236,7 @@ func (d *Dispatcher) reconcileDistributedCompletion(ctx context.Context) {
 			task.CompletedAt = &now
 			_ = d.repo.UpdateTask(ctx, task)
 			_ = d.tokens.RevokeTask(ctx, task.ID, "queue_empty")
+			d.notifyTerminal(ctx, task)
 			continue
 		}
 
@@ -313,6 +331,7 @@ func (d *Dispatcher) reconcileDistributedCompletion(ctx context.Context) {
 		task.CompletedAt = &now
 		_ = d.repo.UpdateTask(ctx, task)
 		_ = d.tokens.RevokeTask(ctx, task.ID, "task_completed")
+		d.notifyTerminal(ctx, task)
 		d.logger.Info("平台原生 xrun 任务全部用例终态，已自动收敛", "task_id", task.ID, "result", task.Result)
 	}
 }
@@ -397,8 +416,9 @@ func (d *Dispatcher) dispatchPendingTasks(ctx context.Context) {
 					_ = d.repo.UpdateAllocation(ctx, alloc)
 					continue
 				}
+				dispatchProj := d.withResolvedGitCredential(ctx, proj, &cmds)
 				bridgeReq := buildBridgeExecutionPayload(
-					task, proj, allocID, "aggregator", "aggregate", "oneshot", cmds, "", d.openAPIBaseURL, rawToken,
+					task, dispatchProj, allocID, "aggregator", "aggregate", "oneshot", cmds, "", d.openAPIBaseURL, rawToken,
 				)
 				if err := d.postExecutionToAgent(ctx, agentURL, bridgeReq); err != nil {
 					d.logger.Warn("派发 aggregator 到 PZAgent 失败，待重试", "task_id", task.ID, "machine", m.MachineCode, "error", err)
@@ -521,9 +541,10 @@ func (d *Dispatcher) dispatchPendingTasks(ctx context.Context) {
 				collectCmd = cmds.CollectCommand
 			}
 
+			dispatchProj := d.withResolvedGitCredential(ctx, proj, &cmds)
 			bridgeReq := buildBridgeExecutionPayload(
 				task,
-				proj,
+				dispatchProj,
 				allocID,
 				role,
 				stage,
@@ -689,8 +710,30 @@ func buildBridgeExecutionPayload(
 	return req
 }
 
+func (d *Dispatcher) withResolvedGitCredential(ctx context.Context, proj domain.Project, cmds *ResolvedCommands) domain.Project {
+	if d.credentials == nil || strings.TrimSpace(proj.Repository) == "" {
+		return proj
+	}
+	user, secret, ok := d.credentials.ResolveForProject(ctx, proj)
+	if !ok || secret == "" {
+		return proj
+	}
+	cloned := proj
+	cloned.Repository = InjectCredentialsIntoRepoURL(proj.Repository, user, secret)
+	if cmds.Env == nil {
+		cmds.Env = map[string]string{}
+	}
+	if user != "" {
+		cmds.Env["TESTX_GIT_USERNAME"] = user
+	}
+	return cloned
+}
+
 func isMachineEligible(m domain.Machine, proj domain.Project, task domain.Task, busy map[string]bool) bool {
 	if m.AgentStatus != "online" || m.ExecutionStatus != "idle" || busy[m.MachineCode] {
+		return false
+	}
+	if reqScreen, ok := task.Params["require_screen"].(bool); ok && reqScreen && !m.ScreenAvailable {
 		return false
 	}
 	if len(proj.MachineCodes) > 0 {

@@ -12,16 +12,24 @@ import (
 	"testx/internal/store"
 )
 
+type projectPayload struct {
+	Name                  string               `json:"name" minLength:"1" maxLength:"120"`
+	Description           string               `json:"description,omitempty"`
+	Repository            string               `json:"repository,omitempty"`
+	FrameworkName         string               `json:"framework_name" minLength:"1"`
+	SupportDistributed    bool                 `json:"support_distributed" required:"false"`
+	ExecutionSpecOverride domain.ExecutionSpec `json:"execution_spec_override,omitempty" required:"false"`
+	MachineCodes          []string             `json:"machine_codes,omitempty" required:"false"`
+	GitCredentialID       string               `json:"git_credential_id,omitempty" required:"false"`
+}
+
 type createProjectInput struct {
-	Body struct {
-		Name                  string               `json:"name" minLength:"1" maxLength:"120"`
-		Description           string               `json:"description,omitempty"`
-		Repository            string               `json:"repository,omitempty"`
-		FrameworkName         string               `json:"framework_name" minLength:"1"`
-		SupportDistributed    bool                 `json:"support_distributed" required:"false"`
-		ExecutionSpecOverride domain.ExecutionSpec `json:"execution_spec_override,omitempty" required:"false"`
-		MachineCodes          []string             `json:"machine_codes,omitempty" required:"false"`
-	}
+	Body projectPayload
+}
+
+type updateProjectInput struct {
+	ID   string `path:"id" minLength:"1"`
+	Body projectPayload
 }
 
 type projectIDInput struct {
@@ -43,7 +51,7 @@ func registerProjectRoutes(api huma.API, svc *service.BridgeService) {
 		OperationID:   "create-project",
 		Method:        http.MethodPost,
 		Path:          "/api/v1/projects",
-		Summary:       "创建项目并绑定测试框架（支持项目级执行配方覆写）",
+		Summary:       "创建项目并绑定测试框架（支持项目级执行配方覆写、机器池与 Git 凭据绑定）",
 		Tags:          []string{"Projects"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *createProjectInput) (*projectOutput, error) {
@@ -55,6 +63,7 @@ func registerProjectRoutes(api huma.API, svc *service.BridgeService) {
 			SupportDistributed:    in.Body.SupportDistributed,
 			ExecutionSpecOverride: in.Body.ExecutionSpecOverride,
 			MachineCodes:          in.Body.MachineCodes,
+			GitCredentialID:       in.Body.GitCredentialID,
 		})
 		if err != nil {
 			if errors.Is(err, store.ErrConflict) {
@@ -63,6 +72,52 @@ func registerProjectRoutes(api huma.API, svc *service.BridgeService) {
 			return nil, huma.Error400BadRequest(err.Error(), err)
 		}
 		return &projectOutput{Body: proj}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "update-project",
+		Method:      http.MethodPut,
+		Path:        "/api/v1/projects/{id}",
+		Summary:     "更新项目配置、绑定机器池、Git 凭据与执行配方覆写",
+		Tags:        []string{"Projects"},
+	}, func(ctx context.Context, in *updateProjectInput) (*projectOutput, error) {
+		proj, err := svc.UpdateProject(ctx, domain.Project{
+			ID:                    in.ID,
+			Name:                  in.Body.Name,
+			Description:           in.Body.Description,
+			Repository:            in.Body.Repository,
+			FrameworkName:         in.Body.FrameworkName,
+			SupportDistributed:    in.Body.SupportDistributed,
+			ExecutionSpecOverride: in.Body.ExecutionSpecOverride,
+			MachineCodes:          in.Body.MachineCodes,
+			GitCredentialID:       in.Body.GitCredentialID,
+		})
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, huma.Error404NotFound("项目不存在", err)
+			}
+			if errors.Is(err, store.ErrConflict) {
+				return nil, huma.Error409Conflict("项目名称已存在", err)
+			}
+			return nil, huma.Error400BadRequest(err.Error(), err)
+		}
+		return &projectOutput{Body: proj}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "delete-project",
+		Method:      http.MethodDelete,
+		Path:        "/api/v1/projects/{id}",
+		Summary:     "删除项目",
+		Tags:        []string{"Projects"},
+	}, func(ctx context.Context, in *projectIDInput) (*struct{}, error) {
+		if err := svc.DeleteProject(ctx, in.ID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, huma.Error404NotFound("项目不存在", err)
+			}
+			return nil, huma.Error400BadRequest(err.Error(), err)
+		}
+		return nil, nil
 	})
 
 	huma.Register(api, huma.Operation{

@@ -1,0 +1,279 @@
+import type {
+  AgentFileList,
+  Allocation,
+  AuthMe,
+  CaseResult,
+  Framework,
+  GitCredential,
+  LogBatch,
+  Machine,
+  NotificationWebhook,
+  Project,
+  ShardMeta,
+  Task,
+  TaskTemplate,
+} from './types'
+
+const TOKEN_STORAGE_KEY = 'testx:access_token'
+
+export function getAuthToken(): string {
+  return localStorage.getItem(TOKEN_STORAGE_KEY) || ''
+}
+
+export function setAuthToken(token: string) {
+  if (token) {
+    localStorage.setItem(TOKEN_STORAGE_KEY, token)
+  } else {
+    localStorage.removeItem(TOKEN_STORAGE_KEY)
+  }
+}
+
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken()
+  const headers = new Headers(init?.headers || {})
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
+  if (init?.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  const resp = await fetch(path, { ...init, headers })
+  if (resp.status === 401 && path !== '/api/v1/auth/login') {
+    setAuthToken('')
+    if (window.location.pathname !== '/login') {
+      window.location.href = '/login'
+    }
+    throw new Error('登录已失效，请重新登录')
+  }
+  if (!resp.ok) {
+    let msg = `HTTP ${resp.status}`
+    try {
+      const data = await resp.json()
+      msg = data.detail || data.message || data.title || msg
+    } catch {
+      const txt = await resp.text()
+      if (txt) msg = txt
+    }
+    throw new Error(msg)
+  }
+  if (resp.status === 204) return undefined as T
+  const text = await resp.text()
+  return (text ? JSON.parse(text) : undefined) as T
+}
+
+export const api = {
+  // Auth
+  authMe: () => request<AuthMe>('/api/v1/auth/me'),
+  login: (username: string, password: string) =>
+    request<{ access_token: string; token_type: string; user: { sub: string; role: string } }>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+
+  // Frameworks
+  listFrameworks: () => request<{ items: Framework[] }>('/api/v1/frameworks').then((r) => r.items || []),
+  createFramework: (fw: Framework) =>
+    request<Framework>('/api/v1/frameworks', { method: 'POST', body: JSON.stringify(fw) }),
+  updateFramework: (name: string, fw: Framework) =>
+    request<Framework>(`/api/v1/frameworks/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify(fw) }),
+  deleteFramework: (name: string) =>
+    request<void>(`/api/v1/frameworks/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+
+  // Projects
+  listProjects: () => request<{ items: Project[] }>('/api/v1/projects').then((r) => r.items || []),
+  createProject: (p: Omit<Project, 'id'>) =>
+    request<Project>('/api/v1/projects', { method: 'POST', body: JSON.stringify(p) }),
+  updateProject: (id: string, p: Omit<Project, 'id'>) =>
+    request<Project>(`/api/v1/projects/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(p) }),
+  deleteProject: (id: string) => request<void>(`/api/v1/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // Machines & M4 Ops Proxy
+  listMachines: () => request<{ items: Machine[] }>('/api/v1/machines').then((r) => r.items || []),
+  setMachineMaintenance: (code: string, enabled: boolean, reason?: string) =>
+    request<{ maintenance: boolean; reason?: string; active_operations: number }>(
+      `/api/v1/machines/${encodeURIComponent(code)}/maintenance`,
+      { method: 'POST', body: JSON.stringify({ enabled, reason }) },
+    ),
+  cancelDebugCommand: (code: string, execId: string) =>
+    request<{ ok: boolean; cancelled: boolean }>(
+      `/api/v1/machines/${encodeURIComponent(code)}/debug/commands/${encodeURIComponent(execId)}/cancel`,
+      { method: 'POST' },
+    ),
+  listMachineFiles: (code: string, path?: string) =>
+    request<AgentFileList>(
+      `/api/v1/machines/${encodeURIComponent(code)}/files/list${path ? `?path=${encodeURIComponent(path)}` : ''}`,
+    ),
+  mkdirMachineFile: (code: string, path: string) =>
+    request<{ ok: boolean; message?: string }>(`/api/v1/machines/${encodeURIComponent(code)}/files/mkdir`, {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+  deleteMachineFile: (code: string, path: string) =>
+    request<{ ok: boolean; message?: string }>(
+      `/api/v1/machines/${encodeURIComponent(code)}/files?path=${encodeURIComponent(path)}`,
+      { method: 'DELETE' },
+    ),
+  uploadMachineFile: (code: string, dir: string, file: File) => {
+    const fd = new FormData()
+    fd.append('dir', dir)
+    fd.append('filename', file.name)
+    fd.append('file', file)
+    return request<{ ok: boolean; path: string; size: number }>(
+      `/api/v1/machines/${encodeURIComponent(code)}/files/upload`,
+      { method: 'POST', body: fd },
+    )
+  },
+  machineFileDownloadUrl: (code: string, path: string) => {
+    const tok = getAuthToken()
+    const qs = new URLSearchParams({ path })
+    if (tok) qs.set('token', tok)
+    return `/api/v1/machines/${encodeURIComponent(code)}/files/download?${qs.toString()}`
+  },
+  selfUpdateMachine: (
+    code: string,
+    body: { download_url: string; sha256: string; target_version?: string; wait_idle_seconds?: number; auto_exit?: boolean },
+  ) =>
+    request<{ ok: boolean; message: string }>(`/api/v1/machines/${encodeURIComponent(code)}/self-update`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // Tasks
+  listTasks: () => request<{ items: Task[] }>('/api/v1/tasks').then((r) => r.items || []),
+  getTask: (id: string) => request<Task>(`/api/v1/tasks/${encodeURIComponent(id)}`),
+  createTask: (body: {
+    name: string
+    project_id: string
+    parallelism?: number
+    target_os_types?: string[]
+    branch?: string
+    params?: Record<string, unknown>
+    timeout_seconds?: number
+  }) => request<Task>('/api/v1/tasks', { method: 'POST', body: JSON.stringify(body) }),
+  cancelTask: (id: string, reason = '用户在控制台手动取消') =>
+    request<Task>(`/api/v1/tasks/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  retryTaskCases: (id: string, case_keys: string[]) =>
+    request<Task>(`/api/v1/tasks/${encodeURIComponent(id)}/retry-cases`, {
+      method: 'POST',
+      body: JSON.stringify({ case_keys }),
+    }),
+  listTaskCases: (id: string) =>
+    request<{ items: CaseResult[] }>(`/api/v1/tasks/${encodeURIComponent(id)}/cases`).then((r) => r.items || []),
+  listTaskAllocations: (id: string) =>
+    request<{ items: Allocation[] }>(`/api/v1/tasks/${encodeURIComponent(id)}/allocations`).then((r) => r.items || []),
+  listTaskLogs: (id: string) =>
+    request<{ items: LogBatch[] }>(`/api/v1/tasks/${encodeURIComponent(id)}/logs`).then((r) => r.items || []),
+  listTaskShards: (id: string) =>
+    request<{ items: ShardMeta[] }>(`/api/v1/tasks/${encodeURIComponent(id)}/shards`).then((r) => r.items || []),
+  shardDownloadUrl: (taskId: string, shardId: string) => {
+    const tok = getAuthToken()
+    const suffix = tok ? `?token=${encodeURIComponent(tok)}` : ''
+    return `/api/v1/tasks/${encodeURIComponent(taskId)}/shards/${encodeURIComponent(shardId)}/download${suffix}`
+  },
+
+  // M5 Templates & Cron
+  listTemplates: () => request<{ items: TaskTemplate[] }>('/api/v1/templates').then((r) => r.items || []),
+  createTemplate: (tpl: Omit<TaskTemplate, 'id'>) =>
+    request<TaskTemplate>('/api/v1/templates', { method: 'POST', body: JSON.stringify(tpl) }),
+  updateTemplate: (id: string, tpl: Omit<TaskTemplate, 'id'>) =>
+    request<TaskTemplate>(`/api/v1/templates/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(tpl) }),
+  deleteTemplate: (id: string) => request<void>(`/api/v1/templates/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  runTemplate: (id: string, name?: string) =>
+    request<Task>(`/api/v1/templates/${encodeURIComponent(id)}/run`, {
+      method: 'POST',
+      body: JSON.stringify({ name: name || '' }),
+    }),
+
+  // M5 Git Credentials
+  listGitCredentials: () => request<{ items: GitCredential[] }>('/api/v1/git-credentials').then((r) => r.items || []),
+  createGitCredential: (body: {
+    name: string
+    host_pattern?: string
+    auth_type?: string
+    username?: string
+    secret: string
+  }) => request<GitCredential>('/api/v1/git-credentials', { method: 'POST', body: JSON.stringify(body) }),
+  deleteGitCredential: (id: string) =>
+    request<void>(`/api/v1/git-credentials/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // M5 Notification Webhooks
+  listWebhooks: () => request<{ items: NotificationWebhook[] }>('/api/v1/webhooks').then((r) => r.items || []),
+  createWebhook: (body: Omit<NotificationWebhook, 'id'>) =>
+    request<NotificationWebhook>('/api/v1/webhooks', { method: 'POST', body: JSON.stringify(body) }),
+  updateWebhook: (id: string, body: Omit<NotificationWebhook, 'id'>) =>
+    request<NotificationWebhook>(`/api/v1/webhooks/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteWebhook: (id: string) => request<void>(`/api/v1/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testWebhook: (id: string) =>
+    request<{ ok: boolean; message?: string }>(`/api/v1/webhooks/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+}
+
+export async function streamMachineDebugCommand(
+  code: string,
+  payload: { command: string; cwd?: string; shell?: string; timeout_seconds?: number },
+  onEvent: (event: Record<string, unknown>) => void,
+  signal?: AbortSignal,
+) {
+  const token = getAuthToken()
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (token) headers.Authorization = `Bearer ${token}`
+  const resp = await fetch(`/api/v1/machines/${encodeURIComponent(code)}/debug/commands`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    signal,
+  })
+  if (!resp.ok || !resp.body) {
+    throw new Error(`远程调试请求失败 (HTTP ${resp.status})`)
+  }
+  const reader = resp.body.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buf += decoder.decode(value, { stream: true })
+    const lines = buf.split('\n')
+    buf = lines.pop() || ''
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      try {
+        onEvent(JSON.parse(trimmed))
+      } catch {
+        onEvent({ type: 'stdout', data: trimmed + '\n' })
+      }
+    }
+  }
+  if (buf.trim()) {
+    try {
+      onEvent(JSON.parse(buf.trim()))
+    } catch {
+      onEvent({ type: 'stdout', data: buf })
+    }
+  }
+}
+
+export function formatTime(iso?: string): string {
+  if (!iso) return '-'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString('zh-CN', { hour12: false })
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  let n = bytes
+  let i = 0
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024
+    i++
+  }
+  return `${n.toFixed(i === 0 ? 0 : 1)} ${units[i]}`
+}

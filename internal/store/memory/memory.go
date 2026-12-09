@@ -30,23 +30,29 @@ type Store struct {
 	allocations map[string]domain.Allocation
 	shards      map[string]map[string]storedShard // task_id -> shard_id -> shard
 	tokens      map[string]domain.RunToken        // token_hash -> RunToken
-	logMaxSeq   map[string]int64                  // session_id -> max_seq
-	logsByTask  map[string][]domain.LogBatch      // task_id -> batches
+	logMaxSeq      map[string]int64                       // session_id -> max_seq
+	logsByTask     map[string][]domain.LogBatch           // task_id -> batches
+	gitCredentials map[string]domain.GitCredential        // id -> GitCredential
+	webhooks       map[string]domain.NotificationWebhook  // id -> NotificationWebhook
+	templates      map[string]domain.TaskTemplate         // id -> TaskTemplate
 }
 
 func New() *Store {
 	return &Store{
-		frameworks:  make(map[string]domain.Framework),
-		projects:    make(map[string]domain.Project),
-		machines:    make(map[string]domain.Machine),
-		tasks:       make(map[string]domain.Task),
-		cases:       make(map[string]map[string]domain.CaseResult),
-		caseOrder:   make(map[string][]string),
-		allocations: make(map[string]domain.Allocation),
-		shards:      make(map[string]map[string]storedShard),
-		tokens:      make(map[string]domain.RunToken),
-		logMaxSeq:   make(map[string]int64),
-		logsByTask:  make(map[string][]domain.LogBatch),
+		frameworks:     make(map[string]domain.Framework),
+		projects:       make(map[string]domain.Project),
+		machines:       make(map[string]domain.Machine),
+		tasks:          make(map[string]domain.Task),
+		cases:          make(map[string]map[string]domain.CaseResult),
+		caseOrder:      make(map[string][]string),
+		allocations:    make(map[string]domain.Allocation),
+		shards:         make(map[string]map[string]storedShard),
+		tokens:         make(map[string]domain.RunToken),
+		logMaxSeq:      make(map[string]int64),
+		logsByTask:     make(map[string][]domain.LogBatch),
+		gitCredentials: make(map[string]domain.GitCredential),
+		webhooks:       make(map[string]domain.NotificationWebhook),
+		templates:      make(map[string]domain.TaskTemplate),
 	}
 }
 

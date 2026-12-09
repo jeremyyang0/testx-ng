@@ -1,0 +1,315 @@
+package postgres
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"testx/internal/domain"
+	"testx/internal/store"
+)
+
+func (s *Store) UpdateProject(ctx context.Context, proj domain.Project) (domain.Project, error) {
+	overrideJSON, _ := json.Marshal(proj.ExecutionSpecOverride)
+	machinesJSON, _ := json.Marshal(proj.MachineCodes)
+	err := s.pool.QueryRow(ctx, `
+		UPDATE projects
+		SET name = $2, description = $3, repository = $4, framework_name = $5,
+		    support_distributed = $6, execution_spec_override = $7, machine_codes = $8,
+		    git_credential_id = $9, updated_at = NOW()
+		WHERE id = $1
+		RETURNING created_at, updated_at
+	`, proj.ID, proj.Name, proj.Description, proj.Repository, proj.FrameworkName,
+		proj.SupportDistributed, overrideJSON, machinesJSON, proj.GitCredentialID).
+		Scan(&proj.CreatedAt, &proj.UpdatedAt)
+	if err != nil {
+		return domain.Project{}, mapPGError(err)
+	}
+	return proj, nil
+}
+
+func (s *Store) DeleteProject(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM projects WHERE id = $1`, id)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+// --- M5: Git Credentials ---
+
+func (s *Store) CreateGitCredential(ctx context.Context, cred domain.GitCredential) (domain.GitCredential, error) {
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO git_credentials (id, name, host_pattern, auth_type, username, secret_ciphertext, secret_nonce)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING created_at, updated_at
+	`, cred.ID, cred.Name, cred.HostPattern, cred.AuthType, cred.Username, cred.SecretCiphertext, cred.SecretNonce).
+		Scan(&cred.CreatedAt, &cred.UpdatedAt)
+	if err != nil {
+		return domain.GitCredential{}, mapPGError(err)
+	}
+	cred.HasSecret = cred.SecretCiphertext != ""
+	return cred, nil
+}
+
+func (s *Store) GetGitCredential(ctx context.Context, id string) (domain.GitCredential, error) {
+	var c domain.GitCredential
+	var host, user *string
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, name, host_pattern, auth_type, username, secret_ciphertext, secret_nonce, created_at, updated_at
+		FROM git_credentials WHERE id = $1
+	`, id).Scan(&c.ID, &c.Name, &host, &c.AuthType, &user, &c.SecretCiphertext, &c.SecretNonce, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		return domain.GitCredential{}, mapPGError(err)
+	}
+	if host != nil {
+		c.HostPattern = *host
+	}
+	if user != nil {
+		c.Username = *user
+	}
+	c.HasSecret = c.SecretCiphertext != ""
+	return c, nil
+}
+
+func (s *Store) ListGitCredentials(ctx context.Context) ([]domain.GitCredential, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, name, host_pattern, auth_type, username, secret_ciphertext, secret_nonce, created_at, updated_at
+		FROM git_credentials ORDER BY name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.GitCredential
+	for rows.Next() {
+		var c domain.GitCredential
+		var host, user *string
+		if err := rows.Scan(&c.ID, &c.Name, &host, &c.AuthType, &user, &c.SecretCiphertext, &c.SecretNonce, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if host != nil {
+			c.HostPattern = *host
+		}
+		if user != nil {
+			c.Username = *user
+		}
+		c.HasSecret = c.SecretCiphertext != ""
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteGitCredential(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM git_credentials WHERE id = $1`, id)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+// --- M5: Notification Webhooks ---
+
+func (s *Store) CreateWebhook(ctx context.Context, hook domain.NotificationWebhook) (domain.NotificationWebhook, error) {
+	eventsJSON, _ := json.Marshal(hook.Events)
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO notification_webhooks (id, name, channel, url, secret, events, project_id, is_active)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		RETURNING created_at, updated_at
+	`, hook.ID, hook.Name, hook.Channel, hook.URL, hook.Secret, eventsJSON, hook.ProjectID, hook.IsActive).
+		Scan(&hook.CreatedAt, &hook.UpdatedAt)
+	if err != nil {
+		return domain.NotificationWebhook{}, mapPGError(err)
+	}
+	return hook, nil
+}
+
+func (s *Store) UpdateWebhook(ctx context.Context, hook domain.NotificationWebhook) (domain.NotificationWebhook, error) {
+	eventsJSON, _ := json.Marshal(hook.Events)
+	err := s.pool.QueryRow(ctx, `
+		UPDATE notification_webhooks
+		SET name = $2, channel = $3, url = $4, secret = $5, events = $6, project_id = $7, is_active = $8, updated_at = NOW()
+		WHERE id = $1
+		RETURNING created_at, updated_at
+	`, hook.ID, hook.Name, hook.Channel, hook.URL, hook.Secret, eventsJSON, hook.ProjectID, hook.IsActive).
+		Scan(&hook.CreatedAt, &hook.UpdatedAt)
+	if err != nil {
+		return domain.NotificationWebhook{}, mapPGError(err)
+	}
+	return hook, nil
+}
+
+func (s *Store) GetWebhook(ctx context.Context, id string) (domain.NotificationWebhook, error) {
+	var h domain.NotificationWebhook
+	var secret, projID *string
+	var eventsB []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, name, channel, url, secret, events, project_id, is_active, created_at, updated_at
+		FROM notification_webhooks WHERE id = $1
+	`, id).Scan(&h.ID, &h.Name, &h.Channel, &h.URL, &secret, &eventsB, &projID, &h.IsActive, &h.CreatedAt, &h.UpdatedAt)
+	if err != nil {
+		return domain.NotificationWebhook{}, mapPGError(err)
+	}
+	if secret != nil {
+		h.Secret = *secret
+	}
+	if projID != nil {
+		h.ProjectID = *projID
+	}
+	_ = json.Unmarshal(eventsB, &h.Events)
+	return h, nil
+}
+
+func (s *Store) ListWebhooks(ctx context.Context) ([]domain.NotificationWebhook, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, name, channel, url, secret, events, project_id, is_active, created_at, updated_at
+		FROM notification_webhooks ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.NotificationWebhook
+	for rows.Next() {
+		var h domain.NotificationWebhook
+		var secret, projID *string
+		var eventsB []byte
+		if err := rows.Scan(&h.ID, &h.Name, &h.Channel, &h.URL, &secret, &eventsB, &projID, &h.IsActive, &h.CreatedAt, &h.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if secret != nil {
+			h.Secret = *secret
+		}
+		if projID != nil {
+			h.ProjectID = *projID
+		}
+		_ = json.Unmarshal(eventsB, &h.Events)
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteWebhook(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM notification_webhooks WHERE id = $1`, id)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+// --- M5: Task Templates ---
+
+func (s *Store) CreateTemplate(ctx context.Context, tpl domain.TaskTemplate) (domain.TaskTemplate, error) {
+	osJSON, _ := json.Marshal(tpl.TargetOSTypes)
+	paramsJSON, _ := json.Marshal(tpl.Params)
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO task_templates (id, name, description, project_id, branch, parallelism, target_os_types, timeout_seconds, params, cron_expr, cron_enabled, last_triggered_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		RETURNING created_at, updated_at
+	`, tpl.ID, tpl.Name, tpl.Description, tpl.ProjectID, tpl.Branch, tpl.Parallelism, osJSON, tpl.TimeoutSeconds, paramsJSON, tpl.CronExpr, tpl.CronEnabled, tpl.LastTriggeredAt).
+		Scan(&tpl.CreatedAt, &tpl.UpdatedAt)
+	if err != nil {
+		return domain.TaskTemplate{}, mapPGError(err)
+	}
+	return tpl, nil
+}
+
+func (s *Store) UpdateTemplate(ctx context.Context, tpl domain.TaskTemplate) (domain.TaskTemplate, error) {
+	osJSON, _ := json.Marshal(tpl.TargetOSTypes)
+	paramsJSON, _ := json.Marshal(tpl.Params)
+	err := s.pool.QueryRow(ctx, `
+		UPDATE task_templates
+		SET name = $2, description = $3, project_id = $4, branch = $5, parallelism = $6,
+		    target_os_types = $7, timeout_seconds = $8, params = $9, cron_expr = $10,
+		    cron_enabled = $11, last_triggered_at = $12, updated_at = NOW()
+		WHERE id = $1
+		RETURNING created_at, updated_at
+	`, tpl.ID, tpl.Name, tpl.Description, tpl.ProjectID, tpl.Branch, tpl.Parallelism, osJSON, tpl.TimeoutSeconds, paramsJSON, tpl.CronExpr, tpl.CronEnabled, tpl.LastTriggeredAt).
+		Scan(&tpl.CreatedAt, &tpl.UpdatedAt)
+	if err != nil {
+		return domain.TaskTemplate{}, mapPGError(err)
+	}
+	return tpl, nil
+}
+
+func (s *Store) GetTemplate(ctx context.Context, id string) (domain.TaskTemplate, error) {
+	var t domain.TaskTemplate
+	var desc, branch, cronExpr *string
+	var osB, paramsB []byte
+	var lastTrig *time.Time
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, name, description, project_id, branch, parallelism, target_os_types, timeout_seconds, params, cron_expr, cron_enabled, last_triggered_at, created_at, updated_at
+		FROM task_templates WHERE id = $1
+	`, id).Scan(&t.ID, &t.Name, &desc, &t.ProjectID, &branch, &t.Parallelism, &osB, &t.TimeoutSeconds, &paramsB, &cronExpr, &t.CronEnabled, &lastTrig, &t.CreatedAt, &t.UpdatedAt)
+	if err != nil {
+		return domain.TaskTemplate{}, mapPGError(err)
+	}
+	if desc != nil {
+		t.Description = *desc
+	}
+	if branch != nil {
+		t.Branch = *branch
+	}
+	if cronExpr != nil {
+		t.CronExpr = *cronExpr
+	}
+	t.LastTriggeredAt = lastTrig
+	_ = json.Unmarshal(osB, &t.TargetOSTypes)
+	_ = json.Unmarshal(paramsB, &t.Params)
+	return t, nil
+}
+
+func (s *Store) ListTemplates(ctx context.Context) ([]domain.TaskTemplate, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, name, description, project_id, branch, parallelism, target_os_types, timeout_seconds, params, cron_expr, cron_enabled, last_triggered_at, created_at, updated_at
+		FROM task_templates ORDER BY name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.TaskTemplate
+	for rows.Next() {
+		var t domain.TaskTemplate
+		var desc, branch, cronExpr *string
+		var osB, paramsB []byte
+		var lastTrig *time.Time
+		if err := rows.Scan(&t.ID, &t.Name, &desc, &t.ProjectID, &branch, &t.Parallelism, &osB, &t.TimeoutSeconds, &paramsB, &cronExpr, &t.CronEnabled, &lastTrig, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if desc != nil {
+			t.Description = *desc
+		}
+		if branch != nil {
+			t.Branch = *branch
+		}
+		if cronExpr != nil {
+			t.CronExpr = *cronExpr
+		}
+		t.LastTriggeredAt = lastTrig
+		_ = json.Unmarshal(osB, &t.TargetOSTypes)
+		_ = json.Unmarshal(paramsB, &t.Params)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteTemplate(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM task_templates WHERE id = $1`, id)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}

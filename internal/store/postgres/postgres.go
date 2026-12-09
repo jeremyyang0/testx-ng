@@ -52,7 +52,10 @@ func (s *Store) Close() {
 }
 
 func (s *Store) Migrate(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, migrations.InitCoreSQL)
+	if _, err := s.pool.Exec(ctx, migrations.InitCoreSQL); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, migrations.M5OpsSQL)
 	return err
 }
 
@@ -187,10 +190,10 @@ func (s *Store) CreateProject(ctx context.Context, proj domain.Project) (domain.
 	overrideJSON, _ := json.Marshal(proj.ExecutionSpecOverride)
 	machinesJSON, _ := json.Marshal(proj.MachineCodes)
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO projects (id, name, description, repository, framework_name, support_distributed, execution_spec_override, machine_codes)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO projects (id, name, description, repository, framework_name, support_distributed, execution_spec_override, machine_codes, git_credential_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING created_at, updated_at
-	`, proj.ID, proj.Name, proj.Description, proj.Repository, proj.FrameworkName, proj.SupportDistributed, overrideJSON, machinesJSON).
+	`, proj.ID, proj.Name, proj.Description, proj.Repository, proj.FrameworkName, proj.SupportDistributed, overrideJSON, machinesJSON, proj.GitCredentialID).
 		Scan(&proj.CreatedAt, &proj.UpdatedAt)
 	if err != nil {
 		return domain.Project{}, mapPGError(err)
@@ -200,14 +203,14 @@ func (s *Store) CreateProject(ctx context.Context, proj domain.Project) (domain.
 
 func (s *Store) GetProject(ctx context.Context, id string) (domain.Project, error) {
 	var p domain.Project
-	var desc, repo *string
+	var desc, repo, credID *string
 	var overrideB, machinesB []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, name, description, repository, framework_name, support_distributed, execution_spec_override, machine_codes, created_at, updated_at
+		SELECT id, name, description, repository, framework_name, support_distributed, execution_spec_override, machine_codes, git_credential_id, created_at, updated_at
 		FROM projects WHERE id = $1
 	`, id).Scan(
 		&p.ID, &p.Name, &desc, &repo, &p.FrameworkName, &p.SupportDistributed,
-		&overrideB, &machinesB, &p.CreatedAt, &p.UpdatedAt,
+		&overrideB, &machinesB, &credID, &p.CreatedAt, &p.UpdatedAt,
 	)
 	if err != nil {
 		return domain.Project{}, mapPGError(err)
@@ -218,6 +221,9 @@ func (s *Store) GetProject(ctx context.Context, id string) (domain.Project, erro
 	if repo != nil {
 		p.Repository = *repo
 	}
+	if credID != nil {
+		p.GitCredentialID = *credID
+	}
 	_ = json.Unmarshal(overrideB, &p.ExecutionSpecOverride)
 	_ = json.Unmarshal(machinesB, &p.MachineCodes)
 	return p, nil
@@ -225,7 +231,7 @@ func (s *Store) GetProject(ctx context.Context, id string) (domain.Project, erro
 
 func (s *Store) ListProjects(ctx context.Context) ([]domain.Project, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, description, repository, framework_name, support_distributed, execution_spec_override, machine_codes, created_at, updated_at
+		SELECT id, name, description, repository, framework_name, support_distributed, execution_spec_override, machine_codes, git_credential_id, created_at, updated_at
 		FROM projects ORDER BY name ASC
 	`)
 	if err != nil {
@@ -235,11 +241,11 @@ func (s *Store) ListProjects(ctx context.Context) ([]domain.Project, error) {
 	var out []domain.Project
 	for rows.Next() {
 		var p domain.Project
-		var desc, repo *string
+		var desc, repo, credID *string
 		var overrideB, machinesB []byte
 		if err := rows.Scan(
 			&p.ID, &p.Name, &desc, &repo, &p.FrameworkName, &p.SupportDistributed,
-			&overrideB, &machinesB, &p.CreatedAt, &p.UpdatedAt,
+			&overrideB, &machinesB, &credID, &p.CreatedAt, &p.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -248,6 +254,9 @@ func (s *Store) ListProjects(ctx context.Context) ([]domain.Project, error) {
 		}
 		if repo != nil {
 			p.Repository = *repo
+		}
+		if credID != nil {
+			p.GitCredentialID = *credID
 		}
 		_ = json.Unmarshal(overrideB, &p.ExecutionSpecOverride)
 		_ = json.Unmarshal(machinesB, &p.MachineCodes)

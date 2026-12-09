@@ -13,9 +13,17 @@ type Config struct {
 	ServerAddr       string
 	DatabaseURL      string
 	OpenAPIBaseURL   string
+	PublicBaseURL    string
 	WebDistDir       string
 	ShardDir         string
+	ReportDir        string
+	ArtifactTTLDays  int
 	HeartbeatTimeout time.Duration
+	SecretKey        string
+	AuthEnabled      bool
+	AdminUsername    string
+	AdminPassword    string
+	JWTSecret        string
 }
 
 // LoadFromEnv 从环境变量加载运行配置并提供本地开发默认值。
@@ -25,19 +33,32 @@ func LoadFromEnv() Config {
 		addr = ":8080"
 	}
 
+	hostPort := addr
+	if strings.HasPrefix(hostPort, ":") {
+		hostPort = "127.0.0.1" + hostPort
+	}
+	defaultPublic := "http://" + hostPort
+
 	openBase := strings.TrimSpace(os.Getenv("TESTX_OPEN_API_BASE_URL"))
 	if openBase == "" {
-		hostPort := addr
-		if strings.HasPrefix(hostPort, ":") {
-			hostPort = "127.0.0.1" + hostPort
-		}
-		openBase = "http://" + hostPort + "/api/v1/open"
+		openBase = defaultPublic + "/api/v1/open"
+	}
+	publicBase := strings.TrimSpace(os.Getenv("TESTX_PUBLIC_BASE_URL"))
+	if publicBase == "" {
+		publicBase = strings.TrimSuffix(strings.TrimRight(openBase, "/"), "/api/v1/open")
 	}
 
 	hbTimeoutSecs := 30
 	if raw := strings.TrimSpace(os.Getenv("TESTX_HEARTBEAT_TIMEOUT_SECS")); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 3 {
 			hbTimeoutSecs = parsed
+		}
+	}
+
+	ttlDays := 30
+	if raw := strings.TrimSpace(os.Getenv("TESTX_ARTIFACT_TTL_DAYS")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 1 {
+			ttlDays = parsed
 		}
 	}
 
@@ -48,12 +69,49 @@ func LoadFromEnv() Config {
 		}
 	}
 
+	shardDir := strings.TrimSpace(os.Getenv("TESTX_SHARD_STORAGE_DIR"))
+	if shardDir == "" {
+		shardDir = filepath.Join(".", "data", "shards")
+	}
+	reportDir := strings.TrimSpace(os.Getenv("TESTX_REPORT_STORAGE_DIR"))
+	if reportDir == "" {
+		reportDir = filepath.Join(".", "data", "reports")
+	}
+
+	secretKey := strings.TrimSpace(os.Getenv("TESTX_SECRET_KEY"))
+	if secretKey == "" {
+		secretKey = "testx-ng-default-aes-key-change-me-in-production"
+	}
+	jwtSecret := strings.TrimSpace(os.Getenv("TESTX_JWT_SECRET"))
+	if jwtSecret == "" {
+		jwtSecret = secretKey
+	}
+
+	adminUser := strings.TrimSpace(os.Getenv("TESTX_ADMIN_USERNAME"))
+	if adminUser == "" {
+		adminUser = "admin"
+	}
+	adminPass := strings.TrimSpace(os.Getenv("TESTX_ADMIN_PASSWORD"))
+	if adminPass == "" {
+		adminPass = "admin123"
+	}
+	authEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("TESTX_AUTH_ENABLED")), "true") ||
+		strings.TrimSpace(os.Getenv("TESTX_AUTH_ENABLED")) == "1"
+
 	return Config{
 		ServerAddr:       addr,
 		DatabaseURL:      strings.TrimSpace(os.Getenv("TESTX_DATABASE_URL")),
 		OpenAPIBaseURL:   strings.TrimRight(openBase, "/"),
+		PublicBaseURL:    strings.TrimRight(publicBase, "/"),
 		WebDistDir:       webDist,
-		ShardDir:         strings.TrimSpace(os.Getenv("TESTX_SHARD_STORAGE_DIR")),
+		ShardDir:         shardDir,
+		ReportDir:        reportDir,
+		ArtifactTTLDays:  ttlDays,
 		HeartbeatTimeout: time.Duration(hbTimeoutSecs) * time.Second,
+		SecretKey:        secretKey,
+		AuthEnabled:      authEnabled,
+		AdminUsername:    adminUser,
+		AdminPassword:    adminPass,
+		JWTSecret:        jwtSecret,
 	}
 }

@@ -1,0 +1,329 @@
+import { useMemo, useState } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ExternalLink, Play, RefreshCw, Square } from 'lucide-react'
+import { toast } from 'sonner'
+import { api, formatTime } from '@/lib/api'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
+import { Badge } from '@/components/ui/badge'
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { StatusBadge } from '@/shared/status-badge'
+import { CaseSummary } from '@/features/execution/case-summary'
+
+export default function ExecutionListPage() {
+  const qc = useQueryClient()
+  const navigate = useNavigate()
+  const [search, setSearch] = useState('')
+  const [open, setOpen] = useState(false)
+
+  const { data: tasks = [], isFetching, refetch } = useQuery({
+    queryKey: ['tasks'],
+    queryFn: api.listTasks,
+    refetchInterval: 4000,
+  })
+  const { data: projects = [] } = useQuery({ queryKey: ['projects'], queryFn: api.listProjects })
+  const { data: frameworks = [] } = useQuery({ queryKey: ['frameworks'], queryFn: api.listFrameworks })
+  const { data: templates = [] } = useQuery({ queryKey: ['templates'], queryFn: api.listTemplates })
+
+  const [name, setName] = useState('')
+  const [projectId, setProjectId] = useState('')
+  const [branch, setBranch] = useState('main')
+  const [parallelism, setParallelism] = useState(1)
+  const [targetOS, setTargetOS] = useState('')
+  const [requireScreen, setRequireScreen] = useState(false)
+  const [extraParams, setExtraParams] = useState('{}')
+
+  const selectedProject = useMemo(() => projects.find((p) => p.id === projectId), [projects, projectId])
+  const selectedFramework = useMemo(
+    () => frameworks.find((f) => f.name === selectedProject?.framework_name),
+    [frameworks, selectedProject],
+  )
+  const canDistributed = Boolean(
+    selectedProject?.support_distributed &&
+      (selectedFramework?.capabilities.case_queue_distributed || selectedFramework?.capabilities.custom_coordinator),
+  )
+
+  const applyTemplate = (tplId: string) => {
+    const tpl = templates.find((t) => t.id === tplId)
+    if (!tpl) return
+    setName(`${tpl.name} (${new Date().toLocaleTimeString('zh-CN', { hour12: false })})`)
+    setProjectId(tpl.project_id)
+    setBranch(tpl.branch || 'main')
+    setParallelism(tpl.parallelism || 1)
+    setTargetOS((tpl.target_os_types || []).join(','))
+    setExtraParams(JSON.stringify(tpl.params || {}, null, 2))
+  }
+
+  const createMutation = useMutation({
+    mutationFn: async () => {
+      if (!name.trim() || !projectId) throw new Error('请填写任务名称并选择项目')
+      let parsedParams: Record<string, unknown> = {}
+      if (extraParams.trim()) {
+        parsedParams = JSON.parse(extraParams)
+      }
+      if (requireScreen) {
+        parsedParams.require_screen = true
+      }
+      return api.createTask({
+        name: name.trim(),
+        project_id: projectId,
+        branch: branch.trim() || undefined,
+        parallelism: canDistributed ? Math.max(1, parallelism) : 1,
+        target_os_types: targetOS
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        params: parsedParams,
+      })
+    },
+    onSuccess: (created) => {
+      toast.success('任务已创建并进入调度队列')
+      setOpen(false)
+      setName('')
+      void qc.invalidateQueries({ queryKey: ['tasks'] })
+      navigate(`/test/execution/${created.id}`)
+    },
+    onError: (err: Error) => toast.error(err.message),
+  })
+
+  const cancelMutation = useMutation({
+    mutationFn: (id: string) => api.cancelTask(id),
+    onSuccess: () => {
+      toast.success('已触发任务取消')
+      void qc.invalidateQueries({ queryKey: ['tasks'] })
+    },
+    onError: (err: Error) => toast.error(err.message),
+  })
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    if (!q) return tasks
+    return tasks.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.framework_name.toLowerCase().includes(q) ||
+        t.status.toLowerCase().includes(q),
+    )
+  }, [tasks, search])
+
+  return (
+    <div className="mx-auto max-w-7xl space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">测试执行</h1>
+          <p className="text-sm text-muted-foreground">能力驱动任务调度、分布式队列监控与托管报告入口</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Input
+            placeholder="筛选任务名 / 框架 / 状态..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="w-60"
+          />
+          <Button variant="outline" size="icon" onClick={() => refetch()} disabled={isFetching}>
+            <RefreshCw className={`size-4 ${isFetching ? 'animate-spin' : ''}`} />
+          </Button>
+          <Dialog open={open} onOpenChange={setOpen}>
+            <DialogTrigger asChild>
+              <Button>
+                <Play className="mr-1.5 size-4" /> 创建执行任务
+              </Button>
+            </DialogTrigger>
+            <DialogContent className="max-w-lg">
+              <DialogHeader>
+                <DialogTitle>创建测试执行任务</DialogTitle>
+              </DialogHeader>
+              <div className="space-y-4 py-2">
+                {templates.length > 0 && (
+                  <div className="space-y-1.5">
+                    <Label>快速载入模板（可选）</Label>
+                    <Select onValueChange={applyTemplate}>
+                      <SelectTrigger>
+                        <SelectValue placeholder="选择一个已有执行模板自动填充..." />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {templates.map((tpl) => (
+                          <SelectItem key={tpl.id} value={tpl.id}>
+                            {tpl.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <Label>任务名称</Label>
+                  <Input
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="例如：回归测试-主干"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label>所属项目</Label>
+                    <Select value={projectId} onValueChange={setProjectId}>
+                      <SelectTrigger>
+                        <SelectValue placeholder="选择项目" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {projects.map((p) => (
+                          <SelectItem key={p.id} value={p.id}>
+                            {p.name} ({p.framework_name})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>Git 分支</Label>
+                    <Input value={branch} onChange={(e) => setBranch(e.target.value)} placeholder="main" />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label>并行机数 {canDistributed ? '（分布式已开启）' : '（当前项目仅单机）'}</Label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={32}
+                      disabled={!canDistributed}
+                      value={canDistributed ? parallelism : 1}
+                      onChange={(e) => setParallelism(Number(e.target.value) || 1)}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>目标 OS 过滤（逗号分隔）</Label>
+                    <Input
+                      value={targetOS}
+                      onChange={(e) => setTargetOS(e.target.value)}
+                      placeholder="Win7,Win10,Ubuntu"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between rounded-lg border px-3 py-2">
+                  <div>
+                    <div className="text-sm font-medium">要求交互桌面屏幕可用</div>
+                    <div className="text-xs text-muted-foreground">仅调度到 screen_available = true 的机器（UI 自动化适用）</div>
+                  </div>
+                  <Switch checked={requireScreen} onCheckedChange={setRequireScreen} />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label>扩展参数 JSON</Label>
+                  <textarea
+                    rows={3}
+                    value={extraParams}
+                    onChange={(e) => setExtraParams(e.target.value)}
+                    className="w-full rounded-md border bg-background px-3 py-2 font-mono text-xs"
+                  />
+                </div>
+              </div>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setOpen(false)}>
+                  取消
+                </Button>
+                <Button onClick={() => createMutation.mutate()} disabled={createMutation.isPending}>
+                  {createMutation.isPending ? '提交中...' : '立即执行'}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        </div>
+      </div>
+
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base">任务列表（{filtered.length}）</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>任务名称</TableHead>
+                <TableHead>框架 / 模式</TableHead>
+                <TableHead>状态</TableHead>
+                <TableHead>结果 / 用例概览</TableHead>
+                <TableHead>创建时间</TableHead>
+                <TableHead className="text-right">操作</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {filtered.map((task) => {
+                const isRunning = !['completed', 'failed', 'error', 'cancelled', 'timeout'].includes(task.status)
+                const caps = task.framework_snapshot?.capabilities
+                return (
+                  <TableRow key={task.id}>
+                    <TableCell>
+                      <Link to={`/test/execution/${task.id}`} className="font-medium hover:underline">
+                        {task.name}
+                      </Link>
+                      {task.branch && <div className="text-xs text-muted-foreground">分支：{task.branch}</div>}
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant="secondary">
+                          {task.framework_snapshot?.display_name || task.framework_name}
+                        </Badge>
+                        {task.parallelism > 1 && <Badge variant="outline">分布式 ×{task.parallelism}</Badge>}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <StatusBadge value={task.status} />
+                    </TableCell>
+                    <TableCell>
+                      {caps?.case_results ? (
+                        <CaseSummary task={task} />
+                      ) : (
+                        <span className="text-xs text-muted-foreground">{task.summary || task.result || '-'}</span>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{formatTime(task.created_at)}</TableCell>
+                    <TableCell className="text-right">
+                      <div className="flex items-center justify-end gap-1.5">
+                        {task.result_url && (
+                          <Button variant="ghost" size="sm" asChild>
+                            <a href={task.result_url} target="_blank" rel="noreferrer">
+                              报告 <ExternalLink className="ml-1 size-3" />
+                            </a>
+                          </Button>
+                        )}
+                        {isRunning && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="text-destructive hover:text-destructive"
+                            onClick={() => cancelMutation.mutate(task.id)}
+                          >
+                            <Square className="mr-1 size-3" /> 取消
+                          </Button>
+                        )}
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                )
+              })}
+              {filtered.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={6} className="py-10 text-center text-sm text-muted-foreground">
+                    暂无匹配的测试任务
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+    </div>
+  )
+}

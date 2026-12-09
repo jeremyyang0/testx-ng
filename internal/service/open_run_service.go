@@ -29,6 +29,8 @@ type OpenRunService struct {
 	repo       store.Store
 	tokens     *TokenService
 	dispatcher *Dispatcher
+	notifier   *NotifierService
+	reports    ReportStorage
 }
 
 func NewOpenRunService(repo store.Store, tokens *TokenService) *OpenRunService {
@@ -37,6 +39,37 @@ func NewOpenRunService(repo store.Store, tokens *TokenService) *OpenRunService {
 
 func (s *OpenRunService) SetDispatcher(d *Dispatcher) {
 	s.dispatcher = d
+}
+
+func (s *OpenRunService) SetNotifier(n *NotifierService) {
+	s.notifier = n
+}
+
+func (s *OpenRunService) SetReportStorage(r ReportStorage) {
+	s.reports = r
+}
+
+// UploadReportArchive 接收框架或 aggregator 上传的 HTML 报告压缩包并托管至 `/reports/{task_id}/`。
+func (s *OpenRunService) UploadReportArchive(ctx context.Context, tok domain.RunToken, zipBytes []byte) (string, int, error) {
+	if !isTaskFinalizerRole(tok.Role) {
+		return "", 0, ErrForbiddenRole
+	}
+	if s.reports == nil {
+		return "", 0, errors.New("平台未启用报告托管存储")
+	}
+	task, err := s.repo.GetTask(ctx, tok.TaskID)
+	if err != nil {
+		return "", 0, err
+	}
+	entryURL, count, err := s.reports.SaveReportArchive(task.ID, zipBytes)
+	if err != nil {
+		return "", 0, err
+	}
+	task.ResultURL = entryURL
+	if err := s.repo.UpdateTask(ctx, task); err != nil {
+		return "", 0, err
+	}
+	return entryURL, count, nil
 }
 
 func (s *OpenRunService) notifyDispatcher() {
@@ -175,6 +208,9 @@ func (s *OpenRunService) FinishRun(ctx context.Context, tok domain.RunToken, in 
 		return RunAck{}, err
 	}
 	_ = s.tokens.RevokeTask(ctx, task.ID, "task_terminal")
+	if s.notifier != nil {
+		s.notifier.NotifyTaskTerminal(ctx, task)
+	}
 	return RunAck{TaskID: task.ID, Status: task.Status, Accepted: true}, nil
 }
 

@@ -33,12 +33,18 @@ services:
       TESTX_SERVER_ADDR: ":8080"
       TESTX_WEB_DIST_DIR: "/app/web/dist"
       TESTX_SHARD_STORAGE_DIR: "/data/shards"
+      TESTX_REPORT_STORAGE_DIR: "/data/reports"
+      TESTX_ARTIFACT_TTL_DAYS: "${TESTX_ARTIFACT_TTL_DAYS:-30}"
       TESTX_DATABASE_URL: "postgres://${TESTX_PG_USER:-testx}:${TESTX_PG_PASSWORD:-testx_ng_dev}@postgres:5432/${TESTX_PG_DB:-testx_ng}?sslmode=disable"
       TESTX_OPEN_API_BASE_URL: "${TESTX_OPEN_API_BASE_URL:-http://127.0.0.1:18090/api/v1/open}"
+      TESTX_PUBLIC_BASE_URL: "${TESTX_PUBLIC_BASE_URL:-http://127.0.0.1:18090}"
       TESTX_HEARTBEAT_TIMEOUT_SECS: "${TESTX_HEARTBEAT_TIMEOUT_SECS:-30}"
+      TESTX_AUTH_ENABLED: "${TESTX_AUTH_ENABLED:-false}"
     volumes:
       - testx_ng_shards:/data/shards
+      - testx_ng_reports:/data/reports
 
 volumes:
   testx_ng_pgdata:
   testx_ng_shards:
+  testx_ng_reports:

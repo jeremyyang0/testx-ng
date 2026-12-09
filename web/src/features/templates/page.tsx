@@ -1,0 +1,268 @@
+import { useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Clock, Play, Plus, Trash2 } from 'lucide-react'
+import { toast } from 'sonner'
+import { api, formatTime } from '@/lib/api'
+import type { TaskTemplate } from '@/lib/types'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
+import { Badge } from '@/components/ui/badge'
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+
+export default function TemplatesPage() {
+  const qc = useQueryClient()
+  const navigate = useNavigate()
+  const [open, setOpen] = useState(false)
+  const [name, setName] = useState('')
+  const [description, setDescription] = useState('')
+  const [projectId, setProjectId] = useState('')
+  const [branch, setBranch] = useState('main')
+  const [parallelism, setParallelism] = useState(1)
+  const [cronExpr, setCronExpr] = useState('0 2 * * *')
+  const [cronEnabled, setCronEnabled] = useState(false)
+  const [paramsText, setParamsText] = useState('{}')
+
+  const { data: templates = [] } = useQuery({ queryKey: ['templates'], queryFn: api.listTemplates })
+  const { data: projects = [] } = useQuery({ queryKey: ['projects'], queryFn: api.listProjects })
+
+  const createMutation = useMutation({
+    mutationFn: async () => {
+      if (!name.trim() || !projectId) throw new Error('请填写模板名称并选择项目')
+      const params = paramsText.trim() ? JSON.parse(paramsText) : {}
+      return api.createTemplate({
+        name: name.trim(),
+        description: description.trim(),
+        project_id: projectId,
+        branch: branch.trim() || 'main',
+        parallelism: Math.max(1, parallelism),
+        timeout_seconds: 3600,
+        params,
+        cron_expr: cronExpr.trim(),
+        cron_enabled: cronEnabled,
+      })
+    },
+    onSuccess: () => {
+      toast.success('执行模板已创建')
+      setOpen(false)
+      setName('')
+      setDescription('')
+      void qc.invalidateQueries({ queryKey: ['templates'] })
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  const toggleCronMutation = useMutation({
+    mutationFn: (tpl: TaskTemplate) =>
+      api.updateTemplate(tpl.id, {
+        name: tpl.name,
+        description: tpl.description,
+        project_id: tpl.project_id,
+        branch: tpl.branch,
+        parallelism: tpl.parallelism,
+        target_os_types: tpl.target_os_types,
+        timeout_seconds: tpl.timeout_seconds,
+        params: tpl.params,
+        cron_expr: tpl.cron_expr,
+        cron_enabled: !tpl.cron_enabled,
+      }),
+    onSuccess: () => {
+      toast.success('已更新定时触发开关')
+      void qc.invalidateQueries({ queryKey: ['templates'] })
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  const runMutation = useMutation({
+    mutationFn: (id: string) => api.runTemplate(id),
+    onSuccess: (task) => {
+      toast.success(`已触发任务：${task.name}`)
+      void qc.invalidateQueries({ queryKey: ['tasks'] })
+      navigate(`/test/execution/${task.id}`)
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => api.deleteTemplate(id),
+    onSuccess: () => {
+      toast.success('模板已删除')
+      void qc.invalidateQueries({ queryKey: ['templates'] })
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  const projectName = (id: string) => projects.find((p) => p.id === id)?.name || id
+
+  return (
+    <div className="mx-auto max-w-7xl space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">执行模板与定时调度</h1>
+          <p className="text-sm text-muted-foreground">沉淀高频回归参数组合，支持标准 5 段 Cron 表达式自动定时触发</p>
+        </div>
+        <Dialog open={open} onOpenChange={setOpen}>
+          <DialogTrigger asChild>
+            <Button>
+              <Plus className="mr-1.5 size-4" /> 新建模板
+            </Button>
+          </DialogTrigger>
+          <DialogContent className="max-w-lg">
+            <DialogHeader>
+              <DialogTitle>创建执行模板</DialogTitle>
+            </DialogHeader>
+            <div className="space-y-4 py-2">
+              <div className="space-y-1.5">
+                <Label>模板名称</Label>
+                <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="如：每日凌晨全量回归" />
+              </div>
+              <div className="space-y-1.5">
+                <Label>描述（可选）</Label>
+                <Input value={description} onChange={(e) => setDescription(e.target.value)} />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <Label>所属项目</Label>
+                  <Select value={projectId} onValueChange={setProjectId}>
+                    <SelectTrigger>
+                      <SelectValue placeholder="选择项目" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {projects.map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {p.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label>分支 / 并行数</Label>
+                  <div className="flex gap-2">
+                    <Input value={branch} onChange={(e) => setBranch(e.target.value)} placeholder="main" />
+                    <Input
+                      type="number"
+                      min={1}
+                      max={32}
+                      value={parallelism}
+                      onChange={(e) => setParallelism(Number(e.target.value) || 1)}
+                      className="w-20"
+                    />
+                  </div>
+                </div>
+              </div>
+              <div className="grid grid-cols-3 items-end gap-3">
+                <div className="col-span-2 space-y-1.5">
+                  <Label>5 段 Cron（分 时 日 月 周）</Label>
+                  <Input
+                    value={cronExpr}
+                    onChange={(e) => setCronExpr(e.target.value)}
+                    placeholder="0 2 * * *"
+                    className="font-mono"
+                  />
+                </div>
+                <div className="flex items-center justify-between rounded-md border px-3 py-2">
+                  <span className="text-xs">启用定时</span>
+                  <Switch checked={cronEnabled} onCheckedChange={setCronEnabled} />
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label>参数 JSON</Label>
+                <textarea
+                  rows={3}
+                  value={paramsText}
+                  onChange={(e) => setParamsText(e.target.value)}
+                  className="w-full rounded-md border bg-background px-3 py-2 font-mono text-xs"
+                />
+              </div>
+            </div>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => createMutation.mutate()} disabled={createMutation.isPending}>
+                保存模板
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      </div>
+
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base">模板列表（{templates.length}）</CardTitle>
+          <CardDescription>后台每分钟自动扫描已启用 Cron 的模板并防重复触发</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>模板名称</TableHead>
+                <TableHead>所属项目</TableHead>
+                <TableHead>分支 / 并行</TableHead>
+                <TableHead>Cron 定时</TableHead>
+                <TableHead>上次触发</TableHead>
+                <TableHead className="text-right">操作</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {templates.map((tpl) => (
+                <TableRow key={tpl.id}>
+                  <TableCell>
+                    <div className="font-medium">{tpl.name}</div>
+                    {tpl.description && <div className="text-xs text-muted-foreground">{tpl.description}</div>}
+                  </TableCell>
+                  <TableCell>{projectName(tpl.project_id)}</TableCell>
+                  <TableCell>
+                    <Badge variant="secondary">{tpl.branch || 'main'}</Badge>{' '}
+                    <Badge variant="outline">×{tpl.parallelism}</Badge>
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex items-center gap-2">
+                      <Switch
+                        checked={tpl.cron_enabled}
+                        disabled={!tpl.cron_expr}
+                        onCheckedChange={() => toggleCronMutation.mutate(tpl)}
+                      />
+                      <span className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground">
+                        <Clock className="size-3" /> {tpl.cron_expr || '未设置'}
+                      </span>
+                    </div>
+                  </TableCell>
+                  <TableCell className="text-xs text-muted-foreground">{formatTime(tpl.last_triggered_at)}</TableCell>
+                  <TableCell className="text-right">
+                    <div className="flex items-center justify-end gap-1">
+                      <Button size="sm" variant="outline" onClick={() => runMutation.mutate(tpl.id)}>
+                        <Play className="mr-1 size-3.5" /> 立即运行
+                      </Button>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="text-destructive hover:text-destructive"
+                        onClick={() => deleteMutation.mutate(tpl.id)}
+                      >
+                        <Trash2 className="size-4" />
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))}
+              {templates.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={6} className="py-10 text-center text-sm text-muted-foreground">
+                    暂无执行模板，点击右上角「新建模板」创建
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+    </div>
+  )
+}

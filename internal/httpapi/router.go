@@ -17,11 +17,16 @@ import (
 
 // Dependencies 汇总 HTTP 路由装配所需的业务服务。
 type Dependencies struct {
-	Frameworks *service.FrameworkService
-	Bridge     *service.BridgeService
-	OpenRuns   *service.OpenRunService
-	Tokens     *service.TokenService
-	WebDistDir string
+	Frameworks  *service.FrameworkService
+	Bridge      *service.BridgeService
+	OpenRuns    *service.OpenRunService
+	Tokens      *service.TokenService
+	Auth        *service.AuthService
+	Credentials *service.CredentialService
+	Notifier    *service.NotifierService
+	Templates   *service.TemplateService
+	Reports     service.ReportStorage
+	WebDistDir  string
 }
 
 // NewRouter 装配 chi/v5 路由器与 huma/v2 OpenAPI 3.1 服务（自动暴露 /openapi.yaml 与 /docs）。
@@ -31,9 +36,10 @@ func NewRouter(deps Dependencies) http.Handler {
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 	r.Use(corsMiddleware)
+	r.Use(authMiddleware(deps.Auth))
 
-	cfg := huma.DefaultConfig("TestX NG Execution Core", "1.2.0")
-	cfg.Info.Description = "TestX 新一代中心化框架管理、平台原生 xrun 用例队列编排与开放 HTTP 执行接入内核（Go + chi + huma/v2）。"
+	cfg := huma.DefaultConfig("TestX NG Execution Core", "1.3.0")
+	cfg.Info.Description = "TestX 新一代中心化框架管理、平台原生 xrun 用例队列编排、M5 生产执行基建与开放 HTTP 执行接入内核（Go + chi + huma/v2）。"
 	cfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
 		"runTokenAuth": {
 			Type:         "http",
@@ -49,9 +55,11 @@ func NewRouter(deps Dependencies) http.Handler {
 	registerFrameworkRoutes(api, deps.Frameworks)
 	registerProjectRoutes(api, deps.Bridge)
 	registerMachineRoutes(api, deps.Bridge)
+	registerMachineOpsProxyRoutes(r, deps.Bridge)
 	registerTaskRoutes(r, api, deps.Bridge)
 	registerAgentBridgeRoutes(api, deps.Bridge)
 	registerOpenRunRoutes(r, api, deps.OpenRuns, deps.Tokens)
+	registerM5Routes(r, api, deps)
 	mountWebSPA(r, deps.WebDistDir)
 
 	return r
@@ -93,7 +101,7 @@ func mountWebSPA(r *chi.Mux, distDir string) {
 
 	serveSPA := func(w http.ResponseWriter, req *http.Request) {
 		p := req.URL.Path
-		if strings.HasPrefix(p, "/api/") || p == "/api" || p == "/openapi.yaml" || p == "/openapi.json" || p == "/docs" || p == "/healthz" {
+		if strings.HasPrefix(p, "/api/") || p == "/api" || strings.HasPrefix(p, "/reports/") || p == "/openapi.yaml" || p == "/openapi.json" || p == "/docs" || p == "/healthz" {
 			http.NotFound(w, req)
 			return
 		}

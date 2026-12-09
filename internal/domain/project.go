@@ -12,6 +12,7 @@ type Project struct {
 	SupportDistributed    bool          `json:"support_distributed"`
 	ExecutionSpecOverride ExecutionSpec `json:"execution_spec_override,omitempty"`
 	MachineCodes          []string      `json:"machine_codes,omitempty"`
+	GitCredentialID       string        `json:"git_credential_id,omitempty"`
 	CreatedAt             time.Time     `json:"created_at"`
 	UpdatedAt             time.Time     `json:"updated_at"`
 }

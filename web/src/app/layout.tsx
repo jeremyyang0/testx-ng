@@ -1,0 +1,220 @@
+import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import {
+  Blocks,
+  ClipboardList,
+  FileClock,
+  FolderKanban,
+  LayoutDashboard,
+  LogOut,
+  Monitor,
+  Moon,
+  Settings2,
+  Sun,
+  UserRound,
+} from 'lucide-react'
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarRail,
+  SidebarTrigger,
+} from '@/components/ui/sidebar'
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbList,
+  BreadcrumbPage,
+} from '@/components/ui/breadcrumb'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { Separator } from '@/components/ui/separator'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { useTheme } from './theme'
+import { useAuth } from './auth'
+
+const NAV_GROUPS = [
+  {
+    label: '执行中心',
+    items: [
+      { path: '/workbench', title: '工作台', icon: LayoutDashboard },
+      { path: '/test/execution', title: '测试执行', icon: ClipboardList },
+      { path: '/test/templates', title: '执行模板与定时', icon: FileClock },
+    ],
+  },
+  {
+    label: '资产与调度',
+    items: [
+      { path: '/test/machines', title: '测试机池', icon: Monitor },
+      { path: '/test/framework', title: '框架管理', icon: Blocks },
+      { path: '/project/management', title: '项目管理', icon: FolderKanban },
+    ],
+  },
+  {
+    label: '平台配置',
+    items: [{ path: '/system/settings', title: '凭据与通知', icon: Settings2 }],
+  },
+]
+
+const TITLES: Record<string, string> = {
+  '/workbench': '工作台',
+  '/test/execution': '测试执行',
+  '/test/templates': '执行模板与定时调度',
+  '/test/machines': '测试机池与运维控制台',
+  '/test/framework': '框架注册中心',
+  '/project/management': '项目管理',
+  '/system/settings': '凭据、通知与安全',
+}
+
+function resolvePageTitle(pathname: string): string {
+  if (pathname.startsWith('/test/execution/')) return '任务执行详情'
+  return TITLES[pathname] || 'TestX NG'
+}
+
+export function AppLayout() {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const { resolved, setTheme } = useTheme()
+  const { me, logout } = useAuth()
+  const title = resolvePageTitle(location.pathname)
+
+  return (
+    <SidebarProvider>
+      <Sidebar collapsible="icon" variant="inset">
+        <SidebarHeader className="px-3 py-3">
+          <Link to="/workbench" className="flex items-center gap-2.5 overflow-hidden">
+            <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground font-semibold text-sm">
+              TX
+            </div>
+            <div className="flex min-w-0 flex-col group-data-[collapsible=icon]:hidden">
+              <span className="truncate text-sm font-semibold tracking-tight">TestX NG</span>
+              <span className="truncate text-[11px] text-muted-foreground">Open Run v1.3 · M5</span>
+            </div>
+          </Link>
+        </SidebarHeader>
+
+        <SidebarContent>
+          {NAV_GROUPS.map((group) => (
+            <SidebarGroup key={group.label}>
+              <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  {group.items.map((item) => {
+                    const Icon = item.icon
+                    const active =
+                      location.pathname === item.path ||
+                      location.pathname.startsWith(item.path + '/')
+                    return (
+                      <SidebarMenuItem key={item.path}>
+                        <SidebarMenuButton asChild isActive={active} tooltip={item.title}>
+                          <Link to={item.path}>
+                            <Icon />
+                            <span>{item.title}</span>
+                          </Link>
+                        </SidebarMenuButton>
+                      </SidebarMenuItem>
+                    )
+                  })}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          ))}
+        </SidebarContent>
+
+        <SidebarFooter className="border-t border-sidebar-border p-2">
+          <div className="flex items-center justify-between gap-2 px-1 group-data-[collapsible=icon]:justify-center">
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="ghost" size="sm" className="h-8 w-full justify-start gap-2 px-2">
+                  <UserRound className="size-4 shrink-0" />
+                  <span className="truncate text-xs group-data-[collapsible=icon]:hidden">
+                    {me.username}
+                  </span>
+                  <Badge
+                    variant="secondary"
+                    className="ml-auto text-[10px] group-data-[collapsible=icon]:hidden"
+                  >
+                    {me.auth_enabled ? me.role : '开放模式'}
+                  </Badge>
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" side="top" className="w-48">
+                <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+                  当前用户：{me.username}
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={() => setTheme(resolved === 'dark' ? 'light' : 'dark')}>
+                  {resolved === 'dark' ? <Sun className="mr-2 size-4" /> : <Moon className="mr-2 size-4" />}
+                  切换为{resolved === 'dark' ? '浅色主题' : '深色主题'}
+                </DropdownMenuItem>
+                {me.auth_enabled && (
+                  <DropdownMenuItem
+                    onClick={() => {
+                      logout()
+                      navigate('/login')
+                    }}
+                  >
+                    <LogOut className="mr-2 size-4" />
+                    退出登录
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </SidebarFooter>
+        <SidebarRail />
+      </Sidebar>
+
+      <SidebarInset>
+        <header className="flex h-13 shrink-0 items-center gap-2 border-b bg-background/85 px-4 backdrop-blur-sm">
+          <SidebarTrigger className="-ml-1" />
+          <Separator orientation="vertical" className="mr-2 h-4" />
+          <Breadcrumb>
+            <BreadcrumbList>
+              <BreadcrumbItem>
+                <BreadcrumbPage className="font-medium">{title}</BreadcrumbPage>
+              </BreadcrumbItem>
+            </BreadcrumbList>
+          </Breadcrumb>
+          <div className="ml-auto flex items-center gap-2">
+            <a
+              href="/docs"
+              target="_blank"
+              rel="noreferrer"
+              className="text-xs text-muted-foreground hover:text-foreground transition-colors"
+            >
+              OpenAPI Docs
+            </a>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="size-8"
+              onClick={() => setTheme(resolved === 'dark' ? 'light' : 'dark')}
+              title="切换浅色/深色主题"
+            >
+              {resolved === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />}
+            </Button>
+          </div>
+        </header>
+        <main className="flex-1 overflow-auto p-5">
+          <Outlet />
+        </main>
+      </SidebarInset>
+    </SidebarProvider>
+  )
+}

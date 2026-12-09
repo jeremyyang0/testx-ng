@@ -17,6 +17,7 @@ type BridgeService struct {
 	repo       store.Store
 	tokens     *TokenService
 	dispatcher *Dispatcher
+	notifier   *NotifierService
 }
 
 func NewBridgeService(repo store.Store, tokens *TokenService) *BridgeService {
@@ -25,6 +26,16 @@ func NewBridgeService(repo store.Store, tokens *TokenService) *BridgeService {
 
 func (s *BridgeService) SetDispatcher(d *Dispatcher) {
 	s.dispatcher = d
+}
+
+func (s *BridgeService) SetNotifier(n *NotifierService) {
+	s.notifier = n
+}
+
+func (s *BridgeService) notifyTerminal(ctx context.Context, task domain.Task) {
+	if s.notifier != nil {
+		s.notifier.NotifyTaskTerminal(ctx, task)
+	}
 }
 
 func (s *BridgeService) notifyDispatcher() {
@@ -50,8 +61,41 @@ func (s *BridgeService) GetProject(ctx context.Context, id string) (domain.Proje
 	return s.repo.GetProject(ctx, id)
 }
 
+func (s *BridgeService) UpdateProject(ctx context.Context, proj domain.Project) (domain.Project, error) {
+	fw, err := s.repo.GetFramework(ctx, proj.FrameworkName)
+	if err != nil {
+		return domain.Project{}, errors.New("所选测试框架不存在")
+	}
+	if proj.SupportDistributed && !fw.Capabilities.SupportsDistributed() {
+		return domain.Project{}, errors.New("所选测试框架未声明分布式能力，不能开启分布式运行")
+	}
+	proj.FrameworkName = fw.Name
+	return s.repo.UpdateProject(ctx, proj)
+}
+
+func (s *BridgeService) DeleteProject(ctx context.Context, id string) error {
+	return s.repo.DeleteProject(ctx, id)
+}
+
 func (s *BridgeService) ListProjects(ctx context.Context) ([]domain.Project, error) {
 	return s.repo.ListProjects(ctx)
+}
+
+func (s *BridgeService) GetMachine(ctx context.Context, machineCode string) (domain.Machine, error) {
+	return s.repo.GetMachine(ctx, machineCode)
+}
+
+func (s *BridgeService) UpdateMachineStatus(ctx context.Context, machineCode, executionStatus string) error {
+	m, err := s.repo.GetMachine(ctx, machineCode)
+	if err != nil {
+		return err
+	}
+	m.ExecutionStatus = executionStatus
+	_, err = s.repo.UpsertMachine(ctx, m)
+	if err == nil && executionStatus == "idle" {
+		s.notifyDispatcher()
+	}
+	return err
 }
 
 func (s *BridgeService) RegisterMachine(ctx context.Context, m domain.Machine) (domain.Machine, error) {
@@ -250,6 +294,7 @@ func (s *BridgeService) CancelTask(ctx context.Context, taskID, reason string) (
 		if err := s.repo.UpdateTask(ctx, task); err != nil {
 			return domain.Task{}, err
 		}
+		s.notifyTerminal(ctx, task)
 	}
 	_ = s.tokens.RevokeTask(ctx, task.ID, "task_cancelled")
 	if s.dispatcher != nil {
@@ -423,6 +468,7 @@ func (s *BridgeService) HandleExecutionLifecycle(ctx context.Context, in Lifecyc
 				task.Progress = 100
 			}
 			_ = s.repo.UpdateTask(ctx, task)
+			s.notifyTerminal(ctx, task)
 		}
 		if allocErr == nil {
 			alloc.Status = "released"

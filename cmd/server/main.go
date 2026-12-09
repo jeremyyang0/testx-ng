@@ -35,7 +35,7 @@ func main() {
 		}
 		defer pgStore.Close()
 		repo = pgStore
-		logger.Info("已连接 PostgreSQL 存储并完成核心迁移")
+		logger.Info("已连接 PostgreSQL 存储并完成核心及 M5 迁移")
 	} else {
 		repo = memory.New()
 		logger.Info("未配置 TESTX_DATABASE_URL，使用内存仓储启动（适合本地联调与验证）")
@@ -43,21 +43,42 @@ func main() {
 
 	tokenSvc := service.NewTokenService(repo)
 	frameworkSvc := service.NewFrameworkService(repo)
+	authSvc := service.NewAuthService(cfg.AuthEnabled, cfg.AdminUsername, cfg.AdminPassword, cfg.JWTSecret)
+	credSvc := service.NewCredentialService(repo, cfg.SecretKey)
+	notifierSvc := service.NewNotifierService(repo, cfg.PublicBaseURL, logger)
+	reportStorage := service.NewLocalReportStorage(cfg.ReportDir, cfg.ShardDir, cfg.PublicBaseURL, logger)
+
 	openRunSvc := service.NewOpenRunService(repo, tokenSvc)
+	openRunSvc.SetNotifier(notifierSvc)
+	openRunSvc.SetReportStorage(reportStorage)
+
 	bridgeSvc := service.NewBridgeService(repo, tokenSvc)
+	bridgeSvc.SetNotifier(notifierSvc)
 
 	dispatcher := service.NewDispatcher(repo, tokenSvc, cfg.OpenAPIBaseURL, cfg.HeartbeatTimeout, logger)
+	dispatcher.SetCredentials(credSvc)
+	dispatcher.SetNotifier(notifierSvc)
+
 	bridgeSvc.SetDispatcher(dispatcher)
 	openRunSvc.SetDispatcher(dispatcher)
 
+	templateSvc := service.NewTemplateService(repo, bridgeSvc, logger)
+
 	go dispatcher.Run(ctx)
+	go templateSvc.RunCronLoop(ctx)
+	go reportStorage.RunTTLCleaner(ctx, cfg.ArtifactTTLDays)
 
 	handler := httpapi.NewRouter(httpapi.Dependencies{
-		Frameworks: frameworkSvc,
-		Bridge:     bridgeSvc,
-		OpenRuns:   openRunSvc,
-		Tokens:     tokenSvc,
-		WebDistDir: cfg.WebDistDir,
+		Frameworks:  frameworkSvc,
+		Bridge:      bridgeSvc,
+		OpenRuns:    openRunSvc,
+		Tokens:      tokenSvc,
+		Auth:        authSvc,
+		Credentials: credSvc,
+		Notifier:    notifierSvc,
+		Templates:   templateSvc,
+		Reports:     reportStorage,
+		WebDistDir:  cfg.WebDistDir,
 	})
 
 	srv := &http.Server{
@@ -76,10 +97,12 @@ func main() {
 		logger.Info("TestX NG 执行内核已启动",
 			"addr", cfg.ServerAddr,
 			"open_api_base_url", cfg.OpenAPIBaseURL,
+			"public_base_url", cfg.PublicBaseURL,
+			"auth_enabled", cfg.AuthEnabled,
+			"report_dir", cfg.ReportDir,
+			"artifact_ttl_days", cfg.ArtifactTTLDays,
 			"web_ui", baseURL+"/",
-			"web_dist_dir", cfg.WebDistDir,
 			"docs", baseURL+"/docs",
-			"openapi", baseURL+"/openapi.yaml",
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("HTTP 服务异常退出", "error", err)
