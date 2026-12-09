@@ -1,39 +1,43 @@
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { ArrowRight, Blocks, ClipboardList, FileClock, Monitor } from 'lucide-react'
+import { AlertTriangle, ArrowRight, CheckCircle2, ClipboardList, Monitor } from 'lucide-react'
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip as RechartsTooltip, XAxis, YAxis } from 'recharts'
 import { api, formatTime } from '@/lib/api'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Badge } from '@/components/ui/badge'
 import { StatusBadge } from '@/shared/status-badge'
+import { HelpTip } from '@/shared/help-tip'
 import { CaseSummary } from '@/features/execution/case-summary'
 import { MachineSystem } from '@/features/machines/system-icon'
 
 export default function DashboardPage() {
   const { data: tasks = [] } = useQuery({ queryKey: ['tasks'], queryFn: api.listTasks, refetchInterval: 5000 })
   const { data: machines = [] } = useQuery({ queryKey: ['machines'], queryFn: api.listMachines, refetchInterval: 5000 })
-  const { data: frameworks = [] } = useQuery({ queryKey: ['frameworks'], queryFn: api.listFrameworks })
-  const { data: templates = [] } = useQuery({ queryKey: ['templates'], queryFn: api.listTemplates })
+  const { data: overview } = useQuery({
+    queryKey: ['analytics-overview', 14],
+    queryFn: () => api.getAnalyticsOverview(14),
+    refetchInterval: 10000,
+  })
 
   const onlineMachines = machines.filter((m) => m.agent_status === 'online')
   const idleMachines = onlineMachines.filter((m) => m.execution_status === 'idle')
   const maintenanceMachines = onlineMachines.filter((m) => m.execution_status === 'maintenance')
   const activeTasks = tasks.filter((t) => !['completed', 'failed', 'error', 'cancelled', 'timeout'].includes(t.status))
-  const cronTemplates = templates.filter((t) => t.cron_enabled)
+
+  const trendData = (overview?.daily_trends || []).map((pt) => ({
+    ...pt,
+    shortDate: pt.date.slice(5),
+  }))
 
   return (
     <div className="mx-auto max-w-7xl space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">工作台</h1>
-          <p className="text-sm text-muted-foreground">
-            TestX NG 中心化框架管理、平台原生分布式调度与测试机运维总览
-          </p>
-        </div>
+        <h1 className="text-2xl font-semibold tracking-tight">工作台</h1>
         <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" asChild>
-            <Link to="/test/machines">测试机运维</Link>
+            <Link to="/test/failures">失败分析</Link>
           </Button>
           <Button size="sm" asChild>
             <Link to="/test/execution">
@@ -54,7 +58,42 @@ export default function DashboardPage() {
               {onlineMachines.length} / {machines.length}
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              空闲 {idleMachines.length} 台 · 维护 {maintenanceMachines.length} 台
+              空闲 {idleMachines.length} · 维护 {maintenanceMachines.length}
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">近 14 天通过率</CardTitle>
+            <CheckCircle2 className="size-4 text-muted-foreground" />
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold tabular-nums">
+              {overview ? `${overview.task_pass_rate.toFixed(1)}%` : '-'}
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              通过 {overview?.passed_tasks ?? 0} / 完结 {overview?.completed_tasks ?? 0}
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between pb-2">
+            <CardTitle className="inline-flex items-center gap-1 text-sm font-medium text-muted-foreground">
+              待处理失败
+              <HelpTip content="统计近 14 天内终态失败或含失败用例、且尚未标记为“已解决/已忽略”的任务数量。" />
+            </CardTitle>
+            <AlertTriangle className="size-4 text-muted-foreground" />
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold tabular-nums">
+              <Link to="/test/failures" className="hover:underline">
+                {overview?.pending_failures ?? 0}
+              </Link>
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              不稳定用例 {overview?.flaky_cases?.length ?? 0} 条
             </p>
           </CardContent>
         </Card>
@@ -66,42 +105,76 @@ export default function DashboardPage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-semibold tabular-nums">{tasks.length}</div>
-            <p className="mt-1 text-xs text-muted-foreground">运行/排队中 {activeTasks.length} 个</p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">已注册框架</CardTitle>
-            <Blocks className="size-4 text-muted-foreground" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-semibold tabular-nums">{frameworks.length}</div>
-            <p className="mt-1 text-xs text-muted-foreground">
-              支持原生分片 {frameworks.filter((f) => f.capabilities.case_queue_distributed).length} 个
-            </p>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">模板与定时</CardTitle>
-            <FileClock className="size-4 text-muted-foreground" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-semibold tabular-nums">{templates.length}</div>
-            <p className="mt-1 text-xs text-muted-foreground">已启用 Cron 定时 {cronTemplates.length} 条</p>
+            <p className="mt-1 text-xs text-muted-foreground">进行中 {activeTasks.length} 个</p>
           </CardContent>
         </Card>
       </div>
 
       <div className="grid gap-6 lg:grid-cols-3">
         <Card className="lg:col-span-2">
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
-              <CardTitle className="text-base">最近执行任务</CardTitle>
-              <CardDescription>按框架声明能力动态展示用例统计或执行摘要</CardDescription>
-            </div>
+          <CardHeader className="pb-2">
+            <CardTitle className="flex items-center gap-1.5 text-base">
+              近 14 天任务执行趋势
+              <HelpTip content="按自然日统计终态任务的通过、失败与异常次数分布。" />
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="h-60">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={trendData} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
+                <XAxis dataKey="shortDate" tick={{ fontSize: 11 }} tickLine={false} axisLine={false} />
+                <YAxis allowDecimals={false} tick={{ fontSize: 11 }} tickLine={false} axisLine={false} />
+                <RechartsTooltip
+                  contentStyle={{
+                    backgroundColor: 'var(--popover)',
+                    borderColor: 'var(--border)',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                  }}
+                />
+                <Bar dataKey="passed" name="通过" stackId="a" fill="#10b981" radius={[0, 0, 0, 0]} />
+                <Bar dataKey="failed" name="失败" stackId="a" fill="#ef4444" />
+                <Bar dataKey="errored" name="异常" stackId="a" fill="#f59e0b" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="flex items-center gap-1.5 text-base">
+              不稳定用例 Top 榜
+              <HelpTip content="近 14 天内在多个任务中同时出现过“通过”与“失败/异常”的抖动用例（Flaky Cases），按失败次数降序排列。" />
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2.5">
+            {(overview?.flaky_cases || []).slice(0, 6).map((item) => (
+              <div key={item.case_key} className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2">
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-medium">{item.display_name || item.case_key}</div>
+                  <div className="truncate font-mono text-[11px] text-muted-foreground">{item.case_key}</div>
+                </div>
+                <div className="shrink-0 text-right text-xs tabular-nums">
+                  <Badge variant="outline" className="text-destructive border-destructive/30">
+                    {item.failure_rate.toFixed(0)}% 失败
+                  </Badge>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">
+                    {item.failed_runs}败 / {item.passed_runs}过
+                  </div>
+                </div>
+              </div>
+            ))}
+            {(!overview?.flaky_cases || overview.flaky_cases.length === 0) && (
+              <p className="py-12 text-center text-xs text-muted-foreground">近 14 天暂无跨任务抖动用例</p>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-3">
+        <Card className="lg:col-span-2">
+          <CardHeader className="flex flex-row items-center justify-between pb-3">
+            <CardTitle className="text-base">最近执行任务</CardTitle>
             <Button variant="ghost" size="sm" asChild>
               <Link to="/test/execution">查看全部</Link>
             </Button>
@@ -118,7 +191,7 @@ export default function DashboardPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {tasks.slice(0, 8).map((task) => (
+                {tasks.slice(0, 6).map((task) => (
                   <TableRow key={task.id}>
                     <TableCell className="font-medium">
                       <Link to={`/test/execution/${task.id}`} className="hover:underline">
@@ -144,7 +217,7 @@ export default function DashboardPage() {
                 {tasks.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={5} className="py-8 text-center text-sm text-muted-foreground">
-                      暂无执行记录，前往「测试执行」创建首个任务
+                      暂无执行记录
                     </TableCell>
                   </TableRow>
                 )}
@@ -154,17 +227,14 @@ export default function DashboardPage() {
         </Card>
 
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
-              <CardTitle className="text-base">在线测试机</CardTitle>
-              <CardDescription>Rust PZAgent 实时资源与屏幕状态</CardDescription>
-            </div>
+          <CardHeader className="flex flex-row items-center justify-between pb-3">
+            <CardTitle className="text-base">测试机状态</CardTitle>
             <Button variant="ghost" size="sm" asChild>
               <Link to="/test/machines">管理</Link>
             </Button>
           </CardHeader>
           <CardContent className="space-y-3">
-            {machines.slice(0, 6).map((m) => (
+            {machines.slice(0, 5).map((m) => (
               <div key={m.machine_code} className="flex items-center justify-between rounded-lg border p-3">
                 <div className="min-w-0 space-y-1">
                   <div className="flex items-center gap-2">
@@ -173,7 +243,9 @@ export default function DashboardPage() {
                   </div>
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
                     <MachineSystem machine={m} />
-                    <span>{m.advertise_host}:{m.api_port}</span>
+                    <span>
+                      {m.advertise_host}:{m.api_port}
+                    </span>
                   </div>
                 </div>
                 <div className="text-right text-xs tabular-nums text-muted-foreground">
@@ -183,7 +255,7 @@ export default function DashboardPage() {
               </div>
             ))}
             {machines.length === 0 && (
-              <p className="py-8 text-center text-sm text-muted-foreground">尚无测试机注册接入</p>
+              <p className="py-8 text-center text-sm text-muted-foreground">尚无测试机接入</p>
             )}
           </CardContent>
         </Card>

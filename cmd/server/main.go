@@ -63,6 +63,7 @@ func main() {
 	openRunSvc.SetDispatcher(dispatcher)
 
 	templateSvc := service.NewTemplateService(repo, bridgeSvc, logger)
+	analyticsSvc := service.NewAnalyticsService(repo)
 
 	go dispatcher.Run(ctx)
 	go templateSvc.RunCronLoop(ctx)
@@ -77,6 +78,7 @@ func main() {
 		Credentials: credSvc,
 		Notifier:    notifierSvc,
 		Templates:   templateSvc,
+		Analytics:   analyticsSvc,
 		Reports:     reportStorage,
 		WebDistDir:  cfg.WebDistDir,
 	})

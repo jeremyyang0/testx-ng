@@ -262,3 +262,62 @@ export interface AuthMe {
   username: string
   role: string
 }
+
+export interface FailureAnalysis {
+  task_id: string
+  status: 'pending' | 'in_progress' | 'resolved' | 'ignored'
+  category: 'product_bug' | 'test_script' | 'environment' | 'flaky' | 'infra' | 'other'
+  owner?: string
+  root_cause?: string
+  resolution?: string
+  issue_url?: string
+  updated_by?: string
+  created_at?: string
+  updated_at?: string
+}
+
+export interface FailureTriageItem {
+  task: Task
+  analysis?: FailureAnalysis
+}
+
+export interface DailyTrendPoint {
+  date: string
+  total: number
+  passed: number
+  failed: number
+  errored: number
+  pass_rate: number
+  case_total: number
+}
+
+export interface FlakyCaseStat {
+  case_key: string
+  display_name?: string
+  total_runs: number
+  passed_runs: number
+  failed_runs: number
+  failure_rate: number
+  last_failed_at?: string
+  last_task_id?: string
+}
+
+export interface FrameworkUsageStat {
+  framework_name: string
+  total_tasks: number
+  passed_tasks: number
+  pass_rate: number
+}
+
+export interface AnalyticsOverview {
+  window_days: number
+  total_tasks: number
+  completed_tasks: number
+  passed_tasks: number
+  failed_tasks: number
+  pending_failures: number
+  task_pass_rate: number
+  daily_trends: DailyTrendPoint[]
+  flaky_cases: FlakyCaseStat[]
+  framework_breakdown: FrameworkUsageStat[]
+}

@@ -90,4 +90,9 @@ type Store interface {
 	GetTemplate(ctx context.Context, id string) (domain.TaskTemplate, error)
 	ListTemplates(ctx context.Context) ([]domain.TaskTemplate, error)
 	DeleteTemplate(ctx context.Context, id string) error
+
+	// Failure Analysis & Quality Triage
+	UpsertFailureAnalysis(ctx context.Context, fa domain.FailureAnalysis) (domain.FailureAnalysis, error)
+	GetFailureAnalysis(ctx context.Context, taskID string) (domain.FailureAnalysis, error)
+	ListFailureAnalyses(ctx context.Context) ([]domain.FailureAnalysis, error)
 }

@@ -4,7 +4,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, Download, ExternalLink, RotateCcw, Square } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatBytes, formatTime } from '@/lib/api'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { HelpTip } from '@/shared/help-tip'
+import { FailureAnalysisForm } from '@/features/failures/analysis-form'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -191,16 +193,17 @@ export default function ExecutionDetailPage() {
           <TabsTrigger value="logs">实时日志 ({logBatches.length})</TabsTrigger>
           <TabsTrigger value="topology">多机拓扑 ({allocations.length})</TabsTrigger>
           {caps?.shard_artifacts && <TabsTrigger value="shards">分片产物 ({shards.length})</TabsTrigger>}
+          <TabsTrigger value="failure">失败分析</TabsTrigger>
         </TabsList>
 
         {caps?.case_results && (
           <TabsContent value="cases" className="mt-4">
             <Card>
               <CardHeader className="flex flex-row items-center justify-between pb-3">
-                <div>
-                  <CardTitle className="text-base">用例明细</CardTitle>
-                  <CardDescription>勾选任意用例支持免重新收集直接重跑</CardDescription>
-                </div>
+                <CardTitle className="flex items-center gap-1.5 text-base">
+                  用例明细
+                  {caps?.case_retry && <HelpTip content="勾选任意用例即可跳过重新收集，直接针对所选条目发起精准重跑。" />}
+                </CardTitle>
                 {caps?.case_retry && selectedKeys.length > 0 && (
                   <Button size="sm" onClick={() => retryMutation.mutate(selectedKeys)}>
                     <RotateCcw className="mr-1.5 size-3.5" /> 重跑所选 ({selectedKeys.length})
@@ -355,6 +358,17 @@ export default function ExecutionDetailPage() {
             </Card>
           </TabsContent>
         )}
+
+        <TabsContent value="failure" className="mt-4">
+          <Card>
+            <CardHeader className="pb-3">
+              <CardTitle className="text-base">失败归因与处理</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <FailureAnalysisForm taskId={task.id} />
+            </CardContent>
+          </Card>
+        </TabsContent>
       </Tabs>
     </div>
   )

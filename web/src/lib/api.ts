@@ -1,8 +1,11 @@
 import type {
   AgentFileList,
   Allocation,
+  AnalyticsOverview,
   AuthMe,
   CaseResult,
+  FailureAnalysis,
+  FailureTriageItem,
   Framework,
   GitCredential,
   LogBatch,
@@ -156,7 +159,7 @@ export const api = {
       body: JSON.stringify({ reason }),
     }),
   retryTaskCases: (id: string, case_keys: string[]) =>
-    request<Task>(`/api/v1/tasks/${encodeURIComponent(id)}/retry-cases`, {
+    request<Task>(`/api/v1/tasks/${encodeURIComponent(id)}/retry`, {
       method: 'POST',
       body: JSON.stringify({ case_keys }),
     }),
@@ -211,6 +214,38 @@ export const api = {
   deleteWebhook: (id: string) => request<void>(`/api/v1/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   testWebhook: (id: string) =>
     request<{ ok: boolean; message?: string }>(`/api/v1/webhooks/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+
+  // Failure Analysis & Quality Analytics
+  getTaskFailureAnalysis: (taskId: string) =>
+    request<FailureAnalysis>(`/api/v1/tasks/${encodeURIComponent(taskId)}/failure-analysis`),
+  saveTaskFailureAnalysis: (
+    taskId: string,
+    body: {
+      status: string
+      category: string
+      owner?: string
+      root_cause?: string
+      resolution?: string
+      issue_url?: string
+      updated_by?: string
+    },
+  ) =>
+    request<FailureAnalysis>(`/api/v1/tasks/${encodeURIComponent(taskId)}/failure-analysis`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  listFailureAnalyses: (status = 'all', projectId = '') => {
+    const qs = new URLSearchParams()
+    if (status && status !== 'all') qs.set('status', status)
+    if (projectId) qs.set('project_id', projectId)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ items: FailureTriageItem[] }>(`/api/v1/failure-analyses${suffix}`).then((r) => r.items || [])
+  },
+  getAnalyticsOverview: (days = 14, projectId = '') => {
+    const qs = new URLSearchParams({ days: String(days) })
+    if (projectId) qs.set('project_id', projectId)
+    return request<AnalyticsOverview>(`/api/v1/analytics/overview?${qs.toString()}`)
+  },
 }
 
 export async function streamMachineDebugCommand(

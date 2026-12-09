@@ -5,7 +5,8 @@ import { Clock, Play, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatTime } from '@/lib/api'
 import type { TaskTemplate } from '@/lib/types'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { HelpTip } from '@/shared/help-tip'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -102,10 +103,7 @@ export default function TemplatesPage() {
   return (
     <div className="mx-auto max-w-7xl space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">执行模板与定时调度</h1>
-          <p className="text-sm text-muted-foreground">沉淀高频回归参数组合，支持标准 5 段 Cron 表达式自动定时触发</p>
-        </div>
+        <h1 className="text-2xl font-semibold tracking-tight">执行模板与定时</h1>
         <Dialog open={open} onOpenChange={setOpen}>
           <DialogTrigger asChild>
             <Button>
@@ -158,7 +156,10 @@ export default function TemplatesPage() {
               </div>
               <div className="grid grid-cols-3 items-end gap-3">
                 <div className="col-span-2 space-y-1.5">
-                  <Label>5 段 Cron（分 时 日 月 周）</Label>
+                  <Label className="inline-flex items-center gap-1">
+                    Cron 表达式
+                    <HelpTip content="标准 5 段表达式：分(0-59) 时(0-23) 日(1-31) 月(1-12) 周(0-6)，支持 *、*/n、a-b、a,b。例如 0 2 * * * 表示每日 02:00 执行。" />
+                  </Label>
                   <Input
                     value={cronExpr}
                     onChange={(e) => setCronExpr(e.target.value)}
@@ -195,8 +196,10 @@ export default function TemplatesPage() {
 
       <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base">模板列表（{templates.length}）</CardTitle>
-          <CardDescription>后台每分钟自动扫描已启用 Cron 的模板并防重复触发</CardDescription>
+          <CardTitle className="flex items-center gap-1.5 text-base">
+            模板列表（{templates.length}）
+            <HelpTip content="后台按分钟扫描已启用定时的模板并自动防重，也可随时点击“立即运行”手动触发。" />
+          </CardTitle>
         </CardHeader>
         <CardContent>
           <Table>

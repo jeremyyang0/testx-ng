@@ -1,5 +1,6 @@
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
+  AlertTriangle,
   Blocks,
   ClipboardList,
   FileClock,
@@ -54,6 +55,7 @@ const NAV_GROUPS = [
     items: [
       { path: '/workbench', title: '工作台', icon: LayoutDashboard },
       { path: '/test/execution', title: '测试执行', icon: ClipboardList },
+      { path: '/test/failures', title: '失败分析', icon: AlertTriangle },
       { path: '/test/templates', title: '执行模板与定时', icon: FileClock },
     ],
   },
@@ -74,11 +76,12 @@ const NAV_GROUPS = [
 const TITLES: Record<string, string> = {
   '/workbench': '工作台',
   '/test/execution': '测试执行',
-  '/test/templates': '执行模板与定时调度',
-  '/test/machines': '测试机池与运维控制台',
-  '/test/framework': '框架注册中心',
+  '/test/failures': '失败分析',
+  '/test/templates': '执行模板与定时',
+  '/test/machines': '测试机池',
+  '/test/framework': '框架管理',
   '/project/management': '项目管理',
-  '/system/settings': '凭据、通知与安全',
+  '/system/settings': '凭据与通知',
 }
 
 function resolvePageTitle(pathname: string): string {

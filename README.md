@@ -9,11 +9,13 @@
 - **核心能力**：
   - **中心化框架管理与能力驱动 UI**：框架声明能力清单、跨 OS 阶段命令配方（`setup`/`collect`/`run`/`aggregate`）与参数 Schema；任务创建时冻结能力快照，驱动项目约束、创建表单与任务详情展示（支持零插件裸跑退出码兜底）。
   - **平台原生 `xrun` 分布式引擎**：PostgreSQL `FOR UPDATE SKIP LOCKED` 动态抢占、自适应尾部批次衰减、三层无进展服务端看门狗、进程崩溃/强杀精准定责与同批未跑用例无损续跑、失败用例免收集重跑。
-  - **多语言开箱参考实现**：[`examples/pytest-open-run`](./examples/pytest-open-run)（Python `pytest`）与 [`examples/playwright-open-run`](./examples/playwright-open-run)（Node.js `@playwright/test` + Blob 分片合并）。
+  - **全链路运维与质量治理**：执行模板与 Cron 定时调度、AES-256-GCM 私有 Git 凭据与 Webhook 通知、托管静态报告直开、测试机运维控制面（维护模式 / NDJSON 远程调试 / 流式文件管理 / 原子自升级）、失败分析归因工作流与 14 天质量趋势 / Flaky 用例统计。
+  - **标准框架插件与多语言示例**：[`plugins/pytest-testx`](./plugins/pytest-testx)（独立可发布的 Python `pytest` 插件）、[`examples/pytest-open-run`](./examples/pytest-open-run) 与 [`examples/playwright-open-run`](./examples/playwright-open-run)（Node.js `@playwright/test` + Blob 分片合并）。
 
 > 关联项目：[jeremyyang0/pzproc](https://github.com/jeremyyang0/pzproc)（Rust 进程树底座 & Python SDK） · [jeremyyang0/pzagent-ng](https://github.com/jeremyyang0/pzagent-ng)（Rust 单机桥接端）
+> 生产切流与旧架构下线指南：[`docs/MIGRATION_CUTOVER.md`](./docs/MIGRATION_CUTOVER.md)
 
-## Docker Compose 一键启动（Go 内核 + M2 Web 控制台 + PostgreSQL 16）
+## Docker Compose 一键启动（Go 内核 + React 控制台 + PostgreSQL 16）
 
 ```bash
 docker compose up -d --build

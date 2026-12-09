@@ -25,6 +25,7 @@ type Dependencies struct {
 	Credentials *service.CredentialService
 	Notifier    *service.NotifierService
 	Templates   *service.TemplateService
+	Analytics   *service.AnalyticsService
 	Reports     service.ReportStorage
 	WebDistDir  string
 }
@@ -60,6 +61,7 @@ func NewRouter(deps Dependencies) http.Handler {
 	registerAgentBridgeRoutes(api, deps.Bridge)
 	registerOpenRunRoutes(r, api, deps.OpenRuns, deps.Tokens)
 	registerOpsRoutes(r, api, deps)
+	registerAnalyticsAndTriageRoutes(api, deps.Analytics)
 	mountWebSPA(r, deps.WebDistDir)
 
 	return r

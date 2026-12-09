@@ -5,6 +5,7 @@ import LoginPage from '@/features/account/login-page'
 import DashboardPage from '@/features/dashboard/page'
 import ExecutionListPage from '@/features/execution/page'
 import ExecutionDetailPage from '@/features/execution/detail'
+import FailuresPage from '@/features/failures/page'
 import TemplatesPage from '@/features/templates/page'
 import MachinesPage from '@/features/machines/page'
 import FrameworksPage from '@/features/frameworks/page'
@@ -36,6 +37,7 @@ export default function App() {
         <Route path="/workbench" element={<DashboardPage />} />
         <Route path="/test/execution" element={<ExecutionListPage />} />
         <Route path="/test/execution/:taskId" element={<ExecutionDetailPage />} />
+        <Route path="/test/failures" element={<FailuresPage />} />
         <Route path="/test/templates" element={<TemplatesPage />} />
         <Route path="/test/machines" element={<MachinesPage />} />
         <Route path="/test/framework" element={<FrameworksPage />} />

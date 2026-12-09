@@ -24,10 +24,11 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { StatusBadge } from '@/shared/status-badge'
+import { HelpTip } from '@/shared/help-tip'
 import { MachineSystem } from '@/features/machines/system-icon'
 import { AnsiLog } from '@/features/execution/ansi-log'
 
@@ -132,12 +133,7 @@ export default function MachinesPage() {
   return (
     <div className="mx-auto max-w-7xl space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">测试机池与运维控制台</h1>
-          <p className="text-sm text-muted-foreground">
-            统一资源池管理，直连 Rust PZAgent 控制面（维护闸门 / NDJSON 远程终端 / 流式文件 / 原子自升级）
-          </p>
-        </div>
+        <h1 className="text-2xl font-semibold tracking-tight">测试机池</h1>
         <Button variant="outline" size="sm" onClick={() => refetch()} disabled={isFetching}>
           <RefreshCw className={`mr-1.5 size-4 ${isFetching ? 'animate-spin' : ''}`} /> 刷新状态
         </Button>
@@ -156,7 +152,12 @@ export default function MachinesPage() {
                 <TableHead>状态 / 屏幕</TableHead>
                 <TableHead>CPU / 内存 / 磁盘</TableHead>
                 <TableHead>最近心跳</TableHead>
-                <TableHead className="text-right">运维操作</TableHead>
+                <TableHead className="text-right">
+                  <span className="inline-flex items-center gap-1">
+                    运维操作
+                    <HelpTip content="通过平台代理直连测试机 PZAgent：支持维护模式准入开关、实时流式远程命令终端、受控文件浏览与带 SHA-256 校验的单二进制原子自升级。" />
+                  </span>
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -278,8 +279,10 @@ export default function MachinesPage() {
       <Sheet open={Boolean(terminalMachine)} onOpenChange={(v) => !v && setTerminalMachine(null)}>
         <SheetContent className="w-full sm:max-w-2xl flex flex-col">
           <SheetHeader>
-            <SheetTitle>远程命令调试 · {terminalMachine?.hostname || terminalMachine?.machine_code}</SheetTitle>
-            <SheetDescription>直连 PZAgent NDJSON 流式接口，独立于测试执行槽位</SheetDescription>
+            <SheetTitle className="flex items-center gap-1.5">
+              远程命令调试 · {terminalMachine?.hostname || terminalMachine?.machine_code}
+              <HelpTip content="直连测试机流式 NDJSON 调试接口，与测试执行槽位相互独立，互不阻塞。" />
+            </SheetTitle>
           </SheetHeader>
           <div className="mt-4 flex flex-1 flex-col gap-3 overflow-hidden">
             <div className="flex gap-2">
@@ -317,8 +320,13 @@ export default function MachinesPage() {
       <Sheet open={Boolean(filesMachine)} onOpenChange={(v) => !v && setFilesMachine(null)}>
         <SheetContent className="w-full sm:max-w-2xl flex flex-col">
           <SheetHeader>
-            <SheetTitle>远程文件管理 · {filesMachine?.hostname || filesMachine?.machine_code}</SheetTitle>
-            <SheetDescription>当前目录：{fileList?.path || filePath || '默认工作区'}</SheetDescription>
+            <SheetTitle className="flex items-center gap-1.5">
+              远程文件管理 · {filesMachine?.hostname || filesMachine?.machine_code}
+              <HelpTip content="支持工作区/全盘目录浏览、新建目录、原子上传与流式下载，自动拦截系统受保护目录删除。" />
+            </SheetTitle>
+            <div className="truncate font-mono text-xs text-muted-foreground">
+              {fileList?.path || filePath || '默认工作区'}
+            </div>
           </SheetHeader>
           <div className="mt-4 flex flex-1 flex-col gap-3 overflow-hidden">
             <div className="flex flex-wrap items-center gap-2">
@@ -461,7 +469,10 @@ export default function MachinesPage() {
               />
             </div>
             <div className="space-y-1.5">
-              <Label>SHA-256 校验值（64 位十六进制，必填）</Label>
+              <Label className="inline-flex items-center gap-1">
+                SHA-256 校验值
+                <HelpTip content="必填 64 位十六进制 SHA-256 摘要，下载校验不匹配或非合法 PE/ELF 二进制时将拒绝替换。" />
+              </Label>
               <Input
                 value={updateSha}
                 onChange={(e) => setUpdateSha(e.target.value)}

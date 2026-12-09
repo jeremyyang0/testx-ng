@@ -313,3 +313,95 @@ func (s *Store) DeleteTemplate(ctx context.Context, id string) error {
 	}
 	return nil
 }
+
+// --- Failure Analysis & Quality Triage ---
+
+func (s *Store) UpsertFailureAnalysis(ctx context.Context, fa domain.FailureAnalysis) (domain.FailureAnalysis, error) {
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO task_failure_analyses (task_id, status, category, owner, root_cause, resolution, issue_url, updated_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (task_id) DO UPDATE SET
+			status = EXCLUDED.status,
+			category = EXCLUDED.category,
+			owner = EXCLUDED.owner,
+			root_cause = EXCLUDED.root_cause,
+			resolution = EXCLUDED.resolution,
+			issue_url = EXCLUDED.issue_url,
+			updated_by = EXCLUDED.updated_by,
+			updated_at = NOW()
+		RETURNING created_at, updated_at
+	`, fa.TaskID, fa.Status, fa.Category, fa.Owner, fa.RootCause, fa.Resolution, fa.IssueURL, fa.UpdatedBy).
+		Scan(&fa.CreatedAt, &fa.UpdatedAt)
+	if err != nil {
+		return domain.FailureAnalysis{}, mapPGError(err)
+	}
+	return fa, nil
+}
+
+func (s *Store) GetFailureAnalysis(ctx context.Context, taskID string) (domain.FailureAnalysis, error) {
+	var fa domain.FailureAnalysis
+	var owner, rootCause, resolution, issueURL, updatedBy *string
+	err := s.pool.QueryRow(ctx, `
+		SELECT task_id, status, category, owner, root_cause, resolution, issue_url, updated_by, created_at, updated_at
+		FROM task_failure_analyses WHERE task_id = $1
+	`, taskID).Scan(
+		&fa.TaskID, &fa.Status, &fa.Category, &owner, &rootCause, &resolution, &issueURL, &updatedBy, &fa.CreatedAt, &fa.UpdatedAt,
+	)
+	if err != nil {
+		return domain.FailureAnalysis{}, mapPGError(err)
+	}
+	if owner != nil {
+		fa.Owner = *owner
+	}
+	if rootCause != nil {
+		fa.RootCause = *rootCause
+	}
+	if resolution != nil {
+		fa.Resolution = *resolution
+	}
+	if issueURL != nil {
+		fa.IssueURL = *issueURL
+	}
+	if updatedBy != nil {
+		fa.UpdatedBy = *updatedBy
+	}
+	return fa, nil
+}
+
+func (s *Store) ListFailureAnalyses(ctx context.Context) ([]domain.FailureAnalysis, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT task_id, status, category, owner, root_cause, resolution, issue_url, updated_by, created_at, updated_at
+		FROM task_failure_analyses ORDER BY updated_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.FailureAnalysis
+	for rows.Next() {
+		var fa domain.FailureAnalysis
+		var owner, rootCause, resolution, issueURL, updatedBy *string
+		if err := rows.Scan(
+			&fa.TaskID, &fa.Status, &fa.Category, &owner, &rootCause, &resolution, &issueURL, &updatedBy, &fa.CreatedAt, &fa.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if owner != nil {
+			fa.Owner = *owner
+		}
+		if rootCause != nil {
+			fa.RootCause = *rootCause
+		}
+		if resolution != nil {
+			fa.Resolution = *resolution
+		}
+		if issueURL != nil {
+			fa.IssueURL = *issueURL
+		}
+		if updatedBy != nil {
+			fa.UpdatedBy = *updatedBy
+		}
+		out = append(out, fa)
+	}
+	return out, rows.Err()
+}

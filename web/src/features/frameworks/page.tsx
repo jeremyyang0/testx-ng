@@ -4,7 +4,8 @@ import { Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import type { Framework } from '@/lib/types'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { HelpTip } from '@/shared/help-tip'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -80,12 +81,7 @@ export default function FrameworksPage() {
   return (
     <div className="mx-auto max-w-7xl space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">框架注册中心</h1>
-          <p className="text-sm text-muted-foreground">
-            中心化声明测试框架能力矩阵与分阶段启动配方，PZAgent 零硬编码自动适配任意框架
-          </p>
-        </div>
+        <h1 className="text-2xl font-semibold tracking-tight">框架管理</h1>
         <Dialog open={open} onOpenChange={setOpen}>
           <DialogTrigger asChild>
             <Button>
@@ -138,15 +134,21 @@ export default function FrameworksPage() {
                 <Input value={setupCmd} onChange={(e) => setSetupCmd(e.target.value)} className="font-mono text-xs" />
               </div>
               <div className="space-y-1.5">
-                <Label>Collect 命令（分布式队列收集阶段）</Label>
+                <Label className="inline-flex items-center gap-1">
+                  Collect 命令
+                  <HelpTip content="开启原生分片队列时，首台机器先执行此命令收集用例并注册到平台队列，随后多台机器并发认领执行。" />
+                </Label>
                 <Input value={collectCmd} onChange={(e) => setCollectCmd(e.target.value)} className="font-mono text-xs" />
               </div>
               <div className="space-y-1.5">
-                <Label>Run 核心执行命令（必填）</Label>
+                <Label>Run 核心执行命令</Label>
                 <Input value={runCmd} onChange={(e) => setRunCmd(e.target.value)} className="font-mono text-xs" />
               </div>
               <div className="space-y-1.5">
-                <Label>Aggregate 聚合命令（可选）</Label>
+                <Label className="inline-flex items-center gap-1">
+                  Aggregate 聚合命令
+                  <HelpTip content="开启分片产物聚合后，所有执行节点结束时平台自动调度 1 台空闲机执行该命令汇总多机 Allure / Playwright 报告。" />
+                </Label>
                 <Input
                   value={aggCmd}
                   onChange={(e) => setAggCmd(e.target.value)}
@@ -169,8 +171,10 @@ export default function FrameworksPage() {
 
       <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base">已注册框架（{frameworks.length}）</CardTitle>
-          <CardDescription>勾选能力自动驱动项目校验、创建表单与任务详情 UI 展示</CardDescription>
+          <CardTitle className="flex items-center gap-1.5 text-base">
+            已注册框架（{frameworks.length}）
+            <HelpTip content="框架声明的可选能力会自动决定项目配置校验、任务创建表单选项以及任务详情页展示内容。" />
+          </CardTitle>
         </CardHeader>
         <CardContent>
           <Table>

@@ -34,25 +34,27 @@ type Store struct {
 	logsByTask     map[string][]domain.LogBatch           // task_id -> batches
 	gitCredentials map[string]domain.GitCredential        // id -> GitCredential
 	webhooks       map[string]domain.NotificationWebhook  // id -> NotificationWebhook
-	templates      map[string]domain.TaskTemplate         // id -> TaskTemplate
+	templates       map[string]domain.TaskTemplate    // id -> TaskTemplate
+	failureAnalyses map[string]domain.FailureAnalysis // task_id -> FailureAnalysis
 }
 
 func New() *Store {
 	return &Store{
-		frameworks:     make(map[string]domain.Framework),
-		projects:       make(map[string]domain.Project),
-		machines:       make(map[string]domain.Machine),
-		tasks:          make(map[string]domain.Task),
-		cases:          make(map[string]map[string]domain.CaseResult),
-		caseOrder:      make(map[string][]string),
-		allocations:    make(map[string]domain.Allocation),
-		shards:         make(map[string]map[string]storedShard),
-		tokens:         make(map[string]domain.RunToken),
-		logMaxSeq:      make(map[string]int64),
-		logsByTask:     make(map[string][]domain.LogBatch),
-		gitCredentials: make(map[string]domain.GitCredential),
-		webhooks:       make(map[string]domain.NotificationWebhook),
-		templates:      make(map[string]domain.TaskTemplate),
+		frameworks:      make(map[string]domain.Framework),
+		projects:        make(map[string]domain.Project),
+		machines:        make(map[string]domain.Machine),
+		tasks:           make(map[string]domain.Task),
+		cases:           make(map[string]map[string]domain.CaseResult),
+		caseOrder:       make(map[string][]string),
+		allocations:     make(map[string]domain.Allocation),
+		shards:          make(map[string]map[string]storedShard),
+		tokens:          make(map[string]domain.RunToken),
+		logMaxSeq:       make(map[string]int64),
+		logsByTask:      make(map[string][]domain.LogBatch),
+		gitCredentials:  make(map[string]domain.GitCredential),
+		webhooks:        make(map[string]domain.NotificationWebhook),
+		templates:       make(map[string]domain.TaskTemplate),
+		failureAnalyses: make(map[string]domain.FailureAnalysis),
 	}
 }
 

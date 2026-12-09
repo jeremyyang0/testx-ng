@@ -4,7 +4,8 @@ import { Bell, KeyRound, Plus, Send, ShieldCheck, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatTime } from '@/lib/api'
 import { useAuth } from '@/app/auth'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { HelpTip } from '@/shared/help-tip'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -102,10 +103,7 @@ export default function SettingsPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">凭据、通知与安全</h1>
-        <p className="text-sm text-muted-foreground">平台安全基线：AES-256-GCM Git 凭据管理、多通道终态通知与 JWT 鉴权状态</p>
-      </div>
+      <h1 className="text-2xl font-semibold tracking-tight">凭据与通知</h1>
 
       <Tabs defaultValue="git">
         <TabsList>
@@ -123,8 +121,10 @@ export default function SettingsPage() {
         <TabsContent value="git" className="mt-4 space-y-4">
           <Card>
             <CardHeader className="pb-3">
-              <CardTitle className="text-base">新增加密 Git 凭据</CardTitle>
-              <CardDescription>服务端使用 AES-256-GCM 加密存储，接口永不回传明文，仅在派发给 PZAgent 时注入</CardDescription>
+              <CardTitle className="flex items-center gap-1.5 text-base">
+                新增 Git 凭据
+                <HelpTip content="服务端使用 AES-256-GCM 加密存储密钥，接口永不回传明文，仅在向 PZAgent 派发拉代码指令时按需解密注入。" />
+              </CardTitle>
             </CardHeader>
             <CardContent className="grid gap-3 md:grid-cols-5">
               <Input value={credName} onChange={(e) => setCredName(e.target.value)} placeholder="凭据名称" />
@@ -186,8 +186,10 @@ export default function SettingsPage() {
         <TabsContent value="webhooks" className="mt-4 space-y-4">
           <Card>
             <CardHeader className="pb-3">
-              <CardTitle className="text-base">新增终态通知通道</CardTitle>
-              <CardDescription>任务进入 completed / failed / error / cancelled / timeout 时异步推送（支持 HMAC-SHA256 签名）</CardDescription>
+              <CardTitle className="flex items-center gap-1.5 text-base">
+                新增终态通知通道
+                <HelpTip content="任务进入 completed / failed / error / cancelled / timeout 终态时自动异步推送，配置 Secret 时附带 X-TestX-Signature (HMAC-SHA256) 签名头。" />
+              </CardTitle>
             </CardHeader>
             <CardContent className="grid gap-3 md:grid-cols-6">
               <Input value={hookName} onChange={(e) => setHookName(e.target.value)} placeholder="通知名称" />
@@ -274,24 +276,19 @@ export default function SettingsPage() {
             </CardHeader>
             <CardContent className="space-y-3 text-sm">
               <div className="flex items-center justify-between border-b pb-3">
-                <div>
-                  <div className="font-medium">管理面 HS256 JWT 鉴权（TESTX_AUTH_ENABLED）</div>
-                  <div className="text-xs text-muted-foreground">
-                    开启后保护所有管理接口；Open Run 接口始终强制单任务角色 run_token 鉴权
-                  </div>
-                </div>
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  管理面 HS256 JWT 鉴权
+                  <HelpTip content="通过环境变量 TESTX_AUTH_ENABLED=true 开启后保护所有管理接口；Open Run 上报接口始终使用单任务角色 run_token 鉴权。" />
+                </span>
                 <Badge variant={me.auth_enabled ? 'default' : 'secondary'}>
                   {me.auth_enabled ? '已强制开启' : '开发开放模式'}
                 </Badge>
               </div>
               <div className="flex items-center justify-between border-b pb-3">
-                <div>
-                  <div className="font-medium">托管 HTML 测试报告直出路由</div>
-                  <div className="text-xs text-muted-foreground">
-                    框架/聚合器调用 <code className="font-mono">POST /api/v1/open/runs/{'{task_id}'}/report</code> 上传 ZIP 后自动挂载于{' '}
-                    <code className="font-mono">/reports/{'{task_id}'}/index.html</code>
-                  </div>
-                </div>
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  托管 HTML 测试报告直出
+                  <HelpTip content="框架或聚合器调用 POST /api/v1/open/runs/{task_id}/report 上传 ZIP 后自动安全解压并托管于 /reports/{task_id}/index.html，按 TTL 自动清理。" />
+                </span>
                 <Badge variant="outline">已启用</Badge>
               </div>
               <div className="space-y-1 text-xs text-muted-foreground">

@@ -11,3 +11,8 @@ var InitCoreSQL string
 //
 //go:embed 0002_ops_and_automation.sql
 var OpsAndAutomationSQL string
+
+// TriageAndAnalyticsSQL 嵌入失败分析处理闭环与质量统计索引增量迁移脚本。
+//
+//go:embed 0003_triage_and_analytics.sql
+var TriageAndAnalyticsSQL string

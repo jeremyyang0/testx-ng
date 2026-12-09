@@ -208,3 +208,40 @@ func (s *Store) DeleteTemplate(_ context.Context, id string) error {
 	delete(s.templates, id)
 	return nil
 }
+
+// --- Failure Analysis & Quality Triage ---
+
+func (s *Store) UpsertFailureAnalysis(_ context.Context, fa domain.FailureAnalysis) (domain.FailureAnalysis, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	if existing, ok := s.failureAnalyses[fa.TaskID]; ok {
+		fa.CreatedAt = existing.CreatedAt
+	} else {
+		fa.CreatedAt = now
+	}
+	fa.UpdatedAt = now
+	s.failureAnalyses[fa.TaskID] = fa
+	return fa, nil
+}
+
+func (s *Store) GetFailureAnalysis(_ context.Context, taskID string) (domain.FailureAnalysis, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	fa, ok := s.failureAnalyses[taskID]
+	if !ok {
+		return domain.FailureAnalysis{}, store.ErrNotFound
+	}
+	return fa, nil
+}
+
+func (s *Store) ListFailureAnalyses(_ context.Context) ([]domain.FailureAnalysis, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]domain.FailureAnalysis, 0, len(s.failureAnalyses))
+	for _, fa := range s.failureAnalyses {
+		out = append(out, fa)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	return out, nil
+}

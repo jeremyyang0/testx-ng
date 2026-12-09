@@ -21,6 +21,9 @@ const STATUS_STYLE: Record<string, { label: string; className: string }> = {
   maintenance: { label: '维护中', className: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/20' },
   released: { label: '已释放', className: 'bg-muted text-muted-foreground' },
   allocated: { label: '已分配', className: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/20' },
+  in_progress: { label: '处理中', className: 'bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/20' },
+  resolved: { label: '已解决', className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/20' },
+  ignored: { label: '已忽略', className: 'bg-zinc-500/15 text-zinc-600 dark:text-zinc-400 border-zinc-500/20' },
 }
 
 export function StatusBadge({ value, className }: { value?: string; className?: string }) {

@@ -14,6 +14,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogT
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { StatusBadge } from '@/shared/status-badge'
+import { HelpTip } from '@/shared/help-tip'
 import { CaseSummary } from '@/features/execution/case-summary'
 
 export default function ExecutionListPage() {
@@ -115,10 +116,7 @@ export default function ExecutionListPage() {
   return (
     <div className="mx-auto max-w-7xl space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">测试执行</h1>
-          <p className="text-sm text-muted-foreground">能力驱动任务调度、分布式队列监控与托管报告入口</p>
-        </div>
+        <h1 className="text-2xl font-semibold tracking-tight">测试执行</h1>
         <div className="flex items-center gap-2">
           <Input
             placeholder="筛选任务名 / 框架 / 状态..."
@@ -191,7 +189,16 @@ export default function ExecutionListPage() {
 
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
-                    <Label>并行机数 {canDistributed ? '（分布式已开启）' : '（当前项目仅单机）'}</Label>
+                    <Label className="inline-flex items-center gap-1">
+                      并行机数
+                      <HelpTip
+                        content={
+                          canDistributed
+                            ? '当前项目已开启分布式，平台将按并行数自动分配多台在线空闲机器动态抢占分片。'
+                            : '当前所选项目未开启分布式或对应框架未声明分布式能力，已锁定为单机执行。'
+                        }
+                      />
+                    </Label>
                     <Input
                       type="number"
                       min={1}
@@ -202,7 +209,10 @@ export default function ExecutionListPage() {
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label>目标 OS 过滤（逗号分隔）</Label>
+                    <Label className="inline-flex items-center gap-1">
+                      目标 OS 过滤
+                      <HelpTip content="多个操作系统用逗号分隔（如 Win7,Win10,Ubuntu），留空表示不限制系统类型。" />
+                    </Label>
                     <Input
                       value={targetOS}
                       onChange={(e) => setTargetOS(e.target.value)}
@@ -212,10 +222,10 @@ export default function ExecutionListPage() {
                 </div>
 
                 <div className="flex items-center justify-between rounded-lg border px-3 py-2">
-                  <div>
-                    <div className="text-sm font-medium">要求交互桌面屏幕可用</div>
-                    <div className="text-xs text-muted-foreground">仅调度到 screen_available = true 的机器（UI 自动化适用）</div>
-                  </div>
+                  <span className="inline-flex items-center gap-1.5 text-sm font-medium">
+                    要求交互桌面屏幕可用
+                    <HelpTip content="开启后仅调度到已检测到可用交互桌面的测试机（screen_available = true），适用于 UI 自动化任务。" />
+                  </span>
                   <Switch checked={requireScreen} onCheckedChange={setRequireScreen} />
                 </div>
 

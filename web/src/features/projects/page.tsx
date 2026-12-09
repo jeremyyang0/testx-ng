@@ -4,6 +4,7 @@ import { KeyRound, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { HelpTip } from '@/shared/help-tip'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -72,10 +73,7 @@ export default function ProjectsPage() {
   return (
     <div className="mx-auto max-w-7xl space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">项目管理</h1>
-          <p className="text-sm text-muted-foreground">绑定测试框架、专属机器池与 AES-256-GCM 加密 Git 凭据</p>
-        </div>
+        <h1 className="text-2xl font-semibold tracking-tight">项目管理</h1>
         <Dialog open={open} onOpenChange={setOpen}>
           <DialogTrigger asChild>
             <Button>
@@ -112,7 +110,10 @@ export default function ProjectsPage() {
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <Label>绑定 Git 凭据（可选）</Label>
+                  <Label className="inline-flex items-center gap-1">
+                    Git 凭据
+                    <HelpTip content="可显式绑定一条加密 Git 凭据；不绑定时，平台会按仓库域名自动匹配凭据库中的 host_pattern。" />
+                  </Label>
                   <Select value={gitCredentialId} onValueChange={setGitCredentialId}>
                     <SelectTrigger>
                       <SelectValue placeholder="自动按域名匹配" />
@@ -129,12 +130,16 @@ export default function ProjectsPage() {
                 </div>
               </div>
               <div className="flex items-center justify-between rounded-lg border px-3 py-2">
-                <div>
-                  <div className="text-sm font-medium">允许分布式并行执行</div>
-                  <div className="text-xs text-muted-foreground">
-                    {fwCanDist ? '所选框架支持分布式调度' : '所选框架未声明分布式能力'}
-                  </div>
-                </div>
+                <span className="inline-flex items-center gap-1.5 text-sm font-medium">
+                  允许分布式并行执行
+                  <HelpTip
+                    content={
+                      fwCanDist
+                        ? '开启后允许该项目的任务指定并行机数并启用多机动态分片调度。'
+                        : '当前所选测试框架未声明分布式能力，需先在框架管理中开启对应能力。'
+                    }
+                  />
+                </span>
                 <Switch
                   checked={fwCanDist && supportDistributed}
                   disabled={!fwCanDist}
@@ -142,7 +147,10 @@ export default function ProjectsPage() {
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>限定机器池（机器码逗号分隔，留空表示全池可用）</Label>
+                <Label className="inline-flex items-center gap-1">
+                  限定机器池
+                  <HelpTip content="填写允许运行本项目的机器码（英文逗号分隔），留空则允许调度到全资源池任意空闲机。" />
+                </Label>
                 <Input value={machineCodes} onChange={(e) => setMachineCodes(e.target.value)} placeholder="worker-1,worker-2" />
               </div>
               <div className="space-y-1.5">
