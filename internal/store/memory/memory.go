@@ -36,6 +36,10 @@ type Store struct {
 	webhooks       map[string]domain.NotificationWebhook  // id -> NotificationWebhook
 	templates       map[string]domain.TaskTemplate    // id -> TaskTemplate
 	failureAnalyses map[string]domain.FailureAnalysis // task_id -> FailureAnalysis
+	rbacUsers       map[string]domain.User            // id -> User
+	rbacRoles       map[string]domain.Role            // id -> Role
+	rbacAPIs        map[string]domain.APIRoute        // "METHOD path" -> APIRoute
+	casbinRules     []domain.CasbinRule
 }
 
 func New() *Store {
@@ -55,6 +59,10 @@ func New() *Store {
 		webhooks:        make(map[string]domain.NotificationWebhook),
 		templates:       make(map[string]domain.TaskTemplate),
 		failureAnalyses: make(map[string]domain.FailureAnalysis),
+		rbacUsers:       make(map[string]domain.User),
+		rbacRoles:       make(map[string]domain.Role),
+		rbacAPIs:        make(map[string]domain.APIRoute),
+		casbinRules:     make([]domain.CasbinRule, 0),
 	}
 }
 

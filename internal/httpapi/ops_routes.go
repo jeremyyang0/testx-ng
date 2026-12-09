@@ -18,49 +18,12 @@ import (
 	"testx/internal/store"
 )
 
-// authMiddleware 当开启 TESTX_AUTH_ENABLED=true 时保护管理面 `/api/v1/*` 接口，
-// 同时放行 Open Run (`run_token`)、Agent Bridge、登录、健康检查、OpenAPI 与静态报告路径。
-func authMiddleware(auth *service.AuthService) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		if auth == nil || !auth.Enabled() {
-			return next
-		}
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			p := r.URL.Path
-			if !strings.HasPrefix(p, "/api/v1/") ||
-				strings.HasPrefix(p, "/api/v1/auth/") ||
-				strings.HasPrefix(p, "/api/v1/open/") ||
-				strings.HasPrefix(p, "/api/v1/agent/") {
-				next.ServeHTTP(w, r)
-				return
-			}
-			raw := strings.TrimSpace(r.Header.Get("Authorization"))
-			token := ""
-			if strings.HasPrefix(strings.ToLower(raw), "bearer ") {
-				token = strings.TrimSpace(raw[7:])
-			}
-			if token == "" {
-				token = strings.TrimSpace(r.URL.Query().Get("token"))
-			}
-			if _, err := auth.Verify(token); err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusUnauthorized)
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"detail": "未登录或登录态已过期，请重新登录",
-				})
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-}
-
 func registerOpsRoutes(
 	r *chi.Mux,
 	api huma.API,
 	deps Dependencies,
 ) {
-	registerAuthRoutes(api, deps.Auth)
+	registerAuthRoutes(api, deps.Auth, deps.RBAC)
 	if deps.Credentials != nil {
 		registerGitCredentialRoutes(api, deps.Credentials)
 	}
@@ -73,86 +36,6 @@ func registerOpsRoutes(
 	if deps.Reports != nil {
 		registerHostedReportRoutes(r, deps.OpenRuns, deps.Tokens, deps.Reports)
 	}
-}
-
-// --- Auth ---
-
-type loginInput struct {
-	Body struct {
-		Username string `json:"username" minLength:"1"`
-		Password string `json:"password" minLength:"1"`
-	}
-}
-
-type loginOutput struct {
-	Body struct {
-		AccessToken string             `json:"access_token"`
-		TokenType   string             `json:"token_type"`
-		User        service.AuthClaims `json:"user"`
-	}
-}
-
-type authMeInput struct {
-	Authorization string `header:"Authorization" required:"false"`
-}
-
-type authMeOutput struct {
-	Body struct {
-		AuthEnabled   bool   `json:"auth_enabled"`
-		Authenticated bool   `json:"authenticated"`
-		Username      string `json:"username"`
-		Role          string `json:"role"`
-	}
-}
-
-func registerAuthRoutes(api huma.API, auth *service.AuthService) {
-	huma.Register(api, huma.Operation{
-		OperationID: "auth-login",
-		Method:      http.MethodPost,
-		Path:        "/api/v1/auth/login",
-		Summary:     "管理面登录换取 HS256 JWT",
-		Tags:        []string{"Auth"},
-	}, func(_ context.Context, in *loginInput) (*loginOutput, error) {
-		if auth == nil {
-			return nil, huma.Error500InternalServerError("未初始化鉴权服务", nil)
-		}
-		tok, claims, err := auth.Login(in.Body.Username, in.Body.Password)
-		if err != nil {
-			return nil, huma.Error401Unauthorized("用户名或密码错误", err)
-		}
-		out := &loginOutput{}
-		out.Body.AccessToken = tok
-		out.Body.TokenType = "Bearer"
-		out.Body.User = claims
-		return out, nil
-	})
-
-	huma.Register(api, huma.Operation{
-		OperationID: "auth-me",
-		Method:      http.MethodGet,
-		Path:        "/api/v1/auth/me",
-		Summary:     "查询当前鉴权开关与登录用户信息",
-		Tags:        []string{"Auth"},
-	}, func(_ context.Context, in *authMeInput) (*authMeOutput, error) {
-		out := &authMeOutput{}
-		if auth == nil || !auth.Enabled() {
-			out.Body.AuthEnabled = false
-			out.Body.Authenticated = true
-			out.Body.Username = "admin"
-			out.Body.Role = "admin"
-			return out, nil
-		}
-		out.Body.AuthEnabled = true
-		raw := strings.TrimSpace(in.Authorization)
-		if strings.HasPrefix(strings.ToLower(raw), "bearer ") {
-			if claims, err := auth.Verify(strings.TrimSpace(raw[7:])); err == nil {
-				out.Body.Authenticated = true
-				out.Body.Username = claims.Username
-				out.Body.Role = claims.Role
-			}
-		}
-		return out, nil
-	})
 }
 
 // --- Git Credentials ---

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { KeyRound, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { useAuth } from '@/app/auth'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { HelpTip } from '@/shared/help-tip'
 import { Button } from '@/components/ui/button'
@@ -16,9 +17,16 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 
 export default function ProjectsPage() {
   const qc = useQueryClient()
+  const { can } = useAuth()
+  const canCreate = can('post/api/v1/projects')
+  const canDelete = can('delete/api/v1/projects/{id}')
   const { data: projects = [] } = useQuery({ queryKey: ['projects'], queryFn: api.listProjects })
   const { data: frameworks = [] } = useQuery({ queryKey: ['frameworks'], queryFn: api.listFrameworks })
-  const { data: credentials = [] } = useQuery({ queryKey: ['git-credentials'], queryFn: api.listGitCredentials })
+  const { data: credentials = [] } = useQuery({
+    queryKey: ['git-credentials'],
+    queryFn: api.listGitCredentials,
+    enabled: can('get/api/v1/git-credentials'),
+  })
 
   const [open, setOpen] = useState(false)
   const [name, setName] = useState('')
@@ -75,11 +83,13 @@ export default function ProjectsPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight">项目管理</h1>
         <Dialog open={open} onOpenChange={setOpen}>
-          <DialogTrigger asChild>
-            <Button>
-              <Plus className="mr-1.5 size-4" /> 新建项目
-            </Button>
-          </DialogTrigger>
+          {canCreate && (
+            <DialogTrigger asChild>
+              <Button>
+                <Plus className="mr-1.5 size-4" /> 新建项目
+              </Button>
+            </DialogTrigger>
+          )}
           <DialogContent className="max-w-lg">
             <DialogHeader>
               <DialogTitle>创建测试项目</DialogTitle>
@@ -211,14 +221,16 @@ export default function ProjectsPage() {
                     </span>
                   </TableCell>
                   <TableCell className="text-right">
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="text-destructive hover:text-destructive"
-                      onClick={() => deleteMutation.mutate(p.id)}
-                    >
-                      <Trash2 className="size-4" />
-                    </Button>
+                    {canDelete && (
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="text-destructive hover:text-destructive"
+                        onClick={() => deleteMutation.mutate(p.id)}
+                      >
+                        <Trash2 className="size-4" />
+                      </Button>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}

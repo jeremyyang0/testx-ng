@@ -40,6 +40,7 @@ services:
       TESTX_PUBLIC_BASE_URL: "${TESTX_PUBLIC_BASE_URL:-http://127.0.0.1:18090}"
       TESTX_HEARTBEAT_TIMEOUT_SECS: "${TESTX_HEARTBEAT_TIMEOUT_SECS:-30}"
       TESTX_AUTH_ENABLED: "${TESTX_AUTH_ENABLED:-false}"
+      TESTX_GUEST_READ_ENABLED: "${TESTX_GUEST_READ_ENABLED:-true}"
     volumes:
       - testx_ng_shards:/data/shards
       - testx_ng_reports:/data/reports

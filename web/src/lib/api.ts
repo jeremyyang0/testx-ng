@@ -12,6 +12,11 @@ import type {
   Machine,
   NotificationWebhook,
   Project,
+  RBACAPIRoute,
+  RBACMenuItem,
+  RBACRole,
+  RBACRolePermissions,
+  RBACUser,
   ShardMeta,
   Task,
   TaskTemplate,
@@ -65,13 +70,72 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  // Auth
+  // Auth & Self-Service
   authMe: () => request<AuthMe>('/api/v1/auth/me'),
   login: (username: string, password: string) =>
-    request<{ access_token: string; token_type: string; user: { sub: string; role: string } }>('/api/v1/auth/login', {
+    request<{
+      access_token: string
+      token_type: string
+      user: { uid?: string; sub: string; role: string; is_superuser?: boolean }
+      profile?: RBACUser
+      menus?: string[]
+      permissions?: string[]
+    }>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     }),
+  updateSelfProfile: (body: { display_name?: string; email?: string }) =>
+    request<RBACUser>('/api/v1/auth/profile', { method: 'PUT', body: JSON.stringify(body) }),
+  changeSelfPassword: (body: { old_password: string; new_password: string }) =>
+    request<{ ok: boolean; message?: string }>('/api/v1/auth/password', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  // RBAC Users, Roles & Catalogs
+  listRBACUsers: () => request<{ items: RBACUser[] }>('/api/v1/rbac/users').then((r) => r.items || []),
+  createRBACUser: (body: {
+    username: string
+    display_name?: string
+    email?: string
+    password: string
+    is_active?: boolean
+    is_superuser?: boolean
+    role_ids?: string[]
+  }) => request<RBACUser>('/api/v1/rbac/users', { method: 'POST', body: JSON.stringify(body) }),
+  updateRBACUser: (
+    id: string,
+    body: {
+      display_name?: string
+      email?: string
+      is_active: boolean
+      is_superuser: boolean
+      role_ids?: string[]
+    },
+  ) => request<RBACUser>(`/api/v1/rbac/users/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  resetRBACUserPassword: (id: string, new_password: string) =>
+    request<{ ok: boolean; message?: string }>(`/api/v1/rbac/users/${encodeURIComponent(id)}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ new_password }),
+    }),
+  deleteRBACUser: (id: string) => request<void>(`/api/v1/rbac/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  listRBACRoles: () => request<{ items: RBACRole[] }>('/api/v1/rbac/roles').then((r) => r.items || []),
+  createRBACRole: (body: { code: string; name: string; description?: string }) =>
+    request<RBACRole>('/api/v1/rbac/roles', { method: 'POST', body: JSON.stringify(body) }),
+  updateRBACRole: (id: string, body: { name: string; description?: string }) =>
+    request<RBACRole>(`/api/v1/rbac/roles/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteRBACRole: (id: string) => request<void>(`/api/v1/rbac/roles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getRBACRolePermissions: (id: string) =>
+    request<RBACRolePermissions>(`/api/v1/rbac/roles/${encodeURIComponent(id)}/permissions`),
+  setRBACRolePermissions: (id: string, body: { menu_keys: string[]; api_keys: string[] }) =>
+    request<RBACRolePermissions>(`/api/v1/rbac/roles/${encodeURIComponent(id)}/permissions`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  listRBACMenus: () => request<{ items: RBACMenuItem[] }>('/api/v1/rbac/menus').then((r) => r.items || []),
+  listRBACAPIs: () => request<{ items: RBACAPIRoute[] }>('/api/v1/rbac/apis').then((r) => r.items || []),
+  syncRBACAPIs: () => request<{ synced: number }>('/api/v1/rbac/apis/sync', { method: 'POST' }),
 
   // Frameworks
   listFrameworks: () => request<{ items: Framework[] }>('/api/v1/frameworks').then((r) => r.items || []),

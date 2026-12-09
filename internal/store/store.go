@@ -95,4 +95,28 @@ type Store interface {
 	UpsertFailureAnalysis(ctx context.Context, fa domain.FailureAnalysis) (domain.FailureAnalysis, error)
 	GetFailureAnalysis(ctx context.Context, taskID string) (domain.FailureAnalysis, error)
 	ListFailureAnalyses(ctx context.Context) ([]domain.FailureAnalysis, error)
+
+	// RBAC Users, Roles, API Catalog & Casbin Rules
+	CreateUser(ctx context.Context, user domain.User) (domain.User, error)
+	UpdateUser(ctx context.Context, user domain.User) (domain.User, error)
+	GetUser(ctx context.Context, id string) (domain.User, error)
+	GetUserByUsername(ctx context.Context, username string) (domain.User, error)
+	ListUsers(ctx context.Context) ([]domain.User, error)
+	DeleteUser(ctx context.Context, id string) error
+
+	CreateRole(ctx context.Context, role domain.Role) (domain.Role, error)
+	UpdateRole(ctx context.Context, role domain.Role) (domain.Role, error)
+	GetRole(ctx context.Context, id string) (domain.Role, error)
+	GetRoleByCode(ctx context.Context, code string) (domain.Role, error)
+	ListRoles(ctx context.Context) ([]domain.Role, error)
+	DeleteRole(ctx context.Context, id string) error
+
+	SyncAPIRoutes(ctx context.Context, routes []domain.APIRoute) (int, error)
+	ListAPIRoutes(ctx context.Context) ([]domain.APIRoute, error)
+
+	LoadCasbinRules(ctx context.Context) ([]domain.CasbinRule, error)
+	SaveCasbinRules(ctx context.Context, rules []domain.CasbinRule) error
+	AddCasbinRule(ctx context.Context, rule domain.CasbinRule) error
+	RemoveCasbinRule(ctx context.Context, rule domain.CasbinRule) error
+	RemoveFilteredCasbinRules(ctx context.Context, ptype string, fieldIndex int, fieldValues ...string) error
 }

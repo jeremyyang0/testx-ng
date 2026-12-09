@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"testx/internal/domain"
 	"testx/internal/service"
 )
 
@@ -22,6 +23,7 @@ type Dependencies struct {
 	OpenRuns    *service.OpenRunService
 	Tokens      *service.TokenService
 	Auth        *service.AuthService
+	RBAC        *service.RBACService
 	Credentials *service.CredentialService
 	Notifier    *service.NotifierService
 	Templates   *service.TemplateService
@@ -37,10 +39,10 @@ func NewRouter(deps Dependencies) http.Handler {
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 	r.Use(corsMiddleware)
-	r.Use(authMiddleware(deps.Auth))
+	r.Use(authMiddleware(deps.Auth, deps.RBAC))
 
 	cfg := huma.DefaultConfig("TestX NG Execution Core", "1.3.0")
-	cfg.Info.Description = "TestX 新一代中心化框架管理、平台原生 xrun 用例队列编排、生产运维基建与开放 HTTP 执行接入内核（Go + chi + huma/v2）。"
+	cfg.Info.Description = "TestX 新一代中心化框架管理、平台原生 xrun 用例队列编排、生产运维基建、RBAC 权限治理与开放 HTTP 执行接入内核（Go + chi + huma/v2）。"
 	cfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
 		"runTokenAuth": {
 			Type:         "http",
@@ -62,6 +64,21 @@ func NewRouter(deps Dependencies) http.Handler {
 	registerOpenRunRoutes(r, api, deps.OpenRuns, deps.Tokens)
 	registerOpsRoutes(r, api, deps)
 	registerAnalyticsAndTriageRoutes(api, deps.Analytics)
+	registerRBACRoutes(api, deps.RBAC)
+
+	// 路由全部注册完成后自动同步 OpenAPI + Chi 受控接口目录并幂等初始化默认超管与内置角色
+	if deps.RBAC != nil {
+		deps.RBAC.SetAPIScanner(func() []domain.APIRoute {
+			return collectManagedAPIs(api)
+		})
+		adminUser, adminPass := "admin", "admin123"
+		if deps.Auth != nil {
+			adminUser = deps.Auth.AdminUsername()
+			adminPass = deps.Auth.AdminPassword()
+		}
+		_ = deps.RBAC.EnsureSeeded(context.Background(), adminUser, adminPass)
+	}
+
 	mountWebSPA(r, deps.WebDistDir)
 
 	return r

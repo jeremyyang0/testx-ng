@@ -17,6 +17,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatBytes, formatTime, streamMachineDebugCommand } from '@/lib/api'
+import { useAuth } from '@/app/auth'
 import type { Machine } from '@/lib/types'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -34,6 +35,11 @@ import { AnsiLog } from '@/features/execution/ansi-log'
 
 export default function MachinesPage() {
   const qc = useQueryClient()
+  const { can } = useAuth()
+  const canMaint = can('post/api/v1/machines/{machine_code}/maintenance')
+  const canDebug = can('post/api/v1/machines/{machine_code}/debug/commands')
+  const canFiles = can('get/api/v1/machines/{machine_code}/files/list')
+  const canUpdate = can('post/api/v1/machines/{machine_code}/self-update')
   const { data: machines = [], isFetching, refetch } = useQuery({
     queryKey: ['machines'],
     queryFn: api.listMachines,
@@ -211,53 +217,61 @@ export default function MachinesPage() {
                     <TableCell className="text-xs text-muted-foreground">{formatTime(m.last_heartbeat_at)}</TableCell>
                     <TableCell className="text-right">
                       <div className="flex items-center justify-end gap-1">
-                        <Button
-                          size="sm"
-                          variant={inMaint ? 'default' : 'outline'}
-                          disabled={!online}
-                          onClick={() => maintMutation.mutate({ code: m.machine_code, enabled: !inMaint })}
-                        >
-                          <Wrench className="mr-1 size-3.5" /> {inMaint ? '退出维护' : '维护'}
-                        </Button>
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          disabled={!online}
-                          title="远程命令调试"
-                          onClick={() => {
-                            setTerminalMachine(m)
-                            setTerminalOut('')
-                            setCmdInput('')
-                          }}
-                        >
-                          <Terminal className="size-4" />
-                        </Button>
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          disabled={!online}
-                          title="远程文件管理"
-                          onClick={() => {
-                            setFilesMachine(m)
-                            setFilePath('')
-                          }}
-                        >
-                          <FolderOpen className="size-4" />
-                        </Button>
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          disabled={!online}
-                          title="单二进制原子自升级"
-                          onClick={() => {
-                            setUpdateMachine(m)
-                            setUpdateUrl('')
-                            setUpdateSha('')
-                            setUpdateVer('')
-                          }}
-                        >
-                          <ArrowUpCircle className="size-4" />
-                        </Button>
+                        {canMaint && (
+                          <Button
+                            size="sm"
+                            variant={inMaint ? 'default' : 'outline'}
+                            disabled={!online}
+                            onClick={() => maintMutation.mutate({ code: m.machine_code, enabled: !inMaint })}
+                          >
+                            <Wrench className="mr-1 size-3.5" /> {inMaint ? '退出维护' : '维护'}
+                          </Button>
+                        )}
+                        {canDebug && (
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            disabled={!online}
+                            title="远程命令调试"
+                            onClick={() => {
+                              setTerminalMachine(m)
+                              setTerminalOut('')
+                              setCmdInput('')
+                            }}
+                          >
+                            <Terminal className="size-4" />
+                          </Button>
+                        )}
+                        {canFiles && (
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            disabled={!online}
+                            title="远程文件管理"
+                            onClick={() => {
+                              setFilesMachine(m)
+                              setFilePath('')
+                            }}
+                          >
+                            <FolderOpen className="size-4" />
+                          </Button>
+                        )}
+                        {canUpdate && (
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            disabled={!online}
+                            title="单二进制原子自升级"
+                            onClick={() => {
+                              setUpdateMachine(m)
+                              setUpdateUrl('')
+                              setUpdateSha('')
+                              setUpdateVer('')
+                            }}
+                          >
+                            <ArrowUpCircle className="size-4" />
+                          </Button>
+                        )}
                       </div>
                     </TableCell>
                   </TableRow>

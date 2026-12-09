@@ -21,6 +21,7 @@ type Config struct {
 	HeartbeatTimeout time.Duration
 	SecretKey        string
 	AuthEnabled      bool
+	GuestReadEnabled bool
 	AdminUsername    string
 	AdminPassword    string
 	JWTSecret        string
@@ -97,6 +98,10 @@ func LoadFromEnv() Config {
 	}
 	authEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("TESTX_AUTH_ENABLED")), "true") ||
 		strings.TrimSpace(os.Getenv("TESTX_AUTH_ENABLED")) == "1"
+	guestReadEnabled := true
+	if raw := strings.TrimSpace(os.Getenv("TESTX_GUEST_READ_ENABLED")); raw != "" {
+		guestReadEnabled = strings.EqualFold(raw, "true") || raw == "1"
+	}
 
 	return Config{
 		ServerAddr:       addr,
@@ -110,6 +115,7 @@ func LoadFromEnv() Config {
 		HeartbeatTimeout: time.Duration(hbTimeoutSecs) * time.Second,
 		SecretKey:        secretKey,
 		AuthEnabled:      authEnabled,
+		GuestReadEnabled: guestReadEnabled,
 		AdminUsername:    adminUser,
 		AdminPassword:    adminPass,
 		JWTSecret:        jwtSecret,

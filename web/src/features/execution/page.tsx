@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, Play, RefreshCw, Square } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatTime } from '@/lib/api'
+import { useAuth } from '@/app/auth'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -20,6 +21,9 @@ import { CaseSummary } from '@/features/execution/case-summary'
 export default function ExecutionListPage() {
   const qc = useQueryClient()
   const navigate = useNavigate()
+  const { can } = useAuth()
+  const canCreate = can('post/api/v1/tasks')
+  const canCancel = can('post/api/v1/tasks/{task_id}/cancel')
   const [search, setSearch] = useState('')
   const [open, setOpen] = useState(false)
 
@@ -128,11 +132,13 @@ export default function ExecutionListPage() {
             <RefreshCw className={`size-4 ${isFetching ? 'animate-spin' : ''}`} />
           </Button>
           <Dialog open={open} onOpenChange={setOpen}>
-            <DialogTrigger asChild>
-              <Button>
-                <Play className="mr-1.5 size-4" /> 创建执行任务
-              </Button>
-            </DialogTrigger>
+            {canCreate && (
+              <DialogTrigger asChild>
+                <Button>
+                  <Play className="mr-1.5 size-4" /> 创建执行任务
+                </Button>
+              </DialogTrigger>
+            )}
             <DialogContent className="max-w-lg">
               <DialogHeader>
                 <DialogTitle>创建测试执行任务</DialogTitle>
@@ -308,7 +314,7 @@ export default function ExecutionListPage() {
                             </a>
                           </Button>
                         )}
-                        {isRunning && (
+                        {isRunning && canCancel && (
                           <Button
                             variant="ghost"
                             size="sm"

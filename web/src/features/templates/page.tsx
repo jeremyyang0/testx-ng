@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Clock, Play, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatTime } from '@/lib/api'
+import { useAuth } from '@/app/auth'
 import type { TaskTemplate } from '@/lib/types'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { HelpTip } from '@/shared/help-tip'
@@ -19,6 +20,11 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 export default function TemplatesPage() {
   const qc = useQueryClient()
   const navigate = useNavigate()
+  const { can } = useAuth()
+  const canCreate = can('post/api/v1/templates')
+  const canUpdate = can('put/api/v1/templates/{id}')
+  const canRun = can('post/api/v1/templates/{id}/run')
+  const canDelete = can('delete/api/v1/templates/{id}')
   const [open, setOpen] = useState(false)
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
@@ -105,11 +111,13 @@ export default function TemplatesPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight">执行模板与定时</h1>
         <Dialog open={open} onOpenChange={setOpen}>
-          <DialogTrigger asChild>
-            <Button>
-              <Plus className="mr-1.5 size-4" /> 新建模板
-            </Button>
-          </DialogTrigger>
+          {canCreate && (
+            <DialogTrigger asChild>
+              <Button>
+                <Plus className="mr-1.5 size-4" /> 新建模板
+              </Button>
+            </DialogTrigger>
+          )}
           <DialogContent className="max-w-lg">
             <DialogHeader>
               <DialogTitle>创建执行模板</DialogTitle>
@@ -229,7 +237,7 @@ export default function TemplatesPage() {
                     <div className="flex items-center gap-2">
                       <Switch
                         checked={tpl.cron_enabled}
-                        disabled={!tpl.cron_expr}
+                        disabled={!tpl.cron_expr || !canUpdate}
                         onCheckedChange={() => toggleCronMutation.mutate(tpl)}
                       />
                       <span className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground">
@@ -240,17 +248,21 @@ export default function TemplatesPage() {
                   <TableCell className="text-xs text-muted-foreground">{formatTime(tpl.last_triggered_at)}</TableCell>
                   <TableCell className="text-right">
                     <div className="flex items-center justify-end gap-1">
-                      <Button size="sm" variant="outline" onClick={() => runMutation.mutate(tpl.id)}>
-                        <Play className="mr-1 size-3.5" /> 立即运行
-                      </Button>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        className="text-destructive hover:text-destructive"
-                        onClick={() => deleteMutation.mutate(tpl.id)}
-                      >
-                        <Trash2 className="size-4" />
-                      </Button>
+                      {canRun && (
+                        <Button size="sm" variant="outline" onClick={() => runMutation.mutate(tpl.id)}>
+                          <Play className="mr-1 size-3.5" /> 立即运行
+                        </Button>
+                      )}
+                      {canDelete && (
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          className="text-destructive hover:text-destructive"
+                          onClick={() => deleteMutation.mutate(tpl.id)}
+                        >
+                          <Trash2 className="size-4" />
+                        </Button>
+                      )}
                     </div>
                   </TableCell>
                 </TableRow>

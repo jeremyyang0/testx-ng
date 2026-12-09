@@ -58,7 +58,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.OpsAndAutomationSQL); err != nil {
 		return err
 	}
-	_, err := s.pool.Exec(ctx, migrations.TriageAndAnalyticsSQL)
+	if _, err := s.pool.Exec(ctx, migrations.TriageAndAnalyticsSQL); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, migrations.RBACSQL)
 	return err
 }
 

@@ -16,3 +16,8 @@ var OpsAndAutomationSQL string
 //
 //go:embed 0003_triage_and_analytics.sql
 var TriageAndAnalyticsSQL string
+
+// RBACSQL 嵌入 RBAC 用户/角色/API 目录与 Casbin 策略表增量迁移脚本。
+//
+//go:embed 0004_rbac.sql
+var RBACSQL string

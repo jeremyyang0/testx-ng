@@ -16,10 +16,23 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 
 export default function SettingsPage() {
   const qc = useQueryClient()
-  const { me } = useAuth()
+  const { me, can } = useAuth()
+  const canCreateCred = can('post/api/v1/git-credentials')
+  const canDeleteCred = can('delete/api/v1/git-credentials/{id}')
+  const canCreateHook = can('post/api/v1/webhooks')
+  const canTestHook = can('post/api/v1/webhooks/{id}/test')
+  const canDeleteHook = can('delete/api/v1/webhooks/{id}')
 
-  const { data: creds = [] } = useQuery({ queryKey: ['git-credentials'], queryFn: api.listGitCredentials })
-  const { data: hooks = [] } = useQuery({ queryKey: ['webhooks'], queryFn: api.listWebhooks })
+  const { data: creds = [] } = useQuery({
+    queryKey: ['git-credentials'],
+    queryFn: api.listGitCredentials,
+    enabled: can('get/api/v1/git-credentials'),
+  })
+  const { data: hooks = [] } = useQuery({
+    queryKey: ['webhooks'],
+    queryFn: api.listWebhooks,
+    enabled: can('get/api/v1/webhooks'),
+  })
 
   // Git 凭据表单
   const [credName, setCredName] = useState('')
@@ -119,28 +132,30 @@ export default function SettingsPage() {
         </TabsList>
 
         <TabsContent value="git" className="mt-4 space-y-4">
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="flex items-center gap-1.5 text-base">
-                新增 Git 凭据
-                <HelpTip content="服务端使用 AES-256-GCM 加密存储密钥，接口永不回传明文，仅在向 PZAgent 派发拉代码指令时按需解密注入。" />
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="grid gap-3 md:grid-cols-5">
-              <Input value={credName} onChange={(e) => setCredName(e.target.value)} placeholder="凭据名称" />
-              <Input value={hostPattern} onChange={(e) => setHostPattern(e.target.value)} placeholder="域名如 git.internal" />
-              <Input value={credUser} onChange={(e) => setCredUser(e.target.value)} placeholder="用户名 (可选)" />
-              <Input
-                type="password"
-                value={credSecret}
-                onChange={(e) => setCredSecret(e.target.value)}
-                placeholder="Access Token / 密码"
-              />
-              <Button onClick={() => createCred.mutate()} disabled={createCred.isPending}>
-                <Plus className="mr-1 size-4" /> 保存凭据
-              </Button>
-            </CardContent>
-          </Card>
+          {canCreateCred && (
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="flex items-center gap-1.5 text-base">
+                  新增 Git 凭据
+                  <HelpTip content="服务端使用 AES-256-GCM 加密存储密钥，接口永不回传明文，仅在向 PZAgent 派发拉代码指令时按需解密注入。" />
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="grid gap-3 md:grid-cols-5">
+                <Input value={credName} onChange={(e) => setCredName(e.target.value)} placeholder="凭据名称" />
+                <Input value={hostPattern} onChange={(e) => setHostPattern(e.target.value)} placeholder="域名如 git.internal" />
+                <Input value={credUser} onChange={(e) => setCredUser(e.target.value)} placeholder="用户名 (可选)" />
+                <Input
+                  type="password"
+                  value={credSecret}
+                  onChange={(e) => setCredSecret(e.target.value)}
+                  placeholder="Access Token / 密码"
+                />
+                <Button onClick={() => createCred.mutate()} disabled={createCred.isPending}>
+                  <Plus className="mr-1 size-4" /> 保存凭据
+                </Button>
+              </CardContent>
+            </Card>
+          )}
 
           <Card>
             <CardContent className="pt-6">
@@ -166,14 +181,16 @@ export default function SettingsPage() {
                       </TableCell>
                       <TableCell className="text-xs text-muted-foreground">{formatTime(c.created_at)}</TableCell>
                       <TableCell className="text-right">
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className="text-destructive hover:text-destructive"
-                          onClick={() => deleteCred.mutate(c.id)}
-                        >
-                          <Trash2 className="size-4" />
-                        </Button>
+                        {canDeleteCred && (
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="text-destructive hover:text-destructive"
+                            onClick={() => deleteCred.mutate(c.id)}
+                          >
+                            <Trash2 className="size-4" />
+                          </Button>
+                        )}
                       </TableCell>
                     </TableRow>
                   ))}
@@ -184,38 +201,40 @@ export default function SettingsPage() {
         </TabsContent>
 
         <TabsContent value="webhooks" className="mt-4 space-y-4">
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="flex items-center gap-1.5 text-base">
-                新增终态通知通道
-                <HelpTip content="任务进入 completed / failed / error / cancelled / timeout 终态时自动异步推送，配置 Secret 时附带 X-TestX-Signature (HMAC-SHA256) 签名头。" />
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="grid gap-3 md:grid-cols-6">
-              <Input value={hookName} onChange={(e) => setHookName(e.target.value)} placeholder="通知名称" />
-              <Select value={hookChannel} onValueChange={setHookChannel}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="feishu">飞书机器人</SelectItem>
-                  <SelectItem value="dingtalk">钉钉机器人</SelectItem>
-                  <SelectItem value="wecom">企业微信</SelectItem>
-                  <SelectItem value="webhook">通用 Webhook</SelectItem>
-                </SelectContent>
-              </Select>
-              <Input
-                value={hookUrl}
-                onChange={(e) => setHookUrl(e.target.value)}
-                placeholder="https://open.feishu.cn/..."
-                className="md:col-span-2"
-              />
-              <Input value={hookEvents} onChange={(e) => setHookEvents(e.target.value)} placeholder="failed,error,completed" />
-              <Button onClick={() => createHook.mutate()} disabled={createHook.isPending}>
-                <Plus className="mr-1 size-4" /> 添加通道
-              </Button>
-            </CardContent>
-          </Card>
+          {canCreateHook && (
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="flex items-center gap-1.5 text-base">
+                  新增终态通知通道
+                  <HelpTip content="任务进入 completed / failed / error / cancelled / timeout 终态时自动异步推送，配置 Secret 时附带 X-TestX-Signature (HMAC-SHA256) 签名头。" />
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="grid gap-3 md:grid-cols-6">
+                <Input value={hookName} onChange={(e) => setHookName(e.target.value)} placeholder="通知名称" />
+                <Select value={hookChannel} onValueChange={setHookChannel}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="feishu">飞书机器人</SelectItem>
+                    <SelectItem value="dingtalk">钉钉机器人</SelectItem>
+                    <SelectItem value="wecom">企业微信</SelectItem>
+                    <SelectItem value="webhook">通用 Webhook</SelectItem>
+                  </SelectContent>
+                </Select>
+                <Input
+                  value={hookUrl}
+                  onChange={(e) => setHookUrl(e.target.value)}
+                  placeholder="https://open.feishu.cn/..."
+                  className="md:col-span-2"
+                />
+                <Input value={hookEvents} onChange={(e) => setHookEvents(e.target.value)} placeholder="failed,error,completed" />
+                <Button onClick={() => createHook.mutate()} disabled={createHook.isPending}>
+                  <Plus className="mr-1 size-4" /> 添加通道
+                </Button>
+              </CardContent>
+            </Card>
+          )}
 
           <Card>
             <CardContent className="pt-6">
@@ -248,17 +267,21 @@ export default function SettingsPage() {
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex items-center justify-end gap-1">
-                          <Button size="sm" variant="outline" onClick={() => testHook.mutate(h.id)}>
-                            <Send className="mr-1 size-3" /> 测试
-                          </Button>
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            className="text-destructive hover:text-destructive"
-                            onClick={() => deleteHook.mutate(h.id)}
-                          >
-                            <Trash2 className="size-4" />
-                          </Button>
+                          {canTestHook && (
+                            <Button size="sm" variant="outline" onClick={() => testHook.mutate(h.id)}>
+                              <Send className="mr-1 size-3" /> 测试
+                            </Button>
+                          )}
+                          {canDeleteHook && (
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="text-destructive hover:text-destructive"
+                              onClick={() => deleteHook.mutate(h.id)}
+                            >
+                              <Trash2 className="size-4" />
+                            </Button>
+                          )}
                         </div>
                       </TableCell>
                     </TableRow>

@@ -28,7 +28,8 @@ export function FailureAnalysisForm({
   onSaved?: () => void
 }) {
   const qc = useQueryClient()
-  const { me } = useAuth()
+  const { me, can } = useAuth()
+  const canSave = can('put/api/v1/tasks/{id}/failure-analysis')
   const { data } = useQuery({
     queryKey: ['failure-analysis', taskId],
     queryFn: () => api.getTaskFailureAnalysis(taskId),
@@ -152,9 +153,11 @@ export function FailureAnalysisForm({
             </a>
           </Button>
         )}
-        <Button onClick={() => saveMutation.mutate()} disabled={saveMutation.isPending}>
-          <Save className="mr-1.5 size-4" /> {saveMutation.isPending ? '保存中...' : '保存归因'}
-        </Button>
+        {canSave && (
+          <Button onClick={() => saveMutation.mutate()} disabled={saveMutation.isPending}>
+            <Save className="mr-1.5 size-4" /> {saveMutation.isPending ? '保存中...' : '保存归因'}
+          </Button>
+        )}
       </div>
     </div>
   )

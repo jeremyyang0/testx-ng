@@ -256,11 +256,73 @@ export interface AgentFileList {
   entries: AgentFileEntry[]
 }
 
+export interface RBACRoleRef {
+  id: string
+  code: string
+  name: string
+}
+
+export interface RBACUser {
+  id: string
+  username: string
+  display_name?: string
+  email?: string
+  is_active: boolean
+  is_superuser: boolean
+  roles?: RBACRoleRef[]
+  last_login_at?: string
+  created_at?: string
+  updated_at?: string
+}
+
+export interface RBACRole {
+  id: string
+  code: string
+  name: string
+  description?: string
+  is_builtin: boolean
+  user_count?: number
+  menu_count?: number
+  api_count?: number
+  created_at?: string
+  updated_at?: string
+}
+
+export interface RBACMenuItem {
+  key: string
+  name: string
+  group: string
+  order: number
+  guest_allowed: boolean
+}
+
+export interface RBACAPIRoute {
+  id: string
+  method: string
+  path: string
+  summary: string
+  tags: string
+  updated_at?: string
+}
+
+export interface RBACRolePermissions {
+  role_id: string
+  role_name: string
+  menu_keys: string[]
+  api_keys: string[]
+}
+
 export interface AuthMe {
   auth_enabled: boolean
+  guest_read_enabled?: boolean
   authenticated: boolean
+  guest?: boolean
   username: string
   role: string
+  is_superuser?: boolean
+  user?: RBACUser
+  menus: string[]
+  permissions: string[]
 }
 
 export interface FailureAnalysis {

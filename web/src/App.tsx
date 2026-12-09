@@ -1,6 +1,9 @@
-import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
+import type { ReactNode } from 'react'
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
+import { ShieldOff } from 'lucide-react'
 import { useAuth } from '@/app/auth'
 import { AppLayout } from '@/app/layout'
+import { Button } from '@/components/ui/button'
 import LoginPage from '@/features/account/login-page'
 import DashboardPage from '@/features/dashboard/page'
 import ExecutionListPage from '@/features/execution/page'
@@ -11,6 +14,26 @@ import MachinesPage from '@/features/machines/page'
 import FrameworksPage from '@/features/frameworks/page'
 import ProjectsPage from '@/features/projects/page'
 import SettingsPage from '@/features/system/settings-page'
+import UsersPage from '@/features/system/users-page'
+import RolesPage from '@/features/system/roles-page'
+
+function RequireMenu({ path, children }: { path: string; children: ReactNode }) {
+  const { canMenu, me } = useAuth()
+  const navigate = useNavigate()
+  if (canMenu(path)) return <>{children}</>
+  return (
+    <div className="mx-auto flex max-w-md flex-col items-center justify-center gap-3 py-24 text-center">
+      <ShieldOff className="size-10 text-muted-foreground" />
+      <h2 className="text-lg font-semibold">无权访问当前页面</h2>
+      <div className="flex items-center gap-2">
+        <Button variant="outline" onClick={() => navigate('/workbench')}>
+          返回工作台
+        </Button>
+        {me.guest && <Button onClick={() => navigate('/login')}>登录账号</Button>}
+      </div>
+    </div>
+  )
+}
 
 export default function App() {
   const { loading, me } = useAuth()
@@ -26,7 +49,7 @@ export default function App() {
       </div>
     )
   }
-  if (me.auth_enabled && !me.authenticated) {
+  if (me.auth_enabled && !me.authenticated && !me.guest_read_enabled) {
     return <Navigate to="/login" replace />
   }
 
@@ -34,15 +57,94 @@ export default function App() {
     <Routes>
       <Route element={<AppLayout />}>
         <Route path="/" element={<Navigate to="/workbench" replace />} />
-        <Route path="/workbench" element={<DashboardPage />} />
-        <Route path="/test/execution" element={<ExecutionListPage />} />
-        <Route path="/test/execution/:taskId" element={<ExecutionDetailPage />} />
-        <Route path="/test/failures" element={<FailuresPage />} />
-        <Route path="/test/templates" element={<TemplatesPage />} />
-        <Route path="/test/machines" element={<MachinesPage />} />
-        <Route path="/test/framework" element={<FrameworksPage />} />
-        <Route path="/project/management" element={<ProjectsPage />} />
-        <Route path="/system/settings" element={<SettingsPage />} />
+        <Route
+          path="/workbench"
+          element={
+            <RequireMenu path="/workbench">
+              <DashboardPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/test/execution"
+          element={
+            <RequireMenu path="/test/execution">
+              <ExecutionListPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/test/execution/:taskId"
+          element={
+            <RequireMenu path="/test/execution">
+              <ExecutionDetailPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/test/failures"
+          element={
+            <RequireMenu path="/test/failures">
+              <FailuresPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/test/templates"
+          element={
+            <RequireMenu path="/test/templates">
+              <TemplatesPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/test/machines"
+          element={
+            <RequireMenu path="/test/machines">
+              <MachinesPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/test/framework"
+          element={
+            <RequireMenu path="/test/framework">
+              <FrameworksPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/project/management"
+          element={
+            <RequireMenu path="/project/management">
+              <ProjectsPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/system/settings"
+          element={
+            <RequireMenu path="/system/settings">
+              <SettingsPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/system/users"
+          element={
+            <RequireMenu path="/system/users">
+              <UsersPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/system/roles"
+          element={
+            <RequireMenu path="/system/roles">
+              <RolesPage />
+            </RequireMenu>
+          }
+        />
         {/* 兼容短路径别名 */}
         <Route path="/tasks" element={<Navigate to="/test/execution" replace />} />
         <Route path="/machines" element={<Navigate to="/test/machines" replace />} />

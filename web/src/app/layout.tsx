@@ -1,3 +1,4 @@
+import { useMemo, useState } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   AlertTriangle,
@@ -6,12 +7,16 @@ import {
   FileClock,
   FolderKanban,
   LayoutDashboard,
+  LogIn,
   LogOut,
   Monitor,
   Moon,
   Settings2,
+  ShieldCheck,
   Sun,
+  UserCog,
   UserRound,
+  Users,
 } from 'lucide-react'
 import {
   Sidebar,
@@ -46,6 +51,7 @@ import {
 import { Separator } from '@/components/ui/separator'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { ProfileDialog } from '@/features/account/profile-dialog'
 import { useTheme } from './theme'
 import { useAuth } from './auth'
 
@@ -69,7 +75,11 @@ const NAV_GROUPS = [
   },
   {
     label: '平台配置',
-    items: [{ path: '/system/settings', title: '凭据与通知', icon: Settings2 }],
+    items: [
+      { path: '/system/settings', title: '凭据与通知', icon: Settings2 },
+      { path: '/system/users', title: '用户管理', icon: Users },
+      { path: '/system/roles', title: '角色与权限', icon: ShieldCheck },
+    ],
   },
 ]
 
@@ -82,6 +92,8 @@ const TITLES: Record<string, string> = {
   '/test/framework': '框架管理',
   '/project/management': '项目管理',
   '/system/settings': '凭据与通知',
+  '/system/users': '用户管理',
+  '/system/roles': '角色与权限',
 }
 
 function resolvePageTitle(pathname: string): string {
@@ -93,8 +105,26 @@ export function AppLayout() {
   const location = useLocation()
   const navigate = useNavigate()
   const { resolved, setTheme } = useTheme()
-  const { me, logout } = useAuth()
+  const { me, hasToken, canMenu, logout } = useAuth()
+  const [profileOpen, setProfileOpen] = useState(false)
   const title = resolvePageTitle(location.pathname)
+
+  const visibleGroups = useMemo(
+    () =>
+      NAV_GROUPS.map((g) => ({
+        ...g,
+        items: g.items.filter((item) => canMenu(item.path)),
+      })).filter((g) => g.items.length > 0),
+    [canMenu],
+  )
+
+  const roleBadge = me.guest
+    ? '游客只读'
+    : me.is_superuser
+      ? !me.auth_enabled && !hasToken
+        ? '开放模式'
+        : '超级管理员'
+      : me.user?.roles?.[0]?.name || me.role || '成员'
 
   return (
     <SidebarProvider>
@@ -112,7 +142,7 @@ export function AppLayout() {
         </SidebarHeader>
 
         <SidebarContent>
-          {NAV_GROUPS.map((group) => (
+          {visibleGroups.map((group) => (
             <SidebarGroup key={group.label}>
               <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
               <SidebarGroupContent>
@@ -146,30 +176,42 @@ export function AppLayout() {
                 <Button variant="ghost" size="sm" className="h-8 w-full justify-start gap-2 px-2">
                   <UserRound className="size-4 shrink-0" />
                   <span className="truncate text-xs group-data-[collapsible=icon]:hidden">
-                    {me.username}
+                    {me.user?.display_name || me.username}
                   </span>
                   <Badge
                     variant="secondary"
                     className="ml-auto text-[10px] group-data-[collapsible=icon]:hidden"
                   >
-                    {me.auth_enabled ? me.role : '开放模式'}
+                    {roleBadge}
                   </Badge>
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" side="top" className="w-48">
+              <DropdownMenuContent align="start" side="top" className="w-52">
                 <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
-                  当前用户：{me.username}
+                  {me.guest ? '当前为游客只读视图' : `当前用户：${me.username}`}
                 </DropdownMenuLabel>
                 <DropdownMenuSeparator />
+                {!me.guest && (
+                  <DropdownMenuItem onClick={() => setProfileOpen(true)}>
+                    <UserCog className="mr-2 size-4" />
+                    个人资料与密码
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem onClick={() => setTheme(resolved === 'dark' ? 'light' : 'dark')}>
                   {resolved === 'dark' ? <Sun className="mr-2 size-4" /> : <Moon className="mr-2 size-4" />}
                   切换为{resolved === 'dark' ? '浅色主题' : '深色主题'}
                 </DropdownMenuItem>
-                {me.auth_enabled && (
+                <DropdownMenuItem onClick={() => navigate('/login')}>
+                  <LogIn className="mr-2 size-4" />
+                  {me.guest ? '登录账号' : '切换账号'}
+                </DropdownMenuItem>
+                {!me.guest && (me.auth_enabled || hasToken) && (
                   <DropdownMenuItem
-                    onClick={() => {
-                      logout()
-                      navigate('/login')
+                    onClick={async () => {
+                      await logout()
+                      if (me.auth_enabled && !me.guest_read_enabled) {
+                        navigate('/login')
+                      }
                     }}
                   >
                     <LogOut className="mr-2 size-4" />
@@ -184,7 +226,7 @@ export function AppLayout() {
       </Sidebar>
 
       <SidebarInset>
-        <header className="flex h-13 shrink-0 items-center gap-2 border-b bg-background/85 px-4 backdrop-blur-sm">
+        <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center gap-2 border-b bg-background/85 px-4 backdrop-blur">
           <SidebarTrigger className="-ml-1" />
           <Separator orientation="vertical" className="mr-2 h-4" />
           <Breadcrumb>
@@ -195,29 +237,29 @@ export function AppLayout() {
             </BreadcrumbList>
           </Breadcrumb>
           <div className="ml-auto flex items-center gap-2">
-            <a
-              href="/docs"
-              target="_blank"
-              rel="noreferrer"
-              className="text-xs text-muted-foreground hover:text-foreground transition-colors"
-            >
-              OpenAPI Docs
-            </a>
+            {me.guest && (
+              <Button size="sm" variant="outline" onClick={() => navigate('/login')}>
+                <LogIn className="mr-1.5 size-3.5" /> 登录
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="icon"
               className="size-8"
               onClick={() => setTheme(resolved === 'dark' ? 'light' : 'dark')}
-              title="切换浅色/深色主题"
+              aria-label="切换明暗主题"
             >
               {resolved === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />}
             </Button>
           </div>
         </header>
-        <main className="flex-1 overflow-auto p-5">
+
+        <main className="flex-1 p-5 md:p-6">
           <Outlet />
         </main>
       </SidebarInset>
+
+      <ProfileDialog open={profileOpen} onOpenChange={setProfileOpen} />
     </SidebarProvider>
   )
 }

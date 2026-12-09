@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { useAuth } from '@/app/auth'
 import type { Framework } from '@/lib/types'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { HelpTip } from '@/shared/help-tip'
@@ -16,6 +17,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 
 export default function FrameworksPage() {
   const qc = useQueryClient()
+  const { can } = useAuth()
+  const canCreate = can('post/api/v1/frameworks')
+  const canDelete = can('delete/api/v1/frameworks/{name}')
   const { data: frameworks = [] } = useQuery({ queryKey: ['frameworks'], queryFn: api.listFrameworks })
   const [open, setOpen] = useState(false)
   const [name, setName] = useState('')
@@ -83,11 +87,13 @@ export default function FrameworksPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight">框架管理</h1>
         <Dialog open={open} onOpenChange={setOpen}>
-          <DialogTrigger asChild>
-            <Button>
-              <Plus className="mr-1.5 size-4" /> 注册框架
-            </Button>
-          </DialogTrigger>
+          {canCreate && (
+            <DialogTrigger asChild>
+              <Button>
+                <Plus className="mr-1.5 size-4" /> 注册框架
+              </Button>
+            </DialogTrigger>
+          )}
           <DialogContent className="max-w-xl">
             <DialogHeader>
               <DialogTitle>注册新测试框架</DialogTitle>
@@ -209,14 +215,16 @@ export default function FrameworksPage() {
                       '-'}
                   </TableCell>
                   <TableCell className="text-right">
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="text-destructive hover:text-destructive"
-                      onClick={() => deleteMutation.mutate(fw.name)}
-                    >
-                      <Trash2 className="size-4" />
-                    </Button>
+                    {canDelete && (
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="text-destructive hover:text-destructive"
+                        onClick={() => deleteMutation.mutate(fw.name)}
+                      >
+                        <Trash2 className="size-4" />
+                      </Button>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}

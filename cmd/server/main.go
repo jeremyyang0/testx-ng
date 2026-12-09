@@ -43,7 +43,14 @@ func main() {
 
 	tokenSvc := service.NewTokenService(repo)
 	frameworkSvc := service.NewFrameworkService(repo)
+	rbacSvc, err := service.NewRBACService(repo)
+	if err != nil {
+		logger.Error("初始化 Casbin RBAC 权限引擎失败", "error", err)
+		os.Exit(1)
+	}
 	authSvc := service.NewAuthService(cfg.AuthEnabled, cfg.AdminUsername, cfg.AdminPassword, cfg.JWTSecret)
+	authSvc.SetRBAC(rbacSvc)
+	authSvc.SetGuestReadEnabled(cfg.GuestReadEnabled)
 	credSvc := service.NewCredentialService(repo, cfg.SecretKey)
 	notifierSvc := service.NewNotifierService(repo, cfg.PublicBaseURL, logger)
 	reportStorage := service.NewLocalReportStorage(cfg.ReportDir, cfg.ShardDir, cfg.PublicBaseURL, logger)
@@ -75,6 +82,7 @@ func main() {
 		OpenRuns:    openRunSvc,
 		Tokens:      tokenSvc,
 		Auth:        authSvc,
+		RBAC:        rbacSvc,
 		Credentials: credSvc,
 		Notifier:    notifierSvc,
 		Templates:   templateSvc,

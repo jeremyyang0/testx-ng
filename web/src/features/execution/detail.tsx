@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, Download, ExternalLink, RotateCcw, Square } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatBytes, formatTime } from '@/lib/api'
+import { useAuth } from '@/app/auth'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { HelpTip } from '@/shared/help-tip'
 import { FailureAnalysisForm } from '@/features/failures/analysis-form'
@@ -22,6 +23,9 @@ export default function ExecutionDetailPage() {
   const { taskId = '' } = useParams()
   const navigate = useNavigate()
   const qc = useQueryClient()
+  const { can } = useAuth()
+  const canRetry = can('post/api/v1/tasks/{task_id}/retry')
+  const canCancel = can('post/api/v1/tasks/{task_id}/cancel')
   const [selectedKeys, setSelectedKeys] = useState<string[]>([])
   const [logSearch, setLogSearch] = useState('')
 
@@ -137,7 +141,7 @@ export default function ExecutionDetailPage() {
               </a>
             </Button>
           )}
-          {caps?.case_retry && failedKeys.length > 0 && (
+          {caps?.case_retry && canRetry && failedKeys.length > 0 && (
             <Button
               variant="outline"
               onClick={() => retryMutation.mutate(failedKeys)}
@@ -146,7 +150,7 @@ export default function ExecutionDetailPage() {
               <RotateCcw className="mr-1.5 size-4" /> 重跑失败/错误 ({failedKeys.length})
             </Button>
           )}
-          {!isTerminal && (
+          {!isTerminal && canCancel && (
             <Button
               variant="destructive"
               onClick={() => cancelMutation.mutate()}

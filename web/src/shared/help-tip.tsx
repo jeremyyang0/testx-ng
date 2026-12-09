@@ -9,6 +9,7 @@ export function HelpTip({ content, className }: { content: string; className?: s
       <TooltipTrigger asChild>
         <button
           type="button"
+          tabIndex={-1}
           aria-label={content}
           className={cn(
             'inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground/75 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
@@ -18,7 +19,7 @@ export function HelpTip({ content, className }: { content: string; className?: s
           <HelpCircle className="size-3.5" />
         </button>
       </TooltipTrigger>
-      <TooltipContent side="top" className="max-w-xs text-xs leading-relaxed">
+      <TooltipContent side="top" className="pointer-events-none max-w-xs text-xs leading-relaxed">
         {content}
       </TooltipContent>
     </Tooltip>
