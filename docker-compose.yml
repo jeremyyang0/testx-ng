@@ -1,0 +1,44 @@
+name: testx-ng
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${TESTX_PG_USER:-testx}
+      POSTGRES_PASSWORD: ${TESTX_PG_PASSWORD:-testx_ng_dev}
+      POSTGRES_DB: ${TESTX_PG_DB:-testx_ng}
+    volumes:
+      - testx_ng_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${TESTX_PG_USER:-testx} -d ${TESTX_PG_DB:-testx_ng}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  testx:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pzauto/testx-ng:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${TESTX_PORT:-18090}:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TESTX_SERVER_ADDR: ":8080"
+      TESTX_WEB_DIST_DIR: "/app/web/dist"
+      TESTX_SHARD_STORAGE_DIR: "/data/shards"
+      TESTX_DATABASE_URL: "postgres://${TESTX_PG_USER:-testx}:${TESTX_PG_PASSWORD:-testx_ng_dev}@postgres:5432/${TESTX_PG_DB:-testx_ng}?sslmode=disable"
+      TESTX_OPEN_API_BASE_URL: "${TESTX_OPEN_API_BASE_URL:-http://127.0.0.1:18090/api/v1/open}"
+      TESTX_HEARTBEAT_TIMEOUT_SECS: "${TESTX_HEARTBEAT_TIMEOUT_SECS:-30}"
+    volumes:
+      - testx_ng_shards:/data/shards
+
+volumes:
+  testx_ng_pgdata:
+  testx_ng_shards:

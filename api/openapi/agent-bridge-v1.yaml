@@ -1,0 +1,642 @@
+openapi: 3.1.0
+info:
+  title: TestX <-> PZAgent Bridge Protocol v1
+  version: 1.2.0
+  description: |
+    TestX 平台与单机纯桥接器 PZAgent（Rust）之间的双向控制面协议（已集成平台原生 xrun `batch_worker` 认领循环）。
+
+    架构边界：
+    - PZAgent 完全去语言化、去测试框架化、去跨机调度化；
+    - 平台向单台机器的 PZAgent 派发「单机阶段/角色执行」指令，支持两种通用执行模式：
+      1. **`oneshot`**：拉代码 → 可选 `setup_command` → 执行 1 次 `run_command`（用于 `standalone`、`collector`、`aggregator`，或自带内部循环/自协调的框架）；
+      2. **`batch_worker`**（平台原生 `xrun` 默认模式）：拉代码 → 执行 1 次 `setup_command` → 由 PZAgent 自动循环调用平台 `POST /open/runs/{task_id}/batches:claim`（支持 `collecting` 等待态与批次租约续期）→ 写入 `TESTX_BATCH_CASES_FILE` / `TESTX_BATCH_FILE` → 逐批拉起 `run_command`，直至队列返回 `exhausted`。
+    - 任意 CLI 测试框架（pytest、pztest、MarkRunner、Playwright）无需编写任何分布式调度代码，即可自动接入多机动态抢占、单机容错重排与热扩容。
+
+tags:
+  - name: AgentToPlatform
+    description: PZAgent 主动上报给 TestX 平台的接口（部署在 TestX 侧）
+  - name: PlatformToAgent
+    description: TestX 平台下发给 PZAgent 本地控制面的接口（部署在 PZAgent 侧）
+
+paths:
+  # ============================================================================
+  # 方向 1：PZAgent -> TestX Platform
+  # ============================================================================
+  /api/v1/agent/machines/register:
+    post:
+      tags: [AgentToPlatform]
+      operationId: registerMachine
+      summary: PZAgent 启动注册机器信息与实例 ID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MachineRegisterRequest'
+      responses:
+        '200':
+          description: 注册成功，返回机器配置与当前配置版本
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineRegisterResponse'
+
+  /api/v1/agent/machines/heartbeat:
+    post:
+      tags: [AgentToPlatform]
+      operationId: machineHeartbeat
+      summary: PZAgent 周期保活、上报资源采样与当前执行状态
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MachineHeartbeatRequest'
+      responses:
+        '200':
+          description: 心跳已受理，返回需回收的过期执行 ID 列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineHeartbeatResponse'
+
+  /api/v1/agent/executions/{execution_id}/lifecycle:
+    post:
+      tags: [AgentToPlatform]
+      operationId: reportExecutionLifecycle
+      summary: PZAgent 上报单机进程生命周期（preparing / running / exited）
+      description: |
+        `execution_id` 等同于平台租约 `allocation_id`。
+        - `oneshot` 模式下：当 `phase = exited` 且框架未通过 Open Run API 主动调 `/finish` 时，TestX 按 `exit_code` 自动兜底收敛；
+        - `batch_worker` 模式下：回报本机执行的累计批次数及退出状态，若异常中止则平台即时释放租约并重排该机未终态用例。
+      parameters:
+        - $ref: '#/components/parameters/ExecutionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecutionLifecycleRequest'
+      responses:
+        '200':
+          description: 生命周期已受理
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleAckResponse'
+
+  /api/v1/agent/logs/batch:
+    post:
+      tags: [AgentToPlatform]
+      operationId: uploadExecutionLogsBatch
+      summary: PZAgent 批量直传执行日志（配合本地 SQLite WAL 断点续传）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LogBatchRequest'
+      responses:
+        '200':
+          description: 批次落盘成功，返回已确认的最大序号
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LogBatchAckResponse'
+
+  # ============================================================================
+  # 方向 2：TestX Platform -> PZAgent Local Control Server
+  # ============================================================================
+  /api/v1/agent/health:
+    get:
+      tags: [PlatformToAgent]
+      operationId: agentHealth
+      summary: PZAgent 本地健康检查
+      responses:
+        '200':
+          description: 健康状态与当前占用情况
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentHealthResponse'
+
+  /api/v1/agent/executions:
+    post:
+      tags: [PlatformToAgent]
+      operationId: dispatchExecution
+      summary: 平台向 PZAgent 派发单机执行指令（支持 oneshot 与 batch_worker 模式）
+      description: |
+        - 同一 `execution_id` 重复派发幂等返回 `200`。
+        - 机器忙碌、无可用屏幕（若任务要求）或维护中返回 `503 Service Unavailable`。
+        - PZAgent 严禁在日志中打印 `run_token`，并在退出后清理临时 Spec / Retry / Batch 文件。
+        - 当 `dispatch_mode = batch_worker` 且同时携带 `collect_command` 时（首机 t=0 预热），PZAgent 在 `setup` 后先执行一次 `collect_command` 完成入队，紧接着无缝进入认领循环执行批次，无需二次派发。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BridgeExecutionRequest'
+      responses:
+        '200':
+          description: 执行指令已受理并开始异步准备
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BridgeExecutionAcceptedResponse'
+        '400':
+          description: 指令参数非法
+        '409':
+          description: 同一 execution_id 载荷冲突
+        '503':
+          description: 机器忙碌或处于维护待更新态，调度器应重试或改派
+
+  /api/v1/agent/executions/{execution_id}/cancel:
+    post:
+      tags: [PlatformToAgent]
+      operationId: cancelExecution
+      summary: 平台通知 PZAgent 取消正在准备或运行的执行
+      description: |
+        在 `batch_worker` 模式下，PZAgent 会立即停止后续认领、通过 `pzproc-core` 优雅终止并回收当前批次子进程树，并尝试调用 `/batches/{batch_id}/release` 归还未完成用例。
+      parameters:
+        - $ref: '#/components/parameters/ExecutionId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BridgeCancelRequest'
+      responses:
+        '200':
+          description: 取消请求已受理（若执行已结束则幂等返回）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleAckResponse'
+
+components:
+  parameters:
+    ExecutionId:
+      name: execution_id
+      in: path
+      required: true
+      description: 单机执行唯一标识（等同平台 `TaskMachineAllocation.id`）
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+
+  schemas:
+    SimpleAckResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        message:
+          type: string
+
+    MachineResources:
+      type: object
+      properties:
+        cpu_percent:
+          type: number
+          format: double
+        memory_percent:
+          type: number
+          format: double
+        disk_percent:
+          type: number
+          format: double
+        disk_path:
+          type: string
+
+    MachineRegisterRequest:
+      type: object
+      required: [machine_code, agent_instance_id, agent_version, hostname, os_type, arch, advertise_host, api_port]
+      properties:
+        machine_code:
+          type: string
+        protocol_version:
+          type: integer
+          default: 3
+          description: NG 纯桥接协议版本（v3）
+        agent_instance_id:
+          type: string
+          description: Agent 每次启动生成的随机实例 UUID，重启变化时平台即时回收旧租约
+        agent_version:
+          type: string
+        hostname:
+          type: string
+        os_type:
+          type: string
+        os_raw:
+          type: string
+        arch:
+          type: string
+        advertise_host:
+          type: string
+        api_port:
+          type: integer
+        mac_address:
+          type: string
+        mac_addresses:
+          type: array
+          items:
+            type: string
+
+    MachineRegisterResponse:
+      type: object
+      required: [machine_code, config_version]
+      properties:
+        machine_code:
+          type: string
+        config_version:
+          type: integer
+        heartbeat_interval_seconds:
+          type: integer
+          default: 10
+
+    MachineHeartbeatRequest:
+      type: object
+      required: [machine_code, agent_instance_id, agent_sync_version, execution_status, timestamp]
+      properties:
+        machine_code:
+          type: string
+        protocol_version:
+          type: integer
+          default: 3
+        agent_instance_id:
+          type: string
+        agent_sync_version:
+          type: integer
+          format: int64
+        execution_status:
+          type: string
+          enum: [idle, preparing, running, stopping, degraded, error]
+        current_execution_id:
+          type: string
+          nullable: true
+        current_task_id:
+          type: string
+          nullable: true
+        screen_available:
+          type: boolean
+        screen_reason:
+          type: string
+          nullable: true
+        hostname:
+          type: string
+        advertise_host:
+          type: string
+        api_port:
+          type: integer
+        resources:
+          $ref: '#/components/schemas/MachineResources'
+        timestamp:
+          type: string
+          format: date-time
+
+    MachineHeartbeatResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        cancel_execution_ids:
+          type: array
+          items:
+            type: string
+
+    FrameworkCapabilities:
+      type: object
+      description: 框架在平台注册时声明的可选增强能力清单
+      properties:
+        case_results:
+          type: boolean
+          default: false
+          description: 支持用例级明细上报
+        case_retry:
+          type: boolean
+          default: false
+          description: 支持选中用例/失败用例重跑（依赖 case_results）
+        report_link:
+          type: boolean
+          default: false
+          description: 支持外部测试报告 URL
+        case_queue_distributed:
+          type: boolean
+          default: false
+          description: 支持平台原生 xrun 用例队列分布式、动态抢占与热扩容（依赖 case_results）
+        shard_artifacts:
+          type: boolean
+          default: false
+          description: 支持多机分片产物上传（如 Allure 结果包）与后置聚合阶段
+        custom_coordinator:
+          type: boolean
+          default: false
+          description: 预留扩展：支持非用例队列型的自定义 Master/Worker 协调分布式
+
+    RetryTarget:
+      type: object
+      required: [case_key]
+      properties:
+        case_id:
+          type: string
+        case_key:
+          type: string
+
+    BatchWorkerConfig:
+      type: object
+      description: "`dispatch_mode = batch_worker` 模式下由 PZAgent 执行的平台原生 xrun 认领循环参数"
+      properties:
+        max_batch_size:
+          type: integer
+          minimum: 1
+          maximum: 500
+          default: 10
+          description: 每次向平台 `/batches:claim` 请求的最大用例数
+        lease_seconds:
+          type: integer
+          minimum: 30
+          maximum: 7200
+          default: 600
+          description: 单个批次的租约超时秒数
+        heartbeat_interval_seconds:
+          type: integer
+          minimum: 1
+          maximum: 1800
+          default: 30
+          description: 批次运行期间自动调用 `/batches/{batch_id}/heartbeat` 续期与服务端看门狗探测周期
+        active_case_stall_seconds:
+          type: integer
+          minimum: 0
+          default: 0
+          description: 单用例运行无进展看门狗上限秒数（0 表示不启用）
+        between_cases_stall_seconds:
+          type: integer
+          minimum: 0
+          default: 180
+          description: 用例切换卡死看门狗上限秒数（如 pytest-timeout timer.join 死锁，触发时不误伤下一条 pending 用例）
+        batch_timeout_seconds:
+          type: integer
+          minimum: 0
+          default: 0
+          description: 单批次进程硬超时秒数（0 表示仅受任务总超时约束）
+        continue_on_batch_failure:
+          type: boolean
+          default: true
+          description: |
+            单批命令返回非 0 退出码（例如 pytest 有失败用例时退出码为 1）后是否继续认领下一批。
+            默认 true 防止单个失败用例提前终止整个 Worker 循环。
+        fatal_exit_codes:
+          type: array
+          items:
+            type: integer
+          description: 可选致命退出码白名单（如 pytest 内部错误 3/4），命中时立刻中止循环并标节点异常
+        max_collect_wait_seconds:
+          type: integer
+          minimum: 10
+          maximum: 3600
+          default: 600
+          description: t=0 并行预热时等待首机 `collecting` 结束的最大秒数
+
+    ExecutionSpecPayload:
+      type: object
+      description: 写入 `TESTX_EXECUTION_SPEC_FILE` 的标准任务规格 JSON
+      required: [protocol_version, task_id, allocation_id, role, stage, framework, capabilities, project, params]
+      properties:
+        protocol_version:
+          type: string
+          enum: [open_http_v1]
+        task_id:
+          type: string
+        allocation_id:
+          type: string
+        role:
+          type: string
+          enum: [standalone, collector, worker, aggregator, master]
+        stage:
+          type: string
+          enum: [standalone, collect, execute, aggregate]
+          description: 当前执行所属流水线阶段
+        batch_mode:
+          type: string
+          enum: [oneshot, agent_loop, framework_loop]
+          default: oneshot
+        framework:
+          type: string
+        capabilities:
+          $ref: '#/components/schemas/FrameworkCapabilities'
+        project:
+          type: object
+          required: [name]
+          properties:
+            name:
+              type: string
+            repository:
+              type: string
+              nullable: true
+            branch:
+              type: string
+              nullable: true
+        params:
+          type: object
+          additionalProperties: true
+        retry_targets:
+          type: array
+          items:
+            $ref: '#/components/schemas/RetryTarget'
+
+    BridgeExecutionRequest:
+      type: object
+      required:
+        - execution_id
+        - task_id
+        - role
+        - project
+        - run_command
+        - open_api_base_url
+        - run_token
+        - spec
+      properties:
+        execution_id:
+          type: string
+          description: 等同于平台 allocation_id
+        task_id:
+          type: string
+        role:
+          type: string
+          enum: [standalone, collector, worker, aggregator, master]
+        dispatch_mode:
+          type: string
+          enum: [oneshot, batch_worker]
+          default: oneshot
+          description: |
+            - `oneshot`：执行一次 `run_command` 即结束；
+            - `batch_worker`：由 PZAgent 自动循环认领平台批次并逐批注入 `TESTX_BATCH_CASES_FILE` / `TESTX_BATCH_FILE` / `TESTX_BATCH_ID` 拉起 `run_command`。
+        project:
+          type: string
+        repository:
+          type: string
+          nullable: true
+        branch:
+          type: string
+          nullable: true
+        workdir:
+          type: string
+          default: '.'
+        shell:
+          type: string
+          enum: [auto, cmd, powershell, bash, sh]
+          default: auto
+        setup_command:
+          type: string
+          nullable: true
+          description: 可选环境准备命令（整机只跑 1 次，在 `collect_command` 与 `run_command` 之前）
+        collect_command:
+          type: string
+          nullable: true
+          description: 可选首机收集命令（当首机在 t=0 承担收集兼执行时，先跑 1 次收集入队再直接进入 `batch_worker` 循环）
+        run_command:
+          type: string
+          minLength: 1
+          description: 核心执行命令（已按目标机器 OS 解析完毕；`batch_worker` 模式下每认领一个批次执行一次）
+        batch_config:
+          $ref: '#/components/schemas/BatchWorkerConfig'
+        timeout_seconds:
+          type: integer
+          minimum: 0
+          default: 3600
+        graceful_cancel_timeout_seconds:
+          type: integer
+          minimum: 1
+          default: 15
+        open_api_base_url:
+          type: string
+          format: uri
+        run_token:
+          type: string
+          minLength: 16
+        env:
+          type: object
+          additionalProperties:
+            type: string
+        spec:
+          $ref: '#/components/schemas/ExecutionSpecPayload'
+
+    BridgeExecutionAcceptedResponse:
+      type: object
+      required: [execution_id, task_id, status]
+      properties:
+        execution_id:
+          type: string
+        task_id:
+          type: string
+        status:
+          type: string
+          enum: [accepted, already_running]
+
+    BridgeCancelRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+
+    ExecutionLifecycleRequest:
+      type: object
+      required: [task_id, machine_code, agent_instance_id, phase, timestamp]
+      properties:
+        task_id:
+          type: string
+        machine_code:
+          type: string
+        agent_instance_id:
+          type: string
+        phase:
+          type: string
+          enum: [preparing, running, exited]
+        stage:
+          type: string
+          enum: [git, setup, collect, run, aggregate, cancel]
+          description: 当前或失败所在阶段
+        exit_code:
+          type: integer
+          nullable: true
+        batches_completed:
+          type: integer
+          minimum: 0
+          description: "`batch_worker` 模式下本机累计完成的批次数"
+        cancelled:
+          type: boolean
+          default: false
+        timed_out:
+          type: boolean
+          default: false
+        error_message:
+          type: string
+          nullable: true
+        timestamp:
+          type: string
+          format: date-time
+
+    LogItem:
+      type: object
+      required: [sequence, stream, content, timestamp]
+      properties:
+        sequence:
+          type: integer
+          format: int64
+          minimum: 1
+        stream:
+          type: string
+          enum: [system, stdout, stderr]
+        content:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+
+    LogBatchRequest:
+      type: object
+      required: [task_id, execution_id, machine_code, session_id, items]
+      properties:
+        task_id:
+          type: string
+        execution_id:
+          type: string
+        machine_code:
+          type: string
+        session_id:
+          type: string
+        items:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/LogItem'
+
+    LogBatchAckResponse:
+      type: object
+      required: [ack_sequence]
+      properties:
+        ack_sequence:
+          type: integer
+          format: int64
+
+    AgentHealthResponse:
+      type: object
+      required: [status, machine_code, agent_instance_id, execution_status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        machine_code:
+          type: string
+        agent_instance_id:
+          type: string
+        execution_status:
+          type: string
+        current_execution_id:
+          type: string
+          nullable: true

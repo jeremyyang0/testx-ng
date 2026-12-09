@@ -1,0 +1,1042 @@
+openapi: 3.1.0
+info:
+  title: TestX Open Run Protocol v1
+  version: 1.2.0
+  description: |
+    TestX 平台开放给任意测试框架（如 pytest、pztest、MarkRunner、Playwright、自定义脚本）的统一 HTTP 执行与分布式队列协议。
+
+    核心设计原则：
+    1. **平台原生 xrun（用例队列与动态抢占调度）**：
+       - TestX 平台（Go + PostgreSQL `FOR UPDATE SKIP LOCKED`）本身即分布式 Master，彻底消灭专用 Master 测试机浪费、单点故障与测试机间跨机网络依赖；
+       - 任何框架只需支持「收集用例 (`cases:register`)」与「执行给定批次 (`run`)」，即可自动获得多机动态抢占（Work-Stealing）、单机宕机重排、热扩容与超融合弹性扩缩容；
+       - 同一 `/batches:claim` 接口同时兼容两种消费模式：
+         - **模式 A（默认推荐）**：由 `pzagent` 以 `batch_worker` 模式代跑通用认领循环，并将批次用例写入 `TESTX_BATCH_CASES_FILE`，框架零分布式开发成本；
+         - **模式 B（按需可选）**：长驻/重启动框架进程内自行循环调用 `/batches:claim`。
+    2. **t=0 并行预热与重跑零收集**：
+       - 任务启动瞬间全部节点并行做 Git 同步与 `setup`，首机同步执行 `collect`；其余节点准备就绪后调用 `/batches:claim`，若尚未收集完毕返回 `state: "collecting"` 短暂等待，一入队立刻开抢；
+       - 选中用例重跑 / 失败重跑由平台直接用 `retry_targets` 初始化用例队列，完全跳过 `collect`。
+    3. **鉴权与极简客户端契约**：
+       - 每次任务角色派发由平台签发单次 `TESTX_RUN_TOKEN`，通过 `Authorization: Bearer <token>` 传递；
+       - 任务取消、超时、终态或节点租约失效时服务端立即吊销 token（返回 `409 Conflict`），防止僵尸进程脏写；
+       - 客户端无需维护 `sync_version`，服务端按状态机单调收敛（终态不可回退），写接口天然幂等。
+
+servers:
+  - url: http://127.0.0.1:8080/api/v1/open
+    description: 本地开发地址（托管运行时由 PZAgent 通过 TESTX_API_URL 注入）
+
+security:
+  - runTokenAuth: []
+
+tags:
+  - name: Core
+    description: 基础任务生命周期上报接口（全框架可用，零对接时由 PZAgent 退出码兜底）
+  - name: CaseQueue
+    description: 平台原生 xrun 能力（case_queue_distributed）：用例收集入队、动态批次认领、租约续期与归还
+  - name: Cases
+    description: 可选能力 case_results：批量用例执行明细上报
+  - name: Shards
+    description: 可选能力 shard_artifacts：多机分片产物（如 Allure 结果包）上传与后置聚合下载
+  - name: CustomDistributed
+    description: 可选扩展能力 custom_coordinator：预留给非用例队列型分布式框架（如压测/混沌工具）
+
+paths:
+  # ============================================================================
+  # Core：任务级状态与主动终态
+  # ============================================================================
+  /runs/{task_id}/status:
+    patch:
+      tags: [Core]
+      operationId: updateRunStatus
+      summary: 更新任务运行状态、进度、摘要或外部报告链接
+      description: 允许 standalone / collector / aggregator / master / external 角色调用。终态后调用返回 409。
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunStatusUpdateRequest'
+      responses:
+        '200':
+          description: 状态更新成功（或因状态机单调性幂等忽略）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunAckResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /runs/{task_id}/finish:
+    post:
+      tags: [Core]
+      operationId: finishRun
+      summary: 主动声明任务终态与结果摘要
+      description: |
+        允许 standalone / aggregator / master / external 角色调用。
+        调用成功后服务端置 `framework_finalized = true`，后续 PZAgent 上报进程退出码时不再覆盖框架声明的终态。
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunFinishRequest'
+      responses:
+        '200':
+          description: 任务已收敛到终态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunAckResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  # ============================================================================
+  # CaseQueue：平台原生 xrun（用例收集入队 + 动态批次认领 + 租约续期/归还）
+  # ============================================================================
+  /runs/{task_id}/cases:register:
+    post:
+      tags: [CaseQueue]
+      operationId: registerRunCases
+      summary: 收集阶段注册全量待执行用例队列（支持分片提交）
+      description: |
+        仅允许 `collector` / `standalone` / `master` / `external` 角色调用。
+        支持超大用例集按分片多次提交（每次最多 2000 条），最后一片携带 `is_final: true`。
+        平台收到 `is_final: true` 后将队列状态从 `collecting` 推进至 `ready`，所有 t=0 并行预热的 Worker 立刻开始抢占执行。
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaseRegisterRequest'
+      responses:
+        '200':
+          description: 用例入队成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseRegisterResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /runs/{task_id}/batches:claim:
+    post:
+      tags: [CaseQueue]
+      operationId: claimCaseBatch
+      summary: 动态认领下一批待执行用例（PostgreSQL SKIP LOCKED）
+      description: |
+        允许 `worker` / `standalone` 角色调用（既可由 `pzagent` 在 `batch_worker` 模式下代调，也可由框架进程自调）。
+        平台基于剩余队列长度与活跃并行数执行自适应批次衰减（前期大 batch 降冷启动，尾部小 batch 防长尾拖尾）。
+        返回三种状态：
+        - `collecting`：首机仍在收集用例，调用方等待 `retry_after_ms` 后重试；
+        - `claimed`：成功拿到租约批次及 `cases` 列表；
+        - `exhausted`：队列已清空且无待回收批次，调用方应正常结束退出。
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchClaimRequest'
+      responses:
+        '200':
+          description: 返回认领结果或等待/耗尽信号
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchClaimResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /runs/{task_id}/batches/{batch_id}/heartbeat:
+    post:
+      tags: [CaseQueue]
+      operationId: heartbeatCaseBatch
+      summary: 长耗时批次租约续期与服务端三层无进展看门狗检测
+      description: "防止长耗时 UI/集成测试批次因超过 `lease_seconds` 被误判重排，同时由服务端评估三层无进展看门狗（单用例卡死 / 用例切换死锁 / 整批硬上限）；若返回 `revoked: true`，调用方应立即强杀当前批次进程树并调用 `/settle`。"
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/BatchId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchHeartbeatRequest'
+      responses:
+        '200':
+          description: 租约续期与看门狗检测结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchHeartbeatResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /runs/{task_id}/batches/{batch_id}/settle:
+    post:
+      tags: [CaseQueue]
+      operationId: settleCaseBatch
+      summary: 批次退出/崩溃/看门狗强杀后的精准定责与剩余用例无损续跑
+      description: |
+        `batch_worker` 每完成或异常终止一个批次进程后调用此接口。
+        服务端按「租约态 (`pending`+`lease_batch_id`) 与真实运行态 (`running`) 分离」执行精准收敛：
+        - 已终态用例保持不变；
+        - 正在执行中 (`running`) 的用例精准判为 `error`（记录退出码或看门狗原因）；
+        - 若因用例切换卡死 (`worker_between_cases_timeout`) 且本批已有用例推进，则不误伤任何 `pending` 用例，全量释放回队列；
+        - 若进程非预期崩溃且 `running` 回调丢失，仅将首个未开始 `pending` 用例判为 `error`（防止无限崩溃死循环），其余未开始用例全部无损释放回队列续跑。
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/BatchId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchSettleRequest'
+      responses:
+        '200':
+          description: 批次收敛结果（已定责 error 数与已归还续跑数）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchSettleResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /runs/{task_id}/batches/{batch_id}/release:
+    post:
+      tags: [CaseQueue]
+      operationId: releaseCaseBatch
+      summary: 主动归还当前批次内尚未进入终态的用例
+      description: 用于节点优雅下线、维护排空或批次进程崩溃后立即释放未完成用例，使其无需等待租约超时即可被其他在线节点认领。
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/BatchId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchReleaseRequest'
+      responses:
+        '200':
+          description: 未终态用例已归还回 pending 队列
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchReleaseResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  # ============================================================================
+  # Cases：用例级执行明细上报
+  # ============================================================================
+  /runs/{task_id}/cases:batch:
+    post:
+      tags: [Cases]
+      operationId: batchUpsertRunCases
+      summary: 批量上报或更新用例执行明细（能力：case_results）
+      description: |
+        单次最多 500 条。服务端在单事务内按状态优先级 `pending < running < terminal` 单调收敛，
+        并自动重算用例统计与任务进度；在平台原生 xrun 模式下可携带 `batch_id` 关联当前租约批次。
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaseBatchRequest'
+      responses:
+        '200':
+          description: 批量写入成功并返回最新聚合统计
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseBatchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  # ============================================================================
+  # Shards：多机分片产物上传与聚合下载（如 Allure 多机合并）
+  # ============================================================================
+  /runs/{task_id}/shards:
+    post:
+      tags: [Shards]
+      operationId: uploadRunShard
+      summary: 流式上传单机/单批产物分片包（能力：shard_artifacts）
+      description: |
+        服务端强制流式落盘或直传对象存储（零大内存缓冲），用于承接多机 Allure 原始结果包、JUnit XML 或诊断附件。
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ShardUploadMultipart'
+      responses:
+        '201':
+          description: 分片上传成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShardMeta'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+    get:
+      tags: [Shards]
+      operationId: listRunShards
+      summary: 查询任务已上传的全部产物分片清单（供 aggregate 阶段汇总）
+      description: 允许 `aggregator` / `standalone` / `master` 角色调用。
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - name: kind
+          in: query
+          required: false
+          description: 按产物类型筛选（如 allure_results / junit_xml / attachment）
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 返回分片元数据列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShardListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /runs/{task_id}/shards/{shard_id}/download:
+    get:
+      tags: [Shards]
+      operationId: downloadRunShard
+      summary: 流式下载单个产物分片包（供 aggregate 阶段合并报告）
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/ShardId'
+      responses:
+        '200':
+          description: 原始二进制流
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ============================================================================
+  # CustomDistributed：非用例队列型框架预留（如分布式压测工具自定义协调）
+  # ============================================================================
+  /runs/{task_id}/coordinator:
+    post:
+      tags: [CustomDistributed]
+      operationId: reportCoordinator
+      summary: 自定义分布式 Master 上报协调端点（能力：custom_coordinator）
+      description: 仅用于非用例队列型的自协调框架（如压测工具）；常规功能/UI/接口测试请优先使用平台原生 `CaseQueue`。
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CoordinatorReportRequest'
+      responses:
+        '200':
+          description: 协调信息已更新
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CoordinatorResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+    get:
+      tags: [CustomDistributed]
+      operationId: getCoordinator
+      summary: 自定义分布式 Worker 轮询获取 Master 协调端点（能力：custom_coordinator）
+      description: "允许 `worker` / `master` 角色调用。Master 尚未就绪时返回 `ready: false` 及建议轮询间隔。"
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: 返回当前协调端点状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CoordinatorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /runs/{task_id}/workers/{allocation_id}/status:
+    post:
+      tags: [CustomDistributed]
+      operationId: reportWorkerStatus
+      summary: 上报自定义分布式子节点加入或异常状态（能力：custom_coordinator）
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - $ref: '#/components/parameters/AllocationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkerStatusReportRequest'
+      responses:
+        '200':
+          description: 子节点状态已同步
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunAckResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+components:
+  securitySchemes:
+    runTokenAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: OpaqueRunToken
+      description: 单次任务角色派发签发的 `TESTX_RUN_TOKEN`，绑定 `(task_id, allocation_id, role)`。
+
+  parameters:
+    TaskId:
+      name: task_id
+      in: path
+      required: true
+      description: 平台测试任务 UUID
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+    AllocationId:
+      name: allocation_id
+      in: path
+      required: true
+      description: 平台分配给机器的租约 UUID（即 `TESTX_ALLOCATION_ID`）
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+    BatchId:
+      name: batch_id
+      in: path
+      required: true
+      description: 由 `/batches:claim` 签发的批次租约 UUID（即 `TESTX_BATCH_ID`）
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+    ShardId:
+      name: shard_id
+      in: path
+      required: true
+      description: 产物分片唯一标识
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+
+  responses:
+    BadRequest:
+      description: 请求参数校验失败
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    Unauthorized:
+      description: 缺少或无效的 run_token，或 token 已过期
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    Forbidden:
+      description: 当前角色无权调用，或该框架未声明对应可选能力
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    NotFound:
+      description: 任务、批次、分片或子节点租约不存在
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    Conflict:
+      description: token 已被吊销或任务已进入终态，调用方应停止上报并尽快退出
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+
+  schemas:
+    ProblemDetail:
+      type: object
+      description: RFC 9457 / Huma 标准错误响应
+      properties:
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        code:
+          type: string
+          description: 业务错误码（如 token_revoked / task_terminal / capability_disabled / batch_revoked）
+
+    RunStatusUpdateRequest:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [preparing, collecting, running, aggregating]
+          description: 非终态运行阶段
+        phase:
+          type: string
+          maxLength: 100
+          description: 可选细分阶段说明
+        progress:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: 任务进度百分比（0-100）；启用 case_results 时由用例聚合自动计算
+        summary:
+          type: string
+          maxLength: 4000
+          description: 当前阶段或结果可读摘要
+        result_url:
+          type: string
+          format: uri
+          maxLength: 1000
+          description: 外部测试报告 URL（需开启 report_link 能力且仅允许 http/https）
+
+    RunFinishRequest:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [completed, failed, error]
+          description: 终态。框架完整跑完（即便含失败用例）建议使用 completed，环境或未捕获异常用 error
+        result:
+          type: string
+          enum: [passed, failed, error]
+          description: 可选结果结论；开启 case_results 且省略时由服务端按失败/错误用例数自动推导
+        summary:
+          type: string
+          maxLength: 4000
+        error_message:
+          type: string
+          maxLength: 8000
+        result_url:
+          type: string
+          format: uri
+          maxLength: 1000
+
+    RunAckResponse:
+      type: object
+      required: [task_id, status, accepted]
+      properties:
+        task_id:
+          type: string
+        status:
+          type: string
+        accepted:
+          type: boolean
+        ignored_reason:
+          type: string
+
+    CaseRegisterItem:
+      type: object
+      required: [case_key]
+      properties:
+        case_id:
+          type: string
+          maxLength: 100
+          description: 可选稳定用例 ID；省略时服务端按 sha1(case_key)[:24] 自动生成
+        case_key:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: 用例唯一标识（如 pytest nodeid）
+        display_name:
+          type: string
+          maxLength: 200
+        estimated_duration_secs:
+          type: number
+          format: double
+          minimum: 0
+          description: 可选历史或预估耗时（供后续智能均衡分批使用）
+        metadata:
+          type: object
+          additionalProperties: true
+
+    CaseRegisterRequest:
+      type: object
+      required: [cases]
+      properties:
+        chunk_index:
+          type: integer
+          minimum: 0
+          default: 0
+          description: 分片提交序号（从 0 开始，用于大用例集幂等分段入队）
+        is_final:
+          type: boolean
+          default: true
+          description: 是否为最后一片；为 true 时队列转为 ready 并放开所有 Worker 认领
+        cases:
+          type: array
+          maxItems: 2000
+          description: 本次注册的用例清单（当收集结果为 0 条且 is_final=true 时允许为空数组）
+          items:
+            $ref: '#/components/schemas/CaseRegisterItem'
+
+    CaseRegisterResponse:
+      type: object
+      required: [task_id, registered, total_cases, queue_state]
+      properties:
+        task_id:
+          type: string
+        registered:
+          type: integer
+        total_cases:
+          type: integer
+        queue_state:
+          type: string
+          enum: [collecting, ready, empty]
+
+    BatchClaimRequest:
+      type: object
+      properties:
+        max_batch_size:
+          type: integer
+          minimum: 1
+          maximum: 500
+          description: 调用方期望的单批最大用例数；服务端可结合剩余队列执行尾部自适应衰减
+        lease_seconds:
+          type: integer
+          minimum: 30
+          maximum: 7200
+          default: 600
+          description: 批次租约超时秒数；超时未续期且未终态的用例将自动重排给其他在线节点
+
+    ClaimedCaseItem:
+      type: object
+      required: [case_id, case_key, attempt]
+      properties:
+        case_id:
+          type: string
+        case_key:
+          type: string
+        display_name:
+          type: string
+        attempt:
+          type: integer
+          minimum: 1
+          description: 该用例当前是第几次被认领执行（1=首次，>1=故障重排）
+
+    BatchClaimResponse:
+      type: object
+      required: [task_id, state]
+      properties:
+        task_id:
+          type: string
+        state:
+          type: string
+          enum: [collecting, claimed, exhausted]
+          description: |
+            - collecting：收集阶段尚未完成，等待 retry_after_ms 后重试；
+            - claimed：已分配新批次（batch_id + cases）；
+            - exhausted：队列已全部认领/完成，调用方正常退出即可。
+        batch_id:
+          type: string
+          description: 当 state=claimed 时返回的批次租约 ID
+        lease_expires_at:
+          type: string
+          format: date-time
+        cases:
+          type: array
+          items:
+            $ref: '#/components/schemas/ClaimedCaseItem'
+        remaining_pending:
+          type: integer
+          minimum: 0
+          description: 认领本批后队列剩余未认领用例数
+        retry_after_ms:
+          type: integer
+          minimum: 100
+          description: 当 state=collecting 时建议等待间隔（毫秒）
+
+    BatchHeartbeatRequest:
+      type: object
+      properties:
+        extend_seconds:
+          type: integer
+          minimum: 10
+          maximum: 7200
+          default: 600
+        active_case_stall_seconds:
+          type: integer
+          minimum: 0
+          description: 单用例处于 running 且无状态推进的看门狗上限秒数（0 表示不启用）
+        between_cases_stall_seconds:
+          type: integer
+          minimum: 0
+          description: 上一条用例已终态、下一条未进 running 的切换卡死上限秒数（如 pytest-timeout timer.join 死锁）
+        batch_hard_limit_seconds:
+          type: integer
+          minimum: 0
+          description: 整批硬超时上限秒数
+
+    BatchHeartbeatResponse:
+      type: object
+      required: [batch_id, revoked]
+      properties:
+        batch_id:
+          type: string
+        lease_expires_at:
+          type: string
+          format: date-time
+        revoked:
+          type: boolean
+          description: 为 true 表示批次租约已失效、任务已取消或命中服务端无进展看门狗，调用方应立刻强杀本批进程树
+        revoke_reason:
+          type: string
+          description: 吊销/强杀错误类型（如 worker_watchdog_timeout / worker_between_cases_timeout / batch_hard_timeout / task_terminal）
+        revoke_message:
+          type: string
+          description: 可读告警说明（含卡死用例 case_key 与卡死秒数）
+
+    BatchSettleRequest:
+      type: object
+      properties:
+        exit_code:
+          type: integer
+          nullable: true
+        error_type:
+          type: string
+          maxLength: 100
+          description: 异常类型（如 worker_process_failed / worker_watchdog_timeout / worker_between_cases_timeout / batch_timeout）
+        error_message:
+          type: string
+          maxLength: 4000
+        killed_by_watchdog:
+          type: boolean
+          default: false
+        timed_out:
+          type: boolean
+          default: false
+
+    BatchSettleResponse:
+      type: object
+      required: [batch_id, errored_cases, requeued_cases, completed_cases]
+      properties:
+        batch_id:
+          type: string
+        errored_cases:
+          type: integer
+        requeued_cases:
+          type: integer
+        completed_cases:
+          type: integer
+
+    BatchReleaseRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+        only_unfinished:
+          type: boolean
+          default: true
+          description: 仅将尚未达到终态的用例归还为 pending
+
+    BatchReleaseResponse:
+      type: object
+      required: [batch_id, requeued_cases]
+      properties:
+        batch_id:
+          type: string
+        requeued_cases:
+          type: integer
+
+    CaseItem:
+      type: object
+      required: [case_key, status]
+      properties:
+        case_id:
+          type: string
+          maxLength: 100
+          description: 可选稳定用例 ID；省略时服务端按 sha1(case_key)[:24] 自动生成
+        case_key:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: 用例唯一标识（兼容别名 nodeid）
+        display_name:
+          type: string
+          maxLength: 200
+        status:
+          type: string
+          enum: [pending, running, passed, failed, error, skipped, cancelled]
+        execution_time:
+          type: number
+          format: double
+          minimum: 0
+        started_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+        error_message:
+          type: string
+          maxLength: 16000
+        error_type:
+          type: string
+          maxLength: 120
+        stack_trace:
+          type: string
+          maxLength: 65535
+        output:
+          type: string
+          maxLength: 65535
+        machine_code:
+          type: string
+          maxLength: 100
+
+    CaseBatchRequest:
+      type: object
+      required: [cases]
+      properties:
+        batch_id:
+          type: string
+          maxLength: 64
+          description: 可选关联当前认领的批次 ID（平台原生 xrun 模式下推荐传入）
+        cases:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/CaseItem'
+
+    CaseBatchResponse:
+      type: object
+      required: [task_id, upserted, ignored, total_cases, passed_cases, failed_cases, error_cases, skipped_cases, progress]
+      properties:
+        task_id:
+          type: string
+        upserted:
+          type: integer
+        ignored:
+          type: integer
+        total_cases:
+          type: integer
+        passed_cases:
+          type: integer
+        failed_cases:
+          type: integer
+        error_cases:
+          type: integer
+        skipped_cases:
+          type: integer
+        progress:
+          type: integer
+          minimum: 0
+          maximum: 100
+
+    ShardUploadMultipart:
+      type: object
+      required: [file, kind]
+      properties:
+        file:
+          type: string
+          format: binary
+          description: 分片压缩包或产物文件（流式接收）
+        kind:
+          type: string
+          maxLength: 64
+          description: 产物类别（如 allure_results / junit_xml / env_properties / attachment）
+        shard_name:
+          type: string
+          maxLength: 200
+          description: 可选文件名或分片标签
+        batch_id:
+          type: string
+          maxLength: 64
+        sha256:
+          type: string
+          maxLength: 64
+
+    ShardMeta:
+      type: object
+      required: [shard_id, task_id, kind, size_bytes, created_at]
+      properties:
+        shard_id:
+          type: string
+        task_id:
+          type: string
+        batch_id:
+          type: string
+        machine_code:
+          type: string
+        kind:
+          type: string
+        shard_name:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+        download_path:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    ShardListResponse:
+      type: object
+      required: [task_id, items]
+      properties:
+        task_id:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ShardMeta'
+
+    CoordinatorReportRequest:
+      type: object
+      required: [ready]
+      properties:
+        ready:
+          type: boolean
+        endpoint_url:
+          type: string
+          maxLength: 500
+        metadata:
+          type: object
+          additionalProperties: true
+        accept_more_workers:
+          type: boolean
+          default: true
+        remaining_work:
+          type: integer
+          minimum: 0
+
+    CoordinatorResponse:
+      type: object
+      required: [task_id, ready]
+      properties:
+        task_id:
+          type: string
+        ready:
+          type: boolean
+        endpoint_url:
+          type: string
+        metadata:
+          type: object
+          additionalProperties: true
+        accept_more_workers:
+          type: boolean
+        remaining_work:
+          type: integer
+        retry_after_ms:
+          type: integer
+        updated_at:
+          type: string
+          format: date-time
+
+    WorkerStatusReportRequest:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [registered, failed, released]
+        reason:
+          type: string
+          maxLength: 2000

@@ -1,0 +1,9 @@
+.git
+.gitignore
+bin/
+examples/
+web/node_modules/
+web/dist/
+web/verify_m2_ui.mjs
+*.log
+*.exe

@@ -1,0 +1,15 @@
+/bin/
+/data/
+*.exe
+*.log
+.env
+web/node_modules/
+web/dist/
+examples/*/node_modules/
+examples/*/test-results/
+examples/*/playwright-report/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db

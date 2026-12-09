@@ -1,0 +1,33 @@
+# testx-ng — 中心化测试框架编排内核与能力驱动控制台（Go + React）
+
+新一代 `testx` 是语言无关、契约驱动的中心化测试执行平台内核与 Web 控制台：
+
+- **技术栈**：Go 1.23+（`chi/v5` + `huma/v2` OpenAPI 3.1 + `pgx/v5` PostgreSQL 16）+ React 19 / TypeScript / Vite / Tailwind CSS v4。
+- **权威 OpenAPI 3.1 契约**：
+  - [`api/openapi/open-run-v1.yaml`](./api/openapi/open-run-v1.yaml)（v1.2.0）：开放给任意测试框架直连的 HTTP 协议（Core、平台原生 `xrun` 用例队列 `cases:register` / `batches:claim` / `heartbeat` / `settle`、`cases:batch`、多机 `shards` 分片产物、`custom_coordinator`）。
+  - [`api/openapi/agent-bridge-v1.yaml`](./api/openapi/agent-bridge-v1.yaml)（v1.2.0）：与 [jeremyyang0/pzagent-ng](https://github.com/jeremyyang0/pzagent-ng) 之间的单机桥接协议。
+- **核心能力**：
+  - **中心化框架管理与能力驱动 UI**：框架声明能力清单、跨 OS 阶段命令配方（`setup`/`collect`/`run`/`aggregate`）与参数 Schema；任务创建时冻结能力快照，驱动项目约束、创建表单与任务详情展示（支持零插件裸跑退出码兜底）。
+  - **平台原生 `xrun` 分布式引擎**：PostgreSQL `FOR UPDATE SKIP LOCKED` 动态抢占、自适应尾部批次衰减、三层无进展服务端看门狗、进程崩溃/强杀精准定责与同批未跑用例无损续跑、失败用例免收集重跑。
+  - **多语言开箱参考实现**：[`examples/pytest-open-run`](./examples/pytest-open-run)（Python `pytest`）与 [`examples/playwright-open-run`](./examples/playwright-open-run)（Node.js `@playwright/test` + Blob 分片合并）。
+
+> 关联项目：[jeremyyang0/pzproc](https://github.com/jeremyyang0/pzproc)（Rust 进程树底座 & Python SDK） · [jeremyyang0/pzagent-ng](https://github.com/jeremyyang0/pzagent-ng)（Rust 单机桥接端）
+
+## Docker Compose 一键启动（Go 内核 + M2 Web 控制台 + PostgreSQL 16）
+
+```bash
+docker compose up -d --build
+# Web 控制台:       http://127.0.0.1:18090/
+# OpenAPI 3.1 文档: http://127.0.0.1:18090/docs
+```
+
+## 本地开发
+
+```bash
+# 1. 运行 Go 后端单元测试 & 启动（未配 TESTX_DATABASE_URL 时自动使用内存存储）
+go test ./...
+go run ./cmd/server
+
+# 2. 启动前端开发服务
+cd web && npm install && npm run dev
+```

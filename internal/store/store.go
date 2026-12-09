@@ -1,0 +1,71 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"testx/internal/domain"
+)
+
+var (
+	ErrNotFound = errors.New("resource not found")
+	ErrConflict = errors.New("resource conflict")
+)
+
+// Store 定义核心领域仓储接口（对齐 OpenAPI v1.1.0 平台原生 xrun 队列与分片产物）。
+type Store interface {
+	// Frameworks
+	CreateFramework(ctx context.Context, fw domain.Framework) (domain.Framework, error)
+	UpdateFramework(ctx context.Context, fw domain.Framework) (domain.Framework, error)
+	GetFramework(ctx context.Context, name string) (domain.Framework, error)
+	ListFrameworks(ctx context.Context) ([]domain.Framework, error)
+	DeleteFramework(ctx context.Context, name string) error
+
+	// Projects
+	CreateProject(ctx context.Context, proj domain.Project) (domain.Project, error)
+	GetProject(ctx context.Context, id string) (domain.Project, error)
+	ListProjects(ctx context.Context) ([]domain.Project, error)
+
+	// Machines & Allocations
+	UpsertMachine(ctx context.Context, m domain.Machine) (domain.Machine, error)
+	GetMachine(ctx context.Context, machineCode string) (domain.Machine, error)
+	ListMachines(ctx context.Context) ([]domain.Machine, error)
+
+	CreateAllocation(ctx context.Context, alloc domain.Allocation) (domain.Allocation, error)
+	GetAllocation(ctx context.Context, id string) (domain.Allocation, error)
+	UpdateAllocation(ctx context.Context, alloc domain.Allocation) error
+	ListAllocationsByTask(ctx context.Context, taskID string) ([]domain.Allocation, error)
+	ListActiveAllocations(ctx context.Context) ([]domain.Allocation, error)
+
+	// Tasks, Cases & Platform-Native xrun Queue
+	CreateTask(ctx context.Context, task domain.Task) (domain.Task, error)
+	GetTask(ctx context.Context, id string) (domain.Task, error)
+	UpdateTask(ctx context.Context, task domain.Task) error
+	ListTasks(ctx context.Context) ([]domain.Task, error)
+
+	RegisterCases(ctx context.Context, taskID string, items []domain.CaseResult, isFinal bool) (registered int, totalCases int, queueState string, err error)
+	ClaimBatch(ctx context.Context, taskID, allocationID, machineCode string, maxBatchSize int, leaseTTL time.Duration) (domain.BatchClaimResult, error)
+	HeartbeatBatch(ctx context.Context, taskID, batchID, allocationID string, extendTTL time.Duration, watchdog domain.BatchWatchdogLimits) (domain.BatchHeartbeatResult, error)
+	SettleBatch(ctx context.Context, taskID, batchID string, in domain.BatchSettleInput) (domain.BatchSettleResult, []domain.CaseResult, error)
+	ReleaseBatch(ctx context.Context, taskID, batchID string, onlyUnfinished bool) (requeued int, err error)
+	ReleaseAllocationBatches(ctx context.Context, taskID, allocationID string) (requeued int, err error)
+
+	BatchUpsertCases(ctx context.Context, taskID string, items []domain.CaseResult) (upserted int, ignored int, allCases []domain.CaseResult, err error)
+	ListCasesByTask(ctx context.Context, taskID string) ([]domain.CaseResult, error)
+
+	// Shards
+	SaveShard(ctx context.Context, meta domain.ShardMeta, payload []byte) (domain.ShardMeta, error)
+	ListShards(ctx context.Context, taskID, kind string) ([]domain.ShardMeta, error)
+	GetShard(ctx context.Context, taskID, shardID string) (domain.ShardMeta, []byte, error)
+
+	// Run Tokens
+	CreateRunToken(ctx context.Context, tok domain.RunToken) error
+	GetRunTokenByHash(ctx context.Context, tokenHash string) (domain.RunToken, error)
+	RevokeRunTokensByTask(ctx context.Context, taskID, reason string) error
+	RevokeRunTokensByAllocation(ctx context.Context, allocationID, reason string) error
+
+	// Logs
+	AppendLogBatch(ctx context.Context, batch domain.LogBatch) (ackSequence int64, err error)
+	ListLogsByTask(ctx context.Context, taskID string) ([]domain.LogBatch, error)
+}

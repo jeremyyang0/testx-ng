@@ -1,0 +1,221 @@
+package domain
+
+import (
+	"errors"
+	"strings"
+	"time"
+)
+
+// FrameworkCapabilities 定义测试框架在平台注册时声明的可选增强能力（对齐 OpenAPI v1.1.0）。
+type FrameworkCapabilities struct {
+	CaseResults          bool `json:"case_results" required:"false" doc:"支持用例级明细上报，驱动用例计数条与结果表"`
+	CaseRetry            bool `json:"case_retry" required:"false" doc:"支持选中用例/失败用例重跑（依赖 case_results）"`
+	ReportLink           bool `json:"report_link" required:"false" doc:"支持外部测试报告 URL，驱动详情页测试报告外链"`
+	CaseQueueDistributed bool `json:"case_queue_distributed" required:"false" doc:"支持平台原生 xrun 用例队列分布式、动态抢占与热扩容（依赖 case_results）"`
+	ShardArtifacts       bool `json:"shard_artifacts" required:"false" doc:"支持多机分片产物上传（如 Allure 结果包）与后置聚合"`
+	CustomCoordinator    bool `json:"custom_coordinator" required:"false" doc:"预留扩展：支持非用例队列型的自定义 Master/Worker 协调分布式"`
+}
+
+// SupportsDistributed 判断框架是否支持任意一种分布式编排能力。
+func (c FrameworkCapabilities) SupportsDistributed() bool {
+	return c.CaseQueueDistributed || c.CustomCoordinator
+}
+
+// Validate 校验能力间的依赖合法性。
+func (c FrameworkCapabilities) Validate() error {
+	if c.CaseRetry && !c.CaseResults {
+		return errors.New("开启 case_retry 能力前必须开启 case_results")
+	}
+	if c.CaseQueueDistributed && !c.CaseResults {
+		return errors.New("开启 case_queue_distributed 能力前必须开启 case_results")
+	}
+	return nil
+}
+
+// OSCommandSet 支持按操作系统分支配置命令（default / windows / linux）。
+type OSCommandSet struct {
+	Default string `json:"default,omitempty" doc:"跨平台默认命令"`
+	Windows string `json:"windows,omitempty" doc:"Windows 专属命令"`
+	Linux   string `json:"linux,omitempty" doc:"Linux/麒麟/统信 专属命令"`
+}
+
+// Resolve 根据目标机器 os_type 解析命令，按「OS 专属 -> default」回退。
+func (s OSCommandSet) Resolve(osType string) string {
+	lower := strings.ToLower(strings.TrimSpace(osType))
+	if strings.HasPrefix(lower, "win") {
+		if cmd := strings.TrimSpace(s.Windows); cmd != "" {
+			return cmd
+		}
+		return strings.TrimSpace(s.Default)
+	}
+	if cmd := strings.TrimSpace(s.Linux); cmd != "" {
+		return cmd
+	}
+	return strings.TrimSpace(s.Default)
+}
+
+// MergeWith 返回用 override 非空字段覆写当前命令集后的副本。
+func (s OSCommandSet) MergeWith(override OSCommandSet) OSCommandSet {
+	out := s
+	if strings.TrimSpace(override.Default) != "" {
+		out.Default = override.Default
+	}
+	if strings.TrimSpace(override.Windows) != "" {
+		out.Windows = override.Windows
+	}
+	if strings.TrimSpace(override.Linux) != "" {
+		out.Linux = override.Linux
+	}
+	return out
+}
+
+// IsEmpty 判断是否未配置任何命令。
+func (s OSCommandSet) IsEmpty() bool {
+	return strings.TrimSpace(s.Default) == "" &&
+		strings.TrimSpace(s.Windows) == "" &&
+		strings.TrimSpace(s.Linux) == ""
+}
+
+// BatchWorkerConfig 定义平台原生 xrun 模式下 PZAgent 通用认领循环与三层看门狗的默认参数。
+type BatchWorkerConfig struct {
+	MaxBatchSize             int   `json:"max_batch_size,omitempty" doc:"单批最大认领用例数（默认 10）"`
+	LeaseSeconds             int   `json:"lease_seconds,omitempty" doc:"单批租约超时秒数（默认 600）"`
+	HeartbeatIntervalSeconds int   `json:"heartbeat_interval_seconds,omitempty" doc:"租约续期与看门狗检测间隔秒数（默认 30）"`
+	ActiveCaseStallSeconds   int   `json:"active_case_stall_seconds,omitempty" doc:"单用例运行无进展看门狗上限秒数（0 表示不启用）"`
+	BetweenCasesStallSeconds int   `json:"between_cases_stall_seconds,omitempty" doc:"用例切换卡死看门狗上限秒数（默认 180）"`
+	BatchTimeoutSeconds      int   `json:"batch_timeout_seconds,omitempty" doc:"单批进程硬超时秒数（0 表示不单独限制）"`
+	ContinueOnBatchFailure   *bool `json:"continue_on_batch_failure,omitempty" doc:"单批非 0 退出（如 pytest 失败退出码 1 或崩溃后）是否继续认领下一批，默认 true"`
+	FatalExitCodes           []int `json:"fatal_exit_codes,omitempty" doc:"命中时中止循环的致命退出码列表（如 pytest 3/4）"`
+	MaxCollectWaitSeconds    int   `json:"max_collect_wait_seconds,omitempty" doc:"t=0 等待收集阶段结束的最大秒数（默认 600）"`
+}
+
+// MergeWith 按覆写非空字段合并批次配置。
+func (b BatchWorkerConfig) MergeWith(override BatchWorkerConfig) BatchWorkerConfig {
+	out := b
+	if override.MaxBatchSize > 0 {
+		out.MaxBatchSize = override.MaxBatchSize
+	}
+	if override.LeaseSeconds > 0 {
+		out.LeaseSeconds = override.LeaseSeconds
+	}
+	if override.HeartbeatIntervalSeconds > 0 {
+		out.HeartbeatIntervalSeconds = override.HeartbeatIntervalSeconds
+	}
+	if override.ActiveCaseStallSeconds > 0 {
+		out.ActiveCaseStallSeconds = override.ActiveCaseStallSeconds
+	}
+	if override.BetweenCasesStallSeconds > 0 {
+		out.BetweenCasesStallSeconds = override.BetweenCasesStallSeconds
+	}
+	if override.BatchTimeoutSeconds > 0 {
+		out.BatchTimeoutSeconds = override.BatchTimeoutSeconds
+	}
+	if override.ContinueOnBatchFailure != nil {
+		v := *override.ContinueOnBatchFailure
+		out.ContinueOnBatchFailure = &v
+	}
+	if len(override.FatalExitCodes) > 0 {
+		out.FatalExitCodes = append([]int(nil), override.FatalExitCodes...)
+	}
+	if override.MaxCollectWaitSeconds > 0 {
+		out.MaxCollectWaitSeconds = override.MaxCollectWaitSeconds
+	}
+	return out
+}
+
+// StageCommands 按流水线阶段声明跨 OS 启动命令（单机与平台原生 xrun 共用 run 命令）。
+type StageCommands struct {
+	Collect   OSCommandSet `json:"collect,omitempty" doc:"可选收集阶段命令（调用 cases:register 建立平台用例队列）"`
+	Run       OSCommandSet `json:"run,omitempty" doc:"核心执行命令（单机直接执行；平台原生 xrun 按批次重复执行）"`
+	Aggregate OSCommandSet `json:"aggregate,omitempty" doc:"可选后置聚合命令（合并多机 shard 产物并产出统一报告）"`
+	// 仅当开启 custom_coordinator（非用例队列型自协调框架）时使用：
+	Master OSCommandSet `json:"master,omitempty" doc:"自定义分布式 Master 启动命令（仅 custom_coordinator 使用）"`
+	Worker OSCommandSet `json:"worker,omitempty" doc:"自定义分布式 Worker 启动命令（仅 custom_coordinator 使用）"`
+}
+
+// ExecutionSpec 定义去语言化的框架执行配方（平台配置、PZAgent 通用执行）。
+type ExecutionSpec struct {
+	Shell                 string            `json:"shell,omitempty" doc:"执行 Shell: auto/cmd/powershell/bash/sh"`
+	Workdir               string            `json:"workdir,omitempty" doc:"相对项目根目录的工作目录"`
+	Env                   map[string]string `json:"env,omitempty" doc:"附加环境变量"`
+	GracefulCancelTimeout int               `json:"graceful_cancel_timeout,omitempty" doc:"取消优雅退出等待秒数"`
+	BatchMode             string            `json:"batch_mode,omitempty" enum:",oneshot,agent_loop,framework_loop" doc:"分布式消费模式：默认 agent_loop（PZAgent 代跑认领循环），重型框架可选 framework_loop"`
+	BatchConfig           BatchWorkerConfig `json:"batch_config,omitempty" doc:"平台原生 xrun 批次认领默认参数"`
+	Setup                 OSCommandSet      `json:"setup,omitempty" doc:"可选环境与依赖准备命令（每台机器只执行 1 次）"`
+	Commands              StageCommands     `json:"commands" doc:"按流水线阶段声明的启动命令配方"`
+}
+
+// MergeWith 按「项目级覆写 -> 框架默认值」合并执行配方。
+func (e ExecutionSpec) MergeWith(override ExecutionSpec) ExecutionSpec {
+	out := e
+	if strings.TrimSpace(override.Shell) != "" {
+		out.Shell = override.Shell
+	}
+	if strings.TrimSpace(override.Workdir) != "" {
+		out.Workdir = override.Workdir
+	}
+	if override.GracefulCancelTimeout > 0 {
+		out.GracefulCancelTimeout = override.GracefulCancelTimeout
+	}
+	if strings.TrimSpace(override.BatchMode) != "" {
+		out.BatchMode = override.BatchMode
+	}
+	out.BatchConfig = e.BatchConfig.MergeWith(override.BatchConfig)
+	if len(override.Env) > 0 {
+		merged := make(map[string]string, len(e.Env)+len(override.Env))
+		for k, v := range e.Env {
+			merged[k] = v
+		}
+		for k, v := range override.Env {
+			merged[k] = v
+		}
+		out.Env = merged
+	}
+	out.Setup = e.Setup.MergeWith(override.Setup)
+	out.Commands.Collect = e.Commands.Collect.MergeWith(override.Commands.Collect)
+	out.Commands.Run = e.Commands.Run.MergeWith(override.Commands.Run)
+	out.Commands.Aggregate = e.Commands.Aggregate.MergeWith(override.Commands.Aggregate)
+	out.Commands.Master = e.Commands.Master.MergeWith(override.Commands.Master)
+	out.Commands.Worker = e.Commands.Worker.MergeWith(override.Commands.Worker)
+	return out
+}
+
+// RetryConfig 定义选中用例重跑时的通用参数调整规则（取代硬编码 MarkRunner 字段）。
+type RetryConfig struct {
+	ClearParams    []string       `json:"clear_params,omitempty" doc:"重跑时自动清空的冲突过滤参数键列表"`
+	OverrideParams map[string]any `json:"override_params,omitempty" doc:"重跑时额外覆写的参数键值"`
+	TargetParam    string         `json:"target_param,omitempty" doc:"可选：除标准 retry_targets 外额外回填的参数键"`
+}
+
+// ParamSpec 定义框架动态表单参数元数据。
+type ParamSpec struct {
+	Key          string `json:"key" minLength:"1" doc:"参数键"`
+	Label        string `json:"label" minLength:"1" doc:"展示名称"`
+	FieldType    string `json:"field_type" enum:"string,int,float,boolean,multi_select" doc:"参数类型"`
+	Required     bool   `json:"required" required:"false" doc:"是否必填"`
+	DefaultValue any    `json:"default_value,omitempty" doc:"默认值"`
+	Options      []any  `json:"options,omitempty" doc:"下拉或多选候选项"`
+	Description  string `json:"description,omitempty" doc:"参数说明"`
+	SortOrder    int    `json:"sort_order" required:"false" doc:"展示排序"`
+}
+
+// Framework 是平台中心化管理的测试框架实体。
+type Framework struct {
+	Name          string                `json:"name"`
+	DisplayName   string                `json:"display_name"`
+	Description   string                `json:"description,omitempty"`
+	IsActive      bool                  `json:"is_active"`
+	Capabilities  FrameworkCapabilities `json:"capabilities"`
+	ExecutionSpec ExecutionSpec         `json:"execution_spec"`
+	RetryConfig   RetryConfig           `json:"retry_config"`
+	Params        []ParamSpec           `json:"params"`
+	CreatedAt     time.Time             `json:"created_at"`
+	UpdatedAt     time.Time             `json:"updated_at"`
+}
+
+// FrameworkSnapshot 冻结任务创建时刻的框架能力快照，避免历史任务展示漂移。
+type FrameworkSnapshot struct {
+	Name         string                `json:"name"`
+	DisplayName  string                `json:"display_name"`
+	Capabilities FrameworkCapabilities `json:"capabilities"`
+}
