@@ -170,6 +170,32 @@ const PRESETS: Record<string, Partial<FrameworkFormState>> = {
       { key: 'target', label: 'Spec 测试文件', field_type: 'string', default_value: 'tests/browser.spec.mjs' },
     ],
   },
+  markrunner: {
+    name: 'markrunner-open',
+    display_name: 'MarkRunner (Open Run v1.2 + Allure 聚合)',
+    description: 'MarkRunner 直连平台原生 xrun 队列，支持多机 Allure 分片上传、后置自动聚合与失败免收集重跑',
+    capabilities: {
+      case_results: true,
+      case_retry: true,
+      report_link: true,
+      case_queue_distributed: true,
+      shard_artifacts: true,
+      custom_coordinator: false,
+    },
+    collect_default: 'markrunner open-run --collect -p {{params.path}}',
+    run_default: 'markrunner open-run --run',
+    aggregate_default: 'markrunner open-run --aggregate',
+    max_batch_size: 10,
+    heartbeat_interval_seconds: 15,
+    active_case_stall_seconds: 300,
+    env_text: 'PYTHONUNBUFFERED=1\nMARKRUNNER_USE_PZPROC=1',
+    clear_params_text: 'keywords, tags',
+    params: [
+      { key: 'path', label: '用例路径 (-p)', field_type: 'string', default_value: 'tests/' },
+      { key: 'keywords', label: '关键字 (-k)', field_type: 'string' },
+      { key: 'tags', label: '标签 (-m)', field_type: 'string' },
+    ],
+  },
 };
 
 export function FrameworksPage() {
@@ -409,6 +435,12 @@ export function FrameworksPage() {
                       fw.execution_spec?.commands?.run?.linux ||
                       '-'}
                   </div>
+                  {fw.execution_spec?.commands?.aggregate?.default && (
+                    <div className="truncate" title={fw.execution_spec.commands.aggregate.default}>
+                      <span className="mr-2 font-sans font-semibold text-violet-700">AGG</span>
+                      {fw.execution_spec.commands.aggregate.default}
+                    </div>
+                  )}
                   {fw.capabilities.case_queue_distributed && fw.execution_spec?.batch_config && (
                     <div className="pt-1 font-sans text-[11px] text-slate-500">
                       批次上限 {fw.execution_spec.batch_config.max_batch_size || 10} · 心跳{' '}
@@ -472,6 +504,13 @@ export function FrameworksPage() {
                       className="rounded-lg bg-white px-3 py-1.5 text-xs font-medium text-emerald-700 shadow-2xs ring-1 ring-emerald-200 hover:bg-emerald-50"
                     >
                       Playwright (+ Blob 分片)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyPreset('markrunner')}
+                      className="rounded-lg bg-white px-3 py-1.5 text-xs font-medium text-violet-700 shadow-2xs ring-1 ring-violet-200 hover:bg-violet-50"
+                    >
+                      MarkRunner (+ Allure 聚合)
                     </button>
                   </div>
                 </div>
@@ -606,6 +645,21 @@ export function FrameworksPage() {
                   />
                 </div>
 
+                {form.capabilities.shard_artifacts && (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-700">
+                      Aggregate 后置聚合命令（可选，全部 Worker 退出后自动派发 1 台机合并分片报告）
+                    </label>
+                    <input
+                      type="text"
+                      value={form.aggregate_default}
+                      onChange={(e) => setForm({ ...form, aggregate_default: e.target.value })}
+                      placeholder="如 markrunner open-run --aggregate"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
+                    />
+                  </div>
+                )}
+
                 {form.capabilities.case_queue_distributed && (
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700">
@@ -653,6 +707,21 @@ export function FrameworksPage() {
                     />
                   </div>
                 </div>
+
+                {form.capabilities.shard_artifacts && (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-700">
+                      Aggregate 后置聚合命令（可选，全部 Worker 退出后自动派发 1 台机合并分片报告）
+                    </label>
+                    <input
+                      type="text"
+                      value={form.aggregate_default}
+                      onChange={(e) => setForm({ ...form, aggregate_default: e.target.value })}
+                      placeholder="如 markrunner open-run --aggregate"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
+                    />
+                  </div>
+                )}
 
                 {form.capabilities.case_queue_distributed && (
                   <div className="grid grid-cols-4 gap-3 rounded-lg bg-emerald-50/50 p-3 ring-1 ring-emerald-200/70">

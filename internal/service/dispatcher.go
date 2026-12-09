@@ -248,20 +248,49 @@ func (d *Dispatcher) reconcileDistributedCompletion(ctx context.Context) {
 			continue
 		}
 
-		// 若框架启用分片产物（如 Playwright blob / Allure / 覆盖率 zip），需等待仍在收尾上传分片的活跃 worker 退出后再收敛并吊销 run_token。
-		if task.FrameworkSnapshot.Capabilities.ShardArtifacts {
-			allocs, allocErr := d.repo.ListAllocationsByTask(ctx, task.ID)
-			if allocErr == nil {
-				hasActiveWorker := false
-				for _, a := range allocs {
-					if a.Role == "worker" && isAllocationActive(a.Status) {
-						hasActiveWorker = true
-						break
+		// 若框架启用分片产物（如 Playwright blob / Allure / 覆盖率 zip），需等待仍在收尾上传分片的活跃 worker 退出后再进入聚合或收敛。
+		allocs, allocErr := d.repo.ListAllocationsByTask(ctx, task.ID)
+		var hasActiveWorker, hasAggregatorAlloc, hasActiveAggregator bool
+		if allocErr == nil {
+			for _, a := range allocs {
+				if a.Role == "worker" && isAllocationActive(a.Status) {
+					hasActiveWorker = true
+				}
+				if a.Role == "aggregator" {
+					hasAggregatorAlloc = true
+					if isAllocationActive(a.Status) {
+						hasActiveAggregator = true
 					}
 				}
-				if hasActiveWorker {
-					continue
+			}
+		}
+		if task.FrameworkSnapshot.Capabilities.ShardArtifacts && hasActiveWorker {
+			continue
+		}
+
+		// 若框架/项目声明了 commands.aggregate（且开启 shard_artifacts），先转入 aggregating 阶段，
+		// 由调度器自动派发 1 台空闲机执行后置报告聚合（如 allure generate / playwright merge-reports）。
+		if task.FrameworkSnapshot.Capabilities.ShardArtifacts {
+			if hasActiveAggregator {
+				continue
+			}
+			if !hasAggregatorAlloc && d.hasAggregateCommand(ctx, task) {
+				task.TotalCases = len(cases)
+				task.PassedCases = passed
+				task.FailedCases = failed
+				task.ErrorCases = errored
+				task.SkippedCases = skipped
+				if task.Progress < 99 {
+					task.Progress = 99
 				}
+				task.Status = "aggregating"
+				task.Summary = fmt.Sprintf(
+					"共 %d 条用例已执行完毕（通过 %d，失败 %d，错误 %d，跳过 %d），正在聚合分片报告...",
+					len(cases), passed, failed, errored, skipped,
+				)
+				_ = d.repo.UpdateTask(ctx, task)
+				d.logger.Info("全部用例已终态且配置了 aggregate 命令，转入后置聚合阶段", "task_id", task.ID)
+				continue
 			}
 		}
 
@@ -320,6 +349,76 @@ func (d *Dispatcher) dispatchPendingTasks(ctx context.Context) {
 		}
 		fw, err := d.repo.GetFramework(ctx, task.FrameworkName)
 		if err != nil {
+			continue
+		}
+
+		// 后置聚合阶段：仅派发 1 台空闲机器以 role=aggregator + dispatch_mode=oneshot 执行 commands.aggregate。
+		if task.Status == "aggregating" {
+			allTaskAllocs, _ := d.repo.ListAllocationsByTask(ctx, task.ID)
+			alreadyDispatched := false
+			for _, a := range allTaskAllocs {
+				if a.Role == "aggregator" {
+					alreadyDispatched = true
+					break
+				}
+			}
+			if alreadyDispatched {
+				continue
+			}
+			for _, m := range machines {
+				if !isMachineEligible(m, proj, task, busyMachines) {
+					continue
+				}
+				cmds, err := ResolveExecutionCommands(
+					fw, proj, "aggregate", m.OSType, task.Params, task.RetryTargets, task.Branch,
+				)
+				if err != nil {
+					d.logger.Warn("解析 aggregate 命令失败，跳过派发", "task_id", task.ID, "machine", m.MachineCode, "error", err)
+					continue
+				}
+				allocID := uuid.NewString()
+				agentURL := fmt.Sprintf("http://%s:%d", m.AdvertiseHost, m.APIPort)
+				alloc := domain.Allocation{
+					ID:          allocID,
+					TaskID:      task.ID,
+					MachineCode: m.MachineCode,
+					Role:        "aggregator",
+					Status:      "allocated",
+					AgentURL:    agentURL,
+					AllocatedAt: time.Now().UTC(),
+				}
+				if _, err := d.repo.CreateAllocation(ctx, alloc); err != nil {
+					continue
+				}
+				ttl := time.Duration(task.TimeoutSeconds+1800) * time.Second
+				rawToken, _, err := d.tokens.Issue(ctx, task.ID, allocID, m.MachineCode, "aggregator", ttl)
+				if err != nil {
+					alloc.Status = "cancelled"
+					_ = d.repo.UpdateAllocation(ctx, alloc)
+					continue
+				}
+				bridgeReq := buildBridgeExecutionPayload(
+					task, proj, allocID, "aggregator", "aggregate", "oneshot", cmds, "", d.openAPIBaseURL, rawToken,
+				)
+				if err := d.postExecutionToAgent(ctx, agentURL, bridgeReq); err != nil {
+					d.logger.Warn("派发 aggregator 到 PZAgent 失败，待重试", "task_id", task.ID, "machine", m.MachineCode, "error", err)
+					alloc.Status = "cancelled"
+					alloc.FailureReason = err.Error()
+					_ = d.repo.UpdateAllocation(ctx, alloc)
+					_ = d.tokens.RevokeAllocation(ctx, allocID, "dispatch_failed")
+					continue
+				}
+				busyMachines[m.MachineCode] = true
+				activeCountByTask[task.ID]++
+				m.ExecutionStatus = "preparing"
+				m.CurrentExecID = allocID
+				m.CurrentTaskID = task.ID
+				_, _ = d.repo.UpsertMachine(ctx, m)
+				d.logger.Info("已向 PZAgent 派发后置聚合阶段 (aggregator)",
+					"task_id", task.ID, "allocation_id", allocID, "machine", m.MachineCode,
+				)
+				break
+			}
 			continue
 		}
 
@@ -472,6 +571,18 @@ func (d *Dispatcher) dispatchPendingTasks(ctx context.Context) {
 			)
 		}
 	}
+}
+
+func (d *Dispatcher) hasAggregateCommand(ctx context.Context, task domain.Task) bool {
+	fw, err := d.repo.GetFramework(ctx, task.FrameworkName)
+	if err != nil {
+		return false
+	}
+	spec := fw.ExecutionSpec
+	if proj, pErr := d.repo.GetProject(ctx, task.ProjectID); pErr == nil {
+		spec = spec.MergeWith(proj.ExecutionSpecOverride)
+	}
+	return !spec.Commands.Aggregate.IsEmpty()
 }
 
 func (d *Dispatcher) postExecutionToAgent(ctx context.Context, agentURL string, payload any) error {
