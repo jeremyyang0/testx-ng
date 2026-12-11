@@ -59,23 +59,7 @@ func registerProjectRoutes(api huma.API, svc *service.BridgeService, bus *comman
 		Tags:          []string{"Projects"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *createProjectInput) (*projectOutput, error) {
-		requireFailure := true
-		if in.Body.RequireFailureHandling != nil {
-			requireFailure = *in.Body.RequireFailureHandling
-		}
-		res, err := bus.Run(ctx, "project.create", map[string]any{
-			"name":                     in.Body.Name,
-			"description":              in.Body.Description,
-			"repository":               in.Body.Repository,
-			"project_types":            in.Body.ProjectTypes,
-			"framework_name":           in.Body.FrameworkName,
-			"support_distributed":      in.Body.SupportDistributed,
-			"require_failure_handling": requireFailure,
-			"automation_coverage":      in.Body.AutomationCoverage,
-			"execution_spec_override":  in.Body.ExecutionSpecOverride,
-			"machine_codes":            in.Body.MachineCodes,
-			"git_credential_id":        in.Body.GitCredentialID,
-		}, webCommandContext(ctx, auth))
+		res, err := bus.Run(ctx, "project.create", structToPayload(in.Body), webCommandContext(ctx, auth))
 		if err != nil {
 			return nil, commandErrorToHuma(err)
 		}
@@ -89,24 +73,7 @@ func registerProjectRoutes(api huma.API, svc *service.BridgeService, bus *comman
 		Summary:     "更新项目配置、绑定机器池、Git 凭据与执行配方覆写",
 		Tags:        []string{"Projects"},
 	}, func(ctx context.Context, in *updateProjectInput) (*projectOutput, error) {
-		requireFailure := true
-		if in.Body.RequireFailureHandling != nil {
-			requireFailure = *in.Body.RequireFailureHandling
-		}
-		res, err := bus.Run(ctx, "project.update", map[string]any{
-			"project_id":               in.ID,
-			"name":                     in.Body.Name,
-			"description":              in.Body.Description,
-			"repository":               in.Body.Repository,
-			"project_types":            in.Body.ProjectTypes,
-			"framework_name":           in.Body.FrameworkName,
-			"support_distributed":      in.Body.SupportDistributed,
-			"require_failure_handling": requireFailure,
-			"automation_coverage":      in.Body.AutomationCoverage,
-			"execution_spec_override":  in.Body.ExecutionSpecOverride,
-			"machine_codes":            in.Body.MachineCodes,
-			"git_credential_id":        in.Body.GitCredentialID,
-		}, webCommandContext(ctx, auth))
+		res, err := bus.Run(ctx, "project.update", structToPayload(in.Body, "project_id", in.ID), webCommandContext(ctx, auth))
 		if err != nil {
 			return nil, commandErrorToHuma(err)
 		}

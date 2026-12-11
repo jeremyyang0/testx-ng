@@ -62,16 +62,7 @@ func registerFrameworkRoutes(api huma.API, svc *service.FrameworkService, bus *c
 		Tags:          []string{"Frameworks"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *createFrameworkInput) (*frameworkOutput, error) {
-		res, err := bus.Run(ctx, "framework.create", map[string]any{
-			"name":           in.Body.Name,
-			"display_name":   in.Body.DisplayName,
-			"description":    in.Body.Description,
-			"is_active":      in.Body.IsActive,
-			"capabilities":   in.Body.Capabilities,
-			"execution_spec": in.Body.ExecutionSpec,
-			"retry_config":   in.Body.RetryConfig,
-			"params":         in.Body.Params,
-		}, webCommandContext(ctx, auth))
+		res, err := bus.Run(ctx, "framework.create", structToPayload(in.Body), webCommandContext(ctx, auth))
 		if err != nil {
 			return nil, commandErrorToHuma(err)
 		}
@@ -118,16 +109,7 @@ func registerFrameworkRoutes(api huma.API, svc *service.FrameworkService, bus *c
 		Summary:     "更新测试框架配置",
 		Tags:        []string{"Frameworks"},
 	}, func(ctx context.Context, in *updateFrameworkInput) (*frameworkOutput, error) {
-		res, err := bus.Run(ctx, "framework.update", map[string]any{
-			"name":           in.Name,
-			"display_name":   in.Body.DisplayName,
-			"description":    in.Body.Description,
-			"is_active":      in.Body.IsActive,
-			"capabilities":   in.Body.Capabilities,
-			"execution_spec": in.Body.ExecutionSpec,
-			"retry_config":   in.Body.RetryConfig,
-			"params":         in.Body.Params,
-		}, webCommandContext(ctx, auth))
+		res, err := bus.Run(ctx, "framework.update", structToPayload(in.Body, "name", in.Name), webCommandContext(ctx, auth))
 		if err != nil {
 			return nil, commandErrorToHuma(err)
 		}

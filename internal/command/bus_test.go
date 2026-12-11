@@ -118,11 +118,11 @@ func TestFormEnginePathsValidationCoercionAndSchema(t *testing.T) {
 			},
 		},
 		{
-			Key:      "schedule_type",
-			Label:    "触发方式",
-			Widget:   command.WidgetRadio,
-			Default:  "none",
-			Options:  []command.Option{command.Opt("none", "手动"), command.Opt("cron", "Cron"), command.Opt("interval", "间隔")},
+			Key:     "schedule_type",
+			Label:   "触发方式",
+			Widget:  command.WidgetRadio,
+			Default: "none",
+			Options: []command.Option{command.Opt("none", "手动"), command.Opt("cron", "Cron"), command.Opt("interval", "间隔")},
 		},
 		{
 			Key:         "cron_expr",
@@ -145,10 +145,10 @@ func TestFormEnginePathsValidationCoercionAndSchema(t *testing.T) {
 			Rules:    command.FieldRules{Integer: true, Min: command.FloatPtr(0), Max: command.FloatPtr(5)},
 		},
 		{
-			Key:      "params.env.tier",
-			Label:    "环境层级",
-			Widget:   command.WidgetSelect,
-			Options:  []command.Option{command.Opt("staging", "预发"), command.Opt("prod", "生产")},
+			Key:     "params.env.tier",
+			Label:   "环境层级",
+			Widget:  command.WidgetSelect,
+			Options: []command.Option{command.Opt("staging", "预发"), command.Opt("prod", "生产")},
 		},
 	}
 

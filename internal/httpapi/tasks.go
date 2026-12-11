@@ -103,25 +103,7 @@ func registerTaskRoutes(r *chi.Mux, api huma.API, svc *service.BridgeService, bu
 		Tags:          []string{"Tasks"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *createTaskInput) (*taskOutput, error) {
-		res, err := bus.Run(ctx, "execution.create", map[string]any{
-			"name":                   in.Body.Name,
-			"description":            in.Body.Description,
-			"project_id":             in.Body.ProjectID,
-			"parallelism":            in.Body.Parallelism,
-			"preferred_machine_code": in.Body.PreferredMachineCode,
-			"target_os_types":        in.Body.TargetOSTypes,
-			"branch":                 in.Body.Branch,
-			"params":                 in.Body.Params,
-			"extra_cli_args":         in.Body.ExtraCLIArgs,
-			"setup_script":           in.Body.SetupScript,
-			"setup_shell":            in.Body.SetupShell,
-			"setup_env":              in.Body.SetupEnv,
-			"teardown_script":        in.Body.TeardownScript,
-			"teardown_shell":         in.Body.TeardownShell,
-			"teardown_env":           in.Body.TeardownEnv,
-			"timeout_seconds":        in.Body.TimeoutSeconds,
-			"priority":               in.Body.Priority,
-		}, webCommandContext(ctx, auth))
+		res, err := bus.Run(ctx, "execution.create", structToPayload(in.Body), webCommandContext(ctx, auth))
 		if err != nil {
 			return nil, commandErrorToHuma(err)
 		}

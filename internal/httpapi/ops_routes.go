@@ -320,29 +320,7 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService, bus *com
 		Tags:          []string{"Templates"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *createTemplateInput) (*templateOutput, error) {
-		res, err := bus.Run(ctx, "template.create", map[string]any{
-			"name":                   in.Body.Name,
-			"description":            in.Body.Description,
-			"project_id":             in.Body.ProjectID,
-			"branch":                 in.Body.Branch,
-			"parallelism":            in.Body.Parallelism,
-			"preferred_machine_code": in.Body.PreferredMachineCode,
-			"target_os_types":        in.Body.TargetOSTypes,
-			"require_screen":         in.Body.RequireScreen,
-			"timeout_seconds":        in.Body.TimeoutSeconds,
-			"params":                 in.Body.Params,
-			"extra_cli_args":         in.Body.ExtraCLIArgs,
-			"setup_script":           in.Body.SetupScript,
-			"setup_shell":            in.Body.SetupShell,
-			"setup_env":              in.Body.SetupEnv,
-			"teardown_script":        in.Body.TeardownScript,
-			"teardown_shell":         in.Body.TeardownShell,
-			"teardown_env":           in.Body.TeardownEnv,
-			"schedule_type":          in.Body.ScheduleType,
-			"cron_expr":              in.Body.CronExpr,
-			"interval_minutes":       in.Body.IntervalMinutes,
-			"cron_enabled":           in.Body.CronEnabled,
-		}, webCommandContext(ctx, auth))
+		res, err := bus.Run(ctx, "template.create", structToPayload(in.Body, "timeout_seconds", in.Body.TimeoutSeconds), webCommandContext(ctx, auth))
 		if err != nil {
 			return nil, commandErrorToHuma(err)
 		}
@@ -356,30 +334,7 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService, bus *com
 		Summary:     "更新执行模板或启停 Cron 定时任务",
 		Tags:        []string{"Templates"},
 	}, func(ctx context.Context, in *updateTemplateInput) (*templateOutput, error) {
-		res, err := bus.Run(ctx, "template.update", map[string]any{
-			"template_id":            in.ID,
-			"name":                   in.Body.Name,
-			"description":            in.Body.Description,
-			"project_id":             in.Body.ProjectID,
-			"branch":                 in.Body.Branch,
-			"parallelism":            in.Body.Parallelism,
-			"preferred_machine_code": in.Body.PreferredMachineCode,
-			"target_os_types":        in.Body.TargetOSTypes,
-			"require_screen":         in.Body.RequireScreen,
-			"timeout_seconds":        in.Body.TimeoutSeconds,
-			"params":                 in.Body.Params,
-			"extra_cli_args":         in.Body.ExtraCLIArgs,
-			"setup_script":           in.Body.SetupScript,
-			"setup_shell":            in.Body.SetupShell,
-			"setup_env":              in.Body.SetupEnv,
-			"teardown_script":        in.Body.TeardownScript,
-			"teardown_shell":         in.Body.TeardownShell,
-			"teardown_env":           in.Body.TeardownEnv,
-			"schedule_type":          in.Body.ScheduleType,
-			"cron_expr":              in.Body.CronExpr,
-			"interval_minutes":       in.Body.IntervalMinutes,
-			"cron_enabled":           in.Body.CronEnabled,
-		}, webCommandContext(ctx, auth))
+		res, err := bus.Run(ctx, "template.update", structToPayload(in.Body, "template_id", in.ID, "timeout_seconds", in.Body.TimeoutSeconds), webCommandContext(ctx, auth))
 		if err != nil {
 			return nil, commandErrorToHuma(err)
 		}

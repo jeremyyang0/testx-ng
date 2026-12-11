@@ -155,25 +155,25 @@ func (s *BridgeService) ListMachines(ctx context.Context) ([]domain.Machine, err
 }
 
 type CreateTaskInput struct {
-	Name                 string
-	Description          string
-	TemplateID           string
-	ProjectID            string
-	Parallelism          int
-	PreferredMachineCode string
-	TargetOSTypes        []string
-	Branch               string
-	Params               map[string]any
-	ExtraCLIArgs         string
-	SetupScript          string
-	SetupShell           string
-	SetupEnv             map[string]string
-	TeardownScript       string
-	TeardownShell        string
-	TeardownEnv          map[string]string
-	TimeoutSeconds       int
-	Priority             int
-	RetryTargets         []domain.RetryTarget
+	Name                 string               `json:"name"`
+	Description          string               `json:"description"`
+	TemplateID           string               `json:"template_id"`
+	ProjectID            string               `json:"project_id"`
+	Parallelism          int                  `json:"parallelism"`
+	PreferredMachineCode string               `json:"preferred_machine_code"`
+	TargetOSTypes        []string             `json:"target_os_types"`
+	Branch               string               `json:"branch"`
+	Params               map[string]any       `json:"params"`
+	ExtraCLIArgs         string               `json:"extra_cli_args"`
+	SetupScript          string               `json:"setup_script"`
+	SetupShell           string               `json:"setup_shell"`
+	SetupEnv             map[string]string    `json:"setup_env"`
+	TeardownScript       string               `json:"teardown_script"`
+	TeardownShell        string               `json:"teardown_shell"`
+	TeardownEnv          map[string]string    `json:"teardown_env"`
+	TimeoutSeconds       int                  `json:"timeout_seconds"`
+	Priority             int                  `json:"priority"`
+	RetryTargets         []domain.RetryTarget `json:"retry_targets"`
 }
 
 // CreateTask 创建执行任务、冻结框架能力快照，并在平台原生 xrun 模式下初始化队列状态（重跑直接预灌队列跳过 collect）。

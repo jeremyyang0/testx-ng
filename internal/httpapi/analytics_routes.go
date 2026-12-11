@@ -83,16 +83,7 @@ func registerAnalyticsAndTriageRoutes(api huma.API, svc *service.AnalyticsServic
 		Summary:     "保存或更新任务失败归因、责任人、根因与缺陷链接",
 		Tags:        []string{"FailureAnalysis"},
 	}, func(ctx context.Context, in *failureAnalysisPutInput) (*failureAnalysisOutput, error) {
-		res, err := bus.Run(ctx, "execution.failure_handle", map[string]any{
-			"task_id":    in.TaskID,
-			"status":     in.Body.Status,
-			"category":   in.Body.Category,
-			"owner":      in.Body.Owner,
-			"root_cause": in.Body.RootCause,
-			"resolution": in.Body.Resolution,
-			"issue_url":  in.Body.IssueURL,
-			"updated_by": in.Body.UpdatedBy,
-		}, webCommandContext(ctx, auth))
+		res, err := bus.Run(ctx, "execution.failure_handle", structToPayload(in.Body, "task_id", in.TaskID), webCommandContext(ctx, auth))
 		if err != nil {
 			return nil, commandErrorToHuma(err)
 		}
