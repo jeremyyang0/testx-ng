@@ -7,6 +7,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
+	"testx/internal/command"
 	"testx/internal/domain"
 	"testx/internal/service"
 	"testx/internal/store"
@@ -52,7 +53,7 @@ type frameworkListOutput struct {
 	}
 }
 
-func registerFrameworkRoutes(api huma.API, svc *service.FrameworkService) {
+func registerFrameworkRoutes(api huma.API, svc *service.FrameworkService, bus *command.Bus, auth *service.AuthService) {
 	huma.Register(api, huma.Operation{
 		OperationID:   "create-framework",
 		Method:        http.MethodPost,
@@ -61,23 +62,20 @@ func registerFrameworkRoutes(api huma.API, svc *service.FrameworkService) {
 		Tags:          []string{"Frameworks"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *createFrameworkInput) (*frameworkOutput, error) {
-		fw, err := svc.Register(ctx, domain.Framework{
-			Name:          in.Body.Name,
-			DisplayName:   in.Body.DisplayName,
-			Description:   in.Body.Description,
-			IsActive:      in.Body.IsActive,
-			Capabilities:  in.Body.Capabilities,
-			ExecutionSpec: in.Body.ExecutionSpec,
-			RetryConfig:   in.Body.RetryConfig,
-			Params:        in.Body.Params,
-		})
+		res, err := bus.Run(ctx, "framework.create", map[string]any{
+			"name":           in.Body.Name,
+			"display_name":   in.Body.DisplayName,
+			"description":    in.Body.Description,
+			"is_active":      in.Body.IsActive,
+			"capabilities":   in.Body.Capabilities,
+			"execution_spec": in.Body.ExecutionSpec,
+			"retry_config":   in.Body.RetryConfig,
+			"params":         in.Body.Params,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrConflict) {
-				return nil, huma.Error409Conflict("框架标识已存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &frameworkOutput{Body: fw}, nil
+		return &frameworkOutput{Body: res.Data.(domain.Framework)}, nil
 	})
 
 	huma.Register(api, huma.Operation{
@@ -120,23 +118,20 @@ func registerFrameworkRoutes(api huma.API, svc *service.FrameworkService) {
 		Summary:     "更新测试框架配置",
 		Tags:        []string{"Frameworks"},
 	}, func(ctx context.Context, in *updateFrameworkInput) (*frameworkOutput, error) {
-		fw, err := svc.Update(ctx, domain.Framework{
-			Name:          in.Name,
-			DisplayName:   in.Body.DisplayName,
-			Description:   in.Body.Description,
-			IsActive:      in.Body.IsActive,
-			Capabilities:  in.Body.Capabilities,
-			ExecutionSpec: in.Body.ExecutionSpec,
-			RetryConfig:   in.Body.RetryConfig,
-			Params:        in.Body.Params,
-		})
+		res, err := bus.Run(ctx, "framework.update", map[string]any{
+			"name":           in.Name,
+			"display_name":   in.Body.DisplayName,
+			"description":    in.Body.Description,
+			"is_active":      in.Body.IsActive,
+			"capabilities":   in.Body.Capabilities,
+			"execution_spec": in.Body.ExecutionSpec,
+			"retry_config":   in.Body.RetryConfig,
+			"params":         in.Body.Params,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("框架不存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &frameworkOutput{Body: fw}, nil
+		return &frameworkOutput{Body: res.Data.(domain.Framework)}, nil
 	})
 
 	huma.Register(api, huma.Operation{
@@ -147,11 +142,10 @@ func registerFrameworkRoutes(api huma.API, svc *service.FrameworkService) {
 		Tags:          []string{"Frameworks"},
 		DefaultStatus: http.StatusNoContent,
 	}, func(ctx context.Context, in *frameworkNameInput) (*struct{}, error) {
-		if err := svc.Delete(ctx, in.Name); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("框架不存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+		if _, err := bus.Run(ctx, "framework.delete", map[string]any{
+			"name": in.Name,
+		}, webCommandContext(ctx, auth)); err != nil {
+			return nil, commandErrorToHuma(err)
 		}
 		return nil, nil
 	})
@@ -179,17 +173,14 @@ func registerFrameworkRoutes(api huma.API, svc *service.FrameworkService) {
 		Tags:          []string{"Frameworks"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *createFrameworkParamInput) (*frameworkOutput, error) {
-		fw, err := svc.AddParam(ctx, in.Name, in.Body)
+		res, err := bus.Run(ctx, "framework.param_create", map[string]any{
+			"framework_name": in.Name,
+			"param":          in.Body,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("框架不存在", err)
-			}
-			if errors.Is(err, store.ErrConflict) {
-				return nil, huma.Error409Conflict("参数名已存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &frameworkOutput{Body: fw}, nil
+		return &frameworkOutput{Body: res.Data.(domain.Framework)}, nil
 	})
 
 	huma.Register(api, huma.Operation{
@@ -199,14 +190,15 @@ func registerFrameworkRoutes(api huma.API, svc *service.FrameworkService) {
 		Summary:     "更新测试框架的指定参数定义",
 		Tags:        []string{"Frameworks"},
 	}, func(ctx context.Context, in *updateFrameworkParamInput) (*frameworkOutput, error) {
-		fw, err := svc.UpdateParam(ctx, in.Name, in.Key, in.Body)
+		res, err := bus.Run(ctx, "framework.param_update", map[string]any{
+			"framework_name": in.Name,
+			"key":            in.Key,
+			"param":          in.Body,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("框架或参数不存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &frameworkOutput{Body: fw}, nil
+		return &frameworkOutput{Body: res.Data.(domain.Framework)}, nil
 	})
 
 	huma.Register(api, huma.Operation{
@@ -216,13 +208,13 @@ func registerFrameworkRoutes(api huma.API, svc *service.FrameworkService) {
 		Summary:     "删除测试框架的指定参数定义",
 		Tags:        []string{"Frameworks"},
 	}, func(ctx context.Context, in *deleteFrameworkParamInput) (*frameworkOutput, error) {
-		fw, err := svc.DeleteParam(ctx, in.Name, in.Key)
+		res, err := bus.Run(ctx, "framework.param_delete", map[string]any{
+			"framework_name": in.Name,
+			"key":            in.Key,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("框架或参数不存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &frameworkOutput{Body: fw}, nil
+		return &frameworkOutput{Body: res.Data.(domain.Framework)}, nil
 	})
 }

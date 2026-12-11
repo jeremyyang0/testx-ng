@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"testx/internal/command"
 	"testx/internal/domain"
 	"testx/internal/service"
 )
@@ -28,6 +29,7 @@ type Dependencies struct {
 	Notifier    *service.NotifierService
 	Templates   *service.TemplateService
 	Analytics   *service.AnalyticsService
+	Commands    *command.Bus
 	Reports     service.ReportStorage
 	WebDistDir  string
 }
@@ -54,16 +56,30 @@ func NewRouter(deps Dependencies) http.Handler {
 
 	api := humachi.New(r, cfg)
 
+	bus := deps.Commands
+	if bus == nil {
+		if built, err := command.NewRegistry(command.Deps{
+			Frameworks: deps.Frameworks,
+			Bridge:     deps.Bridge,
+			Templates:  deps.Templates,
+			Analytics:  deps.Analytics,
+			RBAC:       deps.RBAC,
+		}); err == nil {
+			bus = built
+		}
+	}
+
 	registerHealthRoutes(api)
-	registerFrameworkRoutes(api, deps.Frameworks)
-	registerProjectRoutes(api, deps.Bridge)
+	registerFrameworkRoutes(api, deps.Frameworks, bus, deps.Auth)
+	registerProjectRoutes(api, deps.Bridge, bus, deps.Auth)
 	registerMachineRoutes(api, deps.Bridge)
 	registerMachineOpsProxyRoutes(r, deps.Bridge)
-	registerTaskRoutes(r, api, deps.Bridge)
+	registerTaskRoutes(r, api, deps.Bridge, bus, deps.Auth)
 	registerAgentBridgeRoutes(api, deps.Bridge)
 	registerOpenRunRoutes(r, api, deps.OpenRuns, deps.Tokens)
-	registerOpsRoutes(r, api, deps)
-	registerAnalyticsAndTriageRoutes(api, deps.Analytics)
+	registerOpsRoutes(r, api, deps, bus)
+	registerAnalyticsAndTriageRoutes(api, deps.Analytics, bus, deps.Auth)
+	registerCommandRoutes(api, bus, deps.Auth)
 	registerRBACRoutes(api, deps.RBAC)
 
 	// 路由全部注册完成后自动同步 OpenAPI + Chi 受控接口目录并幂等初始化默认超管与内置角色

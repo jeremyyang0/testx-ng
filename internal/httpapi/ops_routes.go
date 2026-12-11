@@ -13,6 +13,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/go-chi/chi/v5"
 
+	"testx/internal/command"
 	"testx/internal/domain"
 	"testx/internal/service"
 	"testx/internal/store"
@@ -22,6 +23,7 @@ func registerOpsRoutes(
 	r *chi.Mux,
 	api huma.API,
 	deps Dependencies,
+	bus *command.Bus,
 ) {
 	registerAuthRoutes(api, deps.Auth, deps.RBAC)
 	if deps.Credentials != nil {
@@ -31,7 +33,7 @@ func registerOpsRoutes(
 		registerWebhookRoutes(api, deps.Notifier)
 	}
 	if deps.Templates != nil {
-		registerTemplateRoutes(api, deps.Templates)
+		registerTemplateRoutes(api, deps.Templates, bus, deps.Auth)
 	}
 	if deps.Reports != nil {
 		registerHostedReportRoutes(r, deps.OpenRuns, deps.Tokens, deps.Reports)
@@ -309,7 +311,7 @@ type templateListOutput struct {
 	}
 }
 
-func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
+func registerTemplateRoutes(api huma.API, svc *service.TemplateService, bus *command.Bus, auth *service.AuthService) {
 	huma.Register(api, huma.Operation{
 		OperationID:   "create-template",
 		Method:        http.MethodPost,
@@ -318,36 +320,33 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
 		Tags:          []string{"Templates"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *createTemplateInput) (*templateOutput, error) {
-		tpl, err := svc.Create(ctx, domain.TaskTemplate{
-			Name:                 in.Body.Name,
-			Description:          in.Body.Description,
-			ProjectID:            in.Body.ProjectID,
-			Branch:               in.Body.Branch,
-			Parallelism:          in.Body.Parallelism,
-			PreferredMachineCode: in.Body.PreferredMachineCode,
-			TargetOSTypes:        in.Body.TargetOSTypes,
-			RequireScreen:        in.Body.RequireScreen,
-			TimeoutSeconds:       in.Body.TimeoutSeconds,
-			Params:               in.Body.Params,
-			ExtraCLIArgs:         in.Body.ExtraCLIArgs,
-			SetupScript:          in.Body.SetupScript,
-			SetupShell:           in.Body.SetupShell,
-			SetupEnv:             in.Body.SetupEnv,
-			TeardownScript:       in.Body.TeardownScript,
-			TeardownShell:        in.Body.TeardownShell,
-			TeardownEnv:          in.Body.TeardownEnv,
-			ScheduleType:         in.Body.ScheduleType,
-			CronExpr:             in.Body.CronExpr,
-			IntervalMinutes:      in.Body.IntervalMinutes,
-			CronEnabled:          in.Body.CronEnabled,
-		})
+		res, err := bus.Run(ctx, "template.create", map[string]any{
+			"name":                   in.Body.Name,
+			"description":            in.Body.Description,
+			"project_id":             in.Body.ProjectID,
+			"branch":                 in.Body.Branch,
+			"parallelism":            in.Body.Parallelism,
+			"preferred_machine_code": in.Body.PreferredMachineCode,
+			"target_os_types":        in.Body.TargetOSTypes,
+			"require_screen":         in.Body.RequireScreen,
+			"timeout_seconds":        in.Body.TimeoutSeconds,
+			"params":                 in.Body.Params,
+			"extra_cli_args":         in.Body.ExtraCLIArgs,
+			"setup_script":           in.Body.SetupScript,
+			"setup_shell":            in.Body.SetupShell,
+			"setup_env":              in.Body.SetupEnv,
+			"teardown_script":        in.Body.TeardownScript,
+			"teardown_shell":         in.Body.TeardownShell,
+			"teardown_env":           in.Body.TeardownEnv,
+			"schedule_type":          in.Body.ScheduleType,
+			"cron_expr":              in.Body.CronExpr,
+			"interval_minutes":       in.Body.IntervalMinutes,
+			"cron_enabled":           in.Body.CronEnabled,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrConflict) {
-				return nil, huma.Error409Conflict("模板名称已存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &templateOutput{Body: tpl}, nil
+		return &templateOutput{Body: res.Data.(domain.TaskTemplate)}, nil
 	})
 
 	huma.Register(api, huma.Operation{
@@ -357,40 +356,34 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
 		Summary:     "更新执行模板或启停 Cron 定时任务",
 		Tags:        []string{"Templates"},
 	}, func(ctx context.Context, in *updateTemplateInput) (*templateOutput, error) {
-		tpl, err := svc.Update(ctx, domain.TaskTemplate{
-			ID:                   in.ID,
-			Name:                 in.Body.Name,
-			Description:          in.Body.Description,
-			ProjectID:            in.Body.ProjectID,
-			Branch:               in.Body.Branch,
-			Parallelism:          in.Body.Parallelism,
-			PreferredMachineCode: in.Body.PreferredMachineCode,
-			TargetOSTypes:        in.Body.TargetOSTypes,
-			RequireScreen:        in.Body.RequireScreen,
-			TimeoutSeconds:       in.Body.TimeoutSeconds,
-			Params:               in.Body.Params,
-			ExtraCLIArgs:         in.Body.ExtraCLIArgs,
-			SetupScript:          in.Body.SetupScript,
-			SetupShell:           in.Body.SetupShell,
-			SetupEnv:             in.Body.SetupEnv,
-			TeardownScript:       in.Body.TeardownScript,
-			TeardownShell:        in.Body.TeardownShell,
-			TeardownEnv:          in.Body.TeardownEnv,
-			ScheduleType:         in.Body.ScheduleType,
-			CronExpr:             in.Body.CronExpr,
-			IntervalMinutes:      in.Body.IntervalMinutes,
-			CronEnabled:          in.Body.CronEnabled,
-		})
+		res, err := bus.Run(ctx, "template.update", map[string]any{
+			"template_id":            in.ID,
+			"name":                   in.Body.Name,
+			"description":            in.Body.Description,
+			"project_id":             in.Body.ProjectID,
+			"branch":                 in.Body.Branch,
+			"parallelism":            in.Body.Parallelism,
+			"preferred_machine_code": in.Body.PreferredMachineCode,
+			"target_os_types":        in.Body.TargetOSTypes,
+			"require_screen":         in.Body.RequireScreen,
+			"timeout_seconds":        in.Body.TimeoutSeconds,
+			"params":                 in.Body.Params,
+			"extra_cli_args":         in.Body.ExtraCLIArgs,
+			"setup_script":           in.Body.SetupScript,
+			"setup_shell":            in.Body.SetupShell,
+			"setup_env":              in.Body.SetupEnv,
+			"teardown_script":        in.Body.TeardownScript,
+			"teardown_shell":         in.Body.TeardownShell,
+			"teardown_env":           in.Body.TeardownEnv,
+			"schedule_type":          in.Body.ScheduleType,
+			"cron_expr":              in.Body.CronExpr,
+			"interval_minutes":       in.Body.IntervalMinutes,
+			"cron_enabled":           in.Body.CronEnabled,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("模板不存在", err)
-			}
-			if errors.Is(err, store.ErrConflict) {
-				return nil, huma.Error409Conflict("模板名称已存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &templateOutput{Body: tpl}, nil
+		return &templateOutput{Body: res.Data.(domain.TaskTemplate)}, nil
 	})
 
 	huma.Register(api, huma.Operation{
@@ -410,17 +403,33 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
 	})
 
 	huma.Register(api, huma.Operation{
+		OperationID: "get-template",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/templates/{id}",
+		Summary:     "查询单个执行模板详情",
+		Tags:        []string{"Templates"},
+	}, func(ctx context.Context, in *idPathInput) (*templateOutput, error) {
+		tpl, err := svc.Get(ctx, in.ID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, huma.Error404NotFound("模板不存在", err)
+			}
+			return nil, huma.Error500InternalServerError("查询模板失败", err)
+		}
+		return &templateOutput{Body: tpl}, nil
+	})
+
+	huma.Register(api, huma.Operation{
 		OperationID: "delete-template",
 		Method:      http.MethodDelete,
 		Path:        "/api/v1/templates/{id}",
 		Summary:     "删除执行模板",
 		Tags:        []string{"Templates"},
 	}, func(ctx context.Context, in *idPathInput) (*struct{}, error) {
-		if err := svc.Delete(ctx, in.ID); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("模板不存在", err)
-			}
-			return nil, huma.Error500InternalServerError("删除模板失败", err)
+		if _, err := bus.Run(ctx, "template.delete", map[string]any{
+			"template_id": in.ID,
+		}, webCommandContext(ctx, auth)); err != nil {
+			return nil, commandErrorToHuma(err)
 		}
 		return nil, nil
 	})
@@ -433,14 +442,15 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
 		Tags:          []string{"Templates"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *runTemplateInput) (*taskOutput, error) {
-		task, err := svc.RunTemplateWithOptions(ctx, in.ID, in.Body.Name, in.Body.Description)
+		res, err := bus.Run(ctx, "template.run", map[string]any{
+			"template_id": in.ID,
+			"name":        in.Body.Name,
+			"description": in.Body.Description,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("模板不存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &taskOutput{Body: task}, nil
+		return &taskOutput{Body: res.Data.(domain.Task)}, nil
 	})
 
 	huma.Register(api, huma.Operation{

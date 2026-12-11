@@ -7,6 +7,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
+	"testx/internal/command"
 	"testx/internal/domain"
 	"testx/internal/service"
 	"testx/internal/store"
@@ -49,7 +50,7 @@ type projectListOutput struct {
 	}
 }
 
-func registerProjectRoutes(api huma.API, svc *service.BridgeService) {
+func registerProjectRoutes(api huma.API, svc *service.BridgeService, bus *command.Bus, auth *service.AuthService) {
 	huma.Register(api, huma.Operation{
 		OperationID:   "create-project",
 		Method:        http.MethodPost,
@@ -62,26 +63,23 @@ func registerProjectRoutes(api huma.API, svc *service.BridgeService) {
 		if in.Body.RequireFailureHandling != nil {
 			requireFailure = *in.Body.RequireFailureHandling
 		}
-		proj, err := svc.CreateProject(ctx, domain.Project{
-			Name:                   in.Body.Name,
-			Description:            in.Body.Description,
-			Repository:             in.Body.Repository,
-			ProjectTypes:           in.Body.ProjectTypes,
-			FrameworkName:          in.Body.FrameworkName,
-			SupportDistributed:     in.Body.SupportDistributed,
-			RequireFailureHandling: requireFailure,
-			AutomationCoverage:     in.Body.AutomationCoverage,
-			ExecutionSpecOverride:  in.Body.ExecutionSpecOverride,
-			MachineCodes:           in.Body.MachineCodes,
-			GitCredentialID:        in.Body.GitCredentialID,
-		})
+		res, err := bus.Run(ctx, "project.create", map[string]any{
+			"name":                     in.Body.Name,
+			"description":              in.Body.Description,
+			"repository":               in.Body.Repository,
+			"project_types":            in.Body.ProjectTypes,
+			"framework_name":           in.Body.FrameworkName,
+			"support_distributed":      in.Body.SupportDistributed,
+			"require_failure_handling": requireFailure,
+			"automation_coverage":      in.Body.AutomationCoverage,
+			"execution_spec_override":  in.Body.ExecutionSpecOverride,
+			"machine_codes":            in.Body.MachineCodes,
+			"git_credential_id":        in.Body.GitCredentialID,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrConflict) {
-				return nil, huma.Error409Conflict("项目名称已存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &projectOutput{Body: proj}, nil
+		return &projectOutput{Body: res.Data.(domain.Project)}, nil
 	})
 
 	huma.Register(api, huma.Operation{
@@ -95,30 +93,24 @@ func registerProjectRoutes(api huma.API, svc *service.BridgeService) {
 		if in.Body.RequireFailureHandling != nil {
 			requireFailure = *in.Body.RequireFailureHandling
 		}
-		proj, err := svc.UpdateProject(ctx, domain.Project{
-			ID:                     in.ID,
-			Name:                   in.Body.Name,
-			Description:            in.Body.Description,
-			Repository:             in.Body.Repository,
-			ProjectTypes:           in.Body.ProjectTypes,
-			FrameworkName:          in.Body.FrameworkName,
-			SupportDistributed:     in.Body.SupportDistributed,
-			RequireFailureHandling: requireFailure,
-			AutomationCoverage:     in.Body.AutomationCoverage,
-			ExecutionSpecOverride:  in.Body.ExecutionSpecOverride,
-			MachineCodes:           in.Body.MachineCodes,
-			GitCredentialID:        in.Body.GitCredentialID,
-		})
+		res, err := bus.Run(ctx, "project.update", map[string]any{
+			"project_id":               in.ID,
+			"name":                     in.Body.Name,
+			"description":              in.Body.Description,
+			"repository":               in.Body.Repository,
+			"project_types":            in.Body.ProjectTypes,
+			"framework_name":           in.Body.FrameworkName,
+			"support_distributed":      in.Body.SupportDistributed,
+			"require_failure_handling": requireFailure,
+			"automation_coverage":      in.Body.AutomationCoverage,
+			"execution_spec_override":  in.Body.ExecutionSpecOverride,
+			"machine_codes":            in.Body.MachineCodes,
+			"git_credential_id":        in.Body.GitCredentialID,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("项目不存在", err)
-			}
-			if errors.Is(err, store.ErrConflict) {
-				return nil, huma.Error409Conflict("项目名称已存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &projectOutput{Body: proj}, nil
+		return &projectOutput{Body: res.Data.(domain.Project)}, nil
 	})
 
 	huma.Register(api, huma.Operation{
@@ -128,11 +120,10 @@ func registerProjectRoutes(api huma.API, svc *service.BridgeService) {
 		Summary:     "删除项目",
 		Tags:        []string{"Projects"},
 	}, func(ctx context.Context, in *projectIDInput) (*struct{}, error) {
-		if err := svc.DeleteProject(ctx, in.ID); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("项目不存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+		if _, err := bus.Run(ctx, "project.delete", map[string]any{
+			"project_id": in.ID,
+		}, webCommandContext(ctx, auth)); err != nil {
+			return nil, commandErrorToHuma(err)
 		}
 		return nil, nil
 	})

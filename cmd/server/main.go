@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"testx/internal/command"
 	"testx/internal/config"
 	"testx/internal/httpapi"
 	"testx/internal/service"
@@ -76,6 +77,18 @@ func main() {
 
 	templateSvc := service.NewTemplateService(repo, bridgeSvc, logger)
 	analyticsSvc := service.NewAnalyticsService(repo)
+	cmdBus, err := command.NewRegistry(command.Deps{
+		Frameworks: frameworkSvc,
+		Bridge:     bridgeSvc,
+		Templates:  templateSvc,
+		Analytics:  analyticsSvc,
+		RBAC:       rbacSvc,
+	})
+	if err != nil {
+		logger.Error("初始化统一命令总线失败", "error", err)
+		os.Exit(1)
+	}
+	logger.Info("已注册统一业务命令总线", "commands", len(cmdBus.All()))
 
 	go dispatcher.Run(ctx)
 	go templateSvc.RunCronLoop(ctx)
@@ -92,6 +105,7 @@ func main() {
 		Notifier:    notifierSvc,
 		Templates:   templateSvc,
 		Analytics:   analyticsSvc,
+		Commands:    cmdBus,
 		Reports:     reportStorage,
 		WebDistDir:  cfg.WebDistDir,
 	})

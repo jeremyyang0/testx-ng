@@ -7,6 +7,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
+	"testx/internal/command"
 	"testx/internal/domain"
 	"testx/internal/service"
 	"testx/internal/store"
@@ -53,7 +54,7 @@ type analyticsOverviewOutput struct {
 	Body domain.AnalyticsOverview
 }
 
-func registerAnalyticsAndTriageRoutes(api huma.API, svc *service.AnalyticsService) {
+func registerAnalyticsAndTriageRoutes(api huma.API, svc *service.AnalyticsService, bus *command.Bus, auth *service.AuthService) {
 	if svc == nil {
 		return
 	}
@@ -82,23 +83,20 @@ func registerAnalyticsAndTriageRoutes(api huma.API, svc *service.AnalyticsServic
 		Summary:     "保存或更新任务失败归因、责任人、根因与缺陷链接",
 		Tags:        []string{"FailureAnalysis"},
 	}, func(ctx context.Context, in *failureAnalysisPutInput) (*failureAnalysisOutput, error) {
-		fa, err := svc.SaveFailureAnalysis(ctx, domain.FailureAnalysis{
-			TaskID:     in.TaskID,
-			Status:     in.Body.Status,
-			Category:   in.Body.Category,
-			Owner:      in.Body.Owner,
-			RootCause:  in.Body.RootCause,
-			Resolution: in.Body.Resolution,
-			IssueURL:   in.Body.IssueURL,
-			UpdatedBy:  in.Body.UpdatedBy,
-		})
+		res, err := bus.Run(ctx, "execution.failure_handle", map[string]any{
+			"task_id":    in.TaskID,
+			"status":     in.Body.Status,
+			"category":   in.Body.Category,
+			"owner":      in.Body.Owner,
+			"root_cause": in.Body.RootCause,
+			"resolution": in.Body.Resolution,
+			"issue_url":  in.Body.IssueURL,
+			"updated_by": in.Body.UpdatedBy,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("任务不存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &failureAnalysisOutput{Body: fa}, nil
+		return &failureAnalysisOutput{Body: res.Data.(domain.FailureAnalysis)}, nil
 	})
 
 	huma.Register(api, huma.Operation{

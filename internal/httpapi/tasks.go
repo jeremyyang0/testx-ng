@@ -9,6 +9,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/go-chi/chi/v5"
 
+	"testx/internal/command"
 	"testx/internal/domain"
 	"testx/internal/service"
 	"testx/internal/store"
@@ -93,7 +94,7 @@ type taskShardsOutput struct {
 	}
 }
 
-func registerTaskRoutes(r *chi.Mux, api huma.API, svc *service.BridgeService) {
+func registerTaskRoutes(r *chi.Mux, api huma.API, svc *service.BridgeService, bus *command.Bus, auth *service.AuthService) {
 	huma.Register(api, huma.Operation{
 		OperationID:   "create-task",
 		Method:        http.MethodPost,
@@ -102,32 +103,29 @@ func registerTaskRoutes(r *chi.Mux, api huma.API, svc *service.BridgeService) {
 		Tags:          []string{"Tasks"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *createTaskInput) (*taskOutput, error) {
-		task, err := svc.CreateTask(ctx, service.CreateTaskInput{
-			Name:                 in.Body.Name,
-			Description:          in.Body.Description,
-			ProjectID:            in.Body.ProjectID,
-			Parallelism:          in.Body.Parallelism,
-			PreferredMachineCode: in.Body.PreferredMachineCode,
-			TargetOSTypes:        in.Body.TargetOSTypes,
-			Branch:               in.Body.Branch,
-			Params:               in.Body.Params,
-			ExtraCLIArgs:         in.Body.ExtraCLIArgs,
-			SetupScript:          in.Body.SetupScript,
-			SetupShell:           in.Body.SetupShell,
-			SetupEnv:             in.Body.SetupEnv,
-			TeardownScript:       in.Body.TeardownScript,
-			TeardownShell:        in.Body.TeardownShell,
-			TeardownEnv:          in.Body.TeardownEnv,
-			TimeoutSeconds:       in.Body.TimeoutSeconds,
-			Priority:             in.Body.Priority,
-		})
+		res, err := bus.Run(ctx, "execution.create", map[string]any{
+			"name":                   in.Body.Name,
+			"description":            in.Body.Description,
+			"project_id":             in.Body.ProjectID,
+			"parallelism":            in.Body.Parallelism,
+			"preferred_machine_code": in.Body.PreferredMachineCode,
+			"target_os_types":        in.Body.TargetOSTypes,
+			"branch":                 in.Body.Branch,
+			"params":                 in.Body.Params,
+			"extra_cli_args":         in.Body.ExtraCLIArgs,
+			"setup_script":           in.Body.SetupScript,
+			"setup_shell":            in.Body.SetupShell,
+			"setup_env":              in.Body.SetupEnv,
+			"teardown_script":        in.Body.TeardownScript,
+			"teardown_shell":         in.Body.TeardownShell,
+			"teardown_env":           in.Body.TeardownEnv,
+			"timeout_seconds":        in.Body.TimeoutSeconds,
+			"priority":               in.Body.Priority,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("项目或框架不存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &taskOutput{Body: task}, nil
+		return &taskOutput{Body: res.Data.(domain.Task)}, nil
 	})
 
 	huma.Register(api, huma.Operation{
@@ -170,11 +168,10 @@ func registerTaskRoutes(r *chi.Mux, api huma.API, svc *service.BridgeService) {
 		Summary:     "删除已结束的测试执行任务及其明细记录",
 		Tags:        []string{"Tasks"},
 	}, func(ctx context.Context, in *taskIDInput) (*struct{}, error) {
-		if err := svc.DeleteTask(ctx, in.TaskID); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("任务不存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+		if _, err := bus.Run(ctx, "execution.delete", map[string]any{
+			"task_id": in.TaskID,
+		}, webCommandContext(ctx, auth)); err != nil {
+			return nil, commandErrorToHuma(err)
 		}
 		return nil, nil
 	})
@@ -186,14 +183,14 @@ func registerTaskRoutes(r *chi.Mux, api huma.API, svc *service.BridgeService) {
 		Summary:     "取消任务并立即吊销全部 run_token",
 		Tags:        []string{"Tasks"},
 	}, func(ctx context.Context, in *cancelTaskInput) (*taskOutput, error) {
-		task, err := svc.CancelTask(ctx, in.TaskID, in.Body.Reason)
+		res, err := bus.Run(ctx, "execution.cancel", map[string]any{
+			"task_id": in.TaskID,
+			"reason":  in.Body.Reason,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("任务不存在", err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &taskOutput{Body: task}, nil
+		return &taskOutput{Body: res.Data.(domain.Task)}, nil
 	})
 
 	huma.Register(api, huma.Operation{
@@ -204,17 +201,14 @@ func registerTaskRoutes(r *chi.Mux, api huma.API, svc *service.BridgeService) {
 		Tags:          []string{"Tasks"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *retryTaskInput) (*taskOutput, error) {
-		task, err := svc.RetryCases(ctx, in.TaskID, in.Body.CaseKeys)
+		res, err := bus.Run(ctx, "execution.retry", map[string]any{
+			"task_id":   in.TaskID,
+			"case_keys": in.Body.CaseKeys,
+		}, webCommandContext(ctx, auth))
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil, huma.Error404NotFound("源任务不存在", err)
-			}
-			if errors.Is(err, service.ErrCapabilityDisabled) {
-				return nil, huma.Error403Forbidden(err.Error(), err)
-			}
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, commandErrorToHuma(err)
 		}
-		return &taskOutput{Body: task}, nil
+		return &taskOutput{Body: res.Data.(domain.Task)}, nil
 	})
 
 	huma.Register(api, huma.Operation{

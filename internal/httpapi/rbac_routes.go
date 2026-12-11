@@ -48,6 +48,7 @@ func authMiddleware(auth *service.AuthService, rbac *service.RBACService) func(h
 
 			token := extractBearerToken(r.Header.Get("Authorization"), r.URL.Query().Get("token"))
 			isSelfAuthAPI := p == "/api/v1/auth/profile" || p == "/api/v1/auth/password"
+			isCommandBusAPI := p == "/api/v1/commands" || strings.HasPrefix(p, "/api/v1/commands/")
 
 			// 1. 携带 Token 时：无论是否开启 TESTX_AUTH_ENABLED，均严格校验证书与 Casbin 策略
 			if token != "" {
@@ -71,7 +72,8 @@ func authMiddleware(auth *service.AuthService, rbac *service.RBACService) func(h
 						return
 					}
 					r = r.WithContext(withCurrentUser(r.Context(), &user))
-					if !isSelfAuthAPI {
+					// /api/v1/commands/* 由 CommandBus 实时校验每个命令对应的底层业务接口 Casbin 策略，避免重复授权。
+					if !isSelfAuthAPI && !isCommandBusAPI {
 						allowed, err := rbac.EnforceAPI(user, r.Method, p)
 						if err != nil {
 							writeJSONError(w, http.StatusInternalServerError, "权限策略校验失败")
@@ -93,10 +95,16 @@ func authMiddleware(auth *service.AuthService, rbac *service.RBACService) func(h
 				return
 			}
 
-			// 3. 开启强制认证但允许游客只读时：仅放行业务只读 GET 白名单
-			if !isSelfAuthAPI && auth.GuestReadEnabled() && rbac != nil && rbac.IsGuestReadAllowed(r.Method, p) {
-				next.ServeHTTP(w, r)
-				return
+			// 3. 开启强制认证但允许游客只读时：放行业务只读 GET 白名单，以及交由 CommandBus 内部做只读裁剪的命令入口
+			if !isSelfAuthAPI && auth.GuestReadEnabled() && rbac != nil {
+				if rbac.IsGuestReadAllowed(r.Method, p) {
+					next.ServeHTTP(w, r)
+					return
+				}
+				if isCommandBusAPI && (r.Method == http.MethodGet || strings.HasSuffix(p, "/execute")) {
+					next.ServeHTTP(w, r)
+					return
+				}
 			}
 
 			writeJSONError(w, http.StatusUnauthorized, "未登录或登录态已过期，请重新登录")
@@ -130,7 +138,9 @@ func collectManagedAPIs(api huma.API) []domain.APIRoute {
 		if !strings.HasPrefix(p, "/api/v1/") ||
 			strings.HasPrefix(p, "/api/v1/auth/") ||
 			strings.HasPrefix(p, "/api/v1/open/") ||
-			strings.HasPrefix(p, "/api/v1/agent/") {
+			strings.HasPrefix(p, "/api/v1/agent/") ||
+			p == "/api/v1/commands" ||
+			strings.HasPrefix(p, "/api/v1/commands/") {
 			return
 		}
 		if tags == "" {
