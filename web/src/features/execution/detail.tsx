@@ -134,7 +134,7 @@ export default function ExecutionDetailPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {task.result_url && (
+          {caps?.report_link && task.result_url && (
             <Button asChild>
               <a href={task.result_url} target="_blank" rel="noreferrer">
                 <ExternalLink className="mr-1.5 size-4" /> 查看测试报告
@@ -170,7 +170,15 @@ export default function ExecutionDetailPage() {
               <span className="font-medium tabular-nums text-foreground">{task.progress}%</span>
             </div>
             <Progress value={task.progress} className="h-2" />
-            <p className="text-xs text-muted-foreground">{task.summary || task.error_message || '执行中...'}</p>
+            <p className="text-xs text-muted-foreground">
+              {task.summary ||
+                task.error_message ||
+                (isTerminal
+                  ? task.status === 'completed'
+                    ? '进程正常完成（退出码 0）'
+                    : '任务已结束'
+                  : '执行中...')}
+            </p>
           </div>
           {caps?.case_results ? (
             <div className="flex items-center">
@@ -187,15 +195,25 @@ export default function ExecutionDetailPage() {
             {caps?.case_queue_distributed && <Badge variant="outline">xrun_queue</Badge>}
             {caps?.shard_artifacts && <Badge variant="outline">shard_artifacts</Badge>}
             {caps?.report_link && <Badge variant="outline">report_link</Badge>}
+            {!caps?.case_results &&
+              !caps?.case_retry &&
+              !caps?.case_queue_distributed &&
+              !caps?.shard_artifacts &&
+              !caps?.report_link && <Badge variant="secondary">基础进程模式</Badge>}
           </div>
         </CardContent>
       </Card>
 
-      <Tabs defaultValue={defaultTab}>
+      <Tabs key={task.id} defaultValue={defaultTab}>
         <TabsList>
           {caps?.case_results && <TabsTrigger value="cases">执行结果 ({cases.length})</TabsTrigger>}
           <TabsTrigger value="logs">实时日志 ({logBatches.length})</TabsTrigger>
-          <TabsTrigger value="topology">多机拓扑 ({allocations.length})</TabsTrigger>
+          <TabsTrigger value="topology">
+            {caps?.case_queue_distributed || caps?.custom_coordinator || task.parallelism > 1
+              ? '多机拓扑'
+              : '执行节点'}{' '}
+            ({allocations.length})
+          </TabsTrigger>
           {caps?.shard_artifacts && <TabsTrigger value="shards">分片产物 ({shards.length})</TabsTrigger>}
           <TabsTrigger value="failure">失败分析</TabsTrigger>
         </TabsList>
@@ -206,9 +224,11 @@ export default function ExecutionDetailPage() {
               <CardHeader className="flex flex-row items-center justify-between pb-3">
                 <CardTitle className="flex items-center gap-1.5 text-base">
                   用例明细
-                  {caps?.case_retry && <HelpTip content="勾选任意用例即可跳过重新收集，直接针对所选条目发起精准重跑。" />}
+                  {caps?.case_retry && canRetry && (
+                    <HelpTip content="勾选任意用例即可跳过重新收集，直接针对所选条目发起精准重跑。" />
+                  )}
                 </CardTitle>
-                {caps?.case_retry && selectedKeys.length > 0 && (
+                {caps?.case_retry && canRetry && selectedKeys.length > 0 && (
                   <Button size="sm" onClick={() => retryMutation.mutate(selectedKeys)}>
                     <RotateCcw className="mr-1.5 size-3.5" /> 重跑所选 ({selectedKeys.length})
                   </Button>
@@ -218,7 +238,7 @@ export default function ExecutionDetailPage() {
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      {caps?.case_retry && <TableHead className="w-10" />}
+                      {caps?.case_retry && canRetry && <TableHead className="w-10" />}
                       <TableHead>用例标识</TableHead>
                       <TableHead>状态</TableHead>
                       <TableHead>执行机</TableHead>
@@ -229,7 +249,7 @@ export default function ExecutionDetailPage() {
                   <TableBody>
                     {cases.map((c) => (
                       <TableRow key={c.case_id}>
-                        {caps?.case_retry && (
+                        {caps?.case_retry && canRetry && (
                           <TableCell>
                             <Checkbox
                               checked={selectedKeys.includes(c.case_key)}
@@ -248,7 +268,11 @@ export default function ExecutionDetailPage() {
                         <TableCell className="text-xs tabular-nums">
                           {c.execution_time ? `${c.execution_time.toFixed(2)}s` : '-'}
                         </TableCell>
-                        <TableCell className="max-w-sm truncate font-mono text-xs text-destructive">
+                        <TableCell
+                          className={`max-w-sm truncate font-mono text-xs ${
+                            c.error_message ? 'text-destructive' : 'text-muted-foreground'
+                          }`}
+                        >
                           {c.error_message || '-'}
                         </TableCell>
                       </TableRow>

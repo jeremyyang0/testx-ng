@@ -374,6 +374,15 @@ export default function FrameworksPage() {
                       {fw.capabilities.case_queue_distributed && <Badge variant="secondary">xrun_queue</Badge>}
                       {fw.capabilities.shard_artifacts && <Badge variant="secondary">shards</Badge>}
                       {fw.capabilities.report_link && <Badge variant="secondary">report_link</Badge>}
+                      {!fw.capabilities.case_results &&
+                        !fw.capabilities.case_retry &&
+                        !fw.capabilities.case_queue_distributed &&
+                        !fw.capabilities.shard_artifacts &&
+                        !fw.capabilities.report_link && (
+                          <Badge variant="outline" className="text-muted-foreground">
+                            基础进程模式
+                          </Badge>
+                        )}
                     </div>
                   </TableCell>
                   <TableCell>

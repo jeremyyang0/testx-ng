@@ -70,6 +70,9 @@ func (s *OpenRunService) UploadReportArchiveWithOptions(ctx context.Context, tok
 	if err != nil {
 		return ReportArchiveMeta{}, err
 	}
+	if !task.FrameworkSnapshot.Capabilities.ReportLink {
+		return ReportArchiveMeta{}, ErrCapabilityDisabled
+	}
 	meta, err := s.reports.SaveReportArchiveWithOptions(task.ID, zipBytes, opts)
 	if err != nil {
 		return ReportArchiveMeta{}, err

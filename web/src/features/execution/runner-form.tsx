@@ -317,7 +317,7 @@ export function RunnerForm({
             <div className="space-y-1.5">
               <Label>快速载入模板（可选）</Label>
               <Select onValueChange={applyTemplate}>
-                <SelectTrigger>
+                <SelectTrigger className="w-full">
                   <SelectValue placeholder="选择一个已有执行模板自动填充..." />
                 </SelectTrigger>
                 <SelectContent>
@@ -358,7 +358,7 @@ export function RunnerForm({
               所属项目 <span className="text-destructive">*</span>
             </Label>
             <Select value={projectId} onValueChange={handleProjectChange}>
-              <SelectTrigger>
+              <SelectTrigger className="w-full">
                 <SelectValue placeholder="选择项目" />
               </SelectTrigger>
               <SelectContent>
@@ -407,8 +407,8 @@ export function RunnerForm({
                       addCustomOS()
                     }
                   }}
-                  placeholder="自定义系统如 Win10"
-                  className="h-7 w-36 text-xs"
+                  placeholder="添加系统如 Win10"
+                  className="h-7 w-40 text-xs"
                 />
                 <Button type="button" size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={addCustomOS}>
                   <Plus className="size-3" />
@@ -488,7 +488,7 @@ export function RunnerForm({
                 value={preferredMachine || '__auto__'}
                 onValueChange={(v) => setPreferredMachine(v === '__auto__' ? '' : v)}
               >
-                <SelectTrigger>
+                <SelectTrigger className="w-full">
                   <SelectValue placeholder="留空自动分配" />
                 </SelectTrigger>
                 <SelectContent>
@@ -584,7 +584,7 @@ export function RunnerForm({
                   if (next === 'none') setCronEnabled(false)
                 }}
               >
-                <SelectTrigger>
+                <SelectTrigger className="w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>

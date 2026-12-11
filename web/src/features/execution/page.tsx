@@ -178,7 +178,7 @@ export default function ExecutionListPage() {
                     <TableCell className="text-xs text-muted-foreground">{formatTime(task.created_at)}</TableCell>
                     <TableCell className="text-right">
                       <div className="flex items-center justify-end gap-1.5">
-                        {task.result_url && (
+                        {caps?.report_link && task.result_url && (
                           <Button variant="ghost" size="sm" asChild>
                             <a href={task.result_url} target="_blank" rel="noreferrer">
                               报告 <ExternalLink className="ml-1 size-3" />

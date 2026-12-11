@@ -128,7 +128,7 @@ export function FrameworkParamsForm({
 
           if (p.field_type === 'boolean') {
             return (
-              <div key={p.key} className="flex items-center justify-between rounded-md border px-3 py-2">
+              <div key={p.key} className="flex h-9 items-center justify-between self-end rounded-md border px-3">
                 <span className="inline-flex items-center gap-1.5 text-sm font-medium">
                   <span>{p.label}</span>
                   <span className="font-mono text-xs font-normal text-muted-foreground">{p.key}</span>
@@ -181,7 +181,7 @@ export function FrameworkParamsForm({
                   value={currentVal === undefined || currentVal === null || currentVal === '' ? '__empty__' : String(currentVal)}
                   onValueChange={(v) => setVal(p.key, v === '__empty__' ? '' : v)}
                 >
-                  <SelectTrigger>
+                  <SelectTrigger className="w-full">
                     <SelectValue placeholder={`选择 ${p.label}`} />
                   </SelectTrigger>
                   <SelectContent>
