@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Pencil, Plus, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react'
+import { MoreHorizontal, Pencil, Plus, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useAuth } from '@/app/auth'
@@ -12,7 +12,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Badge } from '@/components/ui/badge'
-import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet'
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { EnvMapEditor, envEntriesToRecord, recordToEnvEntries, type EnvEntry } from './env-editor'
@@ -23,6 +23,17 @@ interface StageDraft {
   windowsCmd: string
   linuxCmd: string
   env: EnvEntry[]
+}
+
+type EnvTargetKey = 'global' | 'setup' | 'collect' | 'run' | 'aggregate' | 'teardown'
+
+const ENV_TARGET_LABELS: Record<EnvTargetKey, string> = {
+  global: '全局公共环境变量',
+  setup: 'Setup（任务级环境准备）',
+  collect: 'Collect（用例收集）',
+  run: 'Run（核心执行）',
+  aggregate: 'Aggregate（Allure 聚合与报告发布）',
+  teardown: 'Teardown（任务级后置清理）',
 }
 
 const emptyStage = (): StageDraft => ({ defaultCmd: '', windowsCmd: '', linuxCmd: '', env: [] })
@@ -50,14 +61,30 @@ function stageToSpec(d: StageDraft): OSCommandSet | undefined {
   }
 }
 
+function countValidEnv(entries: EnvEntry[]): number {
+  return entries.filter((e) => e.key.trim() !== '').length
+}
+
 const MARKRUNNER_PRESET_PARAMS: FrameworkParamDef[] = [
   { key: 'keywords', label: '关键字 (-k)', field_type: 'string', sort_order: 1, description: 'pytest -k 逻辑表达式' },
   { key: 'path', label: '用例路径 (-p)', field_type: 'string', sort_order: 2, description: '指定用例文件或目录路径' },
   { key: 'tags', label: '用例标签 (-m)', field_type: 'string', sort_order: 3, description: '支持 and/or/not 标签表达式' },
   { key: 'reruns', label: '重跑次数', field_type: 'int', default_value: 0, sort_order: 4 },
   { key: 'timeout', label: '单用例超时(秒)', field_type: 'int', default_value: 300, sort_order: 5 },
-  { key: 'job_start', label: '会话前钩子 (job_start)', field_type: 'string', sort_order: 6, description: 'MarkRunner 会话级前置命令，与平台任务级 setup 独立' },
-  { key: 'job_end', label: '会话后钩子 (job_end)', field_type: 'string', sort_order: 7, description: 'MarkRunner 会话级后置命令，与平台任务级 teardown 独立' },
+  {
+    key: 'job_start',
+    label: '会话前钩子 (job_start)',
+    field_type: 'string',
+    sort_order: 6,
+    description: 'MarkRunner 会话级前置命令，与平台任务级 setup 独立',
+  },
+  {
+    key: 'job_end',
+    label: '会话后钩子 (job_end)',
+    field_type: 'string',
+    sort_order: 7,
+    description: 'MarkRunner 会话级后置命令，与平台任务级 teardown 独立',
+  },
   { key: 'record_failed_num', label: '录屏起始次', field_type: 'int', sort_order: 8 },
   { key: 'zentao_testtask_id', label: '禅道测试单 ID', field_type: 'string', sort_order: 9 },
   {
@@ -70,12 +97,13 @@ const MARKRUNNER_PRESET_PARAMS: FrameworkParamDef[] = [
   { key: 'cmd_only', label: '仅执行命令 (cmd_only)', field_type: 'string', sort_order: 11 },
 ]
 
-function StageCard({
+function StageCommandRow({
   title,
   tip,
   required,
   draft,
   onChange,
+  onOpenEnv,
   placeholder,
 }: {
   title: string
@@ -83,11 +111,14 @@ function StageCard({
   required?: boolean
   draft: StageDraft
   onChange: (next: StageDraft) => void
+  onOpenEnv: () => void
   placeholder: string
 }) {
   const [showOS, setShowOS] = useState(Boolean(draft.windowsCmd || draft.linuxCmd))
+  const envCount = countValidEnv(draft.env)
+
   return (
-    <div className="space-y-2.5 rounded-lg border p-3">
+    <div className="space-y-2 rounded-lg border p-3">
       <div className="flex items-center justify-between gap-2">
         <Label className="inline-flex items-center gap-1.5 text-sm font-medium">
           {title}
@@ -95,15 +126,33 @@ function StageCard({
           <HelpTip content={tip} />
         </Label>
         <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={() => setShowOS((v) => !v)}>
-          {showOS ? '收起分 OS 命令' : '展开 Windows / Linux 覆写'}
+          {showOS ? '收起分 OS' : 'Windows / Linux'}
         </Button>
       </div>
-      <Input
-        value={draft.defaultCmd}
-        onChange={(e) => onChange({ ...draft, defaultCmd: e.target.value })}
-        placeholder={placeholder}
-        className="font-mono text-xs"
-      />
+      <div className="flex items-center gap-1.5">
+        <Input
+          value={draft.defaultCmd}
+          onChange={(e) => onChange({ ...draft, defaultCmd: e.target.value })}
+          placeholder={placeholder}
+          className="flex-1 font-mono text-xs"
+        />
+        <Button
+          type="button"
+          variant={envCount > 0 ? 'secondary' : 'outline'}
+          size="icon"
+          className="relative size-9 shrink-0"
+          title={envCount > 0 ? `配置该阶段环境变量（已配置 ${envCount} 项）` : '配置该阶段环境变量'}
+          aria-label={`配置${title}环境变量`}
+          onClick={onOpenEnv}
+        >
+          <MoreHorizontal className="size-4" />
+          {envCount > 0 && (
+            <span className="absolute -top-1.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-medium text-primary-foreground">
+              {envCount}
+            </span>
+          )}
+        </Button>
+      </div>
       {showOS && (
         <div className="grid gap-2 sm:grid-cols-2">
           <Input
@@ -120,10 +169,6 @@ function StageCard({
           />
         </div>
       )}
-      <div className="space-y-1.5 border-t pt-2">
-        <div className="text-[11px] font-medium text-muted-foreground">阶段专属环境变量（覆盖全局 env）</div>
-        <EnvMapEditor entries={draft.env} onChange={(env) => onChange({ ...draft, env })} />
-      </div>
     </div>
   )
 }
@@ -137,9 +182,10 @@ export default function FrameworksPage() {
 
   const { data: frameworks = [] } = useQuery({ queryKey: ['frameworks'], queryFn: api.listFrameworks })
 
-  const [sheetOpen, setSheetOpen] = useState(false)
+  const [dialogOpen, setDialogOpen] = useState(false)
   const [editing, setEditing] = useState<Framework | null>(null)
   const [paramsFramework, setParamsFramework] = useState<Framework | null>(null)
+  const [envTarget, setEnvTarget] = useState<EnvTargetKey | null>(null)
 
   const [name, setName] = useState('')
   const [displayName, setDisplayName] = useState('')
@@ -172,7 +218,12 @@ export default function FrameworksPage() {
     setGlobalEnv([])
     setSetupStage(emptyStage())
     setCollectStage({ defaultCmd: 'pytest --collect-only --testx-collect', windowsCmd: '', linuxCmd: '', env: [] })
-    setRunStage({ defaultCmd: 'pytest -q --alluredir=.testx-allure-shard --testx-allure-shard', windowsCmd: '', linuxCmd: '', env: [] })
+    setRunStage({
+      defaultCmd: 'pytest -q --alluredir=.testx-allure-shard --testx-allure-shard',
+      windowsCmd: '',
+      linuxCmd: '',
+      env: [],
+    })
     setAggStage({
       defaultCmd: 'pytest-testx-aggregate-allure',
       windowsCmd: '',
@@ -184,7 +235,7 @@ export default function FrameworksPage() {
     })
     setTeardownStage(emptyStage())
     setPresetParams(undefined)
-    setSheetOpen(true)
+    setDialogOpen(true)
   }
 
   const applyMarkRunnerPreset = () => {
@@ -198,7 +249,7 @@ export default function FrameworksPage() {
     setReportLink(true)
     setClearParamsText('keywords, tags, path, zentao_testtask_id')
     setGlobalEnv([{ key: 'PYTHONUNBUFFERED', value: '1' }])
-    setSetupStage({ defaultCmd: '', windowsCmd: '', linuxCmd: '', env: [] })
+    setSetupStage(emptyStage())
     setCollectStage({
       defaultCmd: 'markrunner run --from-testx-spec --no-report --ignore-job-start --testx-collect',
       windowsCmd: '',
@@ -245,7 +296,47 @@ export default function FrameworksPage() {
     setAggStage(stageFromSpec(fw.execution_spec?.commands?.aggregate))
     setTeardownStage(stageFromSpec(fw.execution_spec?.teardown))
     setPresetParams(fw.params)
-    setSheetOpen(true)
+    setDialogOpen(true)
+  }
+
+  const getEnvEntries = (target: EnvTargetKey): EnvEntry[] => {
+    switch (target) {
+      case 'global':
+        return globalEnv
+      case 'setup':
+        return setupStage.env
+      case 'collect':
+        return collectStage.env
+      case 'run':
+        return runStage.env
+      case 'aggregate':
+        return aggStage.env
+      case 'teardown':
+        return teardownStage.env
+    }
+  }
+
+  const setEnvEntries = (target: EnvTargetKey, next: EnvEntry[]) => {
+    switch (target) {
+      case 'global':
+        setGlobalEnv(next)
+        break
+      case 'setup':
+        setSetupStage((s) => ({ ...s, env: next }))
+        break
+      case 'collect':
+        setCollectStage((s) => ({ ...s, env: next }))
+        break
+      case 'run':
+        setRunStage((s) => ({ ...s, env: next }))
+        break
+      case 'aggregate':
+        setAggStage((s) => ({ ...s, env: next }))
+        break
+      case 'teardown':
+        setTeardownStage((s) => ({ ...s, env: next }))
+        break
+    }
   }
 
   const saveMutation = useMutation({
@@ -290,7 +381,7 @@ export default function FrameworksPage() {
     },
     onSuccess: () => {
       toast.success(editing ? '框架配置已更新' : '框架注册成功')
-      setSheetOpen(false)
+      setDialogOpen(false)
       void qc.invalidateQueries({ queryKey: ['frameworks'] })
     },
     onError: (e: Error) => toast.error(e.message),
@@ -304,6 +395,8 @@ export default function FrameworksPage() {
     },
     onError: (e: Error) => toast.error(e.message),
   })
+
+  const globalEnvCount = countValidEnv(globalEnv)
 
   return (
     <div className="mx-auto max-w-7xl space-y-5">
@@ -396,146 +489,181 @@ export default function FrameworksPage() {
         </CardContent>
       </Card>
 
-      <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
-        <SheetContent className="flex w-full flex-col sm:max-w-3xl">
-          <SheetHeader>
+      {/* 居中框架创建 / 编辑对话框 */}
+      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <DialogContent className="flex max-h-[85vh] w-full flex-col sm:max-w-2xl">
+          <DialogHeader>
             <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
-              <SheetTitle>{editing ? `编辑框架 · ${editing.display_name}` : '注册测试框架'}</SheetTitle>
+              <DialogTitle>{editing ? `编辑框架 · ${editing.display_name}` : '注册测试框架'}</DialogTitle>
               {!editing && (
                 <Button type="button" size="sm" variant="outline" onClick={applyMarkRunnerPreset}>
                   <Sparkles className="mr-1.5 size-3.5" /> 载入 MarkRunner (Allure) 模板
                 </Button>
               )}
             </div>
-          </SheetHeader>
+          </DialogHeader>
 
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4">
-            <Tabs defaultValue="basic" className="flex min-h-0 flex-1 flex-col">
-              <TabsList className="grid w-full grid-cols-2">
-                <TabsTrigger value="basic">基础信息与能力</TabsTrigger>
-                <TabsTrigger value="stages">阶段命令与环境变量</TabsTrigger>
-              </TabsList>
+          <Tabs defaultValue="basic" className="flex min-h-0 flex-1 flex-col">
+            <TabsList className="grid w-full grid-cols-2">
+              <TabsTrigger value="basic">基础信息与能力</TabsTrigger>
+              <TabsTrigger value="stages">阶段命令与环境变量</TabsTrigger>
+            </TabsList>
 
-              <TabsContent value="basic" className="mt-3 flex-1 space-y-4 overflow-y-auto pr-1">
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <Label>唯一标识 (name)</Label>
-                    <Input
-                      value={name}
-                      disabled={Boolean(editing)}
-                      onChange={(e) => setName(e.target.value)}
-                      placeholder="markrunner"
-                      className="font-mono text-xs"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>展示名称</Label>
-                    <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="MarkRunner (Allure)" />
-                  </div>
-                </div>
-
+            <TabsContent value="basic" className="mt-3 flex-1 space-y-4 overflow-y-auto pr-1">
+              <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <Label>简介</Label>
-                  <Input value={description} onChange={(e) => setDescription(e.target.value)} />
-                </div>
-
-                <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-sm">
-                  <label className="flex items-center justify-between">
-                    <span>用例明细 (case_results)</span>
-                    <Switch checked={caseResults} onCheckedChange={setCaseResults} />
-                  </label>
-                  <label className="flex items-center justify-between">
-                    <span>选中重跑 (case_retry)</span>
-                    <Switch checked={caseResults && caseRetry} disabled={!caseResults} onCheckedChange={setCaseRetry} />
-                  </label>
-                  <label className="flex items-center justify-between">
-                    <span>原生分片队列 (xrun)</span>
-                    <Switch checked={caseResults && distributed} disabled={!caseResults} onCheckedChange={setDistributed} />
-                  </label>
-                  <label className="flex items-center justify-between">
-                    <span>分片产物 (shards)</span>
-                    <Switch checked={shardArtifacts} onCheckedChange={setShardArtifacts} />
-                  </label>
-                  <label className="flex items-center justify-between">
-                    <span>报告链接 (report_link)</span>
-                    <Switch checked={reportLink} onCheckedChange={setReportLink} />
-                  </label>
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label className="inline-flex items-center gap-1">
-                    重跑自动清理参数键
-                    <HelpTip content="失败用例免收集重跑时自动清空的过滤参数（英文逗号分隔，如 keywords, tags, path），避免与选中重跑目标冲突。" />
-                  </Label>
+                  <Label>唯一标识 (name)</Label>
                   <Input
-                    value={clearParamsText}
-                    onChange={(e) => setClearParamsText(e.target.value)}
-                    placeholder="keywords, tags, path"
+                    value={name}
+                    disabled={Boolean(editing)}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="markrunner"
                     className="font-mono text-xs"
                   />
                 </div>
-
-                <div className="space-y-2 rounded-lg border p-3">
-                  <Label className="inline-flex items-center gap-1 text-sm font-medium">
-                    全局环境变量
-                    <HelpTip content="注入到该框架所有执行阶段的公共环境变量；同名变量会被各阶段专属环境变量覆写，支持 {{params.*}} 模板渲染。" />
-                  </Label>
-                  <EnvMapEditor entries={globalEnv} onChange={setGlobalEnv} />
+                <div className="space-y-1.5">
+                  <Label>展示名称</Label>
+                  <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="MarkRunner (Allure)" />
                 </div>
-              </TabsContent>
+              </div>
 
-              <TabsContent value="stages" className="mt-3 flex-1 space-y-3 overflow-y-auto pr-1 pb-2">
-                <StageCard
-                  title="Setup（任务级环境准备）"
-                  tip="每台机器拉取代码后执行 1 次（如依赖安装、环境预热），与框架自身会话级钩子（如 MarkRunner 的 job_start）完全解耦。"
-                  draft={setupStage}
-                  onChange={setSetupStage}
-                  placeholder="可选，如：pip install -r requirements.txt"
-                />
-                <StageCard
-                  title="Collect（用例收集）"
-                  tip="平台原生分布式模式下由首机执行 1 次，将收集到的用例注册到平台队列。"
-                  required={distributed}
-                  draft={collectStage}
-                  onChange={setCollectStage}
-                  placeholder="markrunner run --from-testx-spec --no-report --ignore-job-start --testx-collect"
-                />
-                <StageCard
-                  title="Run（核心执行）"
-                  tip="单机直接执行；分布式模式下由各 Worker 按批次循环执行（自动注入 TESTX_BATCH_CASES_FILE）。"
-                  required
-                  draft={runStage}
-                  onChange={setRunStage}
-                  placeholder="markrunner run --from-testx-spec --no-report --no-clean-alluredir --testx-allure-shard"
-                />
-                <StageCard
-                  title="Aggregate（Allure 聚合与报告发布）"
-                  tip="多机完成后由平台自动派发执行 1 次；可通过本阶段环境变量配置 TESTX_REPORT_BACKEND=hosted|allure-server|both、TESTX_ALLURE_SERVER_URL 与 TESTX_REPORT_TYPE=allure。"
-                  draft={aggStage}
-                  onChange={setAggStage}
-                  placeholder="pytest-testx-aggregate-allure"
-                />
-                <StageCard
-                  title="Teardown（任务级后置清理）"
-                  tip="每台机器在执行完成、失败或被取消后均会执行 1 次（用于释放机器级临时资源），与框架自身会话级钩子（如 job_end）完全解耦。"
-                  draft={teardownStage}
-                  onChange={setTeardownStage}
-                  placeholder="可选，如：清理临时容器或归档日志"
-                />
-              </TabsContent>
-            </Tabs>
-          </div>
+              <div className="space-y-1.5">
+                <Label>简介</Label>
+                <Input value={description} onChange={(e) => setDescription(e.target.value)} />
+              </div>
 
-          <SheetFooter className="border-t px-4 py-3">
-            <Button variant="outline" onClick={() => setSheetOpen(false)}>
+              <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-sm">
+                <label className="flex items-center justify-between">
+                  <span>用例明细 (case_results)</span>
+                  <Switch checked={caseResults} onCheckedChange={setCaseResults} />
+                </label>
+                <label className="flex items-center justify-between">
+                  <span>选中重跑 (case_retry)</span>
+                  <Switch checked={caseResults && caseRetry} disabled={!caseResults} onCheckedChange={setCaseRetry} />
+                </label>
+                <label className="flex items-center justify-between">
+                  <span>原生分片队列 (xrun)</span>
+                  <Switch checked={caseResults && distributed} disabled={!caseResults} onCheckedChange={setDistributed} />
+                </label>
+                <label className="flex items-center justify-between">
+                  <span>分片产物 (shards)</span>
+                  <Switch checked={shardArtifacts} onCheckedChange={setShardArtifacts} />
+                </label>
+                <label className="flex items-center justify-between">
+                  <span>报告链接 (report_link)</span>
+                  <Switch checked={reportLink} onCheckedChange={setReportLink} />
+                </label>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="inline-flex items-center gap-1">
+                  重跑自动清理参数键
+                  <HelpTip content="失败用例免收集重跑时自动清空的过滤参数（英文逗号分隔，如 keywords, tags, path），避免与选中重跑目标冲突。" />
+                </Label>
+                <Input
+                  value={clearParamsText}
+                  onChange={(e) => setClearParamsText(e.target.value)}
+                  placeholder="keywords, tags, path"
+                  className="font-mono text-xs"
+                />
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border px-3 py-2.5">
+                <span className="inline-flex items-center gap-1.5 text-sm font-medium">
+                  全局环境变量
+                  <HelpTip content="默认继承执行机系统环境变量，仅当变量名重名时使用此处配置覆盖；同名变量可再被各阶段专属环境变量覆写。" />
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={globalEnvCount > 0 ? 'secondary' : 'outline'}
+                  onClick={() => setEnvTarget('global')}
+                >
+                  <MoreHorizontal className="mr-1.5 size-4" />
+                  {globalEnvCount > 0 ? `已配置 ${globalEnvCount} 项` : '配置'}
+                </Button>
+              </div>
+            </TabsContent>
+
+            <TabsContent value="stages" className="mt-3 flex-1 space-y-2.5 overflow-y-auto pr-1 pb-1">
+              <StageCommandRow
+                title="Setup（任务级环境准备）"
+                tip="每台机器拉取代码后执行 1 次（如依赖安装、环境预热），与框架自身会话级钩子（如 MarkRunner 的 job_start）完全解耦。点击右侧 ... 配置本阶段环境变量。"
+                draft={setupStage}
+                onChange={setSetupStage}
+                onOpenEnv={() => setEnvTarget('setup')}
+                placeholder="可选，如：pip install -r requirements.txt"
+              />
+              <StageCommandRow
+                title="Collect（用例收集）"
+                tip="平台原生分布式模式下由首机执行 1 次，将收集到的用例注册到平台队列。点击右侧 ... 配置本阶段环境变量。"
+                required={distributed}
+                draft={collectStage}
+                onChange={setCollectStage}
+                onOpenEnv={() => setEnvTarget('collect')}
+                placeholder="markrunner run --from-testx-spec --no-report --ignore-job-start --testx-collect"
+              />
+              <StageCommandRow
+                title="Run（核心执行）"
+                tip="单机直接执行；分布式模式下由各 Worker 按批次循环执行（自动注入 TESTX_BATCH_CASES_FILE）。点击右侧 ... 配置本阶段环境变量。"
+                required
+                draft={runStage}
+                onChange={setRunStage}
+                onOpenEnv={() => setEnvTarget('run')}
+                placeholder="markrunner run --from-testx-spec --no-report --no-clean-alluredir --testx-allure-shard"
+              />
+              <StageCommandRow
+                title="Aggregate（Allure 聚合与报告发布）"
+                tip="多机完成后由平台自动派发执行 1 次；点击右侧 ... 可配置 TESTX_REPORT_BACKEND=hosted|allure-server|both、TESTX_ALLURE_SERVER_URL 与 TESTX_REPORT_TYPE。"
+                draft={aggStage}
+                onChange={setAggStage}
+                onOpenEnv={() => setEnvTarget('aggregate')}
+                placeholder="pytest-testx-aggregate-allure"
+              />
+              <StageCommandRow
+                title="Teardown（任务级后置清理）"
+                tip="每台机器在执行完成、失败或被取消后均会执行 1 次（释放机器级临时资源），与框架自身会话级钩子（如 job_end）完全解耦。点击右侧 ... 配置本阶段环境变量。"
+                draft={teardownStage}
+                onChange={setTeardownStage}
+                onOpenEnv={() => setEnvTarget('teardown')}
+                placeholder="可选，如：清理临时容器或归档日志"
+              />
+            </TabsContent>
+          </Tabs>
+
+          <DialogFooter className="border-t pt-3">
+            <Button variant="outline" onClick={() => setDialogOpen(false)}>
               取消
             </Button>
             <Button onClick={() => saveMutation.mutate()} disabled={saveMutation.isPending}>
               {saveMutation.isPending ? '保存中...' : editing ? '保存修改' : '确认注册'}
             </Button>
-          </SheetFooter>
-        </SheetContent>
-      </Sheet>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 阶段 / 全局环境变量独立居中弹窗 */}
+      <Dialog open={Boolean(envTarget)} onOpenChange={(o) => !o && setEnvTarget(null)}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-1.5">
+              环境变量 · {envTarget ? ENV_TARGET_LABELS[envTarget] : ''}
+              <HelpTip content="运行时默认继承测试机系统环境变量，仅当变量名重名时使用此处配置覆盖（优先级：系统 < 全局 < 阶段专属）；值支持 {{params.*}} 模板占位符。" />
+            </DialogTitle>
+          </DialogHeader>
+          <div className="max-h-[55vh] overflow-y-auto py-2 pr-1">
+            {envTarget && (
+              <EnvMapEditor
+                entries={getEnvEntries(envTarget)}
+                onChange={(next) => setEnvEntries(envTarget, next)}
+              />
+            )}
+          </div>
+          <DialogFooter>
+            <Button onClick={() => setEnvTarget(null)}>完成</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <FrameworkParamsDrawer framework={paramsFramework} onClose={() => setParamsFramework(null)} />
     </div>

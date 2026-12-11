@@ -13,7 +13,6 @@ import { Badge } from '@/components/ui/badge'
 import { Textarea } from '@/components/ui/textarea'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { HelpTip } from '@/shared/help-tip'
 
@@ -172,16 +171,16 @@ export function FrameworkParamsDrawer({
 
   return (
     <>
-      <Sheet open={Boolean(framework)} onOpenChange={(o) => !o && onClose()}>
-        <SheetContent className="flex w-full flex-col sm:max-w-3xl">
-          <SheetHeader>
-            <SheetTitle className="flex items-center gap-1.5">
+      <Dialog open={Boolean(framework)} onOpenChange={(o) => !o && onClose()}>
+        <DialogContent className="flex max-h-[85vh] w-full flex-col sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-1.5">
               {current?.display_name} · 参数配置
-              <HelpTip content="此处维护的参数元数据会自动驱动「创建测试任务」与「执行模板」中的动态参数表单，并随 TESTX_SPEC_FILE / {{params.*}} 传递给测试框架。" />
-            </SheetTitle>
-          </SheetHeader>
+              <HelpTip content="此处维护的参数元数据会自动驱动「创建测试任务」与「执行模板」中的动态参数表单，并随 TESTX_EXECUTION_SPEC_FILE / {{params.*}} 传递给测试框架。" />
+            </DialogTitle>
+          </DialogHeader>
 
-          <div className="flex flex-1 flex-col gap-3 overflow-y-auto px-4 pb-4">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto py-1">
             <div className="flex justify-end">
               {canAdd && (
                 <Button size="sm" onClick={() => openEditor(null)}>
@@ -256,8 +255,8 @@ export function FrameworkParamsDrawer({
               </Table>
             </div>
           </div>
-        </SheetContent>
-      </Sheet>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
         <DialogContent className="sm:max-w-lg">
