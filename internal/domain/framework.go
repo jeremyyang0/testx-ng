@@ -36,27 +36,76 @@ func (c FrameworkCapabilities) Validate() error {
 	return nil
 }
 
-// OSCommandSet 支持按操作系统分支配置命令（default / windows / linux）与该阶段专属环境变量。
+// NormalizeShell 规范化命令行模式（空值回落 auto，仅允许 auto/cmd/powershell/bash/sh）。
+func NormalizeShell(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "cmd":
+		return "cmd"
+	case "powershell", "pwsh":
+		return "powershell"
+	case "bash":
+		return "bash"
+	case "sh":
+		return "sh"
+	case "auto":
+		return "auto"
+	default:
+		return ""
+	}
+}
+
+// OSCommandSet 支持按操作系统分支配置命令（default / windows / linux）、各自命令行模式与该阶段专属环境变量。
 type OSCommandSet struct {
-	Default string            `json:"default,omitempty" doc:"跨平台默认命令"`
-	Windows string            `json:"windows,omitempty" doc:"Windows 专属命令"`
-	Linux   string            `json:"linux,omitempty" doc:"Linux/麒麟/统信 专属命令"`
-	Env     map[string]string `json:"env,omitempty" required:"false" doc:"该阶段专属环境变量（覆盖全局 env，支持 {{params.*}} 渲染）"`
+	Default      string            `json:"default,omitempty" doc:"跨平台默认命令"`
+	Windows      string            `json:"windows,omitempty" doc:"Windows 专属命令"`
+	Linux        string            `json:"linux,omitempty" doc:"Linux/麒麟/统信 专属命令"`
+	DefaultShell string            `json:"default_shell,omitempty" doc:"默认命令使用的 Shell（auto/cmd/powershell/bash/sh）"`
+	WindowsShell string            `json:"windows_shell,omitempty" doc:"Windows 专属命令使用的 Shell（cmd/powershell）"`
+	LinuxShell   string            `json:"linux_shell,omitempty" doc:"Linux 专属命令使用的 Shell（bash/sh/powershell）"`
+	Env          map[string]string `json:"env,omitempty" required:"false" doc:"该阶段专属环境变量（覆盖全局 env，支持 {{params.*}} 渲染）"`
 }
 
 // Resolve 根据目标机器 os_type 解析命令，按「OS 专属 -> default」回退。
 func (s OSCommandSet) Resolve(osType string) string {
+	cmd, _ := s.ResolveWithShell(osType, "auto")
+	return cmd
+}
+
+// ResolveWithShell 根据目标机器 os_type 同时解析最终命令文本与对应 Shell 模式。
+func (s OSCommandSet) ResolveWithShell(osType, fallbackShell string) (string, string) {
+	fb := NormalizeShell(fallbackShell)
+	if fb == "" {
+		fb = "auto"
+	}
 	lower := strings.ToLower(strings.TrimSpace(osType))
 	if strings.HasPrefix(lower, "win") {
 		if cmd := strings.TrimSpace(s.Windows); cmd != "" {
-			return cmd
+			if sh := NormalizeShell(s.WindowsShell); sh != "" {
+				return cmd, sh
+			}
+			if fb != "auto" {
+				return cmd, fb
+			}
+			return cmd, "cmd"
 		}
-		return strings.TrimSpace(s.Default)
+		if sh := NormalizeShell(s.DefaultShell); sh != "" {
+			return strings.TrimSpace(s.Default), sh
+		}
+		return strings.TrimSpace(s.Default), fb
 	}
 	if cmd := strings.TrimSpace(s.Linux); cmd != "" {
-		return cmd
+		if sh := NormalizeShell(s.LinuxShell); sh != "" {
+			return cmd, sh
+		}
+		if fb != "auto" {
+			return cmd, fb
+		}
+		return cmd, "bash"
 	}
-	return strings.TrimSpace(s.Default)
+	if sh := NormalizeShell(s.DefaultShell); sh != "" {
+		return strings.TrimSpace(s.Default), sh
+	}
+	return strings.TrimSpace(s.Default), fb
 }
 
 // MergeWith 返回用 override 非空字段及环境变量覆写当前命令集后的副本。
@@ -70,6 +119,15 @@ func (s OSCommandSet) MergeWith(override OSCommandSet) OSCommandSet {
 	}
 	if strings.TrimSpace(override.Linux) != "" {
 		out.Linux = override.Linux
+	}
+	if sh := NormalizeShell(override.DefaultShell); sh != "" {
+		out.DefaultShell = sh
+	}
+	if sh := NormalizeShell(override.WindowsShell); sh != "" {
+		out.WindowsShell = sh
+	}
+	if sh := NormalizeShell(override.LinuxShell); sh != "" {
+		out.LinuxShell = sh
 	}
 	if len(s.Env) > 0 || len(override.Env) > 0 {
 		merged := make(map[string]string, len(s.Env)+len(override.Env))

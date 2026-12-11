@@ -36,3 +36,8 @@ var RunnerTemplatesSQL string
 //
 //go:embed 0007_legacy_ui_parity.sql
 var LegacyUIParitySQL string
+
+// CommandShellsSQL 嵌入任务与模板级 setup/teardown 命令行模式（cmd/powershell/bash/sh）增量迁移脚本。
+//
+//go:embed 0008_command_shells.sql
+var CommandShellsSQL string

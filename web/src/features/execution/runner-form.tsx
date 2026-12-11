@@ -12,6 +12,7 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { HelpTip } from '@/shared/help-tip'
+import { defaultShellForScope, inferShellScopeFromOS, type ShellMode } from '@/shared/shell-select'
 import {
   countValidEnv,
   EnvPopupDialog,
@@ -41,8 +42,10 @@ export interface RunnerFormSubmitPayload {
   params: Record<string, unknown>
   extra_cli_args: string
   setup_script: string
+  setup_shell: string
   setup_env?: Record<string, string>
   teardown_script: string
+  teardown_shell: string
   teardown_env?: Record<string, string>
   schedule_type: TemplateScheduleType
   interval_minutes: number
@@ -127,8 +130,10 @@ export function RunnerForm({
   const [timeoutSeconds, setTimeoutSeconds] = useState(initial?.timeout_seconds ?? 3600)
   const [priority, setPriority] = useState(1)
   const [setupScript, setSetupScript] = useState(initial?.setup_script || '')
+  const [setupShell, setSetupShell] = useState<ShellMode>((initial?.setup_shell as ShellMode) || 'auto')
   const [setupEnv, setSetupEnv] = useState<EnvEntry[]>(() => recordToEnvEntries(initial?.setup_env))
   const [teardownScript, setTeardownScript] = useState(initial?.teardown_script || '')
+  const [teardownShell, setTeardownShell] = useState<ShellMode>((initial?.teardown_shell as ShellMode) || 'auto')
   const [teardownEnv, setTeardownEnv] = useState<EnvEntry[]>(() => recordToEnvEntries(initial?.teardown_env))
   const [envTarget, setEnvTarget] = useState<HookEnvTarget | null>(null)
   const [fwParams, setFwParams] = useState<Record<string, unknown>>(() =>
@@ -229,8 +234,10 @@ export function RunnerForm({
     setRequireScreen(Boolean(tpl.require_screen || tpl.params?.require_screen))
     setTimeoutSeconds(tpl.timeout_seconds ?? 3600)
     setSetupScript(tpl.setup_script || '')
+    setSetupShell((tpl.setup_shell as ShellMode) || 'auto')
     setSetupEnv(recordToEnvEntries(tpl.setup_env))
     setTeardownScript(tpl.teardown_script || '')
+    setTeardownShell((tpl.teardown_shell as ShellMode) || 'auto')
     setTeardownEnv(recordToEnvEntries(tpl.teardown_env))
     setExtraCLIArgs(tpl.extra_cli_args || '')
     setFwParams(resolveInitialParams(tpl, projects, frameworks))
@@ -291,8 +298,10 @@ export function RunnerForm({
       params: compactedParams,
       extra_cli_args: extraCLIArgs.trim(),
       setup_script: setupScript.trim(),
+      setup_shell: setupShell === 'auto' ? '' : setupShell,
       setup_env: envEntriesToRecord(setupEnv),
       teardown_script: teardownScript.trim(),
+      teardown_shell: teardownShell === 'auto' ? '' : teardownShell,
       teardown_env: envEntriesToRecord(teardownEnv),
       schedule_type: isTemplate ? scheduleType : 'none',
       interval_minutes: isTemplate && scheduleType === 'interval' ? Math.max(1, intervalMinutes) : 0,
@@ -545,11 +554,14 @@ export function RunnerForm({
 
           <ScriptWithEnvField
             label="任务前执行"
-            tip="每台执行机拉取代码后、执行框架前运行 1 次（支持多行脚本与 {{params.*}}，走 pzagent 脚本执行器，默认工作目录为 pzagent 的 workspace/<项目名>）。点击右侧 ... 配置本阶段环境变量。"
+            tip="每台执行机拉取代码后、执行框架前运行 1 次（支持多行脚本与 {{params.*}}，走 pzagent 脚本执行器，默认工作目录为 pzagent 的 workspace/<项目名>）。右侧可选择命令行模式（Windows 支持 CMD/PowerShell，Linux 支持 Bash/sh）并点击 ... 配置本阶段环境变量。"
             value={setupScript}
             onChange={setSetupScript}
             envCount={countValidEnv(setupEnv)}
             onOpenEnv={() => setEnvTarget('setup')}
+            shell={setupShell === 'auto' ? defaultShellForScope(inferShellScopeFromOS(selectedOS)) : setupShell}
+            shellScope={inferShellScopeFromOS(selectedOS)}
+            onShellChange={setSetupShell}
             placeholder={'可选，支持多行命令，例如：\npip install -r requirements.txt'}
           />
 
@@ -576,11 +588,14 @@ export function RunnerForm({
 
           <ScriptWithEnvField
             label="任务后执行"
-            tip="每台执行机在任务完成、失败或取消后均会运行 1 次（支持多行脚本与 {{params.*}}，默认工作目录为 pzagent 的 workspace/<项目名>）。点击右侧 ... 配置本阶段环境变量。"
+            tip="每台执行机在任务完成、失败或取消后均会运行 1 次（支持多行脚本与 {{params.*}}，默认工作目录为 pzagent 的 workspace/<项目名>）。右侧可选择命令行模式并点击 ... 配置本阶段环境变量。"
             value={teardownScript}
             onChange={setTeardownScript}
             envCount={countValidEnv(teardownEnv)}
             onOpenEnv={() => setEnvTarget('teardown')}
+            shell={teardownShell === 'auto' ? defaultShellForScope(inferShellScopeFromOS(selectedOS)) : teardownShell}
+            shellScope={inferShellScopeFromOS(selectedOS)}
+            onShellChange={setTeardownShell}
             placeholder={'可选，支持多行命令，例如：\n清理临时文件或归档测试机日志'}
           />
         </TabsContent>

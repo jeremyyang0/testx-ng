@@ -114,8 +114,10 @@ func (s *TemplateService) RunTemplateWithOptions(ctx context.Context, id, custom
 		Params:               params,
 		ExtraCLIArgs:         tpl.ExtraCLIArgs,
 		SetupScript:          tpl.SetupScript,
+		SetupShell:           tpl.SetupShell,
 		SetupEnv:             tpl.SetupEnv,
 		TeardownScript:       tpl.TeardownScript,
+		TeardownShell:        tpl.TeardownShell,
 		TeardownEnv:          tpl.TeardownEnv,
 		TimeoutSeconds:       tpl.TimeoutSeconds,
 	})

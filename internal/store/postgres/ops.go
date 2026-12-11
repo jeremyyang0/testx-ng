@@ -220,14 +220,14 @@ func (s *Store) CreateTemplate(ctx context.Context, tpl domain.TaskTemplate) (do
 		INSERT INTO task_templates (
 			id, name, description, project_id, branch, parallelism, preferred_machine_code,
 			target_os_types, require_screen, timeout_seconds,
-			params, extra_cli_args, setup_script, setup_env, teardown_script, teardown_env,
+			params, extra_cli_args, setup_script, setup_shell, setup_env, teardown_script, teardown_shell, teardown_env,
 			schedule_type, cron_expr, interval_minutes, cron_enabled, last_triggered_at, next_run_at
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
 		RETURNING created_at, updated_at
 	`, tpl.ID, tpl.Name, tpl.Description, tpl.ProjectID, tpl.Branch, tpl.Parallelism, tpl.PreferredMachineCode,
 		osJSON, tpl.RequireScreen, tpl.TimeoutSeconds,
-		paramsJSON, tpl.ExtraCLIArgs, tpl.SetupScript, setupEnvJSON, tpl.TeardownScript, teardownEnvJSON,
+		paramsJSON, tpl.ExtraCLIArgs, tpl.SetupScript, tpl.SetupShell, setupEnvJSON, tpl.TeardownScript, tpl.TeardownShell, teardownEnvJSON,
 		tpl.ScheduleType, tpl.CronExpr, tpl.IntervalMinutes, tpl.CronEnabled, tpl.LastTriggeredAt, tpl.NextRunAt).
 		Scan(&tpl.CreatedAt, &tpl.UpdatedAt)
 	if err != nil {
@@ -245,14 +245,15 @@ func (s *Store) UpdateTemplate(ctx context.Context, tpl domain.TaskTemplate) (do
 		UPDATE task_templates
 		SET name = $2, description = $3, project_id = $4, branch = $5, parallelism = $6,
 		    preferred_machine_code = $7, target_os_types = $8, require_screen = $9, timeout_seconds = $10,
-		    params = $11, extra_cli_args = $12, setup_script = $13, setup_env = $14, teardown_script = $15, teardown_env = $16,
-		    schedule_type = $17, cron_expr = $18, interval_minutes = $19, cron_enabled = $20,
-		    last_triggered_at = $21, next_run_at = $22, updated_at = NOW()
+		    params = $11, extra_cli_args = $12, setup_script = $13, setup_shell = $14, setup_env = $15,
+		    teardown_script = $16, teardown_shell = $17, teardown_env = $18,
+		    schedule_type = $19, cron_expr = $20, interval_minutes = $21, cron_enabled = $22,
+		    last_triggered_at = $23, next_run_at = $24, updated_at = NOW()
 		WHERE id = $1
 		RETURNING created_at, updated_at
 	`, tpl.ID, tpl.Name, tpl.Description, tpl.ProjectID, tpl.Branch, tpl.Parallelism, tpl.PreferredMachineCode,
 		osJSON, tpl.RequireScreen, tpl.TimeoutSeconds,
-		paramsJSON, tpl.ExtraCLIArgs, tpl.SetupScript, setupEnvJSON, tpl.TeardownScript, teardownEnvJSON,
+		paramsJSON, tpl.ExtraCLIArgs, tpl.SetupScript, tpl.SetupShell, setupEnvJSON, tpl.TeardownScript, tpl.TeardownShell, teardownEnvJSON,
 		tpl.ScheduleType, tpl.CronExpr, tpl.IntervalMinutes, tpl.CronEnabled, tpl.LastTriggeredAt, tpl.NextRunAt).
 		Scan(&tpl.CreatedAt, &tpl.UpdatedAt)
 	if err != nil {
@@ -264,7 +265,7 @@ func (s *Store) UpdateTemplate(ctx context.Context, tpl domain.TaskTemplate) (do
 const templateSelectColumns = `
 		id, name, description, project_id, branch, parallelism, preferred_machine_code,
 		target_os_types, require_screen, timeout_seconds,
-		params, extra_cli_args, setup_script, setup_env, teardown_script, teardown_env,
+		params, extra_cli_args, setup_script, setup_shell, setup_env, teardown_script, teardown_shell, teardown_env,
 		schedule_type, cron_expr, interval_minutes, cron_enabled, last_triggered_at, next_run_at,
 		created_at, updated_at`
 
@@ -291,13 +292,13 @@ func (s *Store) ListTemplates(ctx context.Context) ([]domain.TaskTemplate, error
 
 func (s *Store) scanTemplate(row interface{ Scan(dest ...any) error }) (domain.TaskTemplate, error) {
 	var t domain.TaskTemplate
-	var desc, branch, prefMachine, extraCLI, setupScript, teardownScript, scheduleType, cronExpr *string
+	var desc, branch, prefMachine, extraCLI, setupScript, setupShell, teardownScript, teardownShell, scheduleType, cronExpr *string
 	var osB, paramsB, setupEnvB, teardownEnvB []byte
 	var lastTrig, nextRun *time.Time
 	err := row.Scan(
 		&t.ID, &t.Name, &desc, &t.ProjectID, &branch, &t.Parallelism, &prefMachine,
 		&osB, &t.RequireScreen, &t.TimeoutSeconds,
-		&paramsB, &extraCLI, &setupScript, &setupEnvB, &teardownScript, &teardownEnvB,
+		&paramsB, &extraCLI, &setupScript, &setupShell, &setupEnvB, &teardownScript, &teardownShell, &teardownEnvB,
 		&scheduleType, &cronExpr, &t.IntervalMinutes, &t.CronEnabled, &lastTrig, &nextRun,
 		&t.CreatedAt, &t.UpdatedAt,
 	)
@@ -319,8 +320,14 @@ func (s *Store) scanTemplate(row interface{ Scan(dest ...any) error }) (domain.T
 	if setupScript != nil {
 		t.SetupScript = *setupScript
 	}
+	if setupShell != nil {
+		t.SetupShell = *setupShell
+	}
 	if teardownScript != nil {
 		t.TeardownScript = *teardownScript
+	}
+	if teardownShell != nil {
+		t.TeardownShell = *teardownShell
 	}
 	if scheduleType != nil {
 		t.ScheduleType = *scheduleType

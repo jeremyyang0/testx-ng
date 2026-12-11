@@ -23,6 +23,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
 import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
@@ -30,6 +31,13 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { StatusBadge } from '@/shared/status-badge'
 import { HelpTip } from '@/shared/help-tip'
+import {
+  ShellSelect,
+  defaultShellForScope,
+  inferShellScopeFromOS,
+  shellBadgeLabel,
+  type ShellMode,
+} from '@/shared/shell-select'
 import { MachineSystem } from '@/features/machines/system-icon'
 import { AnsiLog } from '@/features/execution/ansi-log'
 
@@ -50,6 +58,7 @@ export default function MachinesPage() {
   const [terminalMachine, setTerminalMachine] = useState<Machine | null>(null)
   const [cmdInput, setCmdInput] = useState('')
   const [cmdCwd, setCmdCwd] = useState('')
+  const [cmdShell, setCmdShell] = useState<ShellMode>('auto')
   const [terminalOut, setTerminalOut] = useState('')
   const [runningCmdId, setRunningCmdId] = useState('')
   const abortRef = useRef<AbortController | null>(null)
@@ -103,11 +112,16 @@ export default function MachinesPage() {
     const ctrl = new AbortController()
     abortRef.current = ctrl
     setRunningCmdId('pending')
-    setTerminalOut((prev) => `${prev}$ ${cmdInput}\n`)
+    setTerminalOut((prev) => `${prev}[${shellBadgeLabel(cmdShell)}]$ ${cmdInput}\n`)
     try {
       await streamMachineDebugCommand(
         terminalMachine.machine_code,
-        { command: cmdInput, cwd: cmdCwd.trim() || undefined, timeout_seconds: 120 },
+        {
+          command: cmdInput,
+          cwd: cmdCwd.trim() || undefined,
+          shell: cmdShell,
+          timeout_seconds: 120,
+        },
         (ev) => {
           if (ev.type === 'started' && typeof ev.execution_id === 'string') {
             setRunningCmdId(ev.execution_id)
@@ -235,6 +249,7 @@ export default function MachinesPage() {
                             title="远程命令调试"
                             onClick={() => {
                               setTerminalMachine(m)
+                              setCmdShell(defaultShellForScope(inferShellScopeFromOS(m.os_type)))
                               setTerminalOut('')
                               setCmdInput('')
                             }}
@@ -298,20 +313,20 @@ export default function MachinesPage() {
               <HelpTip content="直连测试机流式 NDJSON 调试接口，与测试执行槽位相互独立，互不阻塞。" />
             </SheetTitle>
           </SheetHeader>
-          <div className="mt-4 flex flex-1 flex-col gap-3 overflow-hidden">
-            <div className="flex gap-2">
+          <div className="mt-2 flex flex-1 flex-col gap-3 overflow-hidden px-4 pb-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <ShellSelect
+                scope={inferShellScopeFromOS(terminalMachine?.os_type)}
+                value={cmdShell}
+                onChange={setCmdShell}
+                ariaLabel="远程调试命令行模式"
+                className="h-8"
+              />
               <Input
                 value={cmdCwd}
                 onChange={(e) => setCmdCwd(e.target.value)}
                 placeholder="工作目录（默认 Agent workspace）"
-                className="w-48 font-mono text-xs"
-              />
-              <Input
-                value={cmdInput}
-                onChange={(e) => setCmdInput(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void runDebugCommand()}
-                placeholder="输入命令，例如 hostname / dir / uname -a"
-                className="flex-1 font-mono text-xs"
+                className="h-8 flex-1 font-mono text-xs"
               />
               {runningCmdId ? (
                 <Button variant="destructive" size="sm" onClick={cancelDebug}>
@@ -323,6 +338,23 @@ export default function MachinesPage() {
                 </Button>
               )}
             </div>
+            <Textarea
+              rows={2}
+              value={cmdInput}
+              onChange={(e) => setCmdInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  void runDebugCommand()
+                }
+              }}
+              placeholder={
+                inferShellScopeFromOS(terminalMachine?.os_type) === 'windows'
+                  ? '输入命令（支持多行，Shift+Enter 换行，Enter 执行），如 hostname / $PSVersionTable.PSEdition'
+                  : '输入命令（支持多行，Shift+Enter 换行，Enter 执行），如 uname -a / pwd'
+              }
+              className="min-h-[56px] font-mono text-xs leading-relaxed"
+            />
             <div className="log-viewer flex-1 overflow-auto rounded-lg border bg-zinc-950 p-3 font-mono text-xs text-zinc-100">
               {terminalOut ? <AnsiLog content={terminalOut} /> : <span className="text-zinc-500">等待输入命令...</span>}
             </div>

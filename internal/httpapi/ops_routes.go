@@ -271,8 +271,10 @@ type templatePayload struct {
 	Params               map[string]any    `json:"params,omitempty"`
 	ExtraCLIArgs         string            `json:"extra_cli_args,omitempty"`
 	SetupScript          string            `json:"setup_script,omitempty"`
+	SetupShell           string            `json:"setup_shell,omitempty"`
 	SetupEnv             map[string]string `json:"setup_env,omitempty"`
 	TeardownScript       string            `json:"teardown_script,omitempty"`
+	TeardownShell        string            `json:"teardown_shell,omitempty"`
 	TeardownEnv          map[string]string `json:"teardown_env,omitempty"`
 	ScheduleType         string            `json:"schedule_type,omitempty" enum:",none,interval,cron"`
 	CronExpr             string            `json:"cron_expr,omitempty"`
@@ -329,8 +331,10 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
 			Params:               in.Body.Params,
 			ExtraCLIArgs:         in.Body.ExtraCLIArgs,
 			SetupScript:          in.Body.SetupScript,
+			SetupShell:           in.Body.SetupShell,
 			SetupEnv:             in.Body.SetupEnv,
 			TeardownScript:       in.Body.TeardownScript,
+			TeardownShell:        in.Body.TeardownShell,
 			TeardownEnv:          in.Body.TeardownEnv,
 			ScheduleType:         in.Body.ScheduleType,
 			CronExpr:             in.Body.CronExpr,
@@ -367,8 +371,10 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
 			Params:               in.Body.Params,
 			ExtraCLIArgs:         in.Body.ExtraCLIArgs,
 			SetupScript:          in.Body.SetupScript,
+			SetupShell:           in.Body.SetupShell,
 			SetupEnv:             in.Body.SetupEnv,
 			TeardownScript:       in.Body.TeardownScript,
+			TeardownShell:        in.Body.TeardownShell,
 			TeardownEnv:          in.Body.TeardownEnv,
 			ScheduleType:         in.Body.ScheduleType,
 			CronExpr:             in.Body.CronExpr,

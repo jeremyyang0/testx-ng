@@ -145,8 +145,10 @@ export default function ExecutionListPage() {
         params: payload.params,
         extra_cli_args: payload.extra_cli_args || undefined,
         setup_script: payload.setup_script || undefined,
+        setup_shell: payload.setup_shell || undefined,
         setup_env: payload.setup_env,
         teardown_script: payload.teardown_script || undefined,
+        teardown_shell: payload.teardown_shell || undefined,
         teardown_env: payload.teardown_env,
       }),
     onSuccess: (created) => {

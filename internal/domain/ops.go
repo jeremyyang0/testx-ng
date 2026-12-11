@@ -45,8 +45,10 @@ type TaskTemplate struct {
 	Params               map[string]any    `json:"params,omitempty"`
 	ExtraCLIArgs         string            `json:"extra_cli_args,omitempty"`
 	SetupScript          string            `json:"setup_script,omitempty"`
+	SetupShell           string            `json:"setup_shell,omitempty"`
 	SetupEnv             map[string]string `json:"setup_env,omitempty"`
 	TeardownScript       string            `json:"teardown_script,omitempty"`
+	TeardownShell        string            `json:"teardown_shell,omitempty"`
 	TeardownEnv          map[string]string `json:"teardown_env,omitempty"`
 	ScheduleType         string            `json:"schedule_type"` // none / interval / cron
 	CronExpr             string            `json:"cron_expr,omitempty"`

@@ -11,6 +11,9 @@ export interface OSCommandSet {
   default?: string
   windows?: string
   linux?: string
+  default_shell?: string
+  windows_shell?: string
+  linux_shell?: string
   env?: Record<string, string>
 }
 
@@ -154,8 +157,10 @@ export interface Task {
   params?: Record<string, unknown>
   extra_cli_args?: string
   setup_script?: string
+  setup_shell?: string
   setup_env?: Record<string, string>
   teardown_script?: string
+  teardown_shell?: string
   teardown_env?: Record<string, string>
   timeout_seconds: number
   priority?: number
@@ -265,8 +270,10 @@ export interface TaskTemplate {
   params?: Record<string, unknown>
   extra_cli_args?: string
   setup_script?: string
+  setup_shell?: string
   setup_env?: Record<string, string>
   teardown_script?: string
+  teardown_shell?: string
   teardown_env?: Record<string, string>
   schedule_type?: TemplateScheduleType
   cron_expr?: string

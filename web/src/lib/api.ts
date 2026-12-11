@@ -234,8 +234,10 @@ export const api = {
     params?: Record<string, unknown>
     extra_cli_args?: string
     setup_script?: string
+    setup_shell?: string
     setup_env?: Record<string, string>
     teardown_script?: string
+    teardown_shell?: string
     teardown_env?: Record<string, string>
     timeout_seconds?: number
     priority?: number

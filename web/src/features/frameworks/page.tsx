@@ -7,6 +7,7 @@ import { useAuth } from '@/app/auth'
 import type { Framework, OSCommandSet } from '@/lib/types'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { HelpTip } from '@/shared/help-tip'
+import { ShellSelect, type ShellMode } from '@/shared/shell-select'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
@@ -35,6 +36,9 @@ interface StageDraft {
   defaultCmd: string
   windowsCmd: string
   linuxCmd: string
+  defaultShell: ShellMode
+  windowsShell: ShellMode
+  linuxShell: ShellMode
   env: EnvEntry[]
 }
 
@@ -48,13 +52,24 @@ const ENV_TARGET_LABELS: Record<EnvTargetKey, string> = {
   aggregate: 'Aggregate（Allure 聚合与报告发布）',
 }
 
-const emptyStage = (): StageDraft => ({ defaultCmd: '', windowsCmd: '', linuxCmd: '', env: [] })
+const emptyStage = (): StageDraft => ({
+  defaultCmd: '',
+  windowsCmd: '',
+  linuxCmd: '',
+  defaultShell: 'auto',
+  windowsShell: 'cmd',
+  linuxShell: 'bash',
+  env: [],
+})
 
 function stageFromSpec(set?: OSCommandSet): StageDraft {
   return {
     defaultCmd: set?.default || '',
     windowsCmd: set?.windows || '',
     linuxCmd: set?.linux || '',
+    defaultShell: (set?.default_shell as ShellMode) || 'auto',
+    windowsShell: (set?.windows_shell as ShellMode) || 'cmd',
+    linuxShell: (set?.linux_shell as ShellMode) || 'bash',
     env: recordToEnvEntries(set?.env),
   }
 }
@@ -69,6 +84,9 @@ function stageToSpec(d: StageDraft): OSCommandSet | undefined {
     default: def || undefined,
     windows: win || undefined,
     linux: lin || undefined,
+    default_shell: d.defaultShell && d.defaultShell !== 'auto' ? d.defaultShell : undefined,
+    windows_shell: win ? d.windowsShell || 'cmd' : undefined,
+    linux_shell: lin ? d.linuxShell || 'bash' : undefined,
     env,
   }
 }
@@ -95,15 +113,23 @@ function StageCommandRow({
 
   return (
     <div className="space-y-2 rounded-lg border p-3">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <Label className="inline-flex items-center gap-1.5 text-sm font-medium">
           {title}
           {required && <span className="text-destructive">*</span>}
           <HelpTip content={tip} />
         </Label>
-        <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={() => setShowOS((v) => !v)}>
-          {showOS ? '收起分 OS' : 'Windows / Linux'}
-        </Button>
+        <div className="flex items-center gap-1.5">
+          <ShellSelect
+            scope="any"
+            value={draft.defaultShell}
+            onChange={(next) => onChange({ ...draft, defaultShell: next })}
+            ariaLabel={`${title}默认命令行模式`}
+          />
+          <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setShowOS((v) => !v)}>
+            {showOS ? '收起分 OS' : 'Windows / Linux'}
+          </Button>
+        </div>
       </div>
       <div className="flex items-start gap-1.5">
         <Textarea
@@ -131,21 +157,43 @@ function StageCommandRow({
         </Button>
       </div>
       {showOS && (
-        <div className="grid gap-2 sm:grid-cols-2">
-          <Textarea
-            rows={2}
-            value={draft.windowsCmd}
-            onChange={(e) => onChange({ ...draft, windowsCmd: e.target.value })}
-            placeholder="Windows 专属脚本（可选，支持多行）"
-            className="min-h-[56px] font-mono text-xs leading-relaxed"
-          />
-          <Textarea
-            rows={2}
-            value={draft.linuxCmd}
-            onChange={(e) => onChange({ ...draft, linuxCmd: e.target.value })}
-            placeholder="Linux / 麒麟 / 统信专属脚本（可选，支持多行）"
-            className="min-h-[56px] font-mono text-xs leading-relaxed"
-          />
+        <div className="grid gap-2.5 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Windows 专属</span>
+              <ShellSelect
+                scope="windows"
+                value={draft.windowsShell}
+                onChange={(next) => onChange({ ...draft, windowsShell: next })}
+                ariaLabel={`${title}Windows命令行模式`}
+              />
+            </div>
+            <Textarea
+              rows={2}
+              value={draft.windowsCmd}
+              onChange={(e) => onChange({ ...draft, windowsCmd: e.target.value })}
+              placeholder="Windows 专属脚本（可选，支持多行）"
+              className="min-h-[56px] font-mono text-xs leading-relaxed"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Linux / 麒麟 / 统信专属</span>
+              <ShellSelect
+                scope="linux"
+                value={draft.linuxShell}
+                onChange={(next) => onChange({ ...draft, linuxShell: next })}
+                ariaLabel={`${title}Linux命令行模式`}
+              />
+            </div>
+            <Textarea
+              rows={2}
+              value={draft.linuxCmd}
+              onChange={(e) => onChange({ ...draft, linuxCmd: e.target.value })}
+              placeholder="Linux / 麒麟 / 统信专属脚本（可选，支持多行）"
+              className="min-h-[56px] font-mono text-xs leading-relaxed"
+            />
+          </div>
         </div>
       )}
     </div>

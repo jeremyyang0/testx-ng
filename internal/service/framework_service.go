@@ -179,6 +179,10 @@ func validateFramework(fw domain.Framework) error {
 // ResolvedCommands 表示按项目覆写与目标机器 OS 合并渲染后的最终执行命令及各阶段环境变量。
 type ResolvedCommands struct {
 	Shell                 string
+	SetupShell            string
+	CollectShell          string
+	RunShell              string
+	TeardownShell         string
 	Workdir               string
 	Env                   map[string]string
 	SetupEnv              map[string]string
@@ -242,14 +246,19 @@ func ResolveExecutionCommandsWithExtra(
 		return ResolvedCommands{}, fmt.Errorf("未知执行阶段或角色: %s", stage)
 	}
 
-	rawRun := primarySet.Resolve(targetOSType)
+	baseShell := domain.NormalizeShell(spec.Shell)
+	if baseShell == "" {
+		baseShell = "auto"
+	}
+
+	rawRun, runShell := primarySet.ResolveWithShell(targetOSType, baseShell)
 	if rawRun == "" {
 		return ResolvedCommands{}, fmt.Errorf("框架 %s 未配置阶段 %s 在系统 %s 下的命令", fw.Name, stage, targetOSType)
 	}
 
-	rawSetup := spec.Setup.Resolve(targetOSType)
-	rawTeardown := spec.Teardown.Resolve(targetOSType)
-	rawCollect := spec.Commands.Collect.Resolve(targetOSType)
+	rawSetup, setupShell := spec.Setup.ResolveWithShell(targetOSType, baseShell)
+	rawTeardown, teardownShell := spec.Teardown.ResolveWithShell(targetOSType, baseShell)
+	rawCollect, collectShell := spec.Commands.Collect.ResolveWithShell(targetOSType, baseShell)
 
 	collectCLIArgs := BuildStageCLIArgs(fw.Params, params, "collect", targetOSType, "")
 	runCLIArgs := BuildStageCLIArgs(fw.Params, params, stage, targetOSType, extraCLIArgs)
@@ -273,10 +282,6 @@ func ResolveExecutionCommandsWithExtra(
 		runEnv["TESTX_CLI_ARGS"] = runCLIArgs
 	}
 
-	shell := strings.TrimSpace(spec.Shell)
-	if shell == "" {
-		shell = "auto"
-	}
 	workdir := strings.TrimSpace(spec.Workdir)
 	if workdir == "" {
 		workdir = "."
@@ -295,7 +300,11 @@ func ResolveExecutionCommandsWithExtra(
 	}
 
 	return ResolvedCommands{
-		Shell:                 shell,
+		Shell:                 baseShell,
+		SetupShell:            setupShell,
+		CollectShell:          collectShell,
+		RunShell:              runShell,
+		TeardownShell:         teardownShell,
 		Workdir:               workdir,
 		Env:                   globalEnv,
 		SetupEnv:              setupEnv,

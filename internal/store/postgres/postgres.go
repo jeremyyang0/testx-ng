@@ -70,7 +70,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.RunnerTemplatesSQL); err != nil {
 		return err
 	}
-	_, err := s.pool.Exec(ctx, migrations.LegacyUIParitySQL)
+	if _, err := s.pool.Exec(ctx, migrations.LegacyUIParitySQL); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, migrations.CommandShellsSQL)
 	return err
 }
 
@@ -516,14 +519,14 @@ func (s *Store) CreateTask(ctx context.Context, task domain.Task) (domain.Task, 
 			id, name, description, template_id, project_id, framework_name, framework_snapshot, status, queue_state,
 			result, progress, summary, error_message, result_url, framework_finalized,
 			execution_mode, parallelism, preferred_machine_code, target_os_types, branch, params, extra_cli_args,
-			setup_script, setup_env, teardown_script, teardown_env,
+			setup_script, setup_shell, setup_env, teardown_script, teardown_shell, teardown_env,
 			retry_targets, coordinator_info, timeout_seconds, priority
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
 		RETURNING created_at, updated_at
 	`, task.ID, task.Name, task.Description, task.TemplateID, task.ProjectID, task.FrameworkName, snapB, task.Status, task.QueueState,
 		task.Result, task.Progress, task.Summary, task.ErrorMessage, task.ResultURL, task.FrameworkFinalized,
 		task.ExecutionMode, task.Parallelism, task.PreferredMachineCode, osB, task.Branch, paramsB, task.ExtraCLIArgs,
-		task.SetupScript, setupEnvB, task.TeardownScript, teardownEnvB,
+		task.SetupScript, task.SetupShell, setupEnvB, task.TeardownScript, task.TeardownShell, teardownEnvB,
 		retryB, coordB, task.TimeoutSeconds, task.Priority,
 	).Scan(&task.CreatedAt, &task.UpdatedAt)
 	if err != nil {
@@ -536,7 +539,7 @@ const taskSelectColumns = `
 		id, name, description, template_id, project_id, framework_name, framework_snapshot, status, queue_state,
 		result, progress, summary, error_message, result_url, framework_finalized,
 		execution_mode, parallelism, preferred_machine_code, target_os_types, branch, params, extra_cli_args,
-		setup_script, setup_env, teardown_script, teardown_env,
+		setup_script, setup_shell, setup_env, teardown_script, teardown_shell, teardown_env,
 		retry_targets, coordinator_info, timeout_seconds, priority, total_cases, passed_cases, failed_cases, error_cases, skipped_cases,
 		started_at, completed_at, created_at, updated_at`
 
@@ -581,12 +584,12 @@ func (s *Store) ListTasksByTemplate(ctx context.Context, templateID string) ([]d
 func (s *Store) scanTask(row pgx.Row) (domain.Task, error) {
 	var t domain.Task
 	var snapB, osB, paramsB, setupEnvB, teardownEnvB, retryB, coordB []byte
-	var desc, tplID, res, summary, errMsg, resURL, prefMachine, branch, extraCLI, setupScript, teardownScript *string
+	var desc, tplID, res, summary, errMsg, resURL, prefMachine, branch, extraCLI, setupScript, setupShell, teardownScript, teardownShell *string
 	err := row.Scan(
 		&t.ID, &t.Name, &desc, &tplID, &t.ProjectID, &t.FrameworkName, &snapB, &t.Status, &t.QueueState,
 		&res, &t.Progress, &summary, &errMsg, &resURL, &t.FrameworkFinalized,
 		&t.ExecutionMode, &t.Parallelism, &prefMachine, &osB, &branch, &paramsB, &extraCLI,
-		&setupScript, &setupEnvB, &teardownScript, &teardownEnvB,
+		&setupScript, &setupShell, &setupEnvB, &teardownScript, &teardownShell, &teardownEnvB,
 		&retryB, &coordB, &t.TimeoutSeconds, &t.Priority, &t.TotalCases, &t.PassedCases, &t.FailedCases, &t.ErrorCases, &t.SkippedCases,
 		&t.StartedAt, &t.CompletedAt, &t.CreatedAt, &t.UpdatedAt,
 	)
@@ -623,8 +626,14 @@ func (s *Store) scanTask(row pgx.Row) (domain.Task, error) {
 	if setupScript != nil {
 		t.SetupScript = *setupScript
 	}
+	if setupShell != nil {
+		t.SetupShell = *setupShell
+	}
 	if teardownScript != nil {
 		t.TeardownScript = *teardownScript
+	}
+	if teardownShell != nil {
+		t.TeardownShell = *teardownShell
 	}
 	_ = json.Unmarshal(snapB, &t.FrameworkSnapshot)
 	_ = json.Unmarshal(osB, &t.TargetOSTypes)

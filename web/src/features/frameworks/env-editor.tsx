@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { HelpTip } from '@/shared/help-tip'
+import { ShellSelect, type ShellMode, type ShellScope } from '@/shared/shell-select'
 
 export interface EnvEntry {
   key: string
@@ -95,6 +96,9 @@ export function ScriptWithEnvField({
   onOpenEnv,
   placeholder,
   rows = 3,
+  shell,
+  shellScope = 'any',
+  onShellChange,
 }: {
   label: string
   tip: string
@@ -104,13 +108,26 @@ export function ScriptWithEnvField({
   onOpenEnv: () => void
   placeholder: string
   rows?: number
+  shell?: string
+  shellScope?: ShellScope
+  onShellChange?: (next: ShellMode) => void
 }) {
   return (
     <div className="space-y-1.5">
-      <Label className="inline-flex items-center gap-1.5 text-sm font-medium">
-        {label}
-        <HelpTip content={tip} />
-      </Label>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Label className="inline-flex items-center gap-1.5 text-sm font-medium">
+          {label}
+          <HelpTip content={tip} />
+        </Label>
+        {onShellChange && (
+          <ShellSelect
+            scope={shellScope}
+            value={shell}
+            onChange={onShellChange}
+            ariaLabel={`${label}命令行模式`}
+          />
+        )}
+      </div>
       <div className="flex items-start gap-1.5">
         <Textarea
           rows={rows}

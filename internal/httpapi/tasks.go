@@ -26,8 +26,10 @@ type createTaskInput struct {
 		Params               map[string]any    `json:"params,omitempty" required:"false"`
 		ExtraCLIArgs         string            `json:"extra_cli_args,omitempty" required:"false"`
 		SetupScript          string            `json:"setup_script,omitempty" required:"false"`
+		SetupShell           string            `json:"setup_shell,omitempty" required:"false"`
 		SetupEnv             map[string]string `json:"setup_env,omitempty" required:"false"`
 		TeardownScript       string            `json:"teardown_script,omitempty" required:"false"`
+		TeardownShell        string            `json:"teardown_shell,omitempty" required:"false"`
 		TeardownEnv          map[string]string `json:"teardown_env,omitempty" required:"false"`
 		TimeoutSeconds       int               `json:"timeout_seconds" required:"false" minimum:"0" default:"3600"`
 		Priority             int               `json:"priority" required:"false" minimum:"1" maximum:"10" default:"1"`
@@ -111,8 +113,10 @@ func registerTaskRoutes(r *chi.Mux, api huma.API, svc *service.BridgeService) {
 			Params:               in.Body.Params,
 			ExtraCLIArgs:         in.Body.ExtraCLIArgs,
 			SetupScript:          in.Body.SetupScript,
+			SetupShell:           in.Body.SetupShell,
 			SetupEnv:             in.Body.SetupEnv,
 			TeardownScript:       in.Body.TeardownScript,
+			TeardownShell:        in.Body.TeardownShell,
 			TeardownEnv:          in.Body.TeardownEnv,
 			TimeoutSeconds:       in.Body.TimeoutSeconds,
 			Priority:             in.Body.Priority,

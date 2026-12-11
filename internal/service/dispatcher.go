@@ -666,6 +666,8 @@ func buildBridgeExecutionPayload(
 
 	setupCmd := cmds.SetupCommand
 	teardownCmd := cmds.TeardownCommand
+	setupShell := cmds.SetupShell
+	teardownShell := cmds.TeardownShell
 	setupEnv := cloneStringMap(cmds.SetupEnv)
 	teardownEnv := cloneStringMap(cmds.TeardownEnv)
 
@@ -674,8 +676,14 @@ func buildBridgeExecutionPayload(
 		if rendered := renderCommandTemplate(task.SetupScript, task.Params, task.RetryTargets, task.Branch); rendered != "" {
 			setupCmd = rendered
 		}
+		if sh := domain.NormalizeShell(task.SetupShell); sh != "" {
+			setupShell = sh
+		}
 		if rendered := renderCommandTemplate(task.TeardownScript, task.Params, task.RetryTargets, task.Branch); rendered != "" {
 			teardownCmd = rendered
+		}
+		if sh := domain.NormalizeShell(task.TeardownShell); sh != "" {
+			teardownShell = sh
 		}
 		if renderedEnv := renderEnvMap(task.SetupEnv, task.Params, task.RetryTargets, task.Branch); len(renderedEnv) > 0 {
 			setupEnv = mergeStringMaps(setupEnv, renderedEnv)
@@ -695,6 +703,10 @@ func buildBridgeExecutionPayload(
 		"branch":                          nullableString(task.Branch),
 		"workdir":                         cmds.Workdir,
 		"shell":                           cmds.Shell,
+		"setup_shell":                     nullableString(setupShell),
+		"collect_shell":                   nullableString(cmds.CollectShell),
+		"run_shell":                       nullableString(cmds.RunShell),
+		"teardown_shell":                  nullableString(teardownShell),
 		"setup_command":                   nullableString(setupCmd),
 		"collect_command":                 nullableString(collectCmd),
 		"run_command":                     cmds.RunCommand,

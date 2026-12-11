@@ -23,6 +23,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Editor, EmptyTableRow, IconButton, Page, TablePagination, safeHref } from '@/shared/legacy-ui'
+import { shellBadgeLabel } from '@/shared/shell-select'
 import { StatusBadge } from '@/shared/status-badge'
 import { AnsiLog } from '@/features/execution/ansi-log'
 import { TaskActions, isTerminalTask, unhandledFailure } from '@/features/execution/actions'
@@ -137,14 +138,20 @@ export default function ExecutionDetailPage() {
   }, [logBatches])
 
   const mergedLogs = useMemo(() => {
-    const lines: string[] = []
+    const out: string[] = []
     for (const batch of logBatches) {
       if (logMachine !== '__all__' && batch.machine_code !== logMachine) continue
       for (const item of batch.items || []) {
-        lines.push(`[${batch.machine_code}][${item.stream}] ${item.content}`)
+        const chunk = item.content || ''
+        if (!chunk) continue
+        if (out.length === 0 || out[out.length - 1].endsWith('\n')) {
+          out.push(`[${batch.machine_code}][${item.stream}] ${chunk}`)
+        } else {
+          out.push(chunk)
+        }
       }
     }
-    return lines.join('')
+    return out.join('')
   }, [logBatches, logMachine])
 
   const failedCount = (task?.failed_cases || 0) + (task?.error_cases || 0)
@@ -581,7 +588,14 @@ export default function ExecutionDetailPage() {
 
           {task.setup_script && (
             <div className="space-y-2">
-              <h2 className="text-base font-medium">任务前执行</h2>
+              <div className="flex items-center gap-2">
+                <h2 className="text-base font-medium">任务前执行</h2>
+                {task.setup_shell && (
+                  <Badge variant="outline" className="font-mono text-xs">
+                    {shellBadgeLabel(task.setup_shell)}
+                  </Badge>
+                )}
+              </div>
               <pre className="whitespace-pre-wrap break-all rounded-md border bg-muted/40 p-3 font-mono text-xs">
                 {task.setup_script}
               </pre>
@@ -621,7 +635,14 @@ export default function ExecutionDetailPage() {
 
           {task.teardown_script && (
             <div className="space-y-2">
-              <h2 className="text-base font-medium">任务后执行</h2>
+              <div className="flex items-center gap-2">
+                <h2 className="text-base font-medium">任务后执行</h2>
+                {task.teardown_shell && (
+                  <Badge variant="outline" className="font-mono text-xs">
+                    {shellBadgeLabel(task.teardown_shell)}
+                  </Badge>
+                )}
+              </div>
               <pre className="whitespace-pre-wrap break-all rounded-md border bg-muted/40 p-3 font-mono text-xs">
                 {task.teardown_script}
               </pre>

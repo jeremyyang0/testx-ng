@@ -43,9 +43,11 @@ type Task struct {
 	Params               map[string]any    `json:"params,omitempty"`
 	ExtraCLIArgs         string            `json:"extra_cli_args,omitempty"`
 	SetupScript          string            `json:"setup_script,omitempty"`
-	SetupEnv           map[string]string `json:"setup_env,omitempty"`
-	TeardownScript     string            `json:"teardown_script,omitempty"`
-	TeardownEnv        map[string]string `json:"teardown_env,omitempty"`
+	SetupShell           string            `json:"setup_shell,omitempty"`
+	SetupEnv             map[string]string `json:"setup_env,omitempty"`
+	TeardownScript       string            `json:"teardown_script,omitempty"`
+	TeardownShell        string            `json:"teardown_shell,omitempty"`
+	TeardownEnv          map[string]string `json:"teardown_env,omitempty"`
 	RetryTargets       []RetryTarget     `json:"retry_targets,omitempty"`
 	CoordinatorInfo    CoordinatorInfo   `json:"coordinator_info"`
 	TimeoutSeconds     int               `json:"timeout_seconds"`
