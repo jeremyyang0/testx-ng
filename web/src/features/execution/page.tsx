@@ -1,38 +1,134 @@
 import { useMemo, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ExternalLink, Play, RefreshCw, Square } from 'lucide-react'
+import { Plus, RefreshCw, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatTime } from '@/lib/api'
+import type { FailureAnalysis, Project, Task } from '@/lib/types'
 import { useAuth } from '@/app/auth'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Badge } from '@/components/ui/badge'
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { StatusBadge } from '@/shared/status-badge'
+import { CircularProgress } from '@/shared/circular-progress'
+import { Editor, EmptyTableRow, IconButton, Page, TablePagination } from '@/shared/legacy-ui'
+import { StatusBadge, statusLabels } from '@/shared/status-badge'
 import { CaseSummary } from '@/features/execution/case-summary'
 import { RunnerForm, type RunnerFormSubmitPayload } from '@/features/execution/runner-form'
+import {
+  TaskActions,
+  isFailureHandled,
+  isTerminalTask,
+  taskHasFailure,
+  unhandledFailure,
+} from '@/features/execution/actions'
+
+const FILTER_STATUSES = [
+  'queued',
+  'preparing',
+  'collecting',
+  'running',
+  'aggregating',
+  'completed',
+  'failed',
+  'cancelled',
+  'timeout',
+  'error',
+] as const
+
+function TopologyCell({ task }: { task: Task }) {
+  const parallelism = Math.max(1, Number(task.parallelism || 1))
+  const isDistributed = task.execution_mode === 'distributed' || parallelism > 1
+  const osList = Array.isArray(task.target_os_types) ? task.target_os_types.filter(Boolean) : []
+  const hostText = task.preferred_machine_code || (task.status === 'queued' ? '待分配' : '自动分配')
+  return (
+    <div className="space-y-1 text-xs">
+      <div className="flex flex-wrap items-center gap-1">
+        <Badge variant="secondary" className="px-1.5 py-0 text-[11px] font-normal">
+          {isDistributed ? `分布式 ×${parallelism}` : '独立'}
+        </Badge>
+        <span className="text-foreground">{hostText}</span>
+      </div>
+      {osList.length > 0 && (
+        <div className="truncate text-muted-foreground" title={osList.join(' / ')}>
+          {osList.join(' / ')}
+        </div>
+      )}
+    </div>
+  )
+}
 
 export default function ExecutionListPage() {
   const qc = useQueryClient()
+  const location = useLocation()
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const { can } = useAuth()
   const canCreate = can('post/api/v1/tasks')
-  const canCancel = can('post/api/v1/tasks/{task_id}/cancel')
-  const [search, setSearch] = useState('')
-  const [open, setOpen] = useState(false)
+
+  const [filterKeyword, setFilterKeyword] = useState('')
+  const [filterProject, setFilterProject] = useState(() => searchParams.get('project_id') || '__all__')
+  const [filterStatus, setFilterStatus] = useState(() => searchParams.get('status') || '__all__')
+  const [filterFailureStatus, setFilterFailureStatus] = useState(
+    () => searchParams.get('failure_status') || '__all__',
+  )
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(10)
+
+  const createOpen = searchParams.get('create') === 'true'
+  const openCreate = () =>
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev)
+        next.set('create', 'true')
+        return next
+      },
+      { replace: true },
+    )
+  const closeCreate = () =>
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev)
+        next.delete('create')
+        return next
+      },
+      { replace: true },
+    )
 
   const { data: tasks = [], isFetching, refetch } = useQuery({
     queryKey: ['tasks'],
     queryFn: api.listTasks,
-    refetchInterval: 4000,
+    refetchInterval: 5000,
   })
   const { data: projects = [] } = useQuery({ queryKey: ['projects'], queryFn: api.listProjects })
   const { data: frameworks = [] } = useQuery({ queryKey: ['frameworks'], queryFn: api.listFrameworks })
   const { data: machines = [] } = useQuery({ queryKey: ['machines'], queryFn: api.listMachines })
   const { data: templates = [] } = useQuery({ queryKey: ['templates'], queryFn: api.listTemplates })
+  const { data: triageItems = [] } = useQuery({
+    queryKey: ['failure-analyses', 'all'],
+    queryFn: () => api.listFailureAnalyses('all'),
+    refetchInterval: 8000,
+  })
+
+  const projectMap = useMemo(() => {
+    const map = new Map<string, Project>()
+    for (const p of projects) map.set(p.id, p)
+    return map
+  }, [projects])
+
+  const analysisMap = useMemo(() => {
+    const map = new Map<string, FailureAnalysis>()
+    for (const item of triageItems) {
+      if (item.analysis) map.set(item.task.id, item.analysis)
+    }
+    return map
+  }, [triageItems])
+
+  const refreshAll = () => {
+    void qc.invalidateQueries({ queryKey: ['tasks'] })
+    void qc.invalidateQueries({ queryKey: ['failure-analyses'] })
+  }
 
   const createMutation = useMutation({
     mutationFn: (payload: RunnerFormSubmitPayload) =>
@@ -45,6 +141,7 @@ export default function ExecutionListPage() {
         preferred_machine_code: payload.preferred_machine_code || undefined,
         target_os_types: payload.target_os_types,
         timeout_seconds: payload.timeout_seconds,
+        priority: payload.priority,
         params: payload.params,
         extra_cli_args: payload.extra_cli_args || undefined,
         setup_script: payload.setup_script || undefined,
@@ -53,164 +150,281 @@ export default function ExecutionListPage() {
         teardown_env: payload.teardown_env,
       }),
     onSuccess: (created) => {
-      toast.success('任务已创建并进入调度队列')
-      setOpen(false)
-      void qc.invalidateQueries({ queryKey: ['tasks'] })
-      navigate(`/test/execution/${created.id}`)
-    },
-    onError: (err: Error) => toast.error(err.message),
-  })
-
-  const cancelMutation = useMutation({
-    mutationFn: (id: string) => api.cancelTask(id),
-    onSuccess: () => {
-      toast.success('已触发任务取消')
-      void qc.invalidateQueries({ queryKey: ['tasks'] })
+      toast.success('任务已创建')
+      closeCreate()
+      refreshAll()
+      if (created?.id) navigate(`/test/execution/${created.id}`)
     },
     onError: (err: Error) => toast.error(err.message),
   })
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase()
-    if (!q) return tasks
-    return tasks.filter(
-      (t) =>
-        t.name.toLowerCase().includes(q) ||
-        t.framework_name.toLowerCase().includes(q) ||
-        t.status.toLowerCase().includes(q),
+    const q = filterKeyword.trim().toLowerCase()
+    return tasks.filter((t) => {
+      if (q && !t.name.toLowerCase().includes(q) && !t.framework_name.toLowerCase().includes(q)) {
+        return false
+      }
+      if (filterProject !== '__all__' && t.project_id !== filterProject) return false
+      if (filterStatus !== '__all__' && t.status !== filterStatus) return false
+      if (filterFailureStatus === 'pending_handle') {
+        if (!unhandledFailure(t, projectMap.get(t.project_id), analysisMap.get(t.id))) return false
+      } else if (filterFailureStatus === 'handled') {
+        if (!taskHasFailure(t) || !isFailureHandled(analysisMap.get(t.id))) return false
+      }
+      return true
+    })
+  }, [tasks, filterKeyword, filterProject, filterStatus, filterFailureStatus, projectMap, analysisMap])
+
+  const hasFilters = Boolean(
+    filterKeyword.trim() ||
+      filterProject !== '__all__' ||
+      filterStatus !== '__all__' ||
+      filterFailureStatus !== '__all__',
+  )
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
+  const currentPage = Math.min(page, totalPages)
+  const pagedRows = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+
+  const syncQueryFilter = (key: string, val: string) => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev)
+        if (!val || val === '__all__') next.delete(key)
+        else next.set(key, val)
+        return next
+      },
+      { replace: true },
     )
-  }, [tasks, search])
+  }
 
   return (
-    <div className="mx-auto max-w-7xl space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-semibold tracking-tight">测试执行</h1>
-        <div className="flex items-center gap-2">
-          <Input
-            placeholder="筛选任务名 / 框架 / 状态..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-60"
-          />
-          <Button variant="outline" size="icon" onClick={() => refetch()} disabled={isFetching}>
+    <Page
+      title="任务执行"
+      actions={
+        <>
+          <IconButton label="刷新列表" onClick={() => void refetch()} disabled={isFetching}>
             <RefreshCw className={`size-4 ${isFetching ? 'animate-spin' : ''}`} />
-          </Button>
-          <Dialog open={open} onOpenChange={setOpen}>
-            {canCreate && (
-              <DialogTrigger asChild>
-                <Button>
-                  <Play className="mr-1.5 size-4" /> 创建执行任务
-                </Button>
-              </DialogTrigger>
-            )}
-            <DialogContent className="flex max-h-[88vh] w-full flex-col sm:max-w-3xl">
-              <DialogHeader>
-                <DialogTitle>创建测试执行任务</DialogTitle>
-              </DialogHeader>
-              {open && (
-                <RunnerForm
-                  mode="task"
-                  projects={projects}
-                  frameworks={frameworks}
-                  machines={machines}
-                  templates={templates}
-                  submitting={createMutation.isPending}
-                  onCancel={() => setOpen(false)}
-                  onSubmit={async (payload) => {
-                    await createMutation.mutateAsync(payload)
-                  }}
-                />
-              )}
-            </DialogContent>
-          </Dialog>
+          </IconButton>
+          {canCreate && (
+            <Button onClick={openCreate}>
+              <Plus data-icon="inline-start" />
+              新建执行
+            </Button>
+          )}
+        </>
+      }
+    >
+      <div className="filters">
+        <div className="filter-control">
+          <Select
+            value={filterProject}
+            onValueChange={(v) => {
+              setFilterProject(v)
+              syncQueryFilter('project_id', v)
+              setPage(1)
+            }}
+          >
+            <SelectTrigger className="w-full">
+              <SelectValue placeholder="全部项目" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="__all__">全部项目</SelectItem>
+              {projects.map((p) => (
+                <SelectItem key={p.id} value={p.id}>
+                  {p.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </div>
+
+        <div className="filter-control">
+          <Select
+            value={filterStatus}
+            onValueChange={(v) => {
+              setFilterStatus(v)
+              syncQueryFilter('status', v)
+              setPage(1)
+            }}
+          >
+            <SelectTrigger className="w-full">
+              <SelectValue placeholder="任务状态" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="__all__">全部状态</SelectItem>
+              {FILTER_STATUSES.map((value) => (
+                <SelectItem key={value} value={value}>
+                  {statusLabels[value] || value}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="filter-control">
+          <Select
+            value={filterFailureStatus}
+            onValueChange={(v) => {
+              setFilterFailureStatus(v)
+              syncQueryFilter('failure_status', v)
+              setPage(1)
+            }}
+          >
+            <SelectTrigger className="w-full">
+              <SelectValue placeholder="失败处理状态" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="__all__">全部失败状态</SelectItem>
+              <SelectItem value="pending_handle">待处理</SelectItem>
+              <SelectItem value="handled">已处理</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+
+        <Input
+          className="filter-control"
+          placeholder="任务名称 / 框架"
+          value={filterKeyword}
+          onChange={(e) => {
+            setFilterKeyword(e.target.value)
+            setPage(1)
+          }}
+        />
+
+        {hasFilters && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              setFilterKeyword('')
+              setFilterProject('__all__')
+              setFilterStatus('__all__')
+              setFilterFailureStatus('__all__')
+              setSearchParams({}, { replace: true })
+              setPage(1)
+            }}
+          >
+            <RotateCcw className="size-3.5" data-icon="inline-start" />
+            重置
+          </Button>
+        )}
       </div>
 
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">任务列表（{filtered.length}）</CardTitle>
-        </CardHeader>
-        <CardContent>
+      <div className="data-table">
+        <div className="table-scroll">
           <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>任务名称</TableHead>
-                <TableHead>框架 / 模式</TableHead>
+                <TableHead>项目</TableHead>
                 <TableHead>状态</TableHead>
-                <TableHead>结果 / 用例概览</TableHead>
-                <TableHead>创建时间</TableHead>
-                <TableHead className="text-right">操作</TableHead>
+                <TableHead className="w-[68px]">进度</TableHead>
+                <TableHead>通过 / 总数</TableHead>
+                <TableHead>执行拓扑 / 系统</TableHead>
+                <TableHead className="whitespace-nowrap">创建时间</TableHead>
+                <TableHead className="w-[132px]">操作</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {filtered.map((task) => {
-                const isRunning = !['completed', 'failed', 'error', 'cancelled', 'timeout'].includes(task.status)
-                const caps = task.framework_snapshot?.capabilities
+              {pagedRows.map((row) => {
+                const project = projectMap.get(row.project_id)
+                const analysis = analysisMap.get(row.id)
+                const caps = row.framework_snapshot?.capabilities
+                const pendingFailure = unhandledFailure(row, project, analysis)
                 return (
-                  <TableRow key={task.id}>
+                  <TableRow key={row.id}>
                     <TableCell>
-                      <Link to={`/test/execution/${task.id}`} className="font-medium hover:underline">
-                        {task.name}
+                      <Link
+                        className="text-link block max-w-[210px] truncate font-medium"
+                        title={row.name}
+                        state={{ from: location.pathname + location.search }}
+                        to={`/test/execution/${row.id}`}
+                      >
+                        {row.name}
                       </Link>
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                        {task.branch && <span>分支：{task.branch}</span>}
-                        {task.preferred_machine_code && <span>指定：{task.preferred_machine_code}</span>}
+                    </TableCell>
+                    <TableCell>
+                      <span className="block max-w-[140px] truncate" title={project?.name || row.project_id}>
+                        {project?.name || row.project_id}
+                      </span>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap gap-1">
+                        <StatusBadge value={row.status} />
+                        {pendingFailure && <StatusBadge value="pending_handle" />}
                       </div>
                     </TableCell>
                     <TableCell>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge variant="secondary">
-                          {task.framework_snapshot?.display_name || task.framework_name}
-                        </Badge>
-                        {task.parallelism > 1 && <Badge variant="outline">分布式 ×{task.parallelism}</Badge>}
-                      </div>
-                    </TableCell>
-                    <TableCell>
-                      <StatusBadge value={task.status} />
+                      <CircularProgress value={Number(row.progress || 0)} label={`${row.name}执行进度`} />
                     </TableCell>
                     <TableCell>
                       {caps?.case_results ? (
-                        <CaseSummary task={task} />
+                        <CaseSummary task={row} />
                       ) : (
-                        <span className="text-xs text-muted-foreground">{task.summary || task.result || '-'}</span>
+                        <span className="text-xs text-muted-foreground">
+                          {row.summary ||
+                            (isTerminalTask(row)
+                              ? row.status === 'completed'
+                                ? '进程正常完成'
+                                : row.result || '任务已结束'
+                              : '-')}
+                        </span>
                       )}
                     </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">{formatTime(task.created_at)}</TableCell>
-                    <TableCell className="text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        {caps?.report_link && task.result_url && (
-                          <Button variant="ghost" size="sm" asChild>
-                            <a href={task.result_url} target="_blank" rel="noreferrer">
-                              报告 <ExternalLink className="ml-1 size-3" />
-                            </a>
-                          </Button>
-                        )}
-                        {isRunning && canCancel && (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="text-destructive hover:text-destructive"
-                            onClick={() => cancelMutation.mutate(task.id)}
-                          >
-                            <Square className="mr-1 size-3" /> 取消
-                          </Button>
-                        )}
-                      </div>
+                    <TableCell>
+                      <TopologyCell task={row} />
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                      {formatTime(row.created_at)}
+                    </TableCell>
+                    <TableCell>
+                      <TaskActions task={row} showReport refresh={refreshAll} />
                     </TableCell>
                   </TableRow>
                 )
               })}
-              {filtered.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={6} className="py-10 text-center text-sm text-muted-foreground">
-                    暂无匹配的测试任务
-                  </TableCell>
-                </TableRow>
-              )}
+              {pagedRows.length === 0 && <EmptyTableRow colSpan={8} />}
             </TableBody>
           </Table>
-        </CardContent>
-      </Card>
-    </div>
+        </div>
+        {filtered.length > 0 && (
+          <TablePagination
+            total={filtered.length}
+            page={currentPage}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={(size) => {
+              setPageSize(size)
+              setPage(1)
+            }}
+          />
+        )}
+      </div>
+
+      <Editor
+        open={createOpen && canCreate}
+        onOpenChange={(open) => {
+          if (!open) closeCreate()
+        }}
+        title="新建执行"
+        wide
+      >
+        {createOpen && (
+          <RunnerForm
+            mode="task"
+            projects={projects}
+            frameworks={frameworks}
+            machines={machines}
+            templates={templates}
+            submitting={createMutation.isPending}
+            onCancel={closeCreate}
+            onSubmit={async (payload) => {
+              await createMutation.mutateAsync(payload)
+            }}
+          />
+        )}
+      </Editor>
+    </Page>
   )
 }

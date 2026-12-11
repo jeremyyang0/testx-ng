@@ -13,14 +13,17 @@ import (
 )
 
 type projectPayload struct {
-	Name                  string               `json:"name" minLength:"1" maxLength:"120"`
-	Description           string               `json:"description,omitempty"`
-	Repository            string               `json:"repository,omitempty"`
-	FrameworkName         string               `json:"framework_name" minLength:"1"`
-	SupportDistributed    bool                 `json:"support_distributed" required:"false"`
-	ExecutionSpecOverride domain.ExecutionSpec `json:"execution_spec_override,omitempty" required:"false"`
-	MachineCodes          []string             `json:"machine_codes,omitempty" required:"false"`
-	GitCredentialID       string               `json:"git_credential_id,omitempty" required:"false"`
+	Name                   string               `json:"name" minLength:"1" maxLength:"120"`
+	Description            string               `json:"description,omitempty"`
+	Repository             string               `json:"repository,omitempty"`
+	ProjectTypes           []string             `json:"project_types,omitempty" required:"false"`
+	FrameworkName          string               `json:"framework_name" minLength:"1"`
+	SupportDistributed     bool                 `json:"support_distributed" required:"false"`
+	RequireFailureHandling *bool                `json:"require_failure_handling,omitempty" required:"false"`
+	AutomationCoverage     float64              `json:"automation_coverage,omitempty" minimum:"0" maximum:"100" required:"false"`
+	ExecutionSpecOverride  domain.ExecutionSpec `json:"execution_spec_override,omitempty" required:"false"`
+	MachineCodes           []string             `json:"machine_codes,omitempty" required:"false"`
+	GitCredentialID        string               `json:"git_credential_id,omitempty" required:"false"`
 }
 
 type createProjectInput struct {
@@ -55,15 +58,22 @@ func registerProjectRoutes(api huma.API, svc *service.BridgeService) {
 		Tags:          []string{"Projects"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *createProjectInput) (*projectOutput, error) {
+		requireFailure := true
+		if in.Body.RequireFailureHandling != nil {
+			requireFailure = *in.Body.RequireFailureHandling
+		}
 		proj, err := svc.CreateProject(ctx, domain.Project{
-			Name:                  in.Body.Name,
-			Description:           in.Body.Description,
-			Repository:            in.Body.Repository,
-			FrameworkName:         in.Body.FrameworkName,
-			SupportDistributed:    in.Body.SupportDistributed,
-			ExecutionSpecOverride: in.Body.ExecutionSpecOverride,
-			MachineCodes:          in.Body.MachineCodes,
-			GitCredentialID:       in.Body.GitCredentialID,
+			Name:                   in.Body.Name,
+			Description:            in.Body.Description,
+			Repository:             in.Body.Repository,
+			ProjectTypes:           in.Body.ProjectTypes,
+			FrameworkName:          in.Body.FrameworkName,
+			SupportDistributed:     in.Body.SupportDistributed,
+			RequireFailureHandling: requireFailure,
+			AutomationCoverage:     in.Body.AutomationCoverage,
+			ExecutionSpecOverride:  in.Body.ExecutionSpecOverride,
+			MachineCodes:           in.Body.MachineCodes,
+			GitCredentialID:        in.Body.GitCredentialID,
 		})
 		if err != nil {
 			if errors.Is(err, store.ErrConflict) {
@@ -81,16 +91,23 @@ func registerProjectRoutes(api huma.API, svc *service.BridgeService) {
 		Summary:     "更新项目配置、绑定机器池、Git 凭据与执行配方覆写",
 		Tags:        []string{"Projects"},
 	}, func(ctx context.Context, in *updateProjectInput) (*projectOutput, error) {
+		requireFailure := true
+		if in.Body.RequireFailureHandling != nil {
+			requireFailure = *in.Body.RequireFailureHandling
+		}
 		proj, err := svc.UpdateProject(ctx, domain.Project{
-			ID:                    in.ID,
-			Name:                  in.Body.Name,
-			Description:           in.Body.Description,
-			Repository:            in.Body.Repository,
-			FrameworkName:         in.Body.FrameworkName,
-			SupportDistributed:    in.Body.SupportDistributed,
-			ExecutionSpecOverride: in.Body.ExecutionSpecOverride,
-			MachineCodes:          in.Body.MachineCodes,
-			GitCredentialID:       in.Body.GitCredentialID,
+			ID:                     in.ID,
+			Name:                   in.Body.Name,
+			Description:            in.Body.Description,
+			Repository:             in.Body.Repository,
+			ProjectTypes:           in.Body.ProjectTypes,
+			FrameworkName:          in.Body.FrameworkName,
+			SupportDistributed:     in.Body.SupportDistributed,
+			RequireFailureHandling: requireFailure,
+			AutomationCoverage:     in.Body.AutomationCoverage,
+			ExecutionSpecOverride:  in.Body.ExecutionSpecOverride,
+			MachineCodes:           in.Body.MachineCodes,
+			GitCredentialID:        in.Body.GitCredentialID,
 		})
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {

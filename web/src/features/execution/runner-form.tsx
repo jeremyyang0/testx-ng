@@ -37,6 +37,7 @@ export interface RunnerFormSubmitPayload {
   target_os_types: string[]
   require_screen: boolean
   timeout_seconds: number
+  priority: number
   params: Record<string, unknown>
   extra_cli_args: string
   setup_script: string
@@ -124,6 +125,7 @@ export function RunnerForm({
     Boolean(initial?.require_screen || initial?.params?.require_screen),
   )
   const [timeoutSeconds, setTimeoutSeconds] = useState(initial?.timeout_seconds ?? 3600)
+  const [priority, setPriority] = useState(1)
   const [setupScript, setSetupScript] = useState(initial?.setup_script || '')
   const [setupEnv, setSetupEnv] = useState<EnvEntry[]>(() => recordToEnvEntries(initial?.setup_env))
   const [teardownScript, setTeardownScript] = useState(initial?.teardown_script || '')
@@ -285,6 +287,7 @@ export function RunnerForm({
       target_os_types: selectedOS,
       require_screen: requireScreen,
       timeout_seconds: Math.max(0, Number(timeoutSeconds) || 0),
+      priority: Math.min(10, Math.max(1, Math.trunc(Number(priority) || 1))),
       params: compactedParams,
       extra_cli_args: extraCLIArgs.trim(),
       setup_script: setupScript.trim(),
@@ -305,7 +308,7 @@ export function RunnerForm({
         onValueChange={(v) => setActiveTab(v as 'basic' | 'execution' | 'schedule')}
         className="flex min-h-0 flex-1 flex-col"
       >
-        <TabsList className={`grid w-full ${isTemplate ? 'grid-cols-3' : 'grid-cols-2'}`}>
+        <TabsList>
           <TabsTrigger value="basic">基本信息</TabsTrigger>
           <TabsTrigger value="execution">执行配置</TabsTrigger>
           {isTemplate && <TabsTrigger value="schedule">定时触发</TabsTrigger>}
@@ -457,10 +460,10 @@ export function RunnerForm({
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="form-grid">
             <div className="space-y-1.5">
               <Label className="inline-flex items-center gap-1">
-                并行机数
+                并行数
                 <HelpTip
                   content={
                     canDistributed
@@ -481,7 +484,7 @@ export function RunnerForm({
 
             <div className="space-y-1.5">
               <Label className="inline-flex items-center gap-1">
-                {canDistributed && parallelism > 1 ? '指定首机 / 主节点' : '指定执行机器'}
+                {canDistributed && parallelism > 1 ? '指定主节点' : '指定执行机器'}
                 <HelpTip content="留空将从匹配目标系统的空闲机器自动分配；单机模式指定后将等待该机器空闲，分布式模式优先由该机承担首机收集与执行。" />
               </Label>
               <Select
@@ -489,10 +492,10 @@ export function RunnerForm({
                 onValueChange={(v) => setPreferredMachine(v === '__auto__' ? '' : v)}
               >
                 <SelectTrigger className="w-full">
-                  <SelectValue placeholder="留空自动分配" />
+                  <SelectValue placeholder="留空自动随机选择" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="__auto__">自动分配</SelectItem>
+                  <SelectItem value="__auto__">留空自动随机选择</SelectItem>
                   {matchingMachines.map((m) => (
                     <SelectItem key={m.machine_code} value={m.machine_code}>
                       {m.hostname || m.machine_code} ({m.os_type} · {machineStatusLabel(m)})
@@ -504,7 +507,7 @@ export function RunnerForm({
 
             <div className="space-y-1.5">
               <Label className="inline-flex items-center gap-1">
-                超时秒数
+                超时秒数（0 为不限）
                 <HelpTip content="整次执行超时上限（秒），填 0 表示不限制超时。" />
               </Label>
               <Input
@@ -516,21 +519,32 @@ export function RunnerForm({
             </div>
 
             <div className="space-y-1.5">
-              <Label>Git 分支</Label>
+              <Label>优先级</Label>
+              <Input
+                type="number"
+                min={1}
+                max={10}
+                value={priority}
+                onChange={(e) => setPriority(Math.min(10, Math.max(1, Number(e.target.value) || 1)))}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label>代码分支</Label>
               <Input value={branch} onChange={(e) => setBranch(e.target.value)} placeholder="main" />
+            </div>
+
+            <div className="flex h-9 items-center justify-between self-end rounded-md border px-3">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium">
+                要求交互桌面可用
+                <HelpTip content="开启后仅调度到已检测到可用交互桌面的测试机（screen_available = true），适用于 UI 自动化任务。" />
+              </span>
+              <Switch checked={requireScreen} onCheckedChange={setRequireScreen} />
             </div>
           </div>
 
-          <div className="flex items-center justify-between rounded-lg border px-3 py-2">
-            <span className="inline-flex items-center gap-1.5 text-sm font-medium">
-              要求交互桌面屏幕可用
-              <HelpTip content="开启后仅调度到已检测到可用交互桌面的测试机（screen_available = true），适用于 UI 自动化任务。" />
-            </span>
-            <Switch checked={requireScreen} onCheckedChange={setRequireScreen} />
-          </div>
-
           <ScriptWithEnvField
-            label="任务前执行 (Setup)"
+            label="任务前执行"
             tip="每台执行机拉取代码后、执行框架前运行 1 次（支持多行脚本与 {{params.*}}，走 pzagent 脚本执行器，默认工作目录为 pzagent 的 workspace/<项目名>）。点击右侧 ... 配置本阶段环境变量。"
             value={setupScript}
             onChange={setSetupScript}
@@ -561,7 +575,7 @@ export function RunnerForm({
           </div>
 
           <ScriptWithEnvField
-            label="任务后执行 (Teardown)"
+            label="任务后执行"
             tip="每台执行机在任务完成、失败或取消后均会运行 1 次（支持多行脚本与 {{params.*}}，默认工作目录为 pzagent 的 workspace/<项目名>）。点击右侧 ... 配置本阶段环境变量。"
             value={teardownScript}
             onChange={setTeardownScript}
@@ -644,7 +658,7 @@ export function RunnerForm({
           取消
         </Button>
         <Button type="button" onClick={() => void handleSave()} disabled={submitting}>
-          {submitting ? '提交中...' : isTemplate ? '保存模板' : '立即执行'}
+          {submitting ? '提交中...' : isTemplate ? '保存模板' : '创建任务'}
         </Button>
       </div>
 

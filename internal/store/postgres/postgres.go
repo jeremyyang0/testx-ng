@@ -67,7 +67,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.TaskHooksSQL); err != nil {
 		return err
 	}
-	_, err := s.pool.Exec(ctx, migrations.RunnerTemplatesSQL)
+	if _, err := s.pool.Exec(ctx, migrations.RunnerTemplatesSQL); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, migrations.LegacyUIParitySQL)
 	return err
 }
 
@@ -199,13 +202,14 @@ func (s *Store) DeleteFramework(ctx context.Context, name string) error {
 // --- Projects ---
 
 func (s *Store) CreateProject(ctx context.Context, proj domain.Project) (domain.Project, error) {
+	typesJSON, _ := json.Marshal(nonNilStringSlice(proj.ProjectTypes))
 	overrideJSON, _ := json.Marshal(proj.ExecutionSpecOverride)
-	machinesJSON, _ := json.Marshal(proj.MachineCodes)
+	machinesJSON, _ := json.Marshal(nonNilStringSlice(proj.MachineCodes))
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO projects (id, name, description, repository, framework_name, support_distributed, execution_spec_override, machine_codes, git_credential_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		INSERT INTO projects (id, name, description, repository, project_types, framework_name, support_distributed, require_failure_handling, automation_coverage, execution_spec_override, machine_codes, git_credential_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		RETURNING created_at, updated_at
-	`, proj.ID, proj.Name, proj.Description, proj.Repository, proj.FrameworkName, proj.SupportDistributed, overrideJSON, machinesJSON, proj.GitCredentialID).
+	`, proj.ID, proj.Name, proj.Description, proj.Repository, typesJSON, proj.FrameworkName, proj.SupportDistributed, proj.RequireFailureHandling, proj.AutomationCoverage, overrideJSON, machinesJSON, proj.GitCredentialID).
 		Scan(&proj.CreatedAt, &proj.UpdatedAt)
 	if err != nil {
 		return domain.Project{}, mapPGError(err)
@@ -216,12 +220,12 @@ func (s *Store) CreateProject(ctx context.Context, proj domain.Project) (domain.
 func (s *Store) GetProject(ctx context.Context, id string) (domain.Project, error) {
 	var p domain.Project
 	var desc, repo, credID *string
-	var overrideB, machinesB []byte
+	var typesB, overrideB, machinesB []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, name, description, repository, framework_name, support_distributed, execution_spec_override, machine_codes, git_credential_id, created_at, updated_at
+		SELECT id, name, description, repository, project_types, framework_name, support_distributed, require_failure_handling, automation_coverage, execution_spec_override, machine_codes, git_credential_id, created_at, updated_at
 		FROM projects WHERE id = $1
 	`, id).Scan(
-		&p.ID, &p.Name, &desc, &repo, &p.FrameworkName, &p.SupportDistributed,
+		&p.ID, &p.Name, &desc, &repo, &typesB, &p.FrameworkName, &p.SupportDistributed, &p.RequireFailureHandling, &p.AutomationCoverage,
 		&overrideB, &machinesB, &credID, &p.CreatedAt, &p.UpdatedAt,
 	)
 	if err != nil {
@@ -236,6 +240,7 @@ func (s *Store) GetProject(ctx context.Context, id string) (domain.Project, erro
 	if credID != nil {
 		p.GitCredentialID = *credID
 	}
+	_ = json.Unmarshal(typesB, &p.ProjectTypes)
 	_ = json.Unmarshal(overrideB, &p.ExecutionSpecOverride)
 	_ = json.Unmarshal(machinesB, &p.MachineCodes)
 	return p, nil
@@ -243,7 +248,7 @@ func (s *Store) GetProject(ctx context.Context, id string) (domain.Project, erro
 
 func (s *Store) ListProjects(ctx context.Context) ([]domain.Project, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, description, repository, framework_name, support_distributed, execution_spec_override, machine_codes, git_credential_id, created_at, updated_at
+		SELECT id, name, description, repository, project_types, framework_name, support_distributed, require_failure_handling, automation_coverage, execution_spec_override, machine_codes, git_credential_id, created_at, updated_at
 		FROM projects ORDER BY name ASC
 	`)
 	if err != nil {
@@ -254,9 +259,9 @@ func (s *Store) ListProjects(ctx context.Context) ([]domain.Project, error) {
 	for rows.Next() {
 		var p domain.Project
 		var desc, repo, credID *string
-		var overrideB, machinesB []byte
+		var typesB, overrideB, machinesB []byte
 		if err := rows.Scan(
-			&p.ID, &p.Name, &desc, &repo, &p.FrameworkName, &p.SupportDistributed,
+			&p.ID, &p.Name, &desc, &repo, &typesB, &p.FrameworkName, &p.SupportDistributed, &p.RequireFailureHandling, &p.AutomationCoverage,
 			&overrideB, &machinesB, &credID, &p.CreatedAt, &p.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -270,11 +275,19 @@ func (s *Store) ListProjects(ctx context.Context) ([]domain.Project, error) {
 		if credID != nil {
 			p.GitCredentialID = *credID
 		}
+		_ = json.Unmarshal(typesB, &p.ProjectTypes)
 		_ = json.Unmarshal(overrideB, &p.ExecutionSpecOverride)
 		_ = json.Unmarshal(machinesB, &p.MachineCodes)
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+func nonNilStringSlice(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
 }
 
 // --- Machines & Allocations ---
@@ -504,14 +517,14 @@ func (s *Store) CreateTask(ctx context.Context, task domain.Task) (domain.Task, 
 			result, progress, summary, error_message, result_url, framework_finalized,
 			execution_mode, parallelism, preferred_machine_code, target_os_types, branch, params, extra_cli_args,
 			setup_script, setup_env, teardown_script, teardown_env,
-			retry_targets, coordinator_info, timeout_seconds
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
+			retry_targets, coordinator_info, timeout_seconds, priority
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
 		RETURNING created_at, updated_at
 	`, task.ID, task.Name, task.Description, task.TemplateID, task.ProjectID, task.FrameworkName, snapB, task.Status, task.QueueState,
 		task.Result, task.Progress, task.Summary, task.ErrorMessage, task.ResultURL, task.FrameworkFinalized,
 		task.ExecutionMode, task.Parallelism, task.PreferredMachineCode, osB, task.Branch, paramsB, task.ExtraCLIArgs,
 		task.SetupScript, setupEnvB, task.TeardownScript, teardownEnvB,
-		retryB, coordB, task.TimeoutSeconds,
+		retryB, coordB, task.TimeoutSeconds, task.Priority,
 	).Scan(&task.CreatedAt, &task.UpdatedAt)
 	if err != nil {
 		return domain.Task{}, mapPGError(err)
@@ -524,7 +537,7 @@ const taskSelectColumns = `
 		result, progress, summary, error_message, result_url, framework_finalized,
 		execution_mode, parallelism, preferred_machine_code, target_os_types, branch, params, extra_cli_args,
 		setup_script, setup_env, teardown_script, teardown_env,
-		retry_targets, coordinator_info, timeout_seconds, total_cases, passed_cases, failed_cases, error_cases, skipped_cases,
+		retry_targets, coordinator_info, timeout_seconds, priority, total_cases, passed_cases, failed_cases, error_cases, skipped_cases,
 		started_at, completed_at, created_at, updated_at`
 
 func (s *Store) GetTask(ctx context.Context, id string) (domain.Task, error) {
@@ -574,7 +587,7 @@ func (s *Store) scanTask(row pgx.Row) (domain.Task, error) {
 		&res, &t.Progress, &summary, &errMsg, &resURL, &t.FrameworkFinalized,
 		&t.ExecutionMode, &t.Parallelism, &prefMachine, &osB, &branch, &paramsB, &extraCLI,
 		&setupScript, &setupEnvB, &teardownScript, &teardownEnvB,
-		&retryB, &coordB, &t.TimeoutSeconds, &t.TotalCases, &t.PassedCases, &t.FailedCases, &t.ErrorCases, &t.SkippedCases,
+		&retryB, &coordB, &t.TimeoutSeconds, &t.Priority, &t.TotalCases, &t.PassedCases, &t.FailedCases, &t.ErrorCases, &t.SkippedCases,
 		&t.StartedAt, &t.CompletedAt, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
@@ -651,6 +664,17 @@ func (s *Store) UpdateTask(ctx context.Context, task domain.Task) error {
 		task.TotalCases, task.PassedCases, task.FailedCases, task.ErrorCases, task.SkippedCases,
 		task.StartedAt, task.CompletedAt,
 	)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteTask(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM tasks WHERE id = $1`, id)
 	if err != nil {
 		return mapPGError(err)
 	}

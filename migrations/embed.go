@@ -31,3 +31,8 @@ var TaskHooksSQL string
 //
 //go:embed 0006_runner_templates_and_cli_args.sql
 var RunnerTemplatesSQL string
+
+// LegacyUIParitySQL 嵌入项目类型、自动化覆盖率、失败处理必填开关与任务优先级增量迁移脚本。
+//
+//go:embed 0007_legacy_ui_parity.sql
+var LegacyUIParitySQL string

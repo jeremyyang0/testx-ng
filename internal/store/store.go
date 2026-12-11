@@ -44,6 +44,7 @@ type Store interface {
 	CreateTask(ctx context.Context, task domain.Task) (domain.Task, error)
 	GetTask(ctx context.Context, id string) (domain.Task, error)
 	UpdateTask(ctx context.Context, task domain.Task) error
+	DeleteTask(ctx context.Context, id string) error
 	ListTasks(ctx context.Context) ([]domain.Task, error)
 	ListTasksByTemplate(ctx context.Context, templateID string) ([]domain.Task, error)
 

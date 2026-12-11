@@ -86,8 +86,11 @@ export interface Project {
   name: string
   description?: string
   repository?: string
+  project_types?: string[]
   framework_name: string
   support_distributed: boolean
+  require_failure_handling?: boolean
+  automation_coverage?: number
   execution_spec_override?: ExecutionSpec
   machine_codes?: string[]
   git_credential_id?: string
@@ -155,6 +158,7 @@ export interface Task {
   teardown_script?: string
   teardown_env?: Record<string, string>
   timeout_seconds: number
+  priority?: number
   total_cases: number
   passed_cases: number
   failed_cases: number
@@ -175,6 +179,8 @@ export interface CaseResult {
   execution_time?: number
   error_message?: string
   error_type?: string
+  stack_trace?: string
+  output?: string
   machine_code?: string
   started_at?: string
   completed_at?: string

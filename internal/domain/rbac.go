@@ -93,14 +93,13 @@ type RolePermissions struct {
 func BuiltinMenus() []MenuItem {
 	return []MenuItem{
 		{Key: "/workbench", Name: "工作台", Group: "执行中心", Order: 1, GuestAllowed: true},
-		{Key: "/test/execution", Name: "测试执行", Group: "执行中心", Order: 2, GuestAllowed: true},
-		{Key: "/test/failures", Name: "失败分析", Group: "执行中心", Order: 3, GuestAllowed: true},
-		{Key: "/test/templates", Name: "执行模板与定时", Group: "执行中心", Order: 4, GuestAllowed: true},
-		{Key: "/test/machines", Name: "测试机池", Group: "资产与调度", Order: 5, GuestAllowed: true},
-		{Key: "/test/framework", Name: "框架管理", Group: "资产与调度", Order: 6, GuestAllowed: true},
-		{Key: "/project/management", Name: "项目管理", Group: "资产与调度", Order: 7, GuestAllowed: true},
-		{Key: "/system/settings", Name: "凭据与通知", Group: "平台配置", Order: 8, GuestAllowed: false},
-		{Key: "/system/users", Name: "用户管理", Group: "平台配置", Order: 9, GuestAllowed: false},
-		{Key: "/system/roles", Name: "角色与权限", Group: "平台配置", Order: 10, GuestAllowed: false},
+		{Key: "/test/execution", Name: "任务执行", Group: "执行中心", Order: 2, GuestAllowed: true},
+		{Key: "/test/templates", Name: "任务模板", Group: "执行中心", Order: 3, GuestAllowed: true},
+		{Key: "/test/machines", Name: "测试机池", Group: "资产与调度", Order: 4, GuestAllowed: true},
+		{Key: "/test/framework", Name: "框架管理", Group: "资产与调度", Order: 5, GuestAllowed: true},
+		{Key: "/project/management", Name: "项目管理", Group: "资产与调度", Order: 6, GuestAllowed: true},
+		{Key: "/system/settings", Name: "凭据与通知", Group: "平台配置", Order: 7, GuestAllowed: false},
+		{Key: "/system/users", Name: "用户管理", Group: "平台配置", Order: 8, GuestAllowed: false},
+		{Key: "/system/roles", Name: "角色与权限", Group: "平台配置", Order: 9, GuestAllowed: false},
 	}
 }

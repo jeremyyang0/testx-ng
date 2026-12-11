@@ -49,6 +49,7 @@ type Task struct {
 	RetryTargets       []RetryTarget     `json:"retry_targets,omitempty"`
 	CoordinatorInfo    CoordinatorInfo   `json:"coordinator_info"`
 	TimeoutSeconds     int               `json:"timeout_seconds"`
+	Priority           int               `json:"priority"`
 	TotalCases         int               `json:"total_cases"`
 	PassedCases        int               `json:"passed_cases"`
 	FailedCases        int               `json:"failed_cases"`

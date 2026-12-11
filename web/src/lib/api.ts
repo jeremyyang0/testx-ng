@@ -238,7 +238,9 @@ export const api = {
     teardown_script?: string
     teardown_env?: Record<string, string>
     timeout_seconds?: number
+    priority?: number
   }) => request<Task>('/api/v1/tasks', { method: 'POST', body: JSON.stringify(body) }),
+  deleteTask: (id: string) => request<void>(`/api/v1/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   cancelTask: (id: string, reason = '用户在控制台手动取消') =>
     request<Task>(`/api/v1/tasks/${encodeURIComponent(id)}/cancel`, {
       method: 'POST',

@@ -80,7 +80,7 @@ export function FailureAnalysisForm({
         <div className="space-y-1.5">
           <Label>处理状态</Label>
           <Select value={status} onValueChange={setStatus}>
-            <SelectTrigger>
+            <SelectTrigger className="w-full">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -98,7 +98,7 @@ export function FailureAnalysisForm({
             <HelpTip content="按产品缺陷、脚本问题、测试环境、偶发抖动或基础设施分类，便于后续统计与复盘。" />
           </Label>
           <Select value={category} onValueChange={setCategory}>
-            <SelectTrigger>
+            <SelectTrigger className="w-full">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>

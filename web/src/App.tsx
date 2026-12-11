@@ -8,7 +8,6 @@ import LoginPage from '@/features/account/login-page'
 import DashboardPage from '@/features/dashboard/page'
 import ExecutionListPage from '@/features/execution/page'
 import ExecutionDetailPage from '@/features/execution/detail'
-import FailuresPage from '@/features/failures/page'
 import TemplatesPage from '@/features/templates/page'
 import MachinesPage from '@/features/machines/page'
 import FrameworksPage from '@/features/frameworks/page'
@@ -81,14 +80,7 @@ export default function App() {
             </RequireMenu>
           }
         />
-        <Route
-          path="/test/failures"
-          element={
-            <RequireMenu path="/test/failures">
-              <FailuresPage />
-            </RequireMenu>
-          }
-        />
+        <Route path="/test/failures" element={<Navigate to="/test/execution?failure_status=pending_handle" replace />} />
         <Route
           path="/test/templates"
           element={

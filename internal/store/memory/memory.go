@@ -281,6 +281,31 @@ func (s *Store) UpdateTask(_ context.Context, task domain.Task) error {
 	return nil
 }
 
+func (s *Store) DeleteTask(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.tasks[id]; !exists {
+		return store.ErrNotFound
+	}
+	delete(s.tasks, id)
+	delete(s.cases, id)
+	delete(s.caseOrder, id)
+	delete(s.shards, id)
+	delete(s.logsByTask, id)
+	delete(s.failureAnalyses, id)
+	for aid, alloc := range s.allocations {
+		if alloc.TaskID == id {
+			delete(s.allocations, aid)
+		}
+	}
+	for hash, tok := range s.tokens {
+		if tok.TaskID == id {
+			delete(s.tokens, hash)
+		}
+	}
+	return nil
+}
+
 func (s *Store) ListTasks(_ context.Context) ([]domain.Task, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

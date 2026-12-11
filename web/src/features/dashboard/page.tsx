@@ -36,12 +36,9 @@ export default function DashboardPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight">工作台</h1>
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/test/failures">失败分析</Link>
-          </Button>
           <Button size="sm" asChild>
             <Link to="/test/execution">
-              前往测试执行 <ArrowRight className="ml-1.5 size-3.5" />
+              前往任务执行 <ArrowRight className="ml-1.5 size-3.5" />
             </Link>
           </Button>
         </div>
@@ -88,7 +85,7 @@ export default function DashboardPage() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-semibold tabular-nums">
-              <Link to="/test/failures" className="hover:underline">
+              <Link to="/test/execution?failure_status=pending_handle" className="hover:underline">
                 {overview?.pending_failures ?? 0}
               </Link>
             </div>

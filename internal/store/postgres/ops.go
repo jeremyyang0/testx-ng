@@ -10,17 +10,20 @@ import (
 )
 
 func (s *Store) UpdateProject(ctx context.Context, proj domain.Project) (domain.Project, error) {
+	typesJSON, _ := json.Marshal(nonNilStringSlice(proj.ProjectTypes))
 	overrideJSON, _ := json.Marshal(proj.ExecutionSpecOverride)
-	machinesJSON, _ := json.Marshal(proj.MachineCodes)
+	machinesJSON, _ := json.Marshal(nonNilStringSlice(proj.MachineCodes))
 	err := s.pool.QueryRow(ctx, `
 		UPDATE projects
-		SET name = $2, description = $3, repository = $4, framework_name = $5,
-		    support_distributed = $6, execution_spec_override = $7, machine_codes = $8,
-		    git_credential_id = $9, updated_at = NOW()
+		SET name = $2, description = $3, repository = $4, project_types = $5, framework_name = $6,
+		    support_distributed = $7, require_failure_handling = $8, automation_coverage = $9,
+		    execution_spec_override = $10, machine_codes = $11,
+		    git_credential_id = $12, updated_at = NOW()
 		WHERE id = $1
 		RETURNING created_at, updated_at
-	`, proj.ID, proj.Name, proj.Description, proj.Repository, proj.FrameworkName,
-		proj.SupportDistributed, overrideJSON, machinesJSON, proj.GitCredentialID).
+	`, proj.ID, proj.Name, proj.Description, proj.Repository, typesJSON, proj.FrameworkName,
+		proj.SupportDistributed, proj.RequireFailureHandling, proj.AutomationCoverage,
+		overrideJSON, machinesJSON, proj.GitCredentialID).
 		Scan(&proj.CreatedAt, &proj.UpdatedAt)
 	if err != nil {
 		return domain.Project{}, mapPGError(err)

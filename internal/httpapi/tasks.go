@@ -30,6 +30,7 @@ type createTaskInput struct {
 		TeardownScript       string            `json:"teardown_script,omitempty" required:"false"`
 		TeardownEnv          map[string]string `json:"teardown_env,omitempty" required:"false"`
 		TimeoutSeconds       int               `json:"timeout_seconds" required:"false" minimum:"0" default:"3600"`
+		Priority             int               `json:"priority" required:"false" minimum:"1" maximum:"10" default:"1"`
 	}
 }
 
@@ -114,6 +115,7 @@ func registerTaskRoutes(r *chi.Mux, api huma.API, svc *service.BridgeService) {
 			TeardownScript:       in.Body.TeardownScript,
 			TeardownEnv:          in.Body.TeardownEnv,
 			TimeoutSeconds:       in.Body.TimeoutSeconds,
+			Priority:             in.Body.Priority,
 		})
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -155,6 +157,22 @@ func registerTaskRoutes(r *chi.Mux, api huma.API, svc *service.BridgeService) {
 			return nil, huma.Error500InternalServerError("查询任务失败", err)
 		}
 		return &taskOutput{Body: task}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "delete-task",
+		Method:      http.MethodDelete,
+		Path:        "/api/v1/tasks/{task_id}",
+		Summary:     "删除已结束的测试执行任务及其明细记录",
+		Tags:        []string{"Tasks"},
+	}, func(ctx context.Context, in *taskIDInput) (*struct{}, error) {
+		if err := svc.DeleteTask(ctx, in.TaskID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, huma.Error404NotFound("任务不存在", err)
+			}
+			return nil, huma.Error400BadRequest(err.Error(), err)
+		}
+		return nil, nil
 	})
 
 	huma.Register(api, huma.Operation{

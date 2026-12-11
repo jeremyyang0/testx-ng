@@ -170,6 +170,7 @@ type CreateTaskInput struct {
 	TeardownScript       string
 	TeardownEnv          map[string]string
 	TimeoutSeconds       int
+	Priority             int
 	RetryTargets         []domain.RetryTarget
 }
 
@@ -197,8 +198,14 @@ func (s *BridgeService) CreateTask(ctx context.Context, in CreateTaskInput) (dom
 		mode = "distributed"
 	}
 	timeout := in.TimeoutSeconds
-	if timeout <= 0 {
+	if timeout < 0 {
 		timeout = 3600
+	}
+	priority := in.Priority
+	if priority < 1 {
+		priority = 1
+	} else if priority > 10 {
+		priority = 10
 	}
 
 	queueState := "none"
@@ -237,6 +244,7 @@ func (s *BridgeService) CreateTask(ctx context.Context, in CreateTaskInput) (dom
 		TeardownEnv:          cloneStringMap(in.TeardownEnv),
 		RetryTargets:         in.RetryTargets,
 		TimeoutSeconds:       timeout,
+		Priority:             priority,
 	}
 
 	created, err := s.repo.CreateTask(ctx, task)
@@ -294,6 +302,17 @@ func (s *BridgeService) GetTask(ctx context.Context, id string) (domain.Task, er
 
 func (s *BridgeService) ListTasks(ctx context.Context) ([]domain.Task, error) {
 	return s.repo.ListTasks(ctx)
+}
+
+func (s *BridgeService) DeleteTask(ctx context.Context, taskID string) error {
+	task, err := s.repo.GetTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if !domain.IsTerminalTaskStatus(task.Status) {
+		return errors.New("进行中的任务请先取消后再删除")
+	}
+	return s.repo.DeleteTask(ctx, taskID)
 }
 
 // CancelTask 取消任务并立即吊销其所有 run_token（防止僵尸框架进程继续写库）。
@@ -394,6 +413,7 @@ func (s *BridgeService) RetryCases(ctx context.Context, sourceTaskID string, cas
 		TeardownScript:       src.TeardownScript,
 		TeardownEnv:          src.TeardownEnv,
 		TimeoutSeconds:       src.TimeoutSeconds,
+		Priority:             src.Priority,
 		RetryTargets:         targets,
 	})
 }

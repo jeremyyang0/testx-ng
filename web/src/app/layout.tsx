@@ -1,7 +1,6 @@
 import { useMemo, useState } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
-  AlertTriangle,
   Blocks,
   ClipboardList,
   FileClock,
@@ -60,9 +59,8 @@ const NAV_GROUPS = [
     label: '执行中心',
     items: [
       { path: '/workbench', title: '工作台', icon: LayoutDashboard },
-      { path: '/test/execution', title: '测试执行', icon: ClipboardList },
-      { path: '/test/failures', title: '失败分析', icon: AlertTriangle },
-      { path: '/test/templates', title: '执行模板与定时', icon: FileClock },
+      { path: '/test/execution', title: '任务执行', icon: ClipboardList },
+      { path: '/test/templates', title: '任务模板', icon: FileClock },
     ],
   },
   {
@@ -85,9 +83,8 @@ const NAV_GROUPS = [
 
 const TITLES: Record<string, string> = {
   '/workbench': '工作台',
-  '/test/execution': '测试执行',
-  '/test/failures': '失败分析',
-  '/test/templates': '执行模板与定时',
+  '/test/execution': '任务执行',
+  '/test/templates': '任务模板',
   '/test/machines': '测试机池',
   '/test/framework': '框架管理',
   '/project/management': '项目管理',
