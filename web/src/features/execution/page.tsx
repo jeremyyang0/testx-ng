@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, Play, RefreshCw, Square } from 'lucide-react'
@@ -18,11 +18,21 @@ import { StatusBadge } from '@/shared/status-badge'
 import { HelpTip } from '@/shared/help-tip'
 import { CaseSummary } from '@/features/execution/case-summary'
 import {
+  countValidEnv,
+  EnvPopupDialog,
+  envEntriesToRecord,
+  recordToEnvEntries,
+  ScriptWithEnvField,
+  type EnvEntry,
+} from '@/features/frameworks/env-editor'
+import {
   buildDefaultParamValues,
   compactFrameworkParams,
   FrameworkParamsForm,
   validateFrameworkParams,
 } from '@/features/frameworks/params-form'
+
+type HookEnvTarget = 'setup' | 'teardown'
 
 export default function ExecutionListPage() {
   const qc = useQueryClient()
@@ -48,6 +58,11 @@ export default function ExecutionListPage() {
   const [parallelism, setParallelism] = useState(1)
   const [targetOS, setTargetOS] = useState('')
   const [requireScreen, setRequireScreen] = useState(false)
+  const [setupScript, setSetupScript] = useState('')
+  const [setupEnv, setSetupEnv] = useState<EnvEntry[]>([])
+  const [teardownScript, setTeardownScript] = useState('')
+  const [teardownEnv, setTeardownEnv] = useState<EnvEntry[]>([])
+  const [envTarget, setEnvTarget] = useState<HookEnvTarget | null>(null)
   const [fwParams, setFwParams] = useState<Record<string, unknown>>({})
   const [extraParams, setExtraParams] = useState('{}')
 
@@ -61,9 +76,12 @@ export default function ExecutionListPage() {
       (selectedFramework?.capabilities.case_queue_distributed || selectedFramework?.capabilities.custom_coordinator),
   )
 
-  useEffect(() => {
-    setFwParams(buildDefaultParamValues(selectedFramework?.params))
-  }, [selectedFramework?.name])
+  const handleProjectChange = (nextProjectId: string) => {
+    setProjectId(nextProjectId)
+    const proj = projects.find((p) => p.id === nextProjectId)
+    const fw = frameworks.find((f) => f.name === proj?.framework_name)
+    setFwParams(buildDefaultParamValues(fw?.params))
+  }
 
   const applyTemplate = (tplId: string) => {
     const tpl = templates.find((t) => t.id === tplId)
@@ -73,6 +91,10 @@ export default function ExecutionListPage() {
     setBranch(tpl.branch || 'main')
     setParallelism(tpl.parallelism || 1)
     setTargetOS((tpl.target_os_types || []).join(','))
+    setSetupScript(tpl.setup_script || '')
+    setSetupEnv(recordToEnvEntries(tpl.setup_env))
+    setTeardownScript(tpl.teardown_script || '')
+    setTeardownEnv(recordToEnvEntries(tpl.teardown_env))
     const proj = projects.find((p) => p.id === tpl.project_id)
     const fw = frameworks.find((f) => f.name === proj?.framework_name)
     const knownKeys = new Set((fw?.params || []).map((p) => p.key))
@@ -110,12 +132,20 @@ export default function ExecutionListPage() {
           .map((s) => s.trim())
           .filter(Boolean),
         params: parsedParams,
+        setup_script: setupScript.trim() || undefined,
+        setup_env: envEntriesToRecord(setupEnv),
+        teardown_script: teardownScript.trim() || undefined,
+        teardown_env: envEntriesToRecord(teardownEnv),
       })
     },
     onSuccess: (created) => {
       toast.success('任务已创建并进入调度队列')
       setOpen(false)
       setName('')
+      setSetupScript('')
+      setSetupEnv([])
+      setTeardownScript('')
+      setTeardownEnv([])
       void qc.invalidateQueries({ queryKey: ['tasks'] })
       navigate(`/test/execution/${created.id}`)
     },
@@ -168,7 +198,7 @@ export default function ExecutionListPage() {
               <DialogHeader>
                 <DialogTitle>创建测试执行任务</DialogTitle>
               </DialogHeader>
-              <div className="max-h-[70vh] space-y-4 overflow-y-auto py-2 pr-1">
+              <div className="max-h-[72vh] space-y-4 overflow-y-auto py-2 pr-1">
                 {templates.length > 0 && (
                   <div className="space-y-1.5">
                     <Label>快速载入模板（可选）</Label>
@@ -199,7 +229,7 @@ export default function ExecutionListPage() {
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <Label>所属项目</Label>
-                    <Select value={projectId} onValueChange={setProjectId}>
+                    <Select value={projectId} onValueChange={handleProjectChange}>
                       <SelectTrigger>
                         <SelectValue placeholder="选择项目" />
                       </SelectTrigger>
@@ -260,10 +290,30 @@ export default function ExecutionListPage() {
                   <Switch checked={requireScreen} onCheckedChange={setRequireScreen} />
                 </div>
 
+                <ScriptWithEnvField
+                  label="任务前执行 (Setup)"
+                  tip="每台执行机拉取代码后、执行框架前运行 1 次（支持多行脚本与 {{params.*}}，走 pzagent 脚本执行器，默认工作目录为 pzagent 的 workspace/<项目名>）。点击右侧 ... 配置本阶段环境变量。"
+                  value={setupScript}
+                  onChange={setSetupScript}
+                  envCount={countValidEnv(setupEnv)}
+                  onOpenEnv={() => setEnvTarget('setup')}
+                  placeholder={'可选，支持多行命令，例如：\npip install -r requirements.txt'}
+                />
+
                 <FrameworkParamsForm
                   params={selectedFramework?.params}
                   values={fwParams}
                   onChange={setFwParams}
+                />
+
+                <ScriptWithEnvField
+                  label="任务后执行 (Teardown)"
+                  tip="每台执行机在任务完成、失败或取消后均会运行 1 次（支持多行脚本与 {{params.*}}，默认工作目录为 pzagent 的 workspace/<项目名>）。点击右侧 ... 配置本阶段环境变量。"
+                  value={teardownScript}
+                  onChange={setTeardownScript}
+                  envCount={countValidEnv(teardownEnv)}
+                  onOpenEnv={() => setEnvTarget('teardown')}
+                  placeholder={'可选，支持多行命令，例如：\n清理临时文件或归档测试机日志'}
                 />
 
                 <div className="space-y-1.5">
@@ -291,6 +341,14 @@ export default function ExecutionListPage() {
           </Dialog>
         </div>
       </div>
+
+      <EnvPopupDialog
+        open={Boolean(envTarget)}
+        title={envTarget === 'setup' ? '任务前执行 (Setup)' : '任务后执行 (Teardown)'}
+        entries={envTarget === 'setup' ? setupEnv : teardownEnv}
+        onChange={(next) => (envTarget === 'setup' ? setSetupEnv(next) : setTeardownEnv(next))}
+        onClose={() => setEnvTarget(null)}
+      />
 
       <Card>
         <CardHeader className="pb-3">

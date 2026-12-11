@@ -657,6 +657,27 @@ func buildBridgeExecutionPayload(
 		continueOnFail = *batchCfg.ContinueOnBatchFailure
 	}
 
+	setupCmd := cmds.SetupCommand
+	teardownCmd := cmds.TeardownCommand
+	setupEnv := cloneStringMap(cmds.SetupEnv)
+	teardownEnv := cloneStringMap(cmds.TeardownEnv)
+
+	// 任务级前置准备（setup_script）与后置清理（teardown_script）仅在执行节点触发，不在后置聚合器上重复执行。
+	if stage != "aggregate" {
+		if rendered := renderCommandTemplate(task.SetupScript, task.Params, task.RetryTargets, task.Branch); rendered != "" {
+			setupCmd = rendered
+		}
+		if rendered := renderCommandTemplate(task.TeardownScript, task.Params, task.RetryTargets, task.Branch); rendered != "" {
+			teardownCmd = rendered
+		}
+		if renderedEnv := renderEnvMap(task.SetupEnv, task.Params, task.RetryTargets, task.Branch); len(renderedEnv) > 0 {
+			setupEnv = mergeStringMaps(setupEnv, renderedEnv)
+		}
+		if renderedEnv := renderEnvMap(task.TeardownEnv, task.Params, task.RetryTargets, task.Branch); len(renderedEnv) > 0 {
+			teardownEnv = mergeStringMaps(teardownEnv, renderedEnv)
+		}
+	}
+
 	req := map[string]any{
 		"execution_id":                    allocID,
 		"task_id":                         task.ID,
@@ -667,19 +688,19 @@ func buildBridgeExecutionPayload(
 		"branch":                          nullableString(task.Branch),
 		"workdir":                         cmds.Workdir,
 		"shell":                           cmds.Shell,
-		"setup_command":                   nullableString(cmds.SetupCommand),
+		"setup_command":                   nullableString(setupCmd),
 		"collect_command":                 nullableString(collectCmd),
 		"run_command":                     cmds.RunCommand,
-		"teardown_command":                nullableString(cmds.TeardownCommand),
+		"teardown_command":                nullableString(teardownCmd),
 		"timeout_seconds":                 task.TimeoutSeconds,
 		"graceful_cancel_timeout_seconds": cmds.GracefulCancelTimeout,
 		"open_api_base_url":               openAPIBaseURL,
 		"run_token":                       rawToken,
 		"env":                             nonNilStringMap(cmds.Env),
-		"setup_env":                       nonNilStringMap(cmds.SetupEnv),
+		"setup_env":                       nonNilStringMap(setupEnv),
 		"collect_env":                     nonNilStringMap(cmds.CollectEnv),
 		"run_env":                         nonNilStringMap(cmds.RunEnv),
-		"teardown_env":                    nonNilStringMap(cmds.TeardownEnv),
+		"teardown_env":                    nonNilStringMap(teardownEnv),
 		"spec": map[string]any{
 			"protocol_version": "open_http_v1",
 			"task_id":          task.ID,
@@ -789,6 +810,38 @@ func nonNilStringMap(m map[string]string) map[string]string {
 		return map[string]string{}
 	}
 	return m
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func mergeStringMaps(base, override map[string]string) map[string]string {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range override {
+		out[k] = v
+	}
+	return out
 }
 
 func nonNilAnyMap(m map[string]any) map[string]any {

@@ -259,16 +259,20 @@ func registerWebhookRoutes(api huma.API, svc *service.NotifierService) {
 // --- Task Templates & Cron ---
 
 type templatePayload struct {
-	Name           string         `json:"name" minLength:"1" maxLength:"150"`
-	Description    string         `json:"description,omitempty"`
-	ProjectID      string         `json:"project_id" minLength:"1"`
-	Branch         string         `json:"branch,omitempty"`
-	Parallelism    int            `json:"parallelism,omitempty" default:"1"`
-	TargetOSTypes  []string       `json:"target_os_types,omitempty"`
-	TimeoutSeconds int            `json:"timeout_seconds,omitempty" default:"3600"`
-	Params         map[string]any `json:"params,omitempty"`
-	CronExpr       string         `json:"cron_expr,omitempty"`
-	CronEnabled    bool           `json:"cron_enabled,omitempty"`
+	Name           string            `json:"name" minLength:"1" maxLength:"150"`
+	Description    string            `json:"description,omitempty"`
+	ProjectID      string            `json:"project_id" minLength:"1"`
+	Branch         string            `json:"branch,omitempty"`
+	Parallelism    int               `json:"parallelism,omitempty" default:"1"`
+	TargetOSTypes  []string          `json:"target_os_types,omitempty"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty" default:"3600"`
+	Params         map[string]any    `json:"params,omitempty"`
+	SetupScript    string            `json:"setup_script,omitempty"`
+	SetupEnv       map[string]string `json:"setup_env,omitempty"`
+	TeardownScript string            `json:"teardown_script,omitempty"`
+	TeardownEnv    map[string]string `json:"teardown_env,omitempty"`
+	CronExpr       string            `json:"cron_expr,omitempty"`
+	CronEnabled    bool              `json:"cron_enabled,omitempty"`
 }
 
 type createTemplateInput struct {
@@ -315,6 +319,10 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
 			TargetOSTypes:  in.Body.TargetOSTypes,
 			TimeoutSeconds: in.Body.TimeoutSeconds,
 			Params:         in.Body.Params,
+			SetupScript:    in.Body.SetupScript,
+			SetupEnv:       in.Body.SetupEnv,
+			TeardownScript: in.Body.TeardownScript,
+			TeardownEnv:    in.Body.TeardownEnv,
 			CronExpr:       in.Body.CronExpr,
 			CronEnabled:    in.Body.CronEnabled,
 		})
@@ -344,6 +352,10 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
 			TargetOSTypes:  in.Body.TargetOSTypes,
 			TimeoutSeconds: in.Body.TimeoutSeconds,
 			Params:         in.Body.Params,
+			SetupScript:    in.Body.SetupScript,
+			SetupEnv:       in.Body.SetupEnv,
+			TeardownScript: in.Body.TeardownScript,
+			TeardownEnv:    in.Body.TeardownEnv,
 			CronExpr:       in.Body.CronExpr,
 			CronEnabled:    in.Body.CronEnabled,
 		})

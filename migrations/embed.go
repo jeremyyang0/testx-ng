@@ -21,3 +21,8 @@ var TriageAndAnalyticsSQL string
 //
 //go:embed 0004_rbac.sql
 var RBACSQL string
+
+// TaskHooksSQL 嵌入任务与执行模板级前置/后置脚本及阶段环境变量增量迁移脚本。
+//
+//go:embed 0005_task_hooks.sql
+var TaskHooksSQL string

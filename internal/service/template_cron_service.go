@@ -45,6 +45,11 @@ func (s *TemplateService) Update(ctx context.Context, tpl domain.TaskTemplate) (
 	if err := s.validate(ctx, &tpl); err != nil {
 		return domain.TaskTemplate{}, err
 	}
+	if tpl.LastTriggeredAt == nil {
+		if existing, err := s.repo.GetTemplate(ctx, tpl.ID); err == nil {
+			tpl.LastTriggeredAt = existing.LastTriggeredAt
+		}
+	}
 	return s.repo.UpdateTemplate(ctx, tpl)
 }
 
@@ -77,6 +82,10 @@ func (s *TemplateService) RunTemplate(ctx context.Context, id string, customName
 		TargetOSTypes:  tpl.TargetOSTypes,
 		Branch:         tpl.Branch,
 		Params:         tpl.Params,
+		SetupScript:    tpl.SetupScript,
+		SetupEnv:       tpl.SetupEnv,
+		TeardownScript: tpl.TeardownScript,
+		TeardownEnv:    tpl.TeardownEnv,
 		TimeoutSeconds: tpl.TimeoutSeconds,
 	})
 	if err != nil {
@@ -140,6 +149,10 @@ func (s *TemplateService) TickCron(ctx context.Context, now time.Time) int {
 func (s *TemplateService) validate(ctx context.Context, tpl *domain.TaskTemplate) error {
 	tpl.Name = strings.TrimSpace(tpl.Name)
 	tpl.ProjectID = strings.TrimSpace(tpl.ProjectID)
+	tpl.SetupScript = strings.TrimSpace(tpl.SetupScript)
+	tpl.SetupEnv = cloneStringMap(tpl.SetupEnv)
+	tpl.TeardownScript = strings.TrimSpace(tpl.TeardownScript)
+	tpl.TeardownEnv = cloneStringMap(tpl.TeardownEnv)
 	tpl.CronExpr = strings.TrimSpace(tpl.CronExpr)
 	if tpl.Name == "" || tpl.ProjectID == "" {
 		return errors.New("模板名称与所属项目不能为空")

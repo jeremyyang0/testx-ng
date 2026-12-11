@@ -40,8 +40,12 @@ type TaskTemplate struct {
 	Parallelism     int            `json:"parallelism"`
 	TargetOSTypes   []string       `json:"target_os_types,omitempty"`
 	TimeoutSeconds  int            `json:"timeout_seconds"`
-	Params          map[string]any `json:"params,omitempty"`
-	CronExpr        string         `json:"cron_expr,omitempty"` // 标准 5 段分时日月周，如 "0 2 * * *"
+	Params          map[string]any    `json:"params,omitempty"`
+	SetupScript     string            `json:"setup_script,omitempty"`
+	SetupEnv        map[string]string `json:"setup_env,omitempty"`
+	TeardownScript  string            `json:"teardown_script,omitempty"`
+	TeardownEnv     map[string]string `json:"teardown_env,omitempty"`
+	CronExpr        string            `json:"cron_expr,omitempty"` // 标准 5 段分时日月周，如 "0 2 * * *"
 	CronEnabled     bool           `json:"cron_enabled"`
 	LastTriggeredAt *time.Time     `json:"last_triggered_at,omitempty"`
 	CreatedAt       time.Time      `json:"created_at"`

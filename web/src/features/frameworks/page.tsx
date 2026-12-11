@@ -9,13 +9,20 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { HelpTip } from '@/shared/help-tip'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Badge } from '@/components/ui/badge'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { EnvMapEditor, envEntriesToRecord, recordToEnvEntries, type EnvEntry } from './env-editor'
+import {
+  countValidEnv,
+  EnvPopupDialog,
+  envEntriesToRecord,
+  recordToEnvEntries,
+  type EnvEntry,
+} from './env-editor'
 import { FrameworkParamsDrawer } from './params-drawer'
 
 interface StageDraft {
@@ -25,15 +32,13 @@ interface StageDraft {
   env: EnvEntry[]
 }
 
-type EnvTargetKey = 'global' | 'setup' | 'collect' | 'run' | 'aggregate' | 'teardown'
+type EnvTargetKey = 'global' | 'collect' | 'run' | 'aggregate'
 
 const ENV_TARGET_LABELS: Record<EnvTargetKey, string> = {
   global: '全局公共环境变量',
-  setup: 'Setup（任务级环境准备）',
   collect: 'Collect（用例收集）',
   run: 'Run（核心执行）',
   aggregate: 'Aggregate（Allure 聚合与报告发布）',
-  teardown: 'Teardown（任务级后置清理）',
 }
 
 const emptyStage = (): StageDraft => ({ defaultCmd: '', windowsCmd: '', linuxCmd: '', env: [] })
@@ -59,10 +64,6 @@ function stageToSpec(d: StageDraft): OSCommandSet | undefined {
     linux: lin || undefined,
     env,
   }
-}
-
-function countValidEnv(entries: EnvEntry[]): number {
-  return entries.filter((e) => e.key.trim() !== '').length
 }
 
 const MARKRUNNER_PRESET_PARAMS: FrameworkParamDef[] = [
@@ -129,12 +130,13 @@ function StageCommandRow({
           {showOS ? '收起分 OS' : 'Windows / Linux'}
         </Button>
       </div>
-      <div className="flex items-center gap-1.5">
-        <Input
+      <div className="flex items-start gap-1.5">
+        <Textarea
+          rows={2}
           value={draft.defaultCmd}
           onChange={(e) => onChange({ ...draft, defaultCmd: e.target.value })}
           placeholder={placeholder}
-          className="flex-1 font-mono text-xs"
+          className="min-h-[60px] flex-1 font-mono text-xs leading-relaxed"
         />
         <Button
           type="button"
@@ -155,17 +157,19 @@ function StageCommandRow({
       </div>
       {showOS && (
         <div className="grid gap-2 sm:grid-cols-2">
-          <Input
+          <Textarea
+            rows={2}
             value={draft.windowsCmd}
             onChange={(e) => onChange({ ...draft, windowsCmd: e.target.value })}
-            placeholder="Windows 专属命令（可选）"
-            className="font-mono text-xs"
+            placeholder="Windows 专属脚本（可选，支持多行）"
+            className="min-h-[56px] font-mono text-xs leading-relaxed"
           />
-          <Input
+          <Textarea
+            rows={2}
             value={draft.linuxCmd}
             onChange={(e) => onChange({ ...draft, linuxCmd: e.target.value })}
-            placeholder="Linux / 麒麟 / 统信专属命令（可选）"
-            className="font-mono text-xs"
+            placeholder="Linux / 麒麟 / 统信专属脚本（可选，支持多行）"
+            className="min-h-[56px] font-mono text-xs leading-relaxed"
           />
         </div>
       )}
@@ -197,11 +201,9 @@ export default function FrameworksPage() {
   const [reportLink, setReportLink] = useState(true)
   const [clearParamsText, setClearParamsText] = useState('')
   const [globalEnv, setGlobalEnv] = useState<EnvEntry[]>([])
-  const [setupStage, setSetupStage] = useState<StageDraft>(emptyStage())
   const [collectStage, setCollectStage] = useState<StageDraft>(emptyStage())
   const [runStage, setRunStage] = useState<StageDraft>(emptyStage())
   const [aggStage, setAggStage] = useState<StageDraft>(emptyStage())
-  const [teardownStage, setTeardownStage] = useState<StageDraft>(emptyStage())
   const [presetParams, setPresetParams] = useState<FrameworkParamDef[] | undefined>(undefined)
 
   const openCreate = () => {
@@ -216,7 +218,6 @@ export default function FrameworksPage() {
     setReportLink(true)
     setClearParamsText('keywords, tags, path')
     setGlobalEnv([])
-    setSetupStage(emptyStage())
     setCollectStage({ defaultCmd: 'pytest --collect-only --testx-collect', windowsCmd: '', linuxCmd: '', env: [] })
     setRunStage({
       defaultCmd: 'pytest -q --alluredir=.testx-allure-shard --testx-allure-shard',
@@ -233,7 +234,6 @@ export default function FrameworksPage() {
         { key: 'TESTX_REPORT_TYPE', value: 'allure' },
       ],
     })
-    setTeardownStage(emptyStage())
     setPresetParams(undefined)
     setDialogOpen(true)
   }
@@ -249,7 +249,6 @@ export default function FrameworksPage() {
     setReportLink(true)
     setClearParamsText('keywords, tags, path, zentao_testtask_id')
     setGlobalEnv([{ key: 'PYTHONUNBUFFERED', value: '1' }])
-    setSetupStage(emptyStage())
     setCollectStage({
       defaultCmd: 'markrunner run --from-testx-spec --no-report --ignore-job-start --testx-collect',
       windowsCmd: '',
@@ -273,7 +272,6 @@ export default function FrameworksPage() {
         { key: 'TESTX_ALLURE_SERVER_VERSION', value: '3' },
       ],
     })
-    setTeardownStage(emptyStage())
     setPresetParams(MARKRUNNER_PRESET_PARAMS)
     toast.success('已载入 MarkRunner (Allure) 标准配方与参数')
   }
@@ -290,11 +288,9 @@ export default function FrameworksPage() {
     setReportLink(Boolean(fw.capabilities.report_link))
     setClearParamsText((fw.retry_config?.clear_params || []).join(', '))
     setGlobalEnv(recordToEnvEntries(fw.execution_spec?.env))
-    setSetupStage(stageFromSpec(fw.execution_spec?.setup))
     setCollectStage(stageFromSpec(fw.execution_spec?.commands?.collect))
     setRunStage(stageFromSpec(fw.execution_spec?.commands?.run))
     setAggStage(stageFromSpec(fw.execution_spec?.commands?.aggregate))
-    setTeardownStage(stageFromSpec(fw.execution_spec?.teardown))
     setPresetParams(fw.params)
     setDialogOpen(true)
   }
@@ -303,16 +299,12 @@ export default function FrameworksPage() {
     switch (target) {
       case 'global':
         return globalEnv
-      case 'setup':
-        return setupStage.env
       case 'collect':
         return collectStage.env
       case 'run':
         return runStage.env
       case 'aggregate':
         return aggStage.env
-      case 'teardown':
-        return teardownStage.env
     }
   }
 
@@ -320,9 +312,6 @@ export default function FrameworksPage() {
     switch (target) {
       case 'global':
         setGlobalEnv(next)
-        break
-      case 'setup':
-        setSetupStage((s) => ({ ...s, env: next }))
         break
       case 'collect':
         setCollectStage((s) => ({ ...s, env: next }))
@@ -332,9 +321,6 @@ export default function FrameworksPage() {
         break
       case 'aggregate':
         setAggStage((s) => ({ ...s, env: next }))
-        break
-      case 'teardown':
-        setTeardownStage((s) => ({ ...s, env: next }))
         break
     }
   }
@@ -364,8 +350,8 @@ export default function FrameworksPage() {
           env: envEntriesToRecord(globalEnv),
           batch_mode: editing?.execution_spec?.batch_mode,
           batch_config: editing?.execution_spec?.batch_config,
-          setup: stageToSpec(setupStage),
-          teardown: stageToSpec(teardownStage),
+          setup: editing?.execution_spec?.setup,
+          teardown: editing?.execution_spec?.teardown,
           commands: {
             collect: stageToSpec(collectStage),
             run: stageToSpec(runStage),
@@ -401,7 +387,10 @@ export default function FrameworksPage() {
   return (
     <div className="mx-auto max-w-7xl space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-semibold tracking-tight">框架管理</h1>
+        <div className="flex items-center gap-1.5">
+          <h1 className="text-2xl font-semibold tracking-tight">框架管理</h1>
+          <HelpTip content="框架管理仅维护框架参数、用例收集与核心执行脚本（及可选 Allure 聚合脚本）；任务级前置/后置脚本（Setup/Teardown）在新建测试任务或执行模板时配置。" />
+        </div>
         {canCreate && (
           <Button onClick={openCreate}>
             <Plus className="mr-1.5 size-4" /> 注册框架
@@ -419,7 +408,7 @@ export default function FrameworksPage() {
               <TableRow>
                 <TableHead>框架</TableHead>
                 <TableHead>已声明能力</TableHead>
-                <TableHead>阶段配方</TableHead>
+                <TableHead>阶段脚本</TableHead>
                 <TableHead>参数</TableHead>
                 <TableHead className="text-right">操作</TableHead>
               </TableRow>
@@ -442,11 +431,15 @@ export default function FrameworksPage() {
                   </TableCell>
                   <TableCell>
                     <div className="flex flex-wrap gap-1">
-                      {fw.execution_spec?.setup?.default && <Badge variant="outline">setup</Badge>}
-                      {fw.execution_spec?.commands?.collect?.default && <Badge variant="outline">collect</Badge>}
-                      {fw.execution_spec?.commands?.run?.default && <Badge variant="outline">run</Badge>}
-                      {fw.execution_spec?.commands?.aggregate?.default && <Badge variant="outline">aggregate</Badge>}
-                      {fw.execution_spec?.teardown?.default && <Badge variant="outline">teardown</Badge>}
+                      {(fw.execution_spec?.commands?.collect?.default ||
+                        fw.execution_spec?.commands?.collect?.windows ||
+                        fw.execution_spec?.commands?.collect?.linux) && <Badge variant="outline">collect</Badge>}
+                      {(fw.execution_spec?.commands?.run?.default ||
+                        fw.execution_spec?.commands?.run?.windows ||
+                        fw.execution_spec?.commands?.run?.linux) && <Badge variant="outline">run</Badge>}
+                      {(fw.execution_spec?.commands?.aggregate?.default ||
+                        fw.execution_spec?.commands?.aggregate?.windows ||
+                        fw.execution_spec?.commands?.aggregate?.linux) && <Badge variant="outline">aggregate</Badge>}
                     </div>
                   </TableCell>
                   <TableCell>
@@ -458,7 +451,7 @@ export default function FrameworksPage() {
                   <TableCell className="text-right">
                     <div className="flex items-center justify-end gap-1">
                       {canUpdate && (
-                        <Button size="icon" variant="ghost" title="编辑框架配方与环境变量" onClick={() => openEdit(fw)}>
+                        <Button size="icon" variant="ghost" title="编辑框架脚本与环境变量" onClick={() => openEdit(fw)}>
                           <Pencil className="size-4" />
                         </Button>
                       )}
@@ -506,7 +499,7 @@ export default function FrameworksPage() {
           <Tabs defaultValue="basic" className="flex min-h-0 flex-1 flex-col">
             <TabsList className="grid w-full grid-cols-2">
               <TabsTrigger value="basic">基础信息与能力</TabsTrigger>
-              <TabsTrigger value="stages">阶段命令与环境变量</TabsTrigger>
+              <TabsTrigger value="stages">收集与执行脚本</TabsTrigger>
             </TabsList>
 
             <TabsContent value="basic" className="mt-3 flex-1 space-y-4 overflow-y-auto pr-1">
@@ -587,16 +580,8 @@ export default function FrameworksPage() {
 
             <TabsContent value="stages" className="mt-3 flex-1 space-y-2.5 overflow-y-auto pr-1 pb-1">
               <StageCommandRow
-                title="Setup（任务级环境准备）"
-                tip="每台机器拉取代码后执行 1 次（如依赖安装、环境预热），与框架自身会话级钩子（如 MarkRunner 的 job_start）完全解耦。点击右侧 ... 配置本阶段环境变量。"
-                draft={setupStage}
-                onChange={setSetupStage}
-                onOpenEnv={() => setEnvTarget('setup')}
-                placeholder="可选，如：pip install -r requirements.txt"
-              />
-              <StageCommandRow
                 title="Collect（用例收集）"
-                tip="平台原生分布式模式下由首机执行 1 次，将收集到的用例注册到平台队列。点击右侧 ... 配置本阶段环境变量。"
+                tip="支持多行脚本（由 pzagent 脚本执行器运行，默认工作目录为 pzagent 的 workspace/<项目名>）。分布式模式下由首机执行 1 次并注册用例队列。点击右侧 ... 配置本阶段环境变量。"
                 required={distributed}
                 draft={collectStage}
                 onChange={setCollectStage}
@@ -605,7 +590,7 @@ export default function FrameworksPage() {
               />
               <StageCommandRow
                 title="Run（核心执行）"
-                tip="单机直接执行；分布式模式下由各 Worker 按批次循环执行（自动注入 TESTX_BATCH_CASES_FILE）。点击右侧 ... 配置本阶段环境变量。"
+                tip="支持多行脚本（默认工作目录为 pzagent 的 workspace/<项目名>）。单机直接执行；分布式模式下由各 Worker 按批次循环执行（自动注入 TESTX_BATCH_CASES_FILE）。点击右侧 ... 配置本阶段环境变量。"
                 required
                 draft={runStage}
                 onChange={setRunStage}
@@ -614,19 +599,11 @@ export default function FrameworksPage() {
               />
               <StageCommandRow
                 title="Aggregate（Allure 聚合与报告发布）"
-                tip="多机完成后由平台自动派发执行 1 次；点击右侧 ... 可配置 TESTX_REPORT_BACKEND=hosted|allure-server|both、TESTX_ALLURE_SERVER_URL 与 TESTX_REPORT_TYPE。"
+                tip="可选，多机完成后由平台自动派发执行 1 次（支持多行脚本，默认工作目录为 workspace/<项目名>）。点击右侧 ... 可配置 TESTX_REPORT_BACKEND=hosted|allure-server|both、TESTX_ALLURE_SERVER_URL 与 TESTX_REPORT_TYPE。"
                 draft={aggStage}
                 onChange={setAggStage}
                 onOpenEnv={() => setEnvTarget('aggregate')}
                 placeholder="pytest-testx-aggregate-allure"
-              />
-              <StageCommandRow
-                title="Teardown（任务级后置清理）"
-                tip="每台机器在执行完成、失败或被取消后均会执行 1 次（释放机器级临时资源），与框架自身会话级钩子（如 job_end）完全解耦。点击右侧 ... 配置本阶段环境变量。"
-                draft={teardownStage}
-                onChange={setTeardownStage}
-                onOpenEnv={() => setEnvTarget('teardown')}
-                placeholder="可选，如：清理临时容器或归档日志"
               />
             </TabsContent>
           </Tabs>
@@ -643,27 +620,13 @@ export default function FrameworksPage() {
       </Dialog>
 
       {/* 阶段 / 全局环境变量独立居中弹窗 */}
-      <Dialog open={Boolean(envTarget)} onOpenChange={(o) => !o && setEnvTarget(null)}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-1.5">
-              环境变量 · {envTarget ? ENV_TARGET_LABELS[envTarget] : ''}
-              <HelpTip content="运行时默认继承测试机系统环境变量，仅当变量名重名时使用此处配置覆盖（优先级：系统 < 全局 < 阶段专属）；值支持 {{params.*}} 模板占位符。" />
-            </DialogTitle>
-          </DialogHeader>
-          <div className="max-h-[55vh] overflow-y-auto py-2 pr-1">
-            {envTarget && (
-              <EnvMapEditor
-                entries={getEnvEntries(envTarget)}
-                onChange={(next) => setEnvEntries(envTarget, next)}
-              />
-            )}
-          </div>
-          <DialogFooter>
-            <Button onClick={() => setEnvTarget(null)}>完成</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <EnvPopupDialog
+        open={Boolean(envTarget)}
+        title={envTarget ? ENV_TARGET_LABELS[envTarget] : ''}
+        entries={envTarget ? getEnvEntries(envTarget) : []}
+        onChange={(next) => envTarget && setEnvEntries(envTarget, next)}
+        onClose={() => setEnvTarget(null)}
+      />
 
       <FrameworkParamsDrawer framework={paramsFramework} onClose={() => setParamsFramework(null)} />
     </div>

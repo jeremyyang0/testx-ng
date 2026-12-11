@@ -61,7 +61,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.TriageAndAnalyticsSQL); err != nil {
 		return err
 	}
-	_, err := s.pool.Exec(ctx, migrations.RBACSQL)
+	if _, err := s.pool.Exec(ctx, migrations.RBACSQL); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, migrations.TaskHooksSQL)
 	return err
 }
 
@@ -487,6 +490,8 @@ func (s *Store) CreateTask(ctx context.Context, task domain.Task) (domain.Task, 
 	snapB, _ := json.Marshal(task.FrameworkSnapshot)
 	osB, _ := json.Marshal(task.TargetOSTypes)
 	paramsB, _ := json.Marshal(task.Params)
+	setupEnvB, _ := json.Marshal(nonNilEnvMap(task.SetupEnv))
+	teardownEnvB, _ := json.Marshal(nonNilEnvMap(task.TeardownEnv))
 	retryB, _ := json.Marshal(task.RetryTargets)
 	coordB, _ := json.Marshal(task.CoordinatorInfo)
 
@@ -494,13 +499,16 @@ func (s *Store) CreateTask(ctx context.Context, task domain.Task) (domain.Task, 
 		INSERT INTO tasks (
 			id, name, project_id, framework_name, framework_snapshot, status, queue_state,
 			result, progress, summary, error_message, result_url, framework_finalized,
-			execution_mode, parallelism, target_os_types, branch, params, retry_targets,
-			coordinator_info, timeout_seconds
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+			execution_mode, parallelism, target_os_types, branch, params,
+			setup_script, setup_env, teardown_script, teardown_env,
+			retry_targets, coordinator_info, timeout_seconds
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
 		RETURNING created_at, updated_at
 	`, task.ID, task.Name, task.ProjectID, task.FrameworkName, snapB, task.Status, task.QueueState,
 		task.Result, task.Progress, task.Summary, task.ErrorMessage, task.ResultURL, task.FrameworkFinalized,
-		task.ExecutionMode, task.Parallelism, osB, task.Branch, paramsB, retryB, coordB, task.TimeoutSeconds,
+		task.ExecutionMode, task.Parallelism, osB, task.Branch, paramsB,
+		task.SetupScript, setupEnvB, task.TeardownScript, teardownEnvB,
+		retryB, coordB, task.TimeoutSeconds,
 	).Scan(&task.CreatedAt, &task.UpdatedAt)
 	if err != nil {
 		return domain.Task{}, mapPGError(err)
@@ -512,8 +520,9 @@ func (s *Store) GetTask(ctx context.Context, id string) (domain.Task, error) {
 	return s.scanTask(s.pool.QueryRow(ctx, `
 		SELECT id, name, project_id, framework_name, framework_snapshot, status, queue_state,
 		       result, progress, summary, error_message, result_url, framework_finalized,
-		       execution_mode, parallelism, target_os_types, branch, params, retry_targets,
-		       coordinator_info, timeout_seconds, total_cases, passed_cases, failed_cases, error_cases, skipped_cases,
+		       execution_mode, parallelism, target_os_types, branch, params,
+		       setup_script, setup_env, teardown_script, teardown_env,
+		       retry_targets, coordinator_info, timeout_seconds, total_cases, passed_cases, failed_cases, error_cases, skipped_cases,
 		       started_at, completed_at, created_at, updated_at
 		FROM tasks WHERE id = $1
 	`, id))
@@ -523,8 +532,9 @@ func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, name, project_id, framework_name, framework_snapshot, status, queue_state,
 		       result, progress, summary, error_message, result_url, framework_finalized,
-		       execution_mode, parallelism, target_os_types, branch, params, retry_targets,
-		       coordinator_info, timeout_seconds, total_cases, passed_cases, failed_cases, error_cases, skipped_cases,
+		       execution_mode, parallelism, target_os_types, branch, params,
+		       setup_script, setup_env, teardown_script, teardown_env,
+		       retry_targets, coordinator_info, timeout_seconds, total_cases, passed_cases, failed_cases, error_cases, skipped_cases,
 		       started_at, completed_at, created_at, updated_at
 		FROM tasks ORDER BY created_at DESC
 	`)
@@ -545,13 +555,14 @@ func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
 
 func (s *Store) scanTask(row pgx.Row) (domain.Task, error) {
 	var t domain.Task
-	var snapB, osB, paramsB, retryB, coordB []byte
-	var res, summary, errMsg, resURL, branch *string
+	var snapB, osB, paramsB, setupEnvB, teardownEnvB, retryB, coordB []byte
+	var res, summary, errMsg, resURL, branch, setupScript, teardownScript *string
 	err := row.Scan(
 		&t.ID, &t.Name, &t.ProjectID, &t.FrameworkName, &snapB, &t.Status, &t.QueueState,
 		&res, &t.Progress, &summary, &errMsg, &resURL, &t.FrameworkFinalized,
-		&t.ExecutionMode, &t.Parallelism, &osB, &branch, &paramsB, &retryB,
-		&coordB, &t.TimeoutSeconds, &t.TotalCases, &t.PassedCases, &t.FailedCases, &t.ErrorCases, &t.SkippedCases,
+		&t.ExecutionMode, &t.Parallelism, &osB, &branch, &paramsB,
+		&setupScript, &setupEnvB, &teardownScript, &teardownEnvB,
+		&retryB, &coordB, &t.TimeoutSeconds, &t.TotalCases, &t.PassedCases, &t.FailedCases, &t.ErrorCases, &t.SkippedCases,
 		&t.StartedAt, &t.CompletedAt, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
@@ -572,12 +583,33 @@ func (s *Store) scanTask(row pgx.Row) (domain.Task, error) {
 	if branch != nil {
 		t.Branch = *branch
 	}
+	if setupScript != nil {
+		t.SetupScript = *setupScript
+	}
+	if teardownScript != nil {
+		t.TeardownScript = *teardownScript
+	}
 	_ = json.Unmarshal(snapB, &t.FrameworkSnapshot)
 	_ = json.Unmarshal(osB, &t.TargetOSTypes)
 	_ = json.Unmarshal(paramsB, &t.Params)
+	_ = json.Unmarshal(setupEnvB, &t.SetupEnv)
+	_ = json.Unmarshal(teardownEnvB, &t.TeardownEnv)
 	_ = json.Unmarshal(retryB, &t.RetryTargets)
 	_ = json.Unmarshal(coordB, &t.CoordinatorInfo)
+	if len(t.SetupEnv) == 0 {
+		t.SetupEnv = nil
+	}
+	if len(t.TeardownEnv) == 0 {
+		t.TeardownEnv = nil
+	}
 	return t, nil
+}
+
+func nonNilEnvMap(m map[string]string) map[string]string {
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
 }
 
 func (s *Store) UpdateTask(ctx context.Context, task domain.Task) error {

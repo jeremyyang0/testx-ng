@@ -230,6 +230,10 @@ export const api = {
     target_os_types?: string[]
     branch?: string
     params?: Record<string, unknown>
+    setup_script?: string
+    setup_env?: Record<string, string>
+    teardown_script?: string
+    teardown_env?: Record<string, string>
     timeout_seconds?: number
   }) => request<Task>('/api/v1/tasks', { method: 'POST', body: JSON.stringify(body) }),
   cancelTask: (id: string, reason = '用户在控制台手动取消') =>

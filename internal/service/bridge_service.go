@@ -161,6 +161,10 @@ type CreateTaskInput struct {
 	TargetOSTypes  []string
 	Branch         string
 	Params         map[string]any
+	SetupScript    string
+	SetupEnv       map[string]string
+	TeardownScript string
+	TeardownEnv    map[string]string
 	TimeoutSeconds int
 	RetryTargets   []domain.RetryTarget
 }
@@ -219,6 +223,10 @@ func (s *BridgeService) CreateTask(ctx context.Context, in CreateTaskInput) (dom
 		TargetOSTypes:  in.TargetOSTypes,
 		Branch:         strings.TrimSpace(in.Branch),
 		Params:         in.Params,
+		SetupScript:    strings.TrimSpace(in.SetupScript),
+		SetupEnv:       cloneStringMap(in.SetupEnv),
+		TeardownScript: strings.TrimSpace(in.TeardownScript),
+		TeardownEnv:    cloneStringMap(in.TeardownEnv),
 		RetryTargets:   in.RetryTargets,
 		TimeoutSeconds: timeout,
 	}
@@ -364,6 +372,10 @@ func (s *BridgeService) RetryCases(ctx context.Context, sourceTaskID string, cas
 		TargetOSTypes:  src.TargetOSTypes,
 		Branch:         src.Branch,
 		Params:         nextParams,
+		SetupScript:    src.SetupScript,
+		SetupEnv:       src.SetupEnv,
+		TeardownScript: src.TeardownScript,
+		TeardownEnv:    src.TeardownEnv,
 		TimeoutSeconds: src.TimeoutSeconds,
 		RetryTargets:   targets,
 	})

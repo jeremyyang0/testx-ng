@@ -38,6 +38,10 @@ type Task struct {
 	TargetOSTypes      []string          `json:"target_os_types,omitempty"`
 	Branch             string            `json:"branch,omitempty"`
 	Params             map[string]any    `json:"params,omitempty"`
+	SetupScript        string            `json:"setup_script,omitempty"`
+	SetupEnv           map[string]string `json:"setup_env,omitempty"`
+	TeardownScript     string            `json:"teardown_script,omitempty"`
+	TeardownEnv        map[string]string `json:"teardown_env,omitempty"`
 	RetryTargets       []RetryTarget     `json:"retry_targets,omitempty"`
 	CoordinatorInfo    CoordinatorInfo   `json:"coordinator_info"`
 	TimeoutSeconds     int               `json:"timeout_seconds"`

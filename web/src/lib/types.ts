@@ -143,6 +143,10 @@ export interface Task {
   target_os_types?: string[]
   branch?: string
   params?: Record<string, unknown>
+  setup_script?: string
+  setup_env?: Record<string, string>
+  teardown_script?: string
+  teardown_env?: Record<string, string>
   timeout_seconds: number
   total_cases: number
   passed_cases: number
@@ -242,6 +246,10 @@ export interface TaskTemplate {
   target_os_types?: string[]
   timeout_seconds: number
   params?: Record<string, unknown>
+  setup_script?: string
+  setup_env?: Record<string, string>
+  teardown_script?: string
+  teardown_env?: Record<string, string>
   cron_expr?: string
   cron_enabled: boolean
   last_triggered_at?: string
