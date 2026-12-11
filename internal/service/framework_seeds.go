@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 
 	"testx/internal/domain"
+	"testx/internal/store"
 )
 
-// DefaultFrameworkSeeds 返回系统首次启动（框架表为空）时自动初始化的标准测试框架清单（MarkRunner 与 Pytest）。
+// DefaultFrameworkSeeds 返回系统启动时按名称幂等初始化的标准测试框架清单（MarkRunner 与 Pytest）。
 func DefaultFrameworkSeeds() []domain.Framework {
 	return []domain.Framework{
 		{
@@ -107,17 +109,15 @@ func DefaultFrameworkSeeds() []domain.Framework {
 	}
 }
 
-// EnsureDefaultFrameworks 仅在数据库中尚未注册任何框架时初始化默认 MarkRunner 与 Pytest 框架（绝不覆盖已有配置）。
+// EnsureDefaultFrameworks 按名称幂等初始化默认 MarkRunner 与 Pytest 框架（已存在则跳过，绝不覆盖用户配置）。
 func (s *FrameworkService) EnsureDefaultFrameworks(ctx context.Context) (int, error) {
-	existing, err := s.repo.ListFrameworks(ctx)
-	if err != nil {
-		return 0, err
-	}
-	if len(existing) > 0 {
-		return 0, nil
-	}
 	created := 0
 	for _, fw := range DefaultFrameworkSeeds() {
+		if _, err := s.repo.GetFramework(ctx, fw.Name); err == nil {
+			continue
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return created, err
+		}
 		if _, err := s.Register(ctx, fw); err != nil {
 			return created, err
 		}

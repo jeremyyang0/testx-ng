@@ -83,24 +83,43 @@ export function compactFrameworkParams(
 }
 
 export function FrameworkParamsForm({
+  frameworkName,
+  projectSelected = true,
   params,
   values,
   onChange,
 }: {
+  frameworkName?: string
+  projectSelected?: boolean
   params?: FrameworkParamDef[]
   values: Record<string, unknown>
   onChange: (next: Record<string, unknown>) => void
 }) {
-  if (!params || params.length === 0) return null
+  if (!projectSelected) {
+    return (
+      <div className="rounded-lg border border-dashed px-3.5 py-3 text-xs text-muted-foreground">
+        请先在「基本信息」中选择所属项目，系统将自动加载对应框架的参数配置项
+      </div>
+    )
+  }
+
+  if (!params || params.length === 0) {
+    return (
+      <div className="rounded-lg border border-dashed px-3.5 py-3 text-xs text-muted-foreground">
+        当前框架{frameworkName ? `「${frameworkName}」` : ''}暂未定义参数，可在「框架管理 → 框架参数」中添加
+      </div>
+    )
+  }
 
   const sorted = [...params].sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
   const setVal = (key: string, val: unknown) => onChange({ ...values, [key]: val })
 
   return (
-    <div className="space-y-3 rounded-lg border p-3">
-      <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-        框架参数（{sorted.length}）
-        <HelpTip content="根据所选项目绑定的框架参数表自动渲染；运行时自动按适用阶段拼装为 CLI 参数注入 {{cli_args}}，并同步写入 TESTX_EXECUTION_SPEC_FILE。" />
+    <div className="space-y-3 border-y py-3.5">
+      <div className="flex items-center gap-1.5 text-sm font-medium">
+        <span>{frameworkName ? `${frameworkName} 参数配置` : '框架参数'}</span>
+        <span className="text-xs font-normal text-muted-foreground">（{sorted.length}）</span>
+        <HelpTip content="根据所选项目绑定的框架参数表自动生成配置项；运行时自动按适用阶段拼装为 CLI 参数注入 {{cli_args}}，并同步写入 TESTX_EXECUTION_SPEC_FILE。" />
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         {sorted.map((p) => {
@@ -110,9 +129,9 @@ export function FrameworkParamsForm({
           if (p.field_type === 'boolean') {
             return (
               <div key={p.key} className="flex items-center justify-between rounded-md border px-3 py-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-medium">
+                <span className="inline-flex items-center gap-1.5 text-sm font-medium">
                   <span>{p.label}</span>
-                  <span className="font-mono text-[11px] font-normal text-muted-foreground">{p.key}</span>
+                  <span className="font-mono text-xs font-normal text-muted-foreground">{p.key}</span>
                   {p.required && <span className="text-destructive">*</span>}
                   {p.description && <HelpTip content={p.description} />}
                 </span>
@@ -128,9 +147,9 @@ export function FrameworkParamsForm({
             }
             return (
               <div key={p.key} className="space-y-1.5 sm:col-span-2">
-                <Label className="inline-flex items-center gap-1.5 text-xs">
+                <Label className="inline-flex items-center gap-1.5 text-sm">
                   <span>{p.label}</span>
-                  <span className="font-mono text-[11px] font-normal text-muted-foreground">{p.key}</span>
+                  <span className="font-mono text-xs font-normal text-muted-foreground">{p.key}</span>
                   {p.required && <span className="text-destructive">*</span>}
                   {p.description && <HelpTip content={p.description} />}
                 </Label>
@@ -152,9 +171,9 @@ export function FrameworkParamsForm({
           if (p.field_type === 'select' || opts.length > 0) {
             return (
               <div key={p.key} className="space-y-1.5">
-                <Label className="inline-flex items-center gap-1.5 text-xs">
+                <Label className="inline-flex items-center gap-1.5 text-sm">
                   <span>{p.label}</span>
-                  <span className="font-mono text-[11px] font-normal text-muted-foreground">{p.key}</span>
+                  <span className="font-mono text-xs font-normal text-muted-foreground">{p.key}</span>
                   {p.required && <span className="text-destructive">*</span>}
                   {p.description && <HelpTip content={p.description} />}
                 </Label>
@@ -162,7 +181,7 @@ export function FrameworkParamsForm({
                   value={currentVal === undefined || currentVal === null || currentVal === '' ? '__empty__' : String(currentVal)}
                   onValueChange={(v) => setVal(p.key, v === '__empty__' ? '' : v)}
                 >
-                  <SelectTrigger className="h-9">
+                  <SelectTrigger>
                     <SelectValue placeholder={`选择 ${p.label}`} />
                   </SelectTrigger>
                   <SelectContent>
@@ -180,9 +199,9 @@ export function FrameworkParamsForm({
 
           return (
             <div key={p.key} className="space-y-1.5">
-              <Label className="inline-flex items-center gap-1.5 text-xs">
+              <Label className="inline-flex items-center gap-1.5 text-sm">
                 <span>{p.label}</span>
-                <span className="font-mono text-[11px] font-normal text-muted-foreground">{p.key}</span>
+                <span className="font-mono text-xs font-normal text-muted-foreground">{p.key}</span>
                 {p.required && <span className="text-destructive">*</span>}
                 {p.description && <HelpTip content={p.description} />}
               </Label>
@@ -192,7 +211,6 @@ export function FrameworkParamsForm({
                 value={currentVal === undefined || currentVal === null ? '' : String(currentVal)}
                 onChange={(e) => setVal(p.key, e.target.value)}
                 placeholder={p.description || p.key}
-                className="h-9 text-xs"
               />
             </div>
           )

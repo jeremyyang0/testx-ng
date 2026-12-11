@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Plus, X } from 'lucide-react'
 import { toast } from 'sonner'
 import type { Framework, Machine, Project, TaskTemplate, TemplateScheduleType } from '@/lib/types'
@@ -78,7 +78,8 @@ function resolveInitialParams(
 ): Record<string, unknown> {
   if (!initial) return {}
   const proj = projects.find((p) => p.id === initial.project_id)
-  const fw = frameworks.find((f) => f.name === proj?.framework_name)
+  const fwName = (proj?.framework_name || '').trim().toLowerCase()
+  const fw = frameworks.find((f) => f.name.toLowerCase() === fwName)
   const base = buildDefaultParamValues(fw?.params)
   for (const [k, v] of Object.entries(initial.params || {})) {
     if (k === 'require_screen') continue
@@ -140,14 +141,25 @@ export function RunnerForm({
   const [cronEnabled, setCronEnabled] = useState(Boolean(initial?.cron_enabled))
 
   const selectedProject = useMemo(() => projects.find((p) => p.id === projectId), [projects, projectId])
-  const selectedFramework = useMemo(
-    () => frameworks.find((f) => f.name === selectedProject?.framework_name),
-    [frameworks, selectedProject],
-  )
+  const selectedFramework = useMemo(() => {
+    const fwName = (selectedProject?.framework_name || '').trim().toLowerCase()
+    if (!fwName) return undefined
+    return frameworks.find((f) => f.name.toLowerCase() === fwName)
+  }, [frameworks, selectedProject])
   const canDistributed = Boolean(
     selectedProject?.support_distributed &&
       (selectedFramework?.capabilities.case_queue_distributed || selectedFramework?.capabilities.custom_coordinator),
   )
+
+  // 框架列表异步加载或项目绑定的框架变化时，自动补齐该框架的参数默认值（不覆盖用户已填值）
+  const prevFwNameRef = useRef<string>(selectedFramework?.name || '')
+  useEffect(() => {
+    if (!selectedFramework) return
+    const defaults = buildDefaultParamValues(selectedFramework.params)
+    const fwChanged = Boolean(prevFwNameRef.current && prevFwNameRef.current !== selectedFramework.name)
+    setFwParams((prev) => (fwChanged ? defaults : { ...defaults, ...prev }))
+    prevFwNameRef.current = selectedFramework.name
+  }, [selectedFramework])
 
   const projectPoolMachines = useMemo(() => {
     const allowedCodes = selectedProject?.machine_codes || []
@@ -181,8 +193,10 @@ export function RunnerForm({
   const handleProjectChange = (nextProjectId: string) => {
     setProjectId(nextProjectId)
     const proj = projects.find((p) => p.id === nextProjectId)
-    const fw = frameworks.find((f) => f.name === proj?.framework_name)
+    const fwName = (proj?.framework_name || '').trim().toLowerCase()
+    const fw = frameworks.find((f) => f.name.toLowerCase() === fwName)
     setFwParams(buildDefaultParamValues(fw?.params))
+    prevFwNameRef.current = fw?.name || ''
     setPreferredMachine('')
     if (!proj?.support_distributed) {
       setParallelism(1)
@@ -526,6 +540,8 @@ export function RunnerForm({
           />
 
           <FrameworkParamsForm
+            frameworkName={selectedFramework?.display_name || selectedProject?.framework_name}
+            projectSelected={Boolean(projectId)}
             params={selectedFramework?.params}
             values={fwParams}
             onChange={setFwParams}
