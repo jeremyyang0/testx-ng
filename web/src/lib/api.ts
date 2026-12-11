@@ -225,11 +225,14 @@ export const api = {
   getTask: (id: string) => request<Task>(`/api/v1/tasks/${encodeURIComponent(id)}`),
   createTask: (body: {
     name: string
+    description?: string
     project_id: string
     parallelism?: number
+    preferred_machine_code?: string
     target_os_types?: string[]
     branch?: string
     params?: Record<string, unknown>
+    extra_cli_args?: string
     setup_script?: string
     setup_env?: Record<string, string>
     teardown_script?: string
@@ -267,11 +270,13 @@ export const api = {
   updateTemplate: (id: string, tpl: Omit<TaskTemplate, 'id'>) =>
     request<TaskTemplate>(`/api/v1/templates/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(tpl) }),
   deleteTemplate: (id: string) => request<void>(`/api/v1/templates/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  runTemplate: (id: string, name?: string) =>
+  runTemplate: (id: string, opts?: { name?: string; description?: string }) =>
     request<Task>(`/api/v1/templates/${encodeURIComponent(id)}/run`, {
       method: 'POST',
-      body: JSON.stringify({ name: name || '' }),
+      body: JSON.stringify({ name: opts?.name || '', description: opts?.description || '' }),
     }),
+  listTemplateTasks: (id: string) =>
+    request<{ items: Task[] }>(`/api/v1/templates/${encodeURIComponent(id)}/tasks`).then((r) => r.items || []),
 
   // Git Credentials
   listGitCredentials: () => request<{ items: GitCredential[] }>('/api/v1/git-credentials').then((r) => r.items || []),

@@ -292,6 +292,19 @@ func (s *Store) ListTasks(_ context.Context) ([]domain.Task, error) {
 	return out, nil
 }
 
+func (s *Store) ListTasksByTemplate(_ context.Context, templateID string) ([]domain.Task, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]domain.Task, 0)
+	for _, t := range s.tasks {
+		if t.TemplateID == templateID {
+			out = append(out, t)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
 func (s *Store) RegisterCases(_ context.Context, taskID string, items []domain.CaseResult, isFinal bool) (int, int, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

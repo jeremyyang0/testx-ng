@@ -64,6 +64,7 @@ var guestReadPatterns = []struct {
 	{Method: "GET", Path: "/api/v1/tasks/{id}/failure-analysis"},
 	{Method: "GET", Path: "/api/v1/templates"},
 	{Method: "GET", Path: "/api/v1/templates/{id}"},
+	{Method: "GET", Path: "/api/v1/templates/{id}/tasks"},
 	{Method: "GET", Path: "/api/v1/machines"},
 	{Method: "GET", Path: "/api/v1/frameworks"},
 	{Method: "GET", Path: "/api/v1/frameworks/{name}"},

@@ -155,18 +155,22 @@ func (s *BridgeService) ListMachines(ctx context.Context) ([]domain.Machine, err
 }
 
 type CreateTaskInput struct {
-	Name           string
-	ProjectID      string
-	Parallelism    int
-	TargetOSTypes  []string
-	Branch         string
-	Params         map[string]any
-	SetupScript    string
-	SetupEnv       map[string]string
-	TeardownScript string
-	TeardownEnv    map[string]string
-	TimeoutSeconds int
-	RetryTargets   []domain.RetryTarget
+	Name                 string
+	Description          string
+	TemplateID           string
+	ProjectID            string
+	Parallelism          int
+	PreferredMachineCode string
+	TargetOSTypes        []string
+	Branch               string
+	Params               map[string]any
+	ExtraCLIArgs         string
+	SetupScript          string
+	SetupEnv             map[string]string
+	TeardownScript       string
+	TeardownEnv          map[string]string
+	TimeoutSeconds       int
+	RetryTargets         []domain.RetryTarget
 }
 
 // CreateTask 创建执行任务、冻结框架能力快照，并在平台原生 xrun 模式下初始化队列状态（重跑直接预灌队列跳过 collect）。
@@ -209,6 +213,8 @@ func (s *BridgeService) CreateTask(ctx context.Context, in CreateTaskInput) (dom
 	task := domain.Task{
 		ID:            uuid.NewString(),
 		Name:          strings.TrimSpace(in.Name),
+		Description:   strings.TrimSpace(in.Description),
+		TemplateID:    strings.TrimSpace(in.TemplateID),
 		ProjectID:     proj.ID,
 		FrameworkName: fw.Name,
 		FrameworkSnapshot: domain.FrameworkSnapshot{
@@ -216,19 +222,21 @@ func (s *BridgeService) CreateTask(ctx context.Context, in CreateTaskInput) (dom
 			DisplayName:  fw.DisplayName,
 			Capabilities: fw.Capabilities,
 		},
-		Status:         "queued",
-		QueueState:     queueState,
-		ExecutionMode:  mode,
-		Parallelism:    parallelism,
-		TargetOSTypes:  in.TargetOSTypes,
-		Branch:         strings.TrimSpace(in.Branch),
-		Params:         in.Params,
-		SetupScript:    strings.TrimSpace(in.SetupScript),
-		SetupEnv:       cloneStringMap(in.SetupEnv),
-		TeardownScript: strings.TrimSpace(in.TeardownScript),
-		TeardownEnv:    cloneStringMap(in.TeardownEnv),
-		RetryTargets:   in.RetryTargets,
-		TimeoutSeconds: timeout,
+		Status:               "queued",
+		QueueState:           queueState,
+		ExecutionMode:        mode,
+		Parallelism:          parallelism,
+		PreferredMachineCode: strings.TrimSpace(in.PreferredMachineCode),
+		TargetOSTypes:        in.TargetOSTypes,
+		Branch:               strings.TrimSpace(in.Branch),
+		Params:               in.Params,
+		ExtraCLIArgs:         strings.TrimSpace(in.ExtraCLIArgs),
+		SetupScript:          strings.TrimSpace(in.SetupScript),
+		SetupEnv:             cloneStringMap(in.SetupEnv),
+		TeardownScript:       strings.TrimSpace(in.TeardownScript),
+		TeardownEnv:          cloneStringMap(in.TeardownEnv),
+		RetryTargets:         in.RetryTargets,
+		TimeoutSeconds:       timeout,
 	}
 
 	created, err := s.repo.CreateTask(ctx, task)
@@ -354,6 +362,11 @@ func (s *BridgeService) RetryCases(ctx context.Context, sourceTaskID string, cas
 	for _, clearKey := range fw.RetryConfig.ClearParams {
 		delete(nextParams, clearKey)
 	}
+	for _, p := range fw.Params {
+		if p.ClearOnRetry {
+			delete(nextParams, p.Key)
+		}
+	}
 	for k, v := range fw.RetryConfig.OverrideParams {
 		nextParams[k] = v
 	}
@@ -366,18 +379,22 @@ func (s *BridgeService) RetryCases(ctx context.Context, sourceTaskID string, cas
 	}
 
 	return s.CreateTask(ctx, CreateTaskInput{
-		Name:           src.Name + " (重跑)",
-		ProjectID:      src.ProjectID,
-		Parallelism:    src.Parallelism,
-		TargetOSTypes:  src.TargetOSTypes,
-		Branch:         src.Branch,
-		Params:         nextParams,
-		SetupScript:    src.SetupScript,
-		SetupEnv:       src.SetupEnv,
-		TeardownScript: src.TeardownScript,
-		TeardownEnv:    src.TeardownEnv,
-		TimeoutSeconds: src.TimeoutSeconds,
-		RetryTargets:   targets,
+		Name:                 src.Name + " (重跑)",
+		Description:          src.Description,
+		TemplateID:           src.TemplateID,
+		ProjectID:            src.ProjectID,
+		Parallelism:          src.Parallelism,
+		PreferredMachineCode: src.PreferredMachineCode,
+		TargetOSTypes:        src.TargetOSTypes,
+		Branch:               src.Branch,
+		Params:               nextParams,
+		ExtraCLIArgs:         src.ExtraCLIArgs,
+		SetupScript:          src.SetupScript,
+		SetupEnv:             src.SetupEnv,
+		TeardownScript:       src.TeardownScript,
+		TeardownEnv:          src.TeardownEnv,
+		TimeoutSeconds:       src.TimeoutSeconds,
+		RetryTargets:         targets,
 	})
 }
 

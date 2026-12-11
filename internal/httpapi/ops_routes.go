@@ -259,20 +259,25 @@ func registerWebhookRoutes(api huma.API, svc *service.NotifierService) {
 // --- Task Templates & Cron ---
 
 type templatePayload struct {
-	Name           string            `json:"name" minLength:"1" maxLength:"150"`
-	Description    string            `json:"description,omitempty"`
-	ProjectID      string            `json:"project_id" minLength:"1"`
-	Branch         string            `json:"branch,omitempty"`
-	Parallelism    int               `json:"parallelism,omitempty" default:"1"`
-	TargetOSTypes  []string          `json:"target_os_types,omitempty"`
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty" default:"3600"`
-	Params         map[string]any    `json:"params,omitempty"`
-	SetupScript    string            `json:"setup_script,omitempty"`
-	SetupEnv       map[string]string `json:"setup_env,omitempty"`
-	TeardownScript string            `json:"teardown_script,omitempty"`
-	TeardownEnv    map[string]string `json:"teardown_env,omitempty"`
-	CronExpr       string            `json:"cron_expr,omitempty"`
-	CronEnabled    bool              `json:"cron_enabled,omitempty"`
+	Name                 string            `json:"name" minLength:"1" maxLength:"150"`
+	Description          string            `json:"description,omitempty"`
+	ProjectID            string            `json:"project_id" minLength:"1"`
+	Branch               string            `json:"branch,omitempty"`
+	Parallelism          int               `json:"parallelism,omitempty" default:"1"`
+	PreferredMachineCode string            `json:"preferred_machine_code,omitempty"`
+	TargetOSTypes        []string          `json:"target_os_types,omitempty"`
+	RequireScreen        bool              `json:"require_screen,omitempty"`
+	TimeoutSeconds       int               `json:"timeout_seconds,omitempty" default:"3600"`
+	Params               map[string]any    `json:"params,omitempty"`
+	ExtraCLIArgs         string            `json:"extra_cli_args,omitempty"`
+	SetupScript          string            `json:"setup_script,omitempty"`
+	SetupEnv             map[string]string `json:"setup_env,omitempty"`
+	TeardownScript       string            `json:"teardown_script,omitempty"`
+	TeardownEnv          map[string]string `json:"teardown_env,omitempty"`
+	ScheduleType         string            `json:"schedule_type,omitempty" enum:",none,interval,cron"`
+	CronExpr             string            `json:"cron_expr,omitempty"`
+	IntervalMinutes      int               `json:"interval_minutes,omitempty"`
+	CronEnabled          bool              `json:"cron_enabled,omitempty"`
 }
 
 type createTemplateInput struct {
@@ -287,7 +292,8 @@ type updateTemplateInput struct {
 type runTemplateInput struct {
 	ID   string `path:"id" minLength:"1"`
 	Body struct {
-		Name string `json:"name,omitempty"`
+		Name        string `json:"name,omitempty"`
+		Description string `json:"description,omitempty"`
 	}
 }
 
@@ -311,20 +317,25 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *createTemplateInput) (*templateOutput, error) {
 		tpl, err := svc.Create(ctx, domain.TaskTemplate{
-			Name:           in.Body.Name,
-			Description:    in.Body.Description,
-			ProjectID:      in.Body.ProjectID,
-			Branch:         in.Body.Branch,
-			Parallelism:    in.Body.Parallelism,
-			TargetOSTypes:  in.Body.TargetOSTypes,
-			TimeoutSeconds: in.Body.TimeoutSeconds,
-			Params:         in.Body.Params,
-			SetupScript:    in.Body.SetupScript,
-			SetupEnv:       in.Body.SetupEnv,
-			TeardownScript: in.Body.TeardownScript,
-			TeardownEnv:    in.Body.TeardownEnv,
-			CronExpr:       in.Body.CronExpr,
-			CronEnabled:    in.Body.CronEnabled,
+			Name:                 in.Body.Name,
+			Description:          in.Body.Description,
+			ProjectID:            in.Body.ProjectID,
+			Branch:               in.Body.Branch,
+			Parallelism:          in.Body.Parallelism,
+			PreferredMachineCode: in.Body.PreferredMachineCode,
+			TargetOSTypes:        in.Body.TargetOSTypes,
+			RequireScreen:        in.Body.RequireScreen,
+			TimeoutSeconds:       in.Body.TimeoutSeconds,
+			Params:               in.Body.Params,
+			ExtraCLIArgs:         in.Body.ExtraCLIArgs,
+			SetupScript:          in.Body.SetupScript,
+			SetupEnv:             in.Body.SetupEnv,
+			TeardownScript:       in.Body.TeardownScript,
+			TeardownEnv:          in.Body.TeardownEnv,
+			ScheduleType:         in.Body.ScheduleType,
+			CronExpr:             in.Body.CronExpr,
+			IntervalMinutes:      in.Body.IntervalMinutes,
+			CronEnabled:          in.Body.CronEnabled,
 		})
 		if err != nil {
 			if errors.Is(err, store.ErrConflict) {
@@ -343,21 +354,26 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
 		Tags:        []string{"Templates"},
 	}, func(ctx context.Context, in *updateTemplateInput) (*templateOutput, error) {
 		tpl, err := svc.Update(ctx, domain.TaskTemplate{
-			ID:             in.ID,
-			Name:           in.Body.Name,
-			Description:    in.Body.Description,
-			ProjectID:      in.Body.ProjectID,
-			Branch:         in.Body.Branch,
-			Parallelism:    in.Body.Parallelism,
-			TargetOSTypes:  in.Body.TargetOSTypes,
-			TimeoutSeconds: in.Body.TimeoutSeconds,
-			Params:         in.Body.Params,
-			SetupScript:    in.Body.SetupScript,
-			SetupEnv:       in.Body.SetupEnv,
-			TeardownScript: in.Body.TeardownScript,
-			TeardownEnv:    in.Body.TeardownEnv,
-			CronExpr:       in.Body.CronExpr,
-			CronEnabled:    in.Body.CronEnabled,
+			ID:                   in.ID,
+			Name:                 in.Body.Name,
+			Description:          in.Body.Description,
+			ProjectID:            in.Body.ProjectID,
+			Branch:               in.Body.Branch,
+			Parallelism:          in.Body.Parallelism,
+			PreferredMachineCode: in.Body.PreferredMachineCode,
+			TargetOSTypes:        in.Body.TargetOSTypes,
+			RequireScreen:        in.Body.RequireScreen,
+			TimeoutSeconds:       in.Body.TimeoutSeconds,
+			Params:               in.Body.Params,
+			ExtraCLIArgs:         in.Body.ExtraCLIArgs,
+			SetupScript:          in.Body.SetupScript,
+			SetupEnv:             in.Body.SetupEnv,
+			TeardownScript:       in.Body.TeardownScript,
+			TeardownEnv:          in.Body.TeardownEnv,
+			ScheduleType:         in.Body.ScheduleType,
+			CronExpr:             in.Body.CronExpr,
+			IntervalMinutes:      in.Body.IntervalMinutes,
+			CronEnabled:          in.Body.CronEnabled,
 		})
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -407,11 +423,11 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
 		OperationID:   "run-template",
 		Method:        http.MethodPost,
 		Path:          "/api/v1/templates/{id}/run",
-		Summary:       "从模板一键触发一次测试执行任务",
+		Summary:       "从模板一键触发一次测试执行任务（支持覆盖任务名称与描述）",
 		Tags:          []string{"Templates"},
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *runTemplateInput) (*taskOutput, error) {
-		task, err := svc.RunTemplate(ctx, in.ID, in.Body.Name)
+		task, err := svc.RunTemplateWithOptions(ctx, in.ID, in.Body.Name, in.Body.Description)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return nil, huma.Error404NotFound("模板不存在", err)
@@ -419,6 +435,25 @@ func registerTemplateRoutes(api huma.API, svc *service.TemplateService) {
 			return nil, huma.Error400BadRequest(err.Error(), err)
 		}
 		return &taskOutput{Body: task}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "list-template-tasks",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/templates/{id}/tasks",
+		Summary:     "查询由指定执行模板触发过的历史任务列表",
+		Tags:        []string{"Templates"},
+	}, func(ctx context.Context, in *idPathInput) (*taskListOutput, error) {
+		items, err := svc.ListTasks(ctx, in.ID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, huma.Error404NotFound("模板不存在", err)
+			}
+			return nil, huma.Error500InternalServerError("查询模板历史任务失败", err)
+		}
+		out := &taskListOutput{}
+		out.Body.Items = items
+		return out, nil
 	})
 }
 

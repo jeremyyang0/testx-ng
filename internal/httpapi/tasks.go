@@ -16,17 +16,20 @@ import (
 
 type createTaskInput struct {
 	Body struct {
-		Name           string            `json:"name" minLength:"1" maxLength:"200"`
-		ProjectID      string            `json:"project_id" minLength:"1"`
-		Parallelism    int               `json:"parallelism" required:"false" minimum:"1" default:"1"`
-		TargetOSTypes  []string          `json:"target_os_types,omitempty" required:"false"`
-		Branch         string            `json:"branch,omitempty" required:"false"`
-		Params         map[string]any    `json:"params,omitempty" required:"false"`
-		SetupScript    string            `json:"setup_script,omitempty" required:"false"`
-		SetupEnv       map[string]string `json:"setup_env,omitempty" required:"false"`
-		TeardownScript string            `json:"teardown_script,omitempty" required:"false"`
-		TeardownEnv    map[string]string `json:"teardown_env,omitempty" required:"false"`
-		TimeoutSeconds int               `json:"timeout_seconds" required:"false" minimum:"0" default:"3600"`
+		Name                 string            `json:"name" minLength:"1" maxLength:"200"`
+		Description          string            `json:"description,omitempty" required:"false"`
+		ProjectID            string            `json:"project_id" minLength:"1"`
+		Parallelism          int               `json:"parallelism" required:"false" minimum:"1" default:"1"`
+		PreferredMachineCode string            `json:"preferred_machine_code,omitempty" required:"false"`
+		TargetOSTypes        []string          `json:"target_os_types,omitempty" required:"false"`
+		Branch               string            `json:"branch,omitempty" required:"false"`
+		Params               map[string]any    `json:"params,omitempty" required:"false"`
+		ExtraCLIArgs         string            `json:"extra_cli_args,omitempty" required:"false"`
+		SetupScript          string            `json:"setup_script,omitempty" required:"false"`
+		SetupEnv             map[string]string `json:"setup_env,omitempty" required:"false"`
+		TeardownScript       string            `json:"teardown_script,omitempty" required:"false"`
+		TeardownEnv          map[string]string `json:"teardown_env,omitempty" required:"false"`
+		TimeoutSeconds       int               `json:"timeout_seconds" required:"false" minimum:"0" default:"3600"`
 	}
 }
 
@@ -97,17 +100,20 @@ func registerTaskRoutes(r *chi.Mux, api huma.API, svc *service.BridgeService) {
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *createTaskInput) (*taskOutput, error) {
 		task, err := svc.CreateTask(ctx, service.CreateTaskInput{
-			Name:           in.Body.Name,
-			ProjectID:      in.Body.ProjectID,
-			Parallelism:    in.Body.Parallelism,
-			TargetOSTypes:  in.Body.TargetOSTypes,
-			Branch:         in.Body.Branch,
-			Params:         in.Body.Params,
-			SetupScript:    in.Body.SetupScript,
-			SetupEnv:       in.Body.SetupEnv,
-			TeardownScript: in.Body.TeardownScript,
-			TeardownEnv:    in.Body.TeardownEnv,
-			TimeoutSeconds: in.Body.TimeoutSeconds,
+			Name:                 in.Body.Name,
+			Description:          in.Body.Description,
+			ProjectID:            in.Body.ProjectID,
+			Parallelism:          in.Body.Parallelism,
+			PreferredMachineCode: in.Body.PreferredMachineCode,
+			TargetOSTypes:        in.Body.TargetOSTypes,
+			Branch:               in.Body.Branch,
+			Params:               in.Body.Params,
+			ExtraCLIArgs:         in.Body.ExtraCLIArgs,
+			SetupScript:          in.Body.SetupScript,
+			SetupEnv:             in.Body.SetupEnv,
+			TeardownScript:       in.Body.TeardownScript,
+			TeardownEnv:          in.Body.TeardownEnv,
+			TimeoutSeconds:       in.Body.TimeoutSeconds,
 		})
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {

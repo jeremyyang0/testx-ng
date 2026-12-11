@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-var paramKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+var paramKeyPattern = regexp.MustCompile(`^(-{1,2})?[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 
 // FrameworkCapabilities 定义测试框架在平台注册时声明的可选增强能力（对齐 OpenAPI v1.1.0）。
 type FrameworkCapabilities struct {
@@ -204,34 +204,41 @@ type RetryConfig struct {
 	TargetParam    string         `json:"target_param,omitempty" doc:"可选：除标准 retry_targets 外额外回填的参数键"`
 }
 
-// ParamSpec 定义框架动态表单参数元数据。
+// ParamSpec 定义框架动态表单参数元数据（支持直接映射为真实 CLI 标志，如 -p、--job-start）。
 type ParamSpec struct {
-	Key          string `json:"key" minLength:"1" doc:"参数键"`
-	Label        string `json:"label" minLength:"1" doc:"展示名称"`
-	FieldType    string `json:"field_type" enum:"string,int,float,boolean,multi_select" doc:"参数类型"`
+	Key          string `json:"key" minLength:"1" doc:"参数键（CLI 标志或参数名，如 -p、--job-start）"`
+	Label        string `json:"label" minLength:"1" doc:"参数名（界面展示名称）"`
+	FieldType    string `json:"field_type" enum:"string,int,float,boolean,select,multi_select" doc:"参数类型"`
 	Required     bool   `json:"required" required:"false" doc:"是否必填"`
+	ApplyStage   string `json:"apply_stage,omitempty" required:"false" enum:",collect,run,both" doc:"适用阶段：collect / run / both（默认 run）"`
+	ClearOnRetry bool   `json:"clear_on_retry" required:"false" doc:"失败重跑时是否自动清理该参数"`
 	DefaultValue any    `json:"default_value,omitempty" doc:"默认值"`
 	Options      []any  `json:"options,omitempty" doc:"下拉或多选候选项"`
-	Description  string `json:"description,omitempty" doc:"参数说明"`
-	SortOrder    int    `json:"sort_order" required:"false" doc:"展示排序"`
+	Description  string `json:"description,omitempty" doc:"参数描述"`
+	SortOrder    int    `json:"sort_order" required:"false" doc:"排序（越小越靠前）"`
 }
 
 // ValidateParamSpec 校验框架动态参数元数据格式与约束。
 func ValidateParamSpec(p ParamSpec) error {
 	key := strings.TrimSpace(p.Key)
 	if !paramKeyPattern.MatchString(key) {
-		return fmt.Errorf("参数名 %q 必须以字母或下划线开头，且仅包含字母、数字、下划线或连字符", p.Key)
+		return fmt.Errorf("参数键 %q 格式不合法（支持如 -p、--job-start 或常规标识符）", p.Key)
 	}
 	if strings.TrimSpace(p.Label) == "" {
-		return fmt.Errorf("参数 %q 缺少显示名称 label", key)
+		return fmt.Errorf("参数 %q 缺少参数名 label", key)
 	}
 	switch p.FieldType {
-	case "string", "int", "float", "boolean", "multi_select":
+	case "string", "int", "float", "boolean", "select", "multi_select":
 	default:
 		return fmt.Errorf("参数 %q 的字段类型 %q 不受支持", key, p.FieldType)
 	}
-	if p.FieldType == "multi_select" && len(p.Options) == 0 {
-		return fmt.Errorf("多选参数 %q 必须配置 options 候选项", key)
+	switch strings.TrimSpace(p.ApplyStage) {
+	case "", "collect", "run", "both":
+	default:
+		return fmt.Errorf("参数 %q 的适用阶段 %q 不受支持（仅支持 collect / run / both）", key, p.ApplyStage)
+	}
+	if (p.FieldType == "select" || p.FieldType == "multi_select") && len(p.Options) == 0 {
+		return fmt.Errorf("下拉/多选参数 %q 必须配置 options 候选项", key)
 	}
 	return nil
 }

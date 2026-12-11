@@ -43,6 +43,11 @@ func main() {
 
 	tokenSvc := service.NewTokenService(repo)
 	frameworkSvc := service.NewFrameworkService(repo)
+	if seeded, err := frameworkSvc.EnsureDefaultFrameworks(ctx); err != nil {
+		logger.Warn("初始化默认测试框架失败", "error", err)
+	} else if seeded > 0 {
+		logger.Info("已初始化默认测试框架（MarkRunner / Pytest）", "count", seeded)
+	}
 	rbacSvc, err := service.NewRBACService(repo)
 	if err != nil {
 		logger.Error("初始化 Casbin RBAC 权限引擎失败", "error", err)

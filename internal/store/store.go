@@ -45,6 +45,7 @@ type Store interface {
 	GetTask(ctx context.Context, id string) (domain.Task, error)
 	UpdateTask(ctx context.Context, task domain.Task) error
 	ListTasks(ctx context.Context) ([]domain.Task, error)
+	ListTasksByTemplate(ctx context.Context, templateID string) ([]domain.Task, error)
 
 	RegisterCases(ctx context.Context, taskID string, items []domain.CaseResult, isFinal bool) (registered int, totalCases int, queueState string, err error)
 	ClaimBatch(ctx context.Context, taskID, allocationID, machineCode string, maxBatchSize int, leaseTTL time.Duration) (domain.BatchClaimResult, error)

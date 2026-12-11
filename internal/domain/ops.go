@@ -30,24 +30,30 @@ type NotificationWebhook struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// TaskTemplate 定义可复用的测试执行模板与 5 段 Cron 定时触发配置。
+// TaskTemplate 定义可复用的测试执行模板与定时触发配置（手动 / 固定间隔 / 5 段 Cron）。
 type TaskTemplate struct {
-	ID              string         `json:"id"`
-	Name            string         `json:"name"`
-	Description     string         `json:"description,omitempty"`
-	ProjectID       string         `json:"project_id"`
-	Branch          string         `json:"branch,omitempty"`
-	Parallelism     int            `json:"parallelism"`
-	TargetOSTypes   []string       `json:"target_os_types,omitempty"`
-	TimeoutSeconds  int            `json:"timeout_seconds"`
-	Params          map[string]any    `json:"params,omitempty"`
-	SetupScript     string            `json:"setup_script,omitempty"`
-	SetupEnv        map[string]string `json:"setup_env,omitempty"`
-	TeardownScript  string            `json:"teardown_script,omitempty"`
-	TeardownEnv     map[string]string `json:"teardown_env,omitempty"`
-	CronExpr        string            `json:"cron_expr,omitempty"` // 标准 5 段分时日月周，如 "0 2 * * *"
-	CronEnabled     bool           `json:"cron_enabled"`
-	LastTriggeredAt *time.Time     `json:"last_triggered_at,omitempty"`
-	CreatedAt       time.Time      `json:"created_at"`
-	UpdatedAt       time.Time      `json:"updated_at"`
+	ID                   string            `json:"id"`
+	Name                 string            `json:"name"`
+	Description          string            `json:"description,omitempty"`
+	ProjectID            string            `json:"project_id"`
+	Branch               string            `json:"branch,omitempty"`
+	Parallelism          int               `json:"parallelism"`
+	PreferredMachineCode string            `json:"preferred_machine_code,omitempty"`
+	TargetOSTypes        []string          `json:"target_os_types,omitempty"`
+	RequireScreen        bool              `json:"require_screen"`
+	TimeoutSeconds       int               `json:"timeout_seconds"`
+	Params               map[string]any    `json:"params,omitempty"`
+	ExtraCLIArgs         string            `json:"extra_cli_args,omitempty"`
+	SetupScript          string            `json:"setup_script,omitempty"`
+	SetupEnv             map[string]string `json:"setup_env,omitempty"`
+	TeardownScript       string            `json:"teardown_script,omitempty"`
+	TeardownEnv          map[string]string `json:"teardown_env,omitempty"`
+	ScheduleType         string            `json:"schedule_type"` // none / interval / cron
+	CronExpr             string            `json:"cron_expr,omitempty"`
+	IntervalMinutes      int               `json:"interval_minutes,omitempty"`
+	CronEnabled          bool              `json:"cron_enabled"`
+	LastTriggeredAt      *time.Time        `json:"last_triggered_at,omitempty"`
+	NextRunAt            *time.Time        `json:"next_run_at,omitempty"`
+	CreatedAt            time.Time         `json:"created_at"`
+	UpdatedAt            time.Time         `json:"updated_at"`
 }

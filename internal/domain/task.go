@@ -20,9 +20,11 @@ type CoordinatorInfo struct {
 
 // Task 是平台核心执行任务聚合根。
 type Task struct {
-	ID                 string            `json:"id"`
-	Name               string            `json:"name"`
-	ProjectID          string            `json:"project_id"`
+	ID                   string            `json:"id"`
+	Name                 string            `json:"name"`
+	Description          string            `json:"description,omitempty"`
+	TemplateID           string            `json:"template_id,omitempty"`
+	ProjectID            string            `json:"project_id"`
 	FrameworkName      string            `json:"framework_name"`
 	FrameworkSnapshot  FrameworkSnapshot `json:"framework_snapshot"`
 	Status             string            `json:"status"`      // queued / preparing / collecting / running / aggregating / completed / failed / error / cancelled / timeout
@@ -33,12 +35,14 @@ type Task struct {
 	ErrorMessage       string            `json:"error_message,omitempty"`
 	ResultURL          string            `json:"result_url,omitempty"`
 	FrameworkFinalized bool              `json:"framework_finalized"`
-	ExecutionMode      string            `json:"execution_mode"` // standalone / distributed
-	Parallelism        int               `json:"parallelism"`
-	TargetOSTypes      []string          `json:"target_os_types,omitempty"`
-	Branch             string            `json:"branch,omitempty"`
-	Params             map[string]any    `json:"params,omitempty"`
-	SetupScript        string            `json:"setup_script,omitempty"`
+	ExecutionMode        string            `json:"execution_mode"` // standalone / distributed
+	Parallelism          int               `json:"parallelism"`
+	PreferredMachineCode string            `json:"preferred_machine_code,omitempty"`
+	TargetOSTypes        []string          `json:"target_os_types,omitempty"`
+	Branch               string            `json:"branch,omitempty"`
+	Params               map[string]any    `json:"params,omitempty"`
+	ExtraCLIArgs         string            `json:"extra_cli_args,omitempty"`
+	SetupScript          string            `json:"setup_script,omitempty"`
 	SetupEnv           map[string]string `json:"setup_env,omitempty"`
 	TeardownScript     string            `json:"teardown_script,omitempty"`
 	TeardownEnv        map[string]string `json:"teardown_env,omitempty"`

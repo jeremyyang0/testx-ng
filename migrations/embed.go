@@ -26,3 +26,8 @@ var RBACSQL string
 //
 //go:embed 0005_task_hooks.sql
 var TaskHooksSQL string
+
+// RunnerTemplatesSQL 嵌入任务描述/模板历史关联/指定机器亲和/附加命令行参数及间隔定时增量迁移脚本。
+//
+//go:embed 0006_runner_templates_and_cli_args.sql
+var RunnerTemplatesSQL string

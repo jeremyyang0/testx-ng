@@ -4,7 +4,7 @@ import { MoreHorizontal, Pencil, Plus, SlidersHorizontal, Sparkles, Trash2 } fro
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useAuth } from '@/app/auth'
-import type { Framework, FrameworkParamDef, OSCommandSet } from '@/lib/types'
+import type { Framework, OSCommandSet } from '@/lib/types'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { HelpTip } from '@/shared/help-tip'
 import { Button } from '@/components/ui/button'
@@ -23,7 +23,13 @@ import {
   recordToEnvEntries,
   type EnvEntry,
 } from './env-editor'
-import { FrameworkParamsDrawer } from './params-drawer'
+import {
+  draftsToParams,
+  FrameworkParamsTable,
+  paramsToDrafts,
+  type ParamRowDraft,
+} from './params-table'
+import { MARKRUNNER_PRESET, PYTEST_PRESET } from './presets'
 
 interface StageDraft {
   defaultCmd: string
@@ -33,6 +39,7 @@ interface StageDraft {
 }
 
 type EnvTargetKey = 'global' | 'collect' | 'run' | 'aggregate'
+type FrameworkDialogTab = 'basic' | 'stages' | 'params'
 
 const ENV_TARGET_LABELS: Record<EnvTargetKey, string> = {
   global: '全局公共环境变量',
@@ -65,38 +72,6 @@ function stageToSpec(d: StageDraft): OSCommandSet | undefined {
     env,
   }
 }
-
-const MARKRUNNER_PRESET_PARAMS: FrameworkParamDef[] = [
-  { key: 'keywords', label: '关键字 (-k)', field_type: 'string', sort_order: 1, description: 'pytest -k 逻辑表达式' },
-  { key: 'path', label: '用例路径 (-p)', field_type: 'string', sort_order: 2, description: '指定用例文件或目录路径' },
-  { key: 'tags', label: '用例标签 (-m)', field_type: 'string', sort_order: 3, description: '支持 and/or/not 标签表达式' },
-  { key: 'reruns', label: '重跑次数', field_type: 'int', default_value: 0, sort_order: 4 },
-  { key: 'timeout', label: '单用例超时(秒)', field_type: 'int', default_value: 300, sort_order: 5 },
-  {
-    key: 'job_start',
-    label: '会话前钩子 (job_start)',
-    field_type: 'string',
-    sort_order: 6,
-    description: 'MarkRunner 会话级前置命令，与平台任务级 setup 独立',
-  },
-  {
-    key: 'job_end',
-    label: '会话后钩子 (job_end)',
-    field_type: 'string',
-    sort_order: 7,
-    description: 'MarkRunner 会话级后置命令，与平台任务级 teardown 独立',
-  },
-  { key: 'record_failed_num', label: '录屏起始次', field_type: 'int', sort_order: 8 },
-  { key: 'zentao_testtask_id', label: '禅道测试单 ID', field_type: 'string', sort_order: 9 },
-  {
-    key: 'backfill_mode',
-    label: '测试单回填模式',
-    field_type: 'string',
-    options: ['passed-only', 'failed-only', 'all'],
-    sort_order: 10,
-  },
-  { key: 'cmd_only', label: '仅执行命令 (cmd_only)', field_type: 'string', sort_order: 11 },
-]
 
 function StageCommandRow({
   title,
@@ -187,8 +162,8 @@ export default function FrameworksPage() {
   const { data: frameworks = [] } = useQuery({ queryKey: ['frameworks'], queryFn: api.listFrameworks })
 
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [activeTab, setActiveTab] = useState<FrameworkDialogTab>('basic')
   const [editing, setEditing] = useState<Framework | null>(null)
-  const [paramsFramework, setParamsFramework] = useState<Framework | null>(null)
   const [envTarget, setEnvTarget] = useState<EnvTargetKey | null>(null)
 
   const [name, setName] = useState('')
@@ -199,15 +174,34 @@ export default function FrameworksPage() {
   const [distributed, setDistributed] = useState(true)
   const [shardArtifacts, setShardArtifacts] = useState(true)
   const [reportLink, setReportLink] = useState(true)
-  const [clearParamsText, setClearParamsText] = useState('')
   const [globalEnv, setGlobalEnv] = useState<EnvEntry[]>([])
   const [collectStage, setCollectStage] = useState<StageDraft>(emptyStage())
   const [runStage, setRunStage] = useState<StageDraft>(emptyStage())
   const [aggStage, setAggStage] = useState<StageDraft>(emptyStage())
-  const [presetParams, setPresetParams] = useState<FrameworkParamDef[] | undefined>(undefined)
+  const [paramRows, setParamRows] = useState<ParamRowDraft[]>([])
+
+  const applyPreset = (preset: Framework, label: string) => {
+    if (!editing) {
+      setName(preset.name)
+      setDisplayName(preset.display_name)
+      setDescription(preset.description || '')
+    }
+    setCaseResults(Boolean(preset.capabilities.case_results))
+    setCaseRetry(Boolean(preset.capabilities.case_retry))
+    setDistributed(Boolean(preset.capabilities.case_queue_distributed))
+    setShardArtifacts(Boolean(preset.capabilities.shard_artifacts))
+    setReportLink(Boolean(preset.capabilities.report_link))
+    setGlobalEnv(recordToEnvEntries(preset.execution_spec.env))
+    setCollectStage(stageFromSpec(preset.execution_spec.commands?.collect))
+    setRunStage(stageFromSpec(preset.execution_spec.commands?.run))
+    setAggStage(stageFromSpec(preset.execution_spec.commands?.aggregate))
+    setParamRows(paramsToDrafts(preset.params))
+    toast.success(`已载入 ${label} 预设配方与参数表`)
+  }
 
   const openCreate = () => {
     setEditing(null)
+    setActiveTab('basic')
     setName('')
     setDisplayName('')
     setDescription('')
@@ -216,68 +210,17 @@ export default function FrameworksPage() {
     setDistributed(true)
     setShardArtifacts(true)
     setReportLink(true)
-    setClearParamsText('keywords, tags, path')
-    setGlobalEnv([])
-    setCollectStage({ defaultCmd: 'pytest --collect-only --testx-collect', windowsCmd: '', linuxCmd: '', env: [] })
-    setRunStage({
-      defaultCmd: 'pytest -q --alluredir=.testx-allure-shard --testx-allure-shard',
-      windowsCmd: '',
-      linuxCmd: '',
-      env: [],
-    })
-    setAggStage({
-      defaultCmd: 'pytest-testx-aggregate-allure',
-      windowsCmd: '',
-      linuxCmd: '',
-      env: [
-        { key: 'TESTX_REPORT_BACKEND', value: 'hosted' },
-        { key: 'TESTX_REPORT_TYPE', value: 'allure' },
-      ],
-    })
-    setPresetParams(undefined)
+    setGlobalEnv([{ key: 'PYTHONUNBUFFERED', value: '1' }])
+    setCollectStage(stageFromSpec(PYTEST_PRESET.execution_spec.commands?.collect))
+    setRunStage(stageFromSpec(PYTEST_PRESET.execution_spec.commands?.run))
+    setAggStage(stageFromSpec(PYTEST_PRESET.execution_spec.commands?.aggregate))
+    setParamRows([])
     setDialogOpen(true)
   }
 
-  const applyMarkRunnerPreset = () => {
-    setName('markrunner')
-    setDisplayName('MarkRunner (Allure)')
-    setDescription('基于 MarkRunner + pytest-testx 的分布式 Allure 测试框架')
-    setCaseResults(true)
-    setCaseRetry(true)
-    setDistributed(true)
-    setShardArtifacts(true)
-    setReportLink(true)
-    setClearParamsText('keywords, tags, path, zentao_testtask_id')
-    setGlobalEnv([{ key: 'PYTHONUNBUFFERED', value: '1' }])
-    setCollectStage({
-      defaultCmd: 'markrunner run --from-testx-spec --no-report --ignore-job-start --testx-collect',
-      windowsCmd: '',
-      linuxCmd: '',
-      env: [],
-    })
-    setRunStage({
-      defaultCmd: 'markrunner run --from-testx-spec --no-report --no-clean-alluredir --testx-allure-shard',
-      windowsCmd: '',
-      linuxCmd: '',
-      env: [{ key: 'TESTX_ENABLE_SHARDS', value: '1' }],
-    })
-    setAggStage({
-      defaultCmd: 'pytest-testx-aggregate-allure',
-      windowsCmd: '',
-      linuxCmd: '',
-      env: [
-        { key: 'TESTX_REPORT_BACKEND', value: 'hosted' },
-        { key: 'TESTX_REPORT_TYPE', value: 'allure' },
-        { key: 'TESTX_ALLURE_SERVER_URL', value: '' },
-        { key: 'TESTX_ALLURE_SERVER_VERSION', value: '3' },
-      ],
-    })
-    setPresetParams(MARKRUNNER_PRESET_PARAMS)
-    toast.success('已载入 MarkRunner (Allure) 标准配方与参数')
-  }
-
-  const openEdit = (fw: Framework) => {
+  const openEdit = (fw: Framework, tab: FrameworkDialogTab = 'basic') => {
     setEditing(fw)
+    setActiveTab(tab)
     setName(fw.name)
     setDisplayName(fw.display_name)
     setDescription(fw.description || '')
@@ -286,12 +229,11 @@ export default function FrameworksPage() {
     setDistributed(Boolean(fw.capabilities.case_queue_distributed))
     setShardArtifacts(Boolean(fw.capabilities.shard_artifacts))
     setReportLink(Boolean(fw.capabilities.report_link))
-    setClearParamsText((fw.retry_config?.clear_params || []).join(', '))
     setGlobalEnv(recordToEnvEntries(fw.execution_spec?.env))
     setCollectStage(stageFromSpec(fw.execution_spec?.commands?.collect))
     setRunStage(stageFromSpec(fw.execution_spec?.commands?.run))
     setAggStage(stageFromSpec(fw.execution_spec?.commands?.aggregate))
-    setPresetParams(fw.params)
+    setParamRows(paramsToDrafts(fw.params))
     setDialogOpen(true)
   }
 
@@ -326,11 +268,13 @@ export default function FrameworksPage() {
   }
 
   const saveMutation = useMutation({
-    mutationFn: () => {
-      const clearParams = clearParamsText
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
+    mutationFn: async () => {
+      const { params, error } = draftsToParams(paramRows)
+      if (error) {
+        setActiveTab('params')
+        throw new Error(error)
+      }
+      const clearParamKeys = (params || []).filter((p) => p.clear_on_retry).map((p) => p.key)
       const payload: Framework = {
         name: (editing ? editing.name : name).trim(),
         display_name: displayName.trim() || name.trim(),
@@ -360,8 +304,11 @@ export default function FrameworksPage() {
             worker: editing?.execution_spec?.commands?.worker,
           },
         },
-        retry_config: clearParams.length > 0 ? { clear_params: clearParams } : editing?.retry_config,
-        params: editing ? editing.params : presetParams,
+        retry_config: {
+          ...editing?.retry_config,
+          clear_params: clearParamKeys,
+        },
+        params,
       }
       return editing ? api.updateFramework(editing.name, payload) : api.createFramework(payload)
     },
@@ -389,7 +336,7 @@ export default function FrameworksPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1.5">
           <h1 className="text-2xl font-semibold tracking-tight">框架管理</h1>
-          <HelpTip content="框架管理仅维护框架参数、用例收集与核心执行脚本（及可选 Allure 聚合脚本）；任务级前置/后置脚本（Setup/Teardown）在新建测试任务或执行模板时配置。" />
+          <HelpTip content="框架管理负责维护框架 CLI 参数表、收集/执行/聚合脚本；任务级前置/后置脚本（Setup/Teardown）在新建测试任务或执行模板时配置。" />
         </div>
         {canCreate && (
           <Button onClick={openCreate}>
@@ -409,7 +356,7 @@ export default function FrameworksPage() {
                 <TableHead>框架</TableHead>
                 <TableHead>已声明能力</TableHead>
                 <TableHead>阶段脚本</TableHead>
-                <TableHead>参数</TableHead>
+                <TableHead>框架参数</TableHead>
                 <TableHead className="text-right">操作</TableHead>
               </TableRow>
             </TableHeader>
@@ -443,7 +390,7 @@ export default function FrameworksPage() {
                     </div>
                   </TableCell>
                   <TableCell>
-                    <Button size="sm" variant="outline" onClick={() => setParamsFramework(fw)}>
+                    <Button size="sm" variant="outline" onClick={() => openEdit(fw, 'params')}>
                       <SlidersHorizontal className="mr-1 size-3.5" />
                       参数 ({fw.params?.length || 0})
                     </Button>
@@ -451,7 +398,7 @@ export default function FrameworksPage() {
                   <TableCell className="text-right">
                     <div className="flex items-center justify-end gap-1">
                       {canUpdate && (
-                        <Button size="icon" variant="ghost" title="编辑框架脚本与环境变量" onClick={() => openEdit(fw)}>
+                        <Button size="icon" variant="ghost" title="编辑框架" onClick={() => openEdit(fw, 'basic')}>
                           <Pencil className="size-4" />
                         </Button>
                       )}
@@ -482,24 +429,42 @@ export default function FrameworksPage() {
         </CardContent>
       </Card>
 
-      {/* 居中框架创建 / 编辑对话框 */}
+      {/* 宽版居中框架创建 / 编辑 3 Tab 对话框 */}
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="flex max-h-[85vh] w-full flex-col sm:max-w-2xl">
+        <DialogContent className="flex max-h-[88vh] w-full flex-col sm:max-w-5xl">
           <DialogHeader>
             <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
               <DialogTitle>{editing ? `编辑框架 · ${editing.display_name}` : '注册测试框架'}</DialogTitle>
-              {!editing && (
-                <Button type="button" size="sm" variant="outline" onClick={applyMarkRunnerPreset}>
-                  <Sparkles className="mr-1.5 size-3.5" /> 载入 MarkRunner (Allure) 模板
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => applyPreset(MARKRUNNER_PRESET, 'MarkRunner')}
+                >
+                  <Sparkles className="mr-1 size-3.5" /> 载入 MarkRunner 预设
                 </Button>
-              )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => applyPreset(PYTEST_PRESET, 'Pytest')}
+                >
+                  <Sparkles className="mr-1 size-3.5" /> 载入 Pytest 预设
+                </Button>
+              </div>
             </div>
           </DialogHeader>
 
-          <Tabs defaultValue="basic" className="flex min-h-0 flex-1 flex-col">
-            <TabsList className="grid w-full grid-cols-2">
+          <Tabs
+            value={activeTab}
+            onValueChange={(v) => setActiveTab(v as FrameworkDialogTab)}
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            <TabsList className="grid w-full grid-cols-3">
               <TabsTrigger value="basic">基础信息与能力</TabsTrigger>
               <TabsTrigger value="stages">收集与执行脚本</TabsTrigger>
+              <TabsTrigger value="params">框架参数 ({paramRows.length})</TabsTrigger>
             </TabsList>
 
             <TabsContent value="basic" className="mt-3 flex-1 space-y-4 overflow-y-auto pr-1">
@@ -516,7 +481,7 @@ export default function FrameworksPage() {
                 </div>
                 <div className="space-y-1.5">
                   <Label>展示名称</Label>
-                  <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="MarkRunner (Allure)" />
+                  <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="MarkRunner" />
                 </div>
               </div>
 
@@ -525,40 +490,27 @@ export default function FrameworksPage() {
                 <Input value={description} onChange={(e) => setDescription(e.target.value)} />
               </div>
 
-              <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-sm">
-                <label className="flex items-center justify-between">
+              <div className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-sm sm:grid-cols-3">
+                <label className="flex items-center justify-between gap-2">
                   <span>用例明细 (case_results)</span>
                   <Switch checked={caseResults} onCheckedChange={setCaseResults} />
                 </label>
-                <label className="flex items-center justify-between">
+                <label className="flex items-center justify-between gap-2">
                   <span>选中重跑 (case_retry)</span>
                   <Switch checked={caseResults && caseRetry} disabled={!caseResults} onCheckedChange={setCaseRetry} />
                 </label>
-                <label className="flex items-center justify-between">
+                <label className="flex items-center justify-between gap-2">
                   <span>原生分片队列 (xrun)</span>
                   <Switch checked={caseResults && distributed} disabled={!caseResults} onCheckedChange={setDistributed} />
                 </label>
-                <label className="flex items-center justify-between">
+                <label className="flex items-center justify-between gap-2">
                   <span>分片产物 (shards)</span>
                   <Switch checked={shardArtifacts} onCheckedChange={setShardArtifacts} />
                 </label>
-                <label className="flex items-center justify-between">
+                <label className="flex items-center justify-between gap-2">
                   <span>报告链接 (report_link)</span>
                   <Switch checked={reportLink} onCheckedChange={setReportLink} />
                 </label>
-              </div>
-
-              <div className="space-y-1.5">
-                <Label className="inline-flex items-center gap-1">
-                  重跑自动清理参数键
-                  <HelpTip content="失败用例免收集重跑时自动清空的过滤参数（英文逗号分隔，如 keywords, tags, path），避免与选中重跑目标冲突。" />
-                </Label>
-                <Input
-                  value={clearParamsText}
-                  onChange={(e) => setClearParamsText(e.target.value)}
-                  placeholder="keywords, tags, path"
-                  className="font-mono text-xs"
-                />
               </div>
 
               <div className="flex items-center justify-between rounded-lg border px-3 py-2.5">
@@ -581,30 +533,34 @@ export default function FrameworksPage() {
             <TabsContent value="stages" className="mt-3 flex-1 space-y-2.5 overflow-y-auto pr-1 pb-1">
               <StageCommandRow
                 title="Collect（用例收集）"
-                tip="支持多行脚本（由 pzagent 脚本执行器运行，默认工作目录为 pzagent 的 workspace/<项目名>）。分布式模式下由首机执行 1 次并注册用例队列。点击右侧 ... 配置本阶段环境变量。"
+                tip="支持多行脚本（默认工作目录为 pzagent 的 workspace/<项目名>）。可用 {{cli_args}} 插入适用收集阶段的 CLI 参数，单行命令省略时自动追加末尾。点击右侧 ... 配置本阶段环境变量。"
                 required={distributed}
                 draft={collectStage}
                 onChange={setCollectStage}
                 onOpenEnv={() => setEnvTarget('collect')}
-                placeholder="markrunner run --from-testx-spec --no-report --ignore-job-start --testx-collect"
+                placeholder="markrunner run --no-report --ignore-job-start --testx-collect {{cli_args}}"
               />
               <StageCommandRow
                 title="Run（核心执行）"
-                tip="支持多行脚本（默认工作目录为 pzagent 的 workspace/<项目名>）。单机直接执行；分布式模式下由各 Worker 按批次循环执行（自动注入 TESTX_BATCH_CASES_FILE）。点击右侧 ... 配置本阶段环境变量。"
+                tip="支持多行脚本（默认工作目录为 pzagent 的 workspace/<项目名>）。可用 {{cli_args}} 插入适用执行阶段的 CLI 参数及任务附加命令行参数，单行命令省略时自动追加末尾。点击右侧 ... 配置本阶段环境变量。"
                 required
                 draft={runStage}
                 onChange={setRunStage}
                 onOpenEnv={() => setEnvTarget('run')}
-                placeholder="markrunner run --from-testx-spec --no-report --no-clean-alluredir --testx-allure-shard"
+                placeholder="markrunner run --no-report --no-clean-alluredir --testx-allure-shard {{cli_args}}"
               />
               <StageCommandRow
                 title="Aggregate（Allure 聚合与报告发布）"
-                tip="可选，多机完成后由平台自动派发执行 1 次（支持多行脚本，默认工作目录为 workspace/<项目名>）。点击右侧 ... 可配置 TESTX_REPORT_BACKEND=hosted|allure-server|both、TESTX_ALLURE_SERVER_URL 与 TESTX_REPORT_TYPE。"
+                tip="可选，多机完成后由平台自动派发执行 1 次（默认工作目录为 workspace/<项目名>）。点击右侧 ... 可配置 TESTX_REPORT_BACKEND=hosted|allure-server|both、TESTX_ALLURE_SERVER_URL 与 TESTX_REPORT_TYPE。"
                 draft={aggStage}
                 onChange={setAggStage}
                 onOpenEnv={() => setEnvTarget('aggregate')}
                 placeholder="pytest-testx-aggregate-allure"
               />
+            </TabsContent>
+
+            <TabsContent value="params" className="mt-3 flex-1 overflow-y-auto pr-1 pb-1">
+              <FrameworkParamsTable rows={paramRows} onChange={setParamRows} />
             </TabsContent>
           </Tabs>
 
@@ -612,9 +568,11 @@ export default function FrameworksPage() {
             <Button variant="outline" onClick={() => setDialogOpen(false)}>
               取消
             </Button>
-            <Button onClick={() => saveMutation.mutate()} disabled={saveMutation.isPending}>
-              {saveMutation.isPending ? '保存中...' : editing ? '保存修改' : '确认注册'}
-            </Button>
+            {(editing ? canUpdate : canCreate) && (
+              <Button onClick={() => saveMutation.mutate()} disabled={saveMutation.isPending}>
+                {saveMutation.isPending ? '保存中...' : editing ? '保存修改' : '确认注册'}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -627,8 +585,6 @@ export default function FrameworksPage() {
         onChange={(next) => envTarget && setEnvEntries(envTarget, next)}
         onClose={() => setEnvTarget(null)}
       />
-
-      <FrameworkParamsDrawer framework={paramsFramework} onClose={() => setParamsFramework(null)} />
     </div>
   )
 }

@@ -388,8 +388,8 @@ func (d *Dispatcher) dispatchPendingTasks(ctx context.Context) {
 				if !isMachineEligible(m, proj, task, busyMachines) {
 					continue
 				}
-				cmds, err := ResolveExecutionCommands(
-					fw, proj, "aggregate", m.OSType, task.Params, task.RetryTargets, task.Branch,
+				cmds, err := ResolveExecutionCommandsWithExtra(
+					fw, proj, "aggregate", m.OSType, task.Params, task.RetryTargets, task.Branch, task.ExtraCLIArgs,
 				)
 				if err != nil {
 					d.logger.Warn("解析 aggregate 命令失败，跳过派发", "task_id", task.ID, "machine", m.MachineCode, "error", err)
@@ -482,6 +482,12 @@ func (d *Dispatcher) dispatchPendingTasks(ctx context.Context) {
 			if !isMachineEligible(m, proj, task, busyMachines) {
 				continue
 			}
+			// 指定执行机器/主节点亲和：单机固定绑定该机器排队等待；分布式首机优先绑定该机器，其余 Worker 从匹配池动态扩容。
+			if pref := strings.TrimSpace(task.PreferredMachineCode); pref != "" {
+				if (desired == 1 || !hasEverAllocated) && !strings.EqualFold(m.MachineCode, pref) {
+					continue
+				}
+			}
 
 			role := "standalone"
 			stage := "standalone"
@@ -496,7 +502,7 @@ func (d *Dispatcher) dispatchPendingTasks(ctx context.Context) {
 				}
 			}
 
-			cmds, err := ResolveExecutionCommands(
+			cmds, err := ResolveExecutionCommandsWithExtra(
 				fw,
 				proj,
 				stage,
@@ -504,6 +510,7 @@ func (d *Dispatcher) dispatchPendingTasks(ctx context.Context) {
 				task.Params,
 				task.RetryTargets,
 				task.Branch,
+				task.ExtraCLIArgs,
 			)
 			if err != nil {
 				d.logger.Warn("解析框架命令失败，跳过派发", "task_id", task.ID, "machine", m.MachineCode, "error", err)

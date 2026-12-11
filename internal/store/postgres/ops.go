@@ -215,15 +215,17 @@ func (s *Store) CreateTemplate(ctx context.Context, tpl domain.TaskTemplate) (do
 	teardownEnvJSON, _ := json.Marshal(nonNilEnvMap(tpl.TeardownEnv))
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO task_templates (
-			id, name, description, project_id, branch, parallelism, target_os_types, timeout_seconds,
-			params, setup_script, setup_env, teardown_script, teardown_env,
-			cron_expr, cron_enabled, last_triggered_at
+			id, name, description, project_id, branch, parallelism, preferred_machine_code,
+			target_os_types, require_screen, timeout_seconds,
+			params, extra_cli_args, setup_script, setup_env, teardown_script, teardown_env,
+			schedule_type, cron_expr, interval_minutes, cron_enabled, last_triggered_at, next_run_at
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
 		RETURNING created_at, updated_at
-	`, tpl.ID, tpl.Name, tpl.Description, tpl.ProjectID, tpl.Branch, tpl.Parallelism, osJSON, tpl.TimeoutSeconds,
-		paramsJSON, tpl.SetupScript, setupEnvJSON, tpl.TeardownScript, teardownEnvJSON,
-		tpl.CronExpr, tpl.CronEnabled, tpl.LastTriggeredAt).
+	`, tpl.ID, tpl.Name, tpl.Description, tpl.ProjectID, tpl.Branch, tpl.Parallelism, tpl.PreferredMachineCode,
+		osJSON, tpl.RequireScreen, tpl.TimeoutSeconds,
+		paramsJSON, tpl.ExtraCLIArgs, tpl.SetupScript, setupEnvJSON, tpl.TeardownScript, teardownEnvJSON,
+		tpl.ScheduleType, tpl.CronExpr, tpl.IntervalMinutes, tpl.CronEnabled, tpl.LastTriggeredAt, tpl.NextRunAt).
 		Scan(&tpl.CreatedAt, &tpl.UpdatedAt)
 	if err != nil {
 		return domain.TaskTemplate{}, mapPGError(err)
@@ -239,14 +241,16 @@ func (s *Store) UpdateTemplate(ctx context.Context, tpl domain.TaskTemplate) (do
 	err := s.pool.QueryRow(ctx, `
 		UPDATE task_templates
 		SET name = $2, description = $3, project_id = $4, branch = $5, parallelism = $6,
-		    target_os_types = $7, timeout_seconds = $8, params = $9,
-		    setup_script = $10, setup_env = $11, teardown_script = $12, teardown_env = $13,
-		    cron_expr = $14, cron_enabled = $15, last_triggered_at = $16, updated_at = NOW()
+		    preferred_machine_code = $7, target_os_types = $8, require_screen = $9, timeout_seconds = $10,
+		    params = $11, extra_cli_args = $12, setup_script = $13, setup_env = $14, teardown_script = $15, teardown_env = $16,
+		    schedule_type = $17, cron_expr = $18, interval_minutes = $19, cron_enabled = $20,
+		    last_triggered_at = $21, next_run_at = $22, updated_at = NOW()
 		WHERE id = $1
 		RETURNING created_at, updated_at
-	`, tpl.ID, tpl.Name, tpl.Description, tpl.ProjectID, tpl.Branch, tpl.Parallelism, osJSON, tpl.TimeoutSeconds,
-		paramsJSON, tpl.SetupScript, setupEnvJSON, tpl.TeardownScript, teardownEnvJSON,
-		tpl.CronExpr, tpl.CronEnabled, tpl.LastTriggeredAt).
+	`, tpl.ID, tpl.Name, tpl.Description, tpl.ProjectID, tpl.Branch, tpl.Parallelism, tpl.PreferredMachineCode,
+		osJSON, tpl.RequireScreen, tpl.TimeoutSeconds,
+		paramsJSON, tpl.ExtraCLIArgs, tpl.SetupScript, setupEnvJSON, tpl.TeardownScript, teardownEnvJSON,
+		tpl.ScheduleType, tpl.CronExpr, tpl.IntervalMinutes, tpl.CronEnabled, tpl.LastTriggeredAt, tpl.NextRunAt).
 		Scan(&tpl.CreatedAt, &tpl.UpdatedAt)
 	if err != nil {
 		return domain.TaskTemplate{}, mapPGError(err)
@@ -254,20 +258,45 @@ func (s *Store) UpdateTemplate(ctx context.Context, tpl domain.TaskTemplate) (do
 	return tpl, nil
 }
 
+const templateSelectColumns = `
+		id, name, description, project_id, branch, parallelism, preferred_machine_code,
+		target_os_types, require_screen, timeout_seconds,
+		params, extra_cli_args, setup_script, setup_env, teardown_script, teardown_env,
+		schedule_type, cron_expr, interval_minutes, cron_enabled, last_triggered_at, next_run_at,
+		created_at, updated_at`
+
 func (s *Store) GetTemplate(ctx context.Context, id string) (domain.TaskTemplate, error) {
+	return s.scanTemplate(s.pool.QueryRow(ctx, `SELECT `+templateSelectColumns+` FROM task_templates WHERE id = $1`, id))
+}
+
+func (s *Store) ListTemplates(ctx context.Context) ([]domain.TaskTemplate, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+templateSelectColumns+` FROM task_templates ORDER BY updated_at DESC, name ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.TaskTemplate
+	for rows.Next() {
+		t, err := s.scanTemplate(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) scanTemplate(row interface{ Scan(dest ...any) error }) (domain.TaskTemplate, error) {
 	var t domain.TaskTemplate
-	var desc, branch, setupScript, teardownScript, cronExpr *string
+	var desc, branch, prefMachine, extraCLI, setupScript, teardownScript, scheduleType, cronExpr *string
 	var osB, paramsB, setupEnvB, teardownEnvB []byte
-	var lastTrig *time.Time
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, name, description, project_id, branch, parallelism, target_os_types, timeout_seconds,
-		       params, setup_script, setup_env, teardown_script, teardown_env,
-		       cron_expr, cron_enabled, last_triggered_at, created_at, updated_at
-		FROM task_templates WHERE id = $1
-	`, id).Scan(
-		&t.ID, &t.Name, &desc, &t.ProjectID, &branch, &t.Parallelism, &osB, &t.TimeoutSeconds,
-		&paramsB, &setupScript, &setupEnvB, &teardownScript, &teardownEnvB,
-		&cronExpr, &t.CronEnabled, &lastTrig, &t.CreatedAt, &t.UpdatedAt,
+	var lastTrig, nextRun *time.Time
+	err := row.Scan(
+		&t.ID, &t.Name, &desc, &t.ProjectID, &branch, &t.Parallelism, &prefMachine,
+		&osB, &t.RequireScreen, &t.TimeoutSeconds,
+		&paramsB, &extraCLI, &setupScript, &setupEnvB, &teardownScript, &teardownEnvB,
+		&scheduleType, &cronExpr, &t.IntervalMinutes, &t.CronEnabled, &lastTrig, &nextRun,
+		&t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
 		return domain.TaskTemplate{}, mapPGError(err)
@@ -278,16 +307,33 @@ func (s *Store) GetTemplate(ctx context.Context, id string) (domain.TaskTemplate
 	if branch != nil {
 		t.Branch = *branch
 	}
+	if prefMachine != nil {
+		t.PreferredMachineCode = *prefMachine
+	}
+	if extraCLI != nil {
+		t.ExtraCLIArgs = *extraCLI
+	}
 	if setupScript != nil {
 		t.SetupScript = *setupScript
 	}
 	if teardownScript != nil {
 		t.TeardownScript = *teardownScript
 	}
+	if scheduleType != nil {
+		t.ScheduleType = *scheduleType
+	}
 	if cronExpr != nil {
 		t.CronExpr = *cronExpr
 	}
+	if t.ScheduleType == "" {
+		if t.CronExpr != "" {
+			t.ScheduleType = "cron"
+		} else {
+			t.ScheduleType = "none"
+		}
+	}
 	t.LastTriggeredAt = lastTrig
+	t.NextRunAt = nextRun
 	_ = json.Unmarshal(osB, &t.TargetOSTypes)
 	_ = json.Unmarshal(paramsB, &t.Params)
 	_ = json.Unmarshal(setupEnvB, &t.SetupEnv)
@@ -299,61 +345,6 @@ func (s *Store) GetTemplate(ctx context.Context, id string) (domain.TaskTemplate
 		t.TeardownEnv = nil
 	}
 	return t, nil
-}
-
-func (s *Store) ListTemplates(ctx context.Context) ([]domain.TaskTemplate, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, description, project_id, branch, parallelism, target_os_types, timeout_seconds,
-		       params, setup_script, setup_env, teardown_script, teardown_env,
-		       cron_expr, cron_enabled, last_triggered_at, created_at, updated_at
-		FROM task_templates ORDER BY name ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []domain.TaskTemplate
-	for rows.Next() {
-		var t domain.TaskTemplate
-		var desc, branch, setupScript, teardownScript, cronExpr *string
-		var osB, paramsB, setupEnvB, teardownEnvB []byte
-		var lastTrig *time.Time
-		if err := rows.Scan(
-			&t.ID, &t.Name, &desc, &t.ProjectID, &branch, &t.Parallelism, &osB, &t.TimeoutSeconds,
-			&paramsB, &setupScript, &setupEnvB, &teardownScript, &teardownEnvB,
-			&cronExpr, &t.CronEnabled, &lastTrig, &t.CreatedAt, &t.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		if desc != nil {
-			t.Description = *desc
-		}
-		if branch != nil {
-			t.Branch = *branch
-		}
-		if setupScript != nil {
-			t.SetupScript = *setupScript
-		}
-		if teardownScript != nil {
-			t.TeardownScript = *teardownScript
-		}
-		if cronExpr != nil {
-			t.CronExpr = *cronExpr
-		}
-		t.LastTriggeredAt = lastTrig
-		_ = json.Unmarshal(osB, &t.TargetOSTypes)
-		_ = json.Unmarshal(paramsB, &t.Params)
-		_ = json.Unmarshal(setupEnvB, &t.SetupEnv)
-		_ = json.Unmarshal(teardownEnvB, &t.TeardownEnv)
-		if len(t.SetupEnv) == 0 {
-			t.SetupEnv = nil
-		}
-		if len(t.TeardownEnv) == 0 {
-			t.TeardownEnv = nil
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
 }
 
 func (s *Store) DeleteTemplate(ctx context.Context, id string) error {

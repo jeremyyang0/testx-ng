@@ -1,0 +1,644 @@
+import { useMemo, useState } from 'react'
+import { Plus, X } from 'lucide-react'
+import { toast } from 'sonner'
+import type { Framework, Machine, Project, TaskTemplate, TemplateScheduleType } from '@/lib/types'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Textarea } from '@/components/ui/textarea'
+import { HelpTip } from '@/shared/help-tip'
+import {
+  countValidEnv,
+  EnvPopupDialog,
+  envEntriesToRecord,
+  recordToEnvEntries,
+  ScriptWithEnvField,
+  type EnvEntry,
+} from '@/features/frameworks/env-editor'
+import {
+  buildDefaultParamValues,
+  compactFrameworkParams,
+  FrameworkParamsForm,
+  validateFrameworkParams,
+} from '@/features/frameworks/params-form'
+
+export interface RunnerFormSubmitPayload {
+  name: string
+  description: string
+  project_id: string
+  branch: string
+  parallelism: number
+  preferred_machine_code: string
+  target_os_types: string[]
+  require_screen: boolean
+  timeout_seconds: number
+  params: Record<string, unknown>
+  extra_cli_args: string
+  setup_script: string
+  setup_env?: Record<string, string>
+  teardown_script: string
+  teardown_env?: Record<string, string>
+  schedule_type: TemplateScheduleType
+  interval_minutes: number
+  cron_expr: string
+  cron_enabled: boolean
+}
+
+type HookEnvTarget = 'setup' | 'teardown'
+
+function isMachineIdle(m: Machine): boolean {
+  return m.agent_status === 'online' && m.execution_status === 'idle'
+}
+
+function machineStatusLabel(m: Machine): string {
+  if (m.agent_status !== 'online') return '离线'
+  if (m.execution_status === 'idle') return '空闲'
+  return m.execution_status || '忙碌'
+}
+
+function resolveInitialScheduleType(initial?: TaskTemplate | null): TemplateScheduleType {
+  if (!initial) return 'none'
+  if (initial.schedule_type === 'interval' || initial.schedule_type === 'cron' || initial.schedule_type === 'none') {
+    return initial.schedule_type
+  }
+  if (initial.cron_expr?.trim()) return 'cron'
+  if (initial.interval_minutes && initial.interval_minutes > 0) return 'interval'
+  return 'none'
+}
+
+function resolveInitialParams(
+  initial: TaskTemplate | null | undefined,
+  projects: Project[],
+  frameworks: Framework[],
+): Record<string, unknown> {
+  if (!initial) return {}
+  const proj = projects.find((p) => p.id === initial.project_id)
+  const fw = frameworks.find((f) => f.name === proj?.framework_name)
+  const base = buildDefaultParamValues(fw?.params)
+  for (const [k, v] of Object.entries(initial.params || {})) {
+    if (k === 'require_screen') continue
+    base[k] = v
+  }
+  return base
+}
+
+export function RunnerForm({
+  mode,
+  initial,
+  projects,
+  frameworks,
+  machines,
+  templates = [],
+  submitting = false,
+  onCancel,
+  onSubmit,
+}: {
+  mode: 'task' | 'template'
+  initial?: TaskTemplate | null
+  projects: Project[]
+  frameworks: Framework[]
+  machines: Machine[]
+  templates?: TaskTemplate[]
+  submitting?: boolean
+  onCancel: () => void
+  onSubmit: (payload: RunnerFormSubmitPayload) => Promise<void> | void
+}) {
+  const isTemplate = mode === 'template'
+  const [activeTab, setActiveTab] = useState<'basic' | 'execution' | 'schedule'>('basic')
+
+  const [name, setName] = useState(initial?.name || '')
+  const [description, setDescription] = useState(initial?.description || '')
+  const [projectId, setProjectId] = useState(initial?.project_id || '')
+  const [branch, setBranch] = useState(initial?.branch || 'main')
+  const [parallelism, setParallelism] = useState(initial?.parallelism || 1)
+  const [preferredMachine, setPreferredMachine] = useState(initial?.preferred_machine_code || '')
+  const [selectedOS, setSelectedOS] = useState<string[]>(initial?.target_os_types || [])
+  const [customOSInput, setCustomOSInput] = useState('')
+  const [requireScreen, setRequireScreen] = useState(
+    Boolean(initial?.require_screen || initial?.params?.require_screen),
+  )
+  const [timeoutSeconds, setTimeoutSeconds] = useState(initial?.timeout_seconds ?? 3600)
+  const [setupScript, setSetupScript] = useState(initial?.setup_script || '')
+  const [setupEnv, setSetupEnv] = useState<EnvEntry[]>(() => recordToEnvEntries(initial?.setup_env))
+  const [teardownScript, setTeardownScript] = useState(initial?.teardown_script || '')
+  const [teardownEnv, setTeardownEnv] = useState<EnvEntry[]>(() => recordToEnvEntries(initial?.teardown_env))
+  const [envTarget, setEnvTarget] = useState<HookEnvTarget | null>(null)
+  const [fwParams, setFwParams] = useState<Record<string, unknown>>(() =>
+    resolveInitialParams(initial, projects, frameworks),
+  )
+  const [extraCLIArgs, setExtraCLIArgs] = useState(initial?.extra_cli_args || '')
+
+  // 模板专属定时配置
+  const [scheduleType, setScheduleType] = useState<TemplateScheduleType>(() => resolveInitialScheduleType(initial))
+  const [intervalMinutes, setIntervalMinutes] = useState(initial?.interval_minutes || 60)
+  const [cronExpr, setCronExpr] = useState(initial?.cron_expr || '0 2 * * *')
+  const [cronEnabled, setCronEnabled] = useState(Boolean(initial?.cron_enabled))
+
+  const selectedProject = useMemo(() => projects.find((p) => p.id === projectId), [projects, projectId])
+  const selectedFramework = useMemo(
+    () => frameworks.find((f) => f.name === selectedProject?.framework_name),
+    [frameworks, selectedProject],
+  )
+  const canDistributed = Boolean(
+    selectedProject?.support_distributed &&
+      (selectedFramework?.capabilities.case_queue_distributed || selectedFramework?.capabilities.custom_coordinator),
+  )
+
+  const projectPoolMachines = useMemo(() => {
+    const allowedCodes = selectedProject?.machine_codes || []
+    if (allowedCodes.length === 0) return machines
+    const codeSet = new Set(allowedCodes)
+    return machines.filter((m) => codeSet.has(m.machine_code))
+  }, [machines, selectedProject])
+
+  const osStats = useMemo(() => {
+    const map = new Map<string, { os: string; total: number; idle: number }>()
+    for (const m of projectPoolMachines) {
+      const os = (m.os_type || '').trim()
+      if (!os) continue
+      const existing = map.get(os) || { os, total: 0, idle: 0 }
+      existing.total += 1
+      if (isMachineIdle(m)) existing.idle += 1
+      map.set(os, existing)
+    }
+    for (const os of selectedOS) {
+      if (!map.has(os)) map.set(os, { os, total: 0, idle: 0 })
+    }
+    return [...map.values()].sort((a, b) => a.os.localeCompare(b.os, 'zh-CN'))
+  }, [projectPoolMachines, selectedOS])
+
+  const matchingMachines = useMemo(() => {
+    if (selectedOS.length === 0) return projectPoolMachines
+    const allowed = new Set(selectedOS.map((s) => s.toLowerCase()))
+    return projectPoolMachines.filter((m) => allowed.has((m.os_type || '').trim().toLowerCase()))
+  }, [projectPoolMachines, selectedOS])
+
+  const handleProjectChange = (nextProjectId: string) => {
+    setProjectId(nextProjectId)
+    const proj = projects.find((p) => p.id === nextProjectId)
+    const fw = frameworks.find((f) => f.name === proj?.framework_name)
+    setFwParams(buildDefaultParamValues(fw?.params))
+    setPreferredMachine('')
+    if (!proj?.support_distributed) {
+      setParallelism(1)
+    }
+  }
+
+  const toggleOS = (os: string, checked: boolean) => {
+    setSelectedOS((prev) => (checked ? Array.from(new Set([...prev, os])) : prev.filter((item) => item !== os)))
+  }
+
+  const addCustomOS = () => {
+    const val = customOSInput.trim()
+    if (!val) return
+    setSelectedOS((prev) => Array.from(new Set([...prev, val])))
+    setCustomOSInput('')
+  }
+
+  const applyTemplate = (tplId: string) => {
+    const tpl = templates.find((t) => t.id === tplId)
+    if (!tpl) return
+    setName(`${tpl.name} (${new Date().toLocaleTimeString('zh-CN', { hour12: false })})`)
+    setDescription(tpl.description || '')
+    setProjectId(tpl.project_id)
+    setBranch(tpl.branch || 'main')
+    setParallelism(tpl.parallelism || 1)
+    setPreferredMachine(tpl.preferred_machine_code || '')
+    setSelectedOS(tpl.target_os_types || [])
+    setRequireScreen(Boolean(tpl.require_screen || tpl.params?.require_screen))
+    setTimeoutSeconds(tpl.timeout_seconds ?? 3600)
+    setSetupScript(tpl.setup_script || '')
+    setSetupEnv(recordToEnvEntries(tpl.setup_env))
+    setTeardownScript(tpl.teardown_script || '')
+    setTeardownEnv(recordToEnvEntries(tpl.teardown_env))
+    setExtraCLIArgs(tpl.extra_cli_args || '')
+    setFwParams(resolveInitialParams(tpl, projects, frameworks))
+    toast.success(`已载入模板「${tpl.name}」`)
+  }
+
+  const handleSave = async () => {
+    if (!name.trim()) {
+      setActiveTab('basic')
+      toast.error(isTemplate ? '请填写模板名称' : '请填写任务名称')
+      return
+    }
+    if (!projectId) {
+      setActiveTab('basic')
+      toast.error('请选择所属项目')
+      return
+    }
+    const missingErr = validateFrameworkParams(selectedFramework?.params, fwParams)
+    if (missingErr) {
+      setActiveTab('execution')
+      toast.error(missingErr)
+      return
+    }
+    if (isTemplate) {
+      if (cronEnabled && scheduleType === 'none') {
+        setActiveTab('schedule')
+        toast.error('启用定时前请选择触发方式（固定间隔或 Cron）')
+        return
+      }
+      if (scheduleType === 'interval' && (!Number.isInteger(intervalMinutes) || intervalMinutes < 1)) {
+        setActiveTab('schedule')
+        toast.error('间隔分钟必须为 >= 1 的整数')
+        return
+      }
+      if (scheduleType === 'cron' && cronExpr.trim().split(/\s+/).length !== 5) {
+        setActiveTab('schedule')
+        toast.error('请输入标准 5 段 Cron 表达式（分 时 日 月 周）')
+        return
+      }
+    }
+
+    const compactedParams = compactFrameworkParams(selectedFramework?.params, fwParams)
+    if (requireScreen) {
+      compactedParams.require_screen = true
+    }
+
+    await onSubmit({
+      name: name.trim(),
+      description: description.trim(),
+      project_id: projectId,
+      branch: branch.trim() || 'main',
+      parallelism: canDistributed ? Math.max(1, parallelism) : 1,
+      preferred_machine_code: preferredMachine.trim(),
+      target_os_types: selectedOS,
+      require_screen: requireScreen,
+      timeout_seconds: Math.max(0, Number(timeoutSeconds) || 0),
+      params: compactedParams,
+      extra_cli_args: extraCLIArgs.trim(),
+      setup_script: setupScript.trim(),
+      setup_env: envEntriesToRecord(setupEnv),
+      teardown_script: teardownScript.trim(),
+      teardown_env: envEntriesToRecord(teardownEnv),
+      schedule_type: isTemplate ? scheduleType : 'none',
+      interval_minutes: isTemplate && scheduleType === 'interval' ? Math.max(1, intervalMinutes) : 0,
+      cron_expr: isTemplate && scheduleType === 'cron' ? cronExpr.trim() : '',
+      cron_enabled: isTemplate && scheduleType !== 'none' ? cronEnabled : false,
+    })
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <Tabs
+        value={activeTab}
+        onValueChange={(v) => setActiveTab(v as 'basic' | 'execution' | 'schedule')}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <TabsList className={`grid w-full ${isTemplate ? 'grid-cols-3' : 'grid-cols-2'}`}>
+          <TabsTrigger value="basic">基本信息</TabsTrigger>
+          <TabsTrigger value="execution">执行配置</TabsTrigger>
+          {isTemplate && <TabsTrigger value="schedule">定时触发</TabsTrigger>}
+        </TabsList>
+
+        {/* Tab 1: 基本信息 */}
+        <TabsContent value="basic" className="mt-3 flex-1 space-y-4 overflow-y-auto pr-1">
+          {!isTemplate && templates.length > 0 && (
+            <div className="space-y-1.5">
+              <Label>快速载入模板（可选）</Label>
+              <Select onValueChange={applyTemplate}>
+                <SelectTrigger>
+                  <SelectValue placeholder="选择一个已有执行模板自动填充..." />
+                </SelectTrigger>
+                <SelectContent>
+                  {templates.map((tpl) => (
+                    <SelectItem key={tpl.id} value={tpl.id}>
+                      {tpl.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <Label>
+              {isTemplate ? '模板名称' : '任务名称'} <span className="text-destructive">*</span>
+            </Label>
+            <Input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={isTemplate ? '例如：每日凌晨全量回归' : '例如：核心交易回归-主干'}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label>描述（可选）</Label>
+            <Textarea
+              rows={2}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="补充本次执行目的、版本说明或回归范围"
+              className="text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label>
+              所属项目 <span className="text-destructive">*</span>
+            </Label>
+            <Select value={projectId} onValueChange={handleProjectChange}>
+              <SelectTrigger>
+                <SelectValue placeholder="选择项目" />
+              </SelectTrigger>
+              <SelectContent>
+                {projects.map((p) => (
+                  <SelectItem key={p.id} value={p.id}>
+                    {p.name} ({p.framework_name})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="flex items-center justify-between rounded-lg border bg-muted/40 px-3.5 py-2.5">
+            <span className="text-xs font-medium text-muted-foreground">绑定测试框架</span>
+            <div className="flex items-center gap-2 text-sm font-medium">
+              {selectedFramework ? (
+                <>
+                  <span>{selectedFramework.display_name}</span>
+                  <Badge variant="secondary" className="font-mono text-[11px]">
+                    {selectedFramework.name}
+                  </Badge>
+                </>
+              ) : (
+                <span className="text-xs text-muted-foreground">请先选择项目</span>
+              )}
+            </div>
+          </div>
+        </TabsContent>
+
+        {/* Tab 2: 执行配置 */}
+        <TabsContent value="execution" className="mt-3 flex-1 space-y-4 overflow-y-auto pr-1 pb-1">
+          {/* 目标系统多选（机器池聚合 + 空闲数） */}
+          <div className="space-y-2 rounded-lg border p-3">
+            <div className="flex items-center justify-between gap-2">
+              <Label className="inline-flex items-center gap-1.5 text-sm font-medium">
+                目标系统
+                <HelpTip content="从当前项目关联的机器池实时聚合操作系统与空闲数量；支持多选混用调度，留空表示不限制系统类型。" />
+              </Label>
+              <div className="flex items-center gap-1">
+                <Input
+                  value={customOSInput}
+                  onChange={(e) => setCustomOSInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      addCustomOS()
+                    }
+                  }}
+                  placeholder="自定义系统如 Win10"
+                  className="h-7 w-36 text-xs"
+                />
+                <Button type="button" size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={addCustomOS}>
+                  <Plus className="size-3" />
+                </Button>
+              </div>
+            </div>
+            {osStats.length > 0 ? (
+              <div className="flex flex-wrap gap-2">
+                {osStats.map((entry) => {
+                  const checked = selectedOS.includes(entry.os)
+                  return (
+                    <label
+                      key={entry.os}
+                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                        checked ? 'border-primary bg-primary/10 text-primary' : 'bg-background hover:bg-muted/50'
+                      }`}
+                    >
+                      <Checkbox checked={checked} onCheckedChange={(v) => toggleOS(entry.os, Boolean(v))} />
+                      <span className="font-medium">{entry.os}</span>
+                      <span className="text-[11px] text-muted-foreground">
+                        ({entry.idle}/{entry.total} 空闲)
+                      </span>
+                    </label>
+                  )
+                })}
+              </div>
+            ) : (
+              <div className="text-xs text-muted-foreground">暂无在线机器，可留空不限或通过右上角添加目标系统</div>
+            )}
+            {selectedOS.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                {selectedOS.map((os) => (
+                  <Badge key={os} variant="secondary" className="gap-1 text-[11px]">
+                    {os}
+                    <button
+                      type="button"
+                      onClick={() => toggleOS(os, false)}
+                      className="rounded-full hover:text-destructive"
+                      aria-label={`移除 ${os}`}
+                    >
+                      <X className="size-3" />
+                    </button>
+                  </Badge>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <Label className="inline-flex items-center gap-1">
+                并行机数
+                <HelpTip
+                  content={
+                    canDistributed
+                      ? '当前项目已开启分布式，平台将按并行数自动分配多台在线空闲机器动态抢占分片。'
+                      : '当前项目未开启分布式或框架未声明分布式能力，已锁定为单机执行。'
+                  }
+                />
+              </Label>
+              <Input
+                type="number"
+                min={1}
+                max={32}
+                disabled={!canDistributed}
+                value={canDistributed ? parallelism : 1}
+                onChange={(e) => setParallelism(Number(e.target.value) || 1)}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="inline-flex items-center gap-1">
+                {canDistributed && parallelism > 1 ? '指定首机 / 主节点' : '指定执行机器'}
+                <HelpTip content="留空将从匹配目标系统的空闲机器自动分配；单机模式指定后将等待该机器空闲，分布式模式优先由该机承担首机收集与执行。" />
+              </Label>
+              <Select
+                value={preferredMachine || '__auto__'}
+                onValueChange={(v) => setPreferredMachine(v === '__auto__' ? '' : v)}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="留空自动分配" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__auto__">自动分配</SelectItem>
+                  {matchingMachines.map((m) => (
+                    <SelectItem key={m.machine_code} value={m.machine_code}>
+                      {m.hostname || m.machine_code} ({m.os_type} · {machineStatusLabel(m)})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="inline-flex items-center gap-1">
+                超时秒数
+                <HelpTip content="整次执行超时上限（秒），填 0 表示不限制超时。" />
+              </Label>
+              <Input
+                type="number"
+                min={0}
+                value={timeoutSeconds}
+                onChange={(e) => setTimeoutSeconds(Math.max(0, Number(e.target.value) || 0))}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label>Git 分支</Label>
+              <Input value={branch} onChange={(e) => setBranch(e.target.value)} placeholder="main" />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between rounded-lg border px-3 py-2">
+            <span className="inline-flex items-center gap-1.5 text-sm font-medium">
+              要求交互桌面屏幕可用
+              <HelpTip content="开启后仅调度到已检测到可用交互桌面的测试机（screen_available = true），适用于 UI 自动化任务。" />
+            </span>
+            <Switch checked={requireScreen} onCheckedChange={setRequireScreen} />
+          </div>
+
+          <ScriptWithEnvField
+            label="任务前执行 (Setup)"
+            tip="每台执行机拉取代码后、执行框架前运行 1 次（支持多行脚本与 {{params.*}}，走 pzagent 脚本执行器，默认工作目录为 pzagent 的 workspace/<项目名>）。点击右侧 ... 配置本阶段环境变量。"
+            value={setupScript}
+            onChange={setSetupScript}
+            envCount={countValidEnv(setupEnv)}
+            onOpenEnv={() => setEnvTarget('setup')}
+            placeholder={'可选，支持多行命令，例如：\npip install -r requirements.txt'}
+          />
+
+          <FrameworkParamsForm
+            params={selectedFramework?.params}
+            values={fwParams}
+            onChange={setFwParams}
+          />
+
+          <div className="space-y-1.5">
+            <Label className="inline-flex items-center gap-1">
+              附加命令行参数（可选）
+              <HelpTip content="可临时补充框架参数表中未收录的 CLI 选项（如 --tb=short -x），执行阶段自动拼接到 {{cli_args}} 末尾。" />
+            </Label>
+            <Input
+              value={extraCLIArgs}
+              onChange={(e) => setExtraCLIArgs(e.target.value)}
+              placeholder="如：--tb=short -x"
+              className="font-mono text-xs"
+            />
+          </div>
+
+          <ScriptWithEnvField
+            label="任务后执行 (Teardown)"
+            tip="每台执行机在任务完成、失败或取消后均会运行 1 次（支持多行脚本与 {{params.*}}，默认工作目录为 pzagent 的 workspace/<项目名>）。点击右侧 ... 配置本阶段环境变量。"
+            value={teardownScript}
+            onChange={setTeardownScript}
+            envCount={countValidEnv(teardownEnv)}
+            onOpenEnv={() => setEnvTarget('teardown')}
+            placeholder={'可选，支持多行命令，例如：\n清理临时文件或归档测试机日志'}
+          />
+        </TabsContent>
+
+        {/* Tab 3: 定时触发（仅模板） */}
+        {isTemplate && (
+          <TabsContent value="schedule" className="mt-3 flex-1 space-y-4 overflow-y-auto pr-1">
+            <div className="space-y-1.5">
+              <Label>触发方式</Label>
+              <Select
+                value={scheduleType}
+                onValueChange={(v) => {
+                  const next = v as TemplateScheduleType
+                  setScheduleType(next)
+                  if (next === 'none') setCronEnabled(false)
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">手动触发</SelectItem>
+                  <SelectItem value="interval">固定间隔（分钟）</SelectItem>
+                  <SelectItem value="cron">Cron 表达式</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            {scheduleType === 'interval' && (
+              <div className="space-y-1.5">
+                <Label>
+                  间隔分钟 <span className="text-destructive">*</span>
+                </Label>
+                <Input
+                  type="number"
+                  min={1}
+                  value={intervalMinutes}
+                  onChange={(e) => setIntervalMinutes(Math.max(1, Number(e.target.value) || 1))}
+                />
+              </div>
+            )}
+
+            {scheduleType === 'cron' && (
+              <div className="space-y-1.5">
+                <Label className="inline-flex items-center gap-1">
+                  Cron 表达式 <span className="text-destructive">*</span>
+                  <HelpTip content="标准 5 段表达式：分(0-59) 时(0-23) 日(1-31) 月(1-12) 周(0-6)，支持 *、*/n、a-b、a,b。例如 0 2 * * * 表示每日 02:00。" />
+                </Label>
+                <Input
+                  value={cronExpr}
+                  onChange={(e) => setCronExpr(e.target.value)}
+                  placeholder="0 2 * * *"
+                  className="font-mono"
+                />
+              </div>
+            )}
+
+            <div className="flex items-center justify-between rounded-lg border px-3 py-2.5">
+              <span className="inline-flex items-center gap-1.5 text-sm font-medium">
+                启用定时调度
+                <HelpTip content="仅当触发方式选择「固定间隔」或「Cron 表达式」时可开启，保存后自动计算并展示下次触发时间。" />
+              </span>
+              <Switch
+                checked={scheduleType !== 'none' && cronEnabled}
+                disabled={scheduleType === 'none'}
+                onCheckedChange={setCronEnabled}
+              />
+            </div>
+          </TabsContent>
+        )}
+      </Tabs>
+
+      <div className="mt-4 flex justify-end gap-2 border-t pt-3">
+        <Button type="button" variant="outline" onClick={onCancel}>
+          取消
+        </Button>
+        <Button type="button" onClick={() => void handleSave()} disabled={submitting}>
+          {submitting ? '提交中...' : isTemplate ? '保存模板' : '立即执行'}
+        </Button>
+      </div>
+
+      <EnvPopupDialog
+        open={Boolean(envTarget)}
+        title={envTarget === 'setup' ? '任务前执行 (Setup)' : '任务后执行 (Teardown)'}
+        entries={envTarget === 'setup' ? setupEnv : teardownEnv}
+        onChange={(next) => (envTarget === 'setup' ? setSetupEnv(next) : setTeardownEnv(next))}
+        onClose={() => setEnvTarget(null)}
+      />
+    </div>
+  )
+}

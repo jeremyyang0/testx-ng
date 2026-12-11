@@ -52,13 +52,16 @@ export interface RetryConfig {
   target_param?: string
 }
 
-export type ParamFieldType = 'string' | 'int' | 'float' | 'boolean' | 'multi_select'
+export type ParamFieldType = 'string' | 'int' | 'float' | 'boolean' | 'select' | 'multi_select'
+export type ParamApplyStage = 'collect' | 'run' | 'both'
 
 export interface FrameworkParamDef {
   key: string
   label: string
   field_type: ParamFieldType
   required?: boolean
+  apply_stage?: ParamApplyStage
+  clear_on_retry?: boolean
   default_value?: unknown
   options?: Array<string | number | boolean | { label: string; value: string | number | boolean }>
   description?: string
@@ -124,6 +127,8 @@ export interface Machine {
 export interface Task {
   id: string
   name: string
+  description?: string
+  template_id?: string
   project_id: string
   framework_name: string
   framework_snapshot: {
@@ -140,9 +145,11 @@ export interface Task {
   result_url?: string
   execution_mode: string
   parallelism: number
+  preferred_machine_code?: string
   target_os_types?: string[]
   branch?: string
   params?: Record<string, unknown>
+  extra_cli_args?: string
   setup_script?: string
   setup_env?: Record<string, string>
   teardown_script?: string
@@ -236,6 +243,8 @@ export interface NotificationWebhook {
   created_at?: string
 }
 
+export type TemplateScheduleType = 'none' | 'interval' | 'cron'
+
 export interface TaskTemplate {
   id: string
   name: string
@@ -243,17 +252,24 @@ export interface TaskTemplate {
   project_id: string
   branch?: string
   parallelism: number
+  preferred_machine_code?: string
   target_os_types?: string[]
+  require_screen?: boolean
   timeout_seconds: number
   params?: Record<string, unknown>
+  extra_cli_args?: string
   setup_script?: string
   setup_env?: Record<string, string>
   teardown_script?: string
   teardown_env?: Record<string, string>
+  schedule_type?: TemplateScheduleType
   cron_expr?: string
+  interval_minutes?: number
   cron_enabled: boolean
   last_triggered_at?: string
+  next_run_at?: string
   created_at?: string
+  updated_at?: string
 }
 
 export interface AgentFileEntry {

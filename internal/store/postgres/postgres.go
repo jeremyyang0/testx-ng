@@ -64,7 +64,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.RBACSQL); err != nil {
 		return err
 	}
-	_, err := s.pool.Exec(ctx, migrations.TaskHooksSQL)
+	if _, err := s.pool.Exec(ctx, migrations.TaskHooksSQL); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, migrations.RunnerTemplatesSQL)
 	return err
 }
 
@@ -497,16 +500,16 @@ func (s *Store) CreateTask(ctx context.Context, task domain.Task) (domain.Task, 
 
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO tasks (
-			id, name, project_id, framework_name, framework_snapshot, status, queue_state,
+			id, name, description, template_id, project_id, framework_name, framework_snapshot, status, queue_state,
 			result, progress, summary, error_message, result_url, framework_finalized,
-			execution_mode, parallelism, target_os_types, branch, params,
+			execution_mode, parallelism, preferred_machine_code, target_os_types, branch, params, extra_cli_args,
 			setup_script, setup_env, teardown_script, teardown_env,
 			retry_targets, coordinator_info, timeout_seconds
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
 		RETURNING created_at, updated_at
-	`, task.ID, task.Name, task.ProjectID, task.FrameworkName, snapB, task.Status, task.QueueState,
+	`, task.ID, task.Name, task.Description, task.TemplateID, task.ProjectID, task.FrameworkName, snapB, task.Status, task.QueueState,
 		task.Result, task.Progress, task.Summary, task.ErrorMessage, task.ResultURL, task.FrameworkFinalized,
-		task.ExecutionMode, task.Parallelism, osB, task.Branch, paramsB,
+		task.ExecutionMode, task.Parallelism, task.PreferredMachineCode, osB, task.Branch, paramsB, task.ExtraCLIArgs,
 		task.SetupScript, setupEnvB, task.TeardownScript, teardownEnvB,
 		retryB, coordB, task.TimeoutSeconds,
 	).Scan(&task.CreatedAt, &task.UpdatedAt)
@@ -516,28 +519,37 @@ func (s *Store) CreateTask(ctx context.Context, task domain.Task) (domain.Task, 
 	return task, nil
 }
 
+const taskSelectColumns = `
+		id, name, description, template_id, project_id, framework_name, framework_snapshot, status, queue_state,
+		result, progress, summary, error_message, result_url, framework_finalized,
+		execution_mode, parallelism, preferred_machine_code, target_os_types, branch, params, extra_cli_args,
+		setup_script, setup_env, teardown_script, teardown_env,
+		retry_targets, coordinator_info, timeout_seconds, total_cases, passed_cases, failed_cases, error_cases, skipped_cases,
+		started_at, completed_at, created_at, updated_at`
+
 func (s *Store) GetTask(ctx context.Context, id string) (domain.Task, error) {
-	return s.scanTask(s.pool.QueryRow(ctx, `
-		SELECT id, name, project_id, framework_name, framework_snapshot, status, queue_state,
-		       result, progress, summary, error_message, result_url, framework_finalized,
-		       execution_mode, parallelism, target_os_types, branch, params,
-		       setup_script, setup_env, teardown_script, teardown_env,
-		       retry_targets, coordinator_info, timeout_seconds, total_cases, passed_cases, failed_cases, error_cases, skipped_cases,
-		       started_at, completed_at, created_at, updated_at
-		FROM tasks WHERE id = $1
-	`, id))
+	return s.scanTask(s.pool.QueryRow(ctx, `SELECT `+taskSelectColumns+` FROM tasks WHERE id = $1`, id))
 }
 
 func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, project_id, framework_name, framework_snapshot, status, queue_state,
-		       result, progress, summary, error_message, result_url, framework_finalized,
-		       execution_mode, parallelism, target_os_types, branch, params,
-		       setup_script, setup_env, teardown_script, teardown_env,
-		       retry_targets, coordinator_info, timeout_seconds, total_cases, passed_cases, failed_cases, error_cases, skipped_cases,
-		       started_at, completed_at, created_at, updated_at
-		FROM tasks ORDER BY created_at DESC
-	`)
+	rows, err := s.pool.Query(ctx, `SELECT `+taskSelectColumns+` FROM tasks ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Task
+	for rows.Next() {
+		t, err := s.scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListTasksByTemplate(ctx context.Context, templateID string) ([]domain.Task, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+taskSelectColumns+` FROM tasks WHERE template_id = $1 ORDER BY created_at DESC`, templateID)
 	if err != nil {
 		return nil, err
 	}
@@ -556,17 +568,23 @@ func (s *Store) ListTasks(ctx context.Context) ([]domain.Task, error) {
 func (s *Store) scanTask(row pgx.Row) (domain.Task, error) {
 	var t domain.Task
 	var snapB, osB, paramsB, setupEnvB, teardownEnvB, retryB, coordB []byte
-	var res, summary, errMsg, resURL, branch, setupScript, teardownScript *string
+	var desc, tplID, res, summary, errMsg, resURL, prefMachine, branch, extraCLI, setupScript, teardownScript *string
 	err := row.Scan(
-		&t.ID, &t.Name, &t.ProjectID, &t.FrameworkName, &snapB, &t.Status, &t.QueueState,
+		&t.ID, &t.Name, &desc, &tplID, &t.ProjectID, &t.FrameworkName, &snapB, &t.Status, &t.QueueState,
 		&res, &t.Progress, &summary, &errMsg, &resURL, &t.FrameworkFinalized,
-		&t.ExecutionMode, &t.Parallelism, &osB, &branch, &paramsB,
+		&t.ExecutionMode, &t.Parallelism, &prefMachine, &osB, &branch, &paramsB, &extraCLI,
 		&setupScript, &setupEnvB, &teardownScript, &teardownEnvB,
 		&retryB, &coordB, &t.TimeoutSeconds, &t.TotalCases, &t.PassedCases, &t.FailedCases, &t.ErrorCases, &t.SkippedCases,
 		&t.StartedAt, &t.CompletedAt, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
 		return domain.Task{}, mapPGError(err)
+	}
+	if desc != nil {
+		t.Description = *desc
+	}
+	if tplID != nil {
+		t.TemplateID = *tplID
 	}
 	if res != nil {
 		t.Result = *res
@@ -580,8 +598,14 @@ func (s *Store) scanTask(row pgx.Row) (domain.Task, error) {
 	if resURL != nil {
 		t.ResultURL = *resURL
 	}
+	if prefMachine != nil {
+		t.PreferredMachineCode = *prefMachine
+	}
 	if branch != nil {
 		t.Branch = *branch
+	}
+	if extraCLI != nil {
+		t.ExtraCLIArgs = *extraCLI
 	}
 	if setupScript != nil {
 		t.SetupScript = *setupScript
