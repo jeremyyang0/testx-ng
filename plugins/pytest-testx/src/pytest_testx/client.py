@@ -150,3 +150,42 @@ class OpenRunClient:
         except Exception as exc:
             print(f"[pytest-testx] 上传分片产物失败: {exc}", file=sys.stderr)
             return False
+
+    def upload_report_archive(
+        self,
+        zip_path: Path,
+        report_type: str = "allure",
+        entry_file: str = "",
+        timeout: float = 120.0,
+    ) -> Optional[Dict[str, Any]]:
+        """上传静态报告 ZIP 至 TestX NG 托管接口（默认 allure，预留 playwright/html/custom 等多类型报告）。"""
+        if self.revoked or not zip_path.is_file():
+            return None
+        query_params = {"report_type": report_type or "allure"}
+        if entry_file:
+            query_params["entry"] = entry_file
+        qs = urllib.parse.urlencode(query_params)
+        boundary = f"----PytestTestXReport{uuid.uuid4().hex}"
+        chunks: List[bytes] = [
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{zip_path.name}"\r\n'
+            f"Content-Type: application/zip\r\n\r\n".encode("utf-8"),
+            zip_path.read_bytes(),
+            f"\r\n--{boundary}--\r\n".encode("utf-8"),
+        ]
+        req = urllib.request.Request(
+            f"{self.base_url}/runs/{self.task_id}/report?{qs}",
+            data=b"".join(chunks),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
+        except Exception as exc:
+            print(f"[pytest-testx] 上传托管报告归档失败: {exc}", file=sys.stderr)
+            return None

@@ -155,4 +155,74 @@ func registerFrameworkRoutes(api huma.API, svc *service.FrameworkService) {
 		}
 		return nil, nil
 	})
+
+	// --- 框架动态参数独立维护接口（参考老版本 TestX） ---
+	type createFrameworkParamInput struct {
+		Name string           `path:"name" minLength:"1"`
+		Body domain.ParamSpec `json:"body"`
+	}
+	type updateFrameworkParamInput struct {
+		Name string           `path:"name" minLength:"1"`
+		Key  string           `path:"key" minLength:"1"`
+		Body domain.ParamSpec `json:"body"`
+	}
+	type deleteFrameworkParamInput struct {
+		Name string `path:"name" minLength:"1"`
+		Key  string `path:"key" minLength:"1"`
+	}
+
+	huma.Register(api, huma.Operation{
+		OperationID:   "create-framework-param",
+		Method:        http.MethodPost,
+		Path:          "/api/v1/frameworks/{name}/params",
+		Summary:       "为测试框架新增参数定义",
+		Tags:          []string{"Frameworks"},
+		DefaultStatus: http.StatusCreated,
+	}, func(ctx context.Context, in *createFrameworkParamInput) (*frameworkOutput, error) {
+		fw, err := svc.AddParam(ctx, in.Name, in.Body)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, huma.Error404NotFound("框架不存在", err)
+			}
+			if errors.Is(err, store.ErrConflict) {
+				return nil, huma.Error409Conflict("参数名已存在", err)
+			}
+			return nil, huma.Error400BadRequest(err.Error(), err)
+		}
+		return &frameworkOutput{Body: fw}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "update-framework-param",
+		Method:      http.MethodPut,
+		Path:        "/api/v1/frameworks/{name}/params/{key}",
+		Summary:     "更新测试框架的指定参数定义",
+		Tags:        []string{"Frameworks"},
+	}, func(ctx context.Context, in *updateFrameworkParamInput) (*frameworkOutput, error) {
+		fw, err := svc.UpdateParam(ctx, in.Name, in.Key, in.Body)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, huma.Error404NotFound("框架或参数不存在", err)
+			}
+			return nil, huma.Error400BadRequest(err.Error(), err)
+		}
+		return &frameworkOutput{Body: fw}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "delete-framework-param",
+		Method:      http.MethodDelete,
+		Path:        "/api/v1/frameworks/{name}/params/{key}",
+		Summary:     "删除测试框架的指定参数定义",
+		Tags:        []string{"Frameworks"},
+	}, func(ctx context.Context, in *deleteFrameworkParamInput) (*frameworkOutput, error) {
+		fw, err := svc.DeleteParam(ctx, in.Name, in.Key)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, huma.Error404NotFound("框架或参数不存在", err)
+			}
+			return nil, huma.Error400BadRequest(err.Error(), err)
+		}
+		return &frameworkOutput{Body: fw}, nil
+	})
 }

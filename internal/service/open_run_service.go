@@ -51,25 +51,34 @@ func (s *OpenRunService) SetReportStorage(r ReportStorage) {
 
 // UploadReportArchive 接收框架或 aggregator 上传的 HTML 报告压缩包并托管至 `/reports/{task_id}/`。
 func (s *OpenRunService) UploadReportArchive(ctx context.Context, tok domain.RunToken, zipBytes []byte) (string, int, error) {
+	meta, err := s.UploadReportArchiveWithOptions(ctx, tok, zipBytes, ReportUploadOptions{ReportType: "allure"})
+	if err != nil {
+		return "", 0, err
+	}
+	return meta.EntryURL, meta.FileCount, nil
+}
+
+// UploadReportArchiveWithOptions 支持指定 report_type（默认 allure，预留 playwright/html/custom 等多类型静态报告）与入口文件。
+func (s *OpenRunService) UploadReportArchiveWithOptions(ctx context.Context, tok domain.RunToken, zipBytes []byte, opts ReportUploadOptions) (ReportArchiveMeta, error) {
 	if !isTaskFinalizerRole(tok.Role) {
-		return "", 0, ErrForbiddenRole
+		return ReportArchiveMeta{}, ErrForbiddenRole
 	}
 	if s.reports == nil {
-		return "", 0, errors.New("平台未启用报告托管存储")
+		return ReportArchiveMeta{}, errors.New("平台未启用报告托管存储")
 	}
 	task, err := s.repo.GetTask(ctx, tok.TaskID)
 	if err != nil {
-		return "", 0, err
+		return ReportArchiveMeta{}, err
 	}
-	entryURL, count, err := s.reports.SaveReportArchive(task.ID, zipBytes)
+	meta, err := s.reports.SaveReportArchiveWithOptions(task.ID, zipBytes, opts)
 	if err != nil {
-		return "", 0, err
+		return ReportArchiveMeta{}, err
 	}
-	task.ResultURL = entryURL
+	task.ResultURL = meta.EntryURL
 	if err := s.repo.UpdateTask(ctx, task); err != nil {
-		return "", 0, err
+		return ReportArchiveMeta{}, err
 	}
-	return entryURL, count, nil
+	return meta, nil
 }
 
 func (s *OpenRunService) notifyDispatcher() {

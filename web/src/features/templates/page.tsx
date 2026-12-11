@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Clock, Play, Plus, Trash2 } from 'lucide-react'
@@ -16,6 +16,12 @@ import { Badge } from '@/components/ui/badge'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import {
+  buildDefaultParamValues,
+  compactFrameworkParams,
+  FrameworkParamsForm,
+  validateFrameworkParams,
+} from '@/features/frameworks/params-form'
 
 export default function TemplatesPage() {
   const qc = useQueryClient()
@@ -33,15 +39,30 @@ export default function TemplatesPage() {
   const [parallelism, setParallelism] = useState(1)
   const [cronExpr, setCronExpr] = useState('0 2 * * *')
   const [cronEnabled, setCronEnabled] = useState(false)
+  const [fwParams, setFwParams] = useState<Record<string, unknown>>({})
   const [paramsText, setParamsText] = useState('{}')
 
   const { data: templates = [] } = useQuery({ queryKey: ['templates'], queryFn: api.listTemplates })
   const { data: projects = [] } = useQuery({ queryKey: ['projects'], queryFn: api.listProjects })
+  const { data: frameworks = [] } = useQuery({ queryKey: ['frameworks'], queryFn: api.listFrameworks })
+
+  const selectedProject = useMemo(() => projects.find((p) => p.id === projectId), [projects, projectId])
+  const selectedFramework = useMemo(
+    () => frameworks.find((f) => f.name === selectedProject?.framework_name),
+    [frameworks, selectedProject],
+  )
+
+  useEffect(() => {
+    setFwParams(buildDefaultParamValues(selectedFramework?.params))
+  }, [selectedFramework?.name])
 
   const createMutation = useMutation({
     mutationFn: async () => {
       if (!name.trim() || !projectId) throw new Error('请填写模板名称并选择项目')
-      const params = paramsText.trim() ? JSON.parse(paramsText) : {}
+      const missingErr = validateFrameworkParams(selectedFramework?.params, fwParams)
+      if (missingErr) throw new Error(missingErr)
+      const extra = paramsText.trim() ? JSON.parse(paramsText) : {}
+      const params = { ...extra, ...compactFrameworkParams(selectedFramework?.params, fwParams) }
       return api.createTemplate({
         name: name.trim(),
         description: description.trim(),
@@ -118,11 +139,11 @@ export default function TemplatesPage() {
               </Button>
             </DialogTrigger>
           )}
-          <DialogContent className="max-w-lg">
+          <DialogContent className="max-w-2xl">
             <DialogHeader>
               <DialogTitle>创建执行模板</DialogTitle>
             </DialogHeader>
-            <div className="space-y-4 py-2">
+            <div className="max-h-[70vh] space-y-4 overflow-y-auto py-2 pr-1">
               <div className="space-y-1.5">
                 <Label>模板名称</Label>
                 <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="如：每日凌晨全量回归" />
@@ -180,10 +201,18 @@ export default function TemplatesPage() {
                   <Switch checked={cronEnabled} onCheckedChange={setCronEnabled} />
                 </div>
               </div>
+              <FrameworkParamsForm
+                params={selectedFramework?.params}
+                values={fwParams}
+                onChange={setFwParams}
+              />
               <div className="space-y-1.5">
-                <Label>参数 JSON</Label>
+                <Label className="inline-flex items-center gap-1">
+                  附加参数 JSON
+                  <HelpTip content="可补充未在框架参数表中定义的临时键值；同名键以框架参数表单为准。" />
+                </Label>
                 <textarea
-                  rows={3}
+                  rows={2}
                   value={paramsText}
                   onChange={(e) => setParamsText(e.target.value)}
                   className="w-full rounded-md border bg-background px-3 py-2 font-mono text-xs"

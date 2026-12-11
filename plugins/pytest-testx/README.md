@@ -19,5 +19,6 @@ pip wheel --no-deps --no-build-isolation . -w dist
 ## TestX 框架配方示例
 
 - **Collect**：`pytest --collect-only --testx-collect`
-- **Batch Worker**：`pytest --alluredir=.testx-allure-shard`（搭配环境变量 `TESTX_ENABLE_SHARDS=1`）
-- **Aggregate**：`pytest-testx-aggregate-allure --report-url http://reports.internal/{task_id}/index.html`
+- **Batch Worker**：`pytest --alluredir=.testx-allure-shard --testx-allure-shard`
+- **Aggregate（TestX 托管，默认）**：`pytest-testx-aggregate-allure`
+- **Aggregate（外部 Allure Server 或双推）**：在 `aggregate` 阶段环境变量配置 `TESTX_REPORT_BACKEND=allure-server|both`、`TESTX_ALLURE_SERVER_URL=http://<host>:5050`、`TESTX_ALLURE_SERVER_VERSION=3`

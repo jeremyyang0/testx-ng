@@ -7,6 +7,7 @@ import type {
   FailureAnalysis,
   FailureTriageItem,
   Framework,
+  FrameworkParamDef,
   GitCredential,
   LogBatch,
   Machine,
@@ -145,6 +146,20 @@ export const api = {
     request<Framework>(`/api/v1/frameworks/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify(fw) }),
   deleteFramework: (name: string) =>
     request<void>(`/api/v1/frameworks/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  createFrameworkParam: (name: string, param: FrameworkParamDef) =>
+    request<Framework>(`/api/v1/frameworks/${encodeURIComponent(name)}/params`, {
+      method: 'POST',
+      body: JSON.stringify(param),
+    }),
+  updateFrameworkParam: (name: string, key: string, param: FrameworkParamDef) =>
+    request<Framework>(`/api/v1/frameworks/${encodeURIComponent(name)}/params/${encodeURIComponent(key)}`, {
+      method: 'PUT',
+      body: JSON.stringify(param),
+    }),
+  deleteFrameworkParam: (name: string, key: string) =>
+    request<Framework>(`/api/v1/frameworks/${encodeURIComponent(name)}/params/${encodeURIComponent(key)}`, {
+      method: 'DELETE',
+    }),
 
   // Projects
   listProjects: () => request<{ items: Project[] }>('/api/v1/projects').then((r) => r.items || []),

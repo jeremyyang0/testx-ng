@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"testx/internal/domain"
@@ -23,6 +24,7 @@ func NewFrameworkService(repo store.Store) *FrameworkService {
 }
 
 func (s *FrameworkService) Register(ctx context.Context, fw domain.Framework) (domain.Framework, error) {
+	fw.Params = normalizeFrameworkParams(fw.Params)
 	if err := validateFramework(fw); err != nil {
 		return domain.Framework{}, err
 	}
@@ -30,10 +32,96 @@ func (s *FrameworkService) Register(ctx context.Context, fw domain.Framework) (d
 }
 
 func (s *FrameworkService) Update(ctx context.Context, fw domain.Framework) (domain.Framework, error) {
+	fw.Params = normalizeFrameworkParams(fw.Params)
 	if err := validateFramework(fw); err != nil {
 		return domain.Framework{}, err
 	}
 	return s.repo.UpdateFramework(ctx, fw)
+}
+
+func (s *FrameworkService) AddParam(ctx context.Context, frameworkName string, param domain.ParamSpec) (domain.Framework, error) {
+	param.Key = strings.TrimSpace(param.Key)
+	param.Label = strings.TrimSpace(param.Label)
+	if err := domain.ValidateParamSpec(param); err != nil {
+		return domain.Framework{}, err
+	}
+	fw, err := s.repo.GetFramework(ctx, frameworkName)
+	if err != nil {
+		return domain.Framework{}, err
+	}
+	for _, existing := range fw.Params {
+		if existing.Key == param.Key {
+			return domain.Framework{}, store.ErrConflict
+		}
+	}
+	fw.Params = normalizeFrameworkParams(append(fw.Params, param))
+	return s.repo.UpdateFramework(ctx, fw)
+}
+
+func (s *FrameworkService) UpdateParam(ctx context.Context, frameworkName, key string, param domain.ParamSpec) (domain.Framework, error) {
+	param.Key = strings.TrimSpace(key)
+	param.Label = strings.TrimSpace(param.Label)
+	if err := domain.ValidateParamSpec(param); err != nil {
+		return domain.Framework{}, err
+	}
+	fw, err := s.repo.GetFramework(ctx, frameworkName)
+	if err != nil {
+		return domain.Framework{}, err
+	}
+	found := false
+	for i := range fw.Params {
+		if fw.Params[i].Key == param.Key {
+			fw.Params[i] = param
+			found = true
+			break
+		}
+	}
+	if !found {
+		return domain.Framework{}, store.ErrNotFound
+	}
+	fw.Params = normalizeFrameworkParams(fw.Params)
+	return s.repo.UpdateFramework(ctx, fw)
+}
+
+func (s *FrameworkService) DeleteParam(ctx context.Context, frameworkName, key string) (domain.Framework, error) {
+	key = strings.TrimSpace(key)
+	fw, err := s.repo.GetFramework(ctx, frameworkName)
+	if err != nil {
+		return domain.Framework{}, err
+	}
+	kept := make([]domain.ParamSpec, 0, len(fw.Params))
+	found := false
+	for _, existing := range fw.Params {
+		if existing.Key == key {
+			found = true
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	if !found {
+		return domain.Framework{}, store.ErrNotFound
+	}
+	fw.Params = normalizeFrameworkParams(kept)
+	return s.repo.UpdateFramework(ctx, fw)
+}
+
+func normalizeFrameworkParams(params []domain.ParamSpec) []domain.ParamSpec {
+	if len(params) == 0 {
+		return nil
+	}
+	out := make([]domain.ParamSpec, len(params))
+	copy(out, params)
+	for i := range out {
+		out[i].Key = strings.TrimSpace(out[i].Key)
+		out[i].Label = strings.TrimSpace(out[i].Label)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].SortOrder != out[j].SortOrder {
+			return out[i].SortOrder < out[j].SortOrder
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
 }
 
 func (s *FrameworkService) Get(ctx context.Context, name string) (domain.Framework, error) {
@@ -69,20 +157,35 @@ func validateFramework(fw domain.Framework) error {
 			return errors.New("开启 custom_coordinator 能力必须同时配置 commands.master 与 commands.worker 命令")
 		}
 	}
+	seenParamKeys := make(map[string]struct{}, len(fw.Params))
+	for _, p := range fw.Params {
+		if err := domain.ValidateParamSpec(p); err != nil {
+			return err
+		}
+		if _, dup := seenParamKeys[p.Key]; dup {
+			return fmt.Errorf("框架参数键重复: %s", p.Key)
+		}
+		seenParamKeys[p.Key] = struct{}{}
+	}
 	return nil
 }
 
-// ResolvedCommands 表示按项目覆写与目标机器 OS 合并渲染后的最终执行命令。
+// ResolvedCommands 表示按项目覆写与目标机器 OS 合并渲染后的最终执行命令及各阶段环境变量。
 type ResolvedCommands struct {
 	Shell                 string
 	Workdir               string
 	Env                   map[string]string
+	SetupEnv              map[string]string
+	CollectEnv            map[string]string
+	RunEnv                map[string]string
+	TeardownEnv           map[string]string
 	GracefulCancelTimeout int
 	BatchMode             string
 	BatchConfig           domain.BatchWorkerConfig
 	SetupCommand          string
 	CollectCommand        string
 	RunCommand            string
+	TeardownCommand       string
 }
 
 // ResolveExecutionCommands 合并框架默认配方与项目级覆写，按阶段/角色与目标机器 OS 解析命令。
@@ -123,7 +226,14 @@ func ResolveExecutionCommands(
 	}
 
 	rawSetup := spec.Setup.Resolve(targetOSType)
+	rawTeardown := spec.Teardown.Resolve(targetOSType)
 	rawCollect := spec.Commands.Collect.Resolve(targetOSType)
+
+	globalEnv := renderEnvMap(spec.Env, params, retryTargets, branch)
+	setupEnv := renderEnvMap(spec.Setup.Env, params, retryTargets, branch)
+	collectEnv := renderEnvMap(spec.Commands.Collect.Env, params, retryTargets, branch)
+	runEnv := renderEnvMap(primarySet.Env, params, retryTargets, branch)
+	teardownEnv := renderEnvMap(spec.Teardown.Env, params, retryTargets, branch)
 
 	shell := strings.TrimSpace(spec.Shell)
 	if shell == "" {
@@ -149,14 +259,34 @@ func ResolveExecutionCommands(
 	return ResolvedCommands{
 		Shell:                 shell,
 		Workdir:               workdir,
-		Env:                   spec.Env,
+		Env:                   globalEnv,
+		SetupEnv:              setupEnv,
+		CollectEnv:            collectEnv,
+		RunEnv:                runEnv,
+		TeardownEnv:           teardownEnv,
 		GracefulCancelTimeout: grace,
 		BatchMode:             batchMode,
 		BatchConfig:           spec.BatchConfig,
 		SetupCommand:          renderCommandTemplate(rawSetup, params, retryTargets, branch),
 		CollectCommand:        renderCommandTemplate(rawCollect, params, retryTargets, branch),
 		RunCommand:            renderCommandTemplate(rawRun, params, retryTargets, branch),
+		TeardownCommand:       renderCommandTemplate(rawTeardown, params, retryTargets, branch),
 	}, nil
+}
+
+func renderEnvMap(src map[string]string, params map[string]any, retryTargets []domain.RetryTarget, branch string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		out[k] = renderCommandTemplate(v, params, retryTargets, branch)
+	}
+	return out
 }
 
 // renderCommandTemplate 渲染 {{params.<key>}}、{{retry_targets}}、{{project_branch}} 占位符。

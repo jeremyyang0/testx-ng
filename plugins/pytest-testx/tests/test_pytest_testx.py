@@ -22,6 +22,8 @@ class _MockOpenRunState:
         self.batches: List[Dict[str, Any]] = []
         self.finishes: List[Dict[str, Any]] = []
         self.shards: List[Tuple[str, str, str, bytes]] = []
+        self.hosted_reports: List[Tuple[str, bytes]] = []
+        self.allure_server_uploads: List[bytes] = []
         self.revoke_after_batch = revoke_after_batch
 
 
@@ -64,6 +66,27 @@ def _start_mock_server(state: _MockOpenRunState) -> Tuple[HTTPServer, str]:
                 sid = f"shard-{len(state.shards) + 1}"
                 state.shards.append((sid, "m-node-1", f"{sid}.zip", zip_bytes))
                 self._write_json(200, {"shard_id": sid})
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path.endswith("/report") and "/runs/" in parsed.path:
+                qs = urllib.parse.parse_qs(parsed.query)
+                rtype = (qs.get("report_type") or ["allure"])[0]
+                state.hosted_reports.append((rtype, raw))
+                self._write_json(
+                    201,
+                    {
+                        "ok": True,
+                        "report_type": rtype,
+                        "result_url": "http://testx.local/reports/task-101/index.html",
+                    },
+                )
+                return
+            if parsed.path == "/api/result":
+                state.allure_server_uploads.append(raw)
+                self._write_json(200, {"uuid": "allure-uuid-99"})
+                return
+            if parsed.path == "/api/report":
+                self._write_json(200, {"url": "http://allure.local/report/allure-uuid-99/index.html"})
                 return
             self._write_json(404, {"error": "not found"})
 
@@ -243,6 +266,55 @@ class TestPytestTestXPackage(unittest.TestCase):
                 )
                 self.assertNotEqual(res.returncode, 0)
                 self.assertEqual(len(state.finishes), 0, "token 吊销后不应继续调 /finish")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_03_dual_backend_hosted_and_allure_server(self) -> None:
+        state = _MockOpenRunState()
+        server, base_url = _start_mock_server(state)
+        server_origin = base_url.replace("/api/v1/open", "")
+        try:
+            with tempfile.TemporaryDirectory(prefix="pytest-testx-dual-") as td:
+                root = Path(td)
+                # 预置一份 Allure 分片 zip
+                shard_zip = root / "s1.zip"
+                with zipfile.ZipFile(shard_zip, "w") as zf:
+                    zf.writestr("case-1-result.json", '{"name":"demo","status":"passed"}')
+                state.shards.append(("shard-1", "node-1", "s1.zip", shard_zip.read_bytes()))
+
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "TESTX_API_URL": base_url,
+                        "TESTX_RUN_TOKEN": "tok-dual",
+                        "TESTX_TASK_ID": "task-101",
+                        "TESTX_REPORT_BACKEND": "both",
+                        "TESTX_REPORT_TYPE": "allure",
+                        "TESTX_ALLURE_SERVER_URL": server_origin,
+                        "TESTX_ALLURE_SERVER_VERSION": "3",
+                        "TESTX_PRIMARY_REPORT": "allure-server",
+                    }
+                )
+                agg_out = root / "agg-dual"
+                res = subprocess.run(
+                    [sys.executable, "-m", "pytest_testx.aggregate_allure", "--output-dir", str(agg_out)],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(len(state.hosted_reports), 1)
+                self.assertEqual(state.hosted_reports[0][0], "allure")
+                self.assertEqual(len(state.allure_server_uploads), 1)
+                self.assertEqual(len(state.finishes), 1)
+                self.assertEqual(
+                    state.finishes[0]["result_url"],
+                    "http://allure.local/report/allure-uuid-99/index.html",
+                )
+                self.assertIn("http://testx.local/reports/task-101/index.html", state.finishes[0]["summary"])
         finally:
             server.shutdown()
             server.server_close()

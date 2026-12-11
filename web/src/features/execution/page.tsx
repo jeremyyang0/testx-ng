@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, Play, RefreshCw, Square } from 'lucide-react'
@@ -17,6 +17,12 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { StatusBadge } from '@/shared/status-badge'
 import { HelpTip } from '@/shared/help-tip'
 import { CaseSummary } from '@/features/execution/case-summary'
+import {
+  buildDefaultParamValues,
+  compactFrameworkParams,
+  FrameworkParamsForm,
+  validateFrameworkParams,
+} from '@/features/frameworks/params-form'
 
 export default function ExecutionListPage() {
   const qc = useQueryClient()
@@ -42,6 +48,7 @@ export default function ExecutionListPage() {
   const [parallelism, setParallelism] = useState(1)
   const [targetOS, setTargetOS] = useState('')
   const [requireScreen, setRequireScreen] = useState(false)
+  const [fwParams, setFwParams] = useState<Record<string, unknown>>({})
   const [extraParams, setExtraParams] = useState('{}')
 
   const selectedProject = useMemo(() => projects.find((p) => p.id === projectId), [projects, projectId])
@@ -54,6 +61,10 @@ export default function ExecutionListPage() {
       (selectedFramework?.capabilities.case_queue_distributed || selectedFramework?.capabilities.custom_coordinator),
   )
 
+  useEffect(() => {
+    setFwParams(buildDefaultParamValues(selectedFramework?.params))
+  }, [selectedFramework?.name])
+
   const applyTemplate = (tplId: string) => {
     const tpl = templates.find((t) => t.id === tplId)
     if (!tpl) return
@@ -62,16 +73,30 @@ export default function ExecutionListPage() {
     setBranch(tpl.branch || 'main')
     setParallelism(tpl.parallelism || 1)
     setTargetOS((tpl.target_os_types || []).join(','))
-    setExtraParams(JSON.stringify(tpl.params || {}, null, 2))
+    const proj = projects.find((p) => p.id === tpl.project_id)
+    const fw = frameworks.find((f) => f.name === proj?.framework_name)
+    const knownKeys = new Set((fw?.params || []).map((p) => p.key))
+    const tplParams = tpl.params || {}
+    const nextFw: Record<string, unknown> = { ...buildDefaultParamValues(fw?.params) }
+    const rest: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(tplParams)) {
+      if (knownKeys.has(k)) nextFw[k] = v
+      else rest[k] = v
+    }
+    setFwParams(nextFw)
+    setExtraParams(JSON.stringify(rest, null, 2))
   }
 
   const createMutation = useMutation({
     mutationFn: async () => {
       if (!name.trim() || !projectId) throw new Error('请填写任务名称并选择项目')
+      const missingErr = validateFrameworkParams(selectedFramework?.params, fwParams)
+      if (missingErr) throw new Error(missingErr)
       let parsedParams: Record<string, unknown> = {}
       if (extraParams.trim()) {
         parsedParams = JSON.parse(extraParams)
       }
+      parsedParams = { ...parsedParams, ...compactFrameworkParams(selectedFramework?.params, fwParams) }
       if (requireScreen) {
         parsedParams.require_screen = true
       }
@@ -139,11 +164,11 @@ export default function ExecutionListPage() {
                 </Button>
               </DialogTrigger>
             )}
-            <DialogContent className="max-w-lg">
+            <DialogContent className="max-w-2xl">
               <DialogHeader>
                 <DialogTitle>创建测试执行任务</DialogTitle>
               </DialogHeader>
-              <div className="space-y-4 py-2">
+              <div className="max-h-[70vh] space-y-4 overflow-y-auto py-2 pr-1">
                 {templates.length > 0 && (
                   <div className="space-y-1.5">
                     <Label>快速载入模板（可选）</Label>
@@ -235,10 +260,19 @@ export default function ExecutionListPage() {
                   <Switch checked={requireScreen} onCheckedChange={setRequireScreen} />
                 </div>
 
+                <FrameworkParamsForm
+                  params={selectedFramework?.params}
+                  values={fwParams}
+                  onChange={setFwParams}
+                />
+
                 <div className="space-y-1.5">
-                  <Label>扩展参数 JSON</Label>
+                  <Label className="inline-flex items-center gap-1">
+                    附加参数 JSON
+                    <HelpTip content="可补充未在框架参数表中定义的临时键值；同名键以框架参数表单为准。" />
+                  </Label>
                   <textarea
-                    rows={3}
+                    rows={2}
                     value={extraParams}
                     onChange={(e) => setExtraParams(e.target.value)}
                     className="w-full rounded-md border bg-background px-3 py-2 font-mono text-xs"

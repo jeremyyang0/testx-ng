@@ -96,12 +96,17 @@ class TestXOpenRunPlugin:
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         if self.collect_mode:
             return
+        # pytest-rerunfailures 中间重试阶段 outcome 为 "rerun"，不提前锁定终态
+        if getattr(report, "outcome", "") == "rerun":
+            return
         status: Optional[str] = None
         if report.when == "call":
             if report.passed:
                 status = "passed"
             elif report.failed:
-                status = "failed"
+                # 兼容 markrunner phase_status 标注（非断言异常归类为 error/broken，与 Allure 保持一致）
+                mr_status = str(getattr(report, "_markrunner_failure_status", "") or "").lower()
+                status = "error" if mr_status in ("error", "broken") else "failed"
             elif report.skipped:
                 status = "skipped"
         elif report.when == "setup":
@@ -214,7 +219,12 @@ def pytest_configure(config: pytest.Config) -> None:
     )
     allure_dir: Optional[Path] = None
     if not collect_mode and enable_shards:
-        raw_allure = getattr(config.option, "allure_report_dir", None) or os.environ.get("TESTX_ALLURE_SHARD_DIR", "")
+        raw_allure = (
+            getattr(config.option, "allure_report_dir", None)
+            or os.environ.get("TESTX_ALLURE_SHARD_DIR", "")
+            or os.environ.get("MARKRUNNER_ALLURE_METADATA_PATH", "")
+            or os.environ.get("MARK_RUNNER_ALLURE_METADATA_PATH", "")
+        )
         if raw_allure:
             allure_dir = Path(str(raw_allure))
 

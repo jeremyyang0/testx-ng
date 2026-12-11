@@ -2,9 +2,13 @@ package domain
 
 import (
 	"errors"
+	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var paramKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
 
 // FrameworkCapabilities 定义测试框架在平台注册时声明的可选增强能力（对齐 OpenAPI v1.1.0）。
 type FrameworkCapabilities struct {
@@ -32,11 +36,12 @@ func (c FrameworkCapabilities) Validate() error {
 	return nil
 }
 
-// OSCommandSet 支持按操作系统分支配置命令（default / windows / linux）。
+// OSCommandSet 支持按操作系统分支配置命令（default / windows / linux）与该阶段专属环境变量。
 type OSCommandSet struct {
-	Default string `json:"default,omitempty" doc:"跨平台默认命令"`
-	Windows string `json:"windows,omitempty" doc:"Windows 专属命令"`
-	Linux   string `json:"linux,omitempty" doc:"Linux/麒麟/统信 专属命令"`
+	Default string            `json:"default,omitempty" doc:"跨平台默认命令"`
+	Windows string            `json:"windows,omitempty" doc:"Windows 专属命令"`
+	Linux   string            `json:"linux,omitempty" doc:"Linux/麒麟/统信 专属命令"`
+	Env     map[string]string `json:"env,omitempty" required:"false" doc:"该阶段专属环境变量（覆盖全局 env，支持 {{params.*}} 渲染）"`
 }
 
 // Resolve 根据目标机器 os_type 解析命令，按「OS 专属 -> default」回退。
@@ -54,7 +59,7 @@ func (s OSCommandSet) Resolve(osType string) string {
 	return strings.TrimSpace(s.Default)
 }
 
-// MergeWith 返回用 override 非空字段覆写当前命令集后的副本。
+// MergeWith 返回用 override 非空字段及环境变量覆写当前命令集后的副本。
 func (s OSCommandSet) MergeWith(override OSCommandSet) OSCommandSet {
 	out := s
 	if strings.TrimSpace(override.Default) != "" {
@@ -65,6 +70,16 @@ func (s OSCommandSet) MergeWith(override OSCommandSet) OSCommandSet {
 	}
 	if strings.TrimSpace(override.Linux) != "" {
 		out.Linux = override.Linux
+	}
+	if len(s.Env) > 0 || len(override.Env) > 0 {
+		merged := make(map[string]string, len(s.Env)+len(override.Env))
+		for k, v := range s.Env {
+			merged[k] = v
+		}
+		for k, v := range override.Env {
+			merged[k] = v
+		}
+		out.Env = merged
 	}
 	return out
 }
@@ -141,7 +156,8 @@ type ExecutionSpec struct {
 	GracefulCancelTimeout int               `json:"graceful_cancel_timeout,omitempty" doc:"取消优雅退出等待秒数"`
 	BatchMode             string            `json:"batch_mode,omitempty" enum:",oneshot,agent_loop,framework_loop" doc:"分布式消费模式：默认 agent_loop（PZAgent 代跑认领循环），重型框架可选 framework_loop"`
 	BatchConfig           BatchWorkerConfig `json:"batch_config,omitempty" doc:"平台原生 xrun 批次认领默认参数"`
-	Setup                 OSCommandSet      `json:"setup,omitempty" doc:"可选环境与依赖准备命令（每台机器只执行 1 次）"`
+	Setup                 OSCommandSet      `json:"setup,omitempty" doc:"可选任务级环境准备命令（每台机器执行 1 次，与框架会话钩子解耦）"`
+	Teardown              OSCommandSet      `json:"teardown,omitempty" doc:"可选任务级后置清理命令（每台机器结束/取消后必跑 1 次，与框架会话钩子解耦）"`
 	Commands              StageCommands     `json:"commands" doc:"按流水线阶段声明的启动命令配方"`
 }
 
@@ -172,6 +188,7 @@ func (e ExecutionSpec) MergeWith(override ExecutionSpec) ExecutionSpec {
 		out.Env = merged
 	}
 	out.Setup = e.Setup.MergeWith(override.Setup)
+	out.Teardown = e.Teardown.MergeWith(override.Teardown)
 	out.Commands.Collect = e.Commands.Collect.MergeWith(override.Commands.Collect)
 	out.Commands.Run = e.Commands.Run.MergeWith(override.Commands.Run)
 	out.Commands.Aggregate = e.Commands.Aggregate.MergeWith(override.Commands.Aggregate)
@@ -197,6 +214,26 @@ type ParamSpec struct {
 	Options      []any  `json:"options,omitempty" doc:"下拉或多选候选项"`
 	Description  string `json:"description,omitempty" doc:"参数说明"`
 	SortOrder    int    `json:"sort_order" required:"false" doc:"展示排序"`
+}
+
+// ValidateParamSpec 校验框架动态参数元数据格式与约束。
+func ValidateParamSpec(p ParamSpec) error {
+	key := strings.TrimSpace(p.Key)
+	if !paramKeyPattern.MatchString(key) {
+		return fmt.Errorf("参数名 %q 必须以字母或下划线开头，且仅包含字母、数字、下划线或连字符", p.Key)
+	}
+	if strings.TrimSpace(p.Label) == "" {
+		return fmt.Errorf("参数 %q 缺少显示名称 label", key)
+	}
+	switch p.FieldType {
+	case "string", "int", "float", "boolean", "multi_select":
+	default:
+		return fmt.Errorf("参数 %q 的字段类型 %q 不受支持", key, p.FieldType)
+	}
+	if p.FieldType == "multi_select" && len(p.Options) == 0 {
+		return fmt.Errorf("多选参数 %q 必须配置 options 候选项", key)
+	}
+	return nil
 }
 
 // Framework 是平台中心化管理的测试框架实体。

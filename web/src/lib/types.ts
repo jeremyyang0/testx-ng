@@ -11,6 +11,7 @@ export interface OSCommandSet {
   default?: string
   windows?: string
   linux?: string
+  env?: Record<string, string>
 }
 
 export interface BatchWorkerConfig {
@@ -41,6 +42,7 @@ export interface ExecutionSpec {
   batch_mode?: string
   batch_config?: BatchWorkerConfig
   setup?: OSCommandSet
+  teardown?: OSCommandSet
   commands?: StageCommands
 }
 
@@ -50,13 +52,17 @@ export interface RetryConfig {
   target_param?: string
 }
 
+export type ParamFieldType = 'string' | 'int' | 'float' | 'boolean' | 'multi_select'
+
 export interface FrameworkParamDef {
   key: string
   label: string
-  type: string
+  field_type: ParamFieldType
   required?: boolean
-  default?: unknown
+  default_value?: unknown
+  options?: Array<string | number | boolean | { label: string; value: string | number | boolean }>
   description?: string
+  sort_order?: number
 }
 
 export interface Framework {

@@ -427,12 +427,20 @@ func registerHostedReportRoutes(
 			return
 		}
 
+		reportType := strings.TrimSpace(req.URL.Query().Get("report_type"))
+		entryFile := strings.TrimSpace(req.URL.Query().Get("entry"))
 		var zipBytes []byte
 		ct := strings.ToLower(req.Header.Get("Content-Type"))
 		if strings.HasPrefix(ct, "multipart/form-data") {
 			if err := req.ParseMultipartForm(128 << 20); err != nil {
 				http.Error(w, "解析 multipart 报告失败: "+err.Error(), http.StatusBadRequest)
 				return
+			}
+			if reportType == "" {
+				reportType = strings.TrimSpace(req.FormValue("report_type"))
+			}
+			if entryFile == "" {
+				entryFile = strings.TrimSpace(req.FormValue("entry"))
 			}
 			file, _, err := req.FormFile("file")
 			if err != nil {
@@ -454,7 +462,10 @@ func registerHostedReportRoutes(
 			}
 		}
 
-		entryURL, fileCount, err := openRuns.UploadReportArchive(req.Context(), tok, zipBytes)
+		meta, err := openRuns.UploadReportArchiveWithOptions(req.Context(), tok, zipBytes, service.ReportUploadOptions{
+			ReportType: reportType,
+			EntryFile:  entryFile,
+		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -462,10 +473,12 @@ func registerHostedReportRoutes(
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":         true,
-			"task_id":    taskID,
-			"result_url": entryURL,
-			"file_count": fileCount,
+			"ok":          true,
+			"task_id":     taskID,
+			"report_type": meta.ReportType,
+			"entry_file":  meta.EntryFile,
+			"result_url":  meta.EntryURL,
+			"file_count":  meta.FileCount,
 		})
 	})
 
