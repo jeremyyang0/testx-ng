@@ -29,7 +29,8 @@ pub use framework_service::{
     FrameworkService, ResolvedCommands,
 };
 pub use hci_service::{
-    ClusterVMItem, CreateConsoleResult, HCIClusterUpsertInput, HCIService, MachineHCIBindingInput,
+    ClusterVMItem, CreateConsoleResult, HCIClusterUpsertInput, HCIService, HCIVmTemplateUpsertInput,
+    MachineHCIBindingInput,
 };
 pub use notifier_service::NotifierService;
 pub use open_run_service::{

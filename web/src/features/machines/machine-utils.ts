@@ -12,6 +12,7 @@ export const HCI_POWER_STATE_LABELS: Record<string, string> = {
   starting: '开机中',
   stopping: '关机中',
   stopped: '已关机待唤醒',
+  suspended: '已挂起',
   unknown: '未知',
 }
 

@@ -14,8 +14,8 @@ use utoipa_axum::routes;
 
 use crate::domain;
 use crate::hci::{
-    supported_provider_types, ClusterHealth, ProviderTypeOption, ReconcilePreviewResult,
-    ServerGroup, SyncResult,
+    supported_provider_types, CloneLimits, ClusterHealth, ManualCloneInput, ProviderTypeOption,
+    ReconcilePreviewResult, ServerGroup, SyncResult, TemplateWithStats, VMSnapshotInfo,
 };
 use crate::httpapi::{
     current_user_from_ext, current_user_id, default_limit_50, default_true, ApiError, ApiJson,
@@ -23,8 +23,8 @@ use crate::httpapi::{
 };
 use crate::serde_helpers::deserialize_null_default;
 use crate::service::{
-    ClusterVMItem, CreateConsoleResult, HCIClusterUpsertInput, MachineHCIBindingInput,
-    ServiceError,
+    ClusterVMItem, CreateConsoleResult, HCIClusterUpsertInput, HCIVmTemplateUpsertInput,
+    MachineHCIBindingInput, ServiceError,
 };
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -164,6 +164,147 @@ pub struct HCIVMsResponse {
 pub struct HCISyncRequest {
     #[serde(default)]
     pub auto_bind: bool,
+    #[serde(default)]
+    pub default_policy: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HCISnapshotsResponse {
+    pub items: Vec<VMSnapshotInfo>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HCITemplatesResponse {
+    pub items: Vec<TemplateWithStats>,
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct HCIVmTemplateRequest {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub source_vm_id: String,
+    #[serde(default)]
+    pub source_vm_name: String,
+    #[serde(default)]
+    pub source_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub source_snapshot_name: Option<String>,
+    #[serde(default)]
+    pub os_type: String,
+    #[serde(default)]
+    pub clone_type: String,
+    #[serde(default)]
+    pub name_prefix: String,
+    #[serde(default)]
+    pub project_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub target_group_id: Option<String>,
+    #[serde(default)]
+    pub default_power_policy: String,
+    #[serde(default)]
+    pub default_vcpu: Option<i32>,
+    #[serde(default)]
+    pub min_vcpu: Option<i32>,
+    #[serde(default)]
+    pub max_vcpu: Option<i32>,
+    #[serde(default)]
+    pub default_memory_mb: Option<i32>,
+    #[serde(default)]
+    pub min_memory_mb: Option<i32>,
+    #[serde(default)]
+    pub max_memory_mb: Option<i32>,
+    #[serde(default)]
+    pub max_cloned_vms: Option<i32>,
+    #[serde(default)]
+    pub max_concurrent_cloning: Option<i32>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub auto_scale_enabled: Option<bool>,
+    #[serde(default)]
+    pub reclaim_mode: String,
+    #[serde(default)]
+    pub reclaim_idle_hours: Option<i32>,
+    #[serde(default)]
+    pub reclaim_force_delete: Option<bool>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+impl From<HCIVmTemplateRequest> for HCIVmTemplateUpsertInput {
+    fn from(b: HCIVmTemplateRequest) -> Self {
+        Self {
+            name: b.name,
+            source_vm_id: b.source_vm_id,
+            source_vm_name: b.source_vm_name,
+            source_snapshot_id: b.source_snapshot_id,
+            source_snapshot_name: b.source_snapshot_name,
+            os_type: b.os_type,
+            clone_type: b.clone_type,
+            name_prefix: b.name_prefix,
+            project_ids: b.project_ids,
+            target_group_id: b.target_group_id,
+            default_power_policy: b.default_power_policy,
+            default_vcpu: b.default_vcpu,
+            min_vcpu: b.min_vcpu,
+            max_vcpu: b.max_vcpu,
+            default_memory_mb: b.default_memory_mb,
+            min_memory_mb: b.min_memory_mb,
+            max_memory_mb: b.max_memory_mb,
+            max_cloned_vms: b.max_cloned_vms,
+            max_concurrent_cloning: b.max_concurrent_cloning,
+            enabled: b.enabled,
+            auto_scale_enabled: b.auto_scale_enabled,
+            reclaim_mode: b.reclaim_mode,
+            reclaim_idle_hours: b.reclaim_idle_hours,
+            reclaim_force_delete: b.reclaim_force_delete,
+            description: b.description,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct HCIManualCloneRequest {
+    #[serde(default)]
+    pub count: i32,
+    #[serde(default)]
+    pub clone_type: String,
+    #[serde(default)]
+    pub name_prefix: String,
+    #[serde(default)]
+    pub project_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub power_policy: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HCICloneOpsResponse {
+    pub items: Vec<domain::HCICloneOperation>,
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct MachineHCISpecRequest {
+    pub vcpu: i32,
+    pub memory_mb: i32,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MachineHCISpecResponse {
+    pub machine: domain::Machine,
+    pub operation: domain::HCICloneOperation,
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct MachineHCIDestroyQuery {
+    #[serde(default)]
+    pub force_delete: bool,
+    #[serde(default)]
+    pub reason: String,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -482,9 +623,14 @@ async fn sync_hci_cluster(
     Path(cluster_id): Path<String>,
     OptJson(body): OptJson<HCISyncRequest>,
 ) -> ApiResult<Json<SyncResult>> {
+    let default_policy = if body.default_policy.trim().is_empty() {
+        None
+    } else {
+        Some(body.default_policy.as_str())
+    };
     let res = state
         .hci()?
-        .sync_cluster(&cluster_id, body.auto_bind)
+        .sync_cluster(&cluster_id, body.auto_bind, default_policy)
         .await
         .map_err(|e| ApiError::bad_gateway(e.to_string()))?;
     Ok(Json(res))
@@ -556,6 +702,229 @@ async fn run_hci_reconcile(
         .await
         .map_err(|e| ApiError::bad_gateway(e.to_string()))?;
     Ok(Json(res))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/system/hci-clusters/{cluster_id}/clone-limits",
+    operation_id = "get-hci-clone-limits",
+    summary = "查询集群动态克隆与改配核数/内存上限（单宿主机上限 + 实时余量）",
+    tag = "HCI",
+    params(
+        ("cluster_id" = String, Path, description = "集群 ID"),
+        HCICapacityQuery
+    ),
+    responses((status = 200, body = CloneLimits))
+)]
+async fn get_hci_clone_limits(
+    State(state): State<AppState>,
+    Path(cluster_id): Path<String>,
+    Query(q): Query<HCICapacityQuery>,
+) -> ApiResult<Json<CloneLimits>> {
+    let limits = state
+        .hci()?
+        .get_clone_limits(&cluster_id, q.refresh)
+        .await
+        .map_err(|e| match e {
+            ServiceError::NotFound(_) => ApiError::not_found("超融合集群不存在"),
+            other => ApiError::bad_gateway(other.to_string()),
+        })?;
+    Ok(Json(limits))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/system/hci-clusters/{cluster_id}/vms/{vm_id}/snapshots",
+    operation_id = "list-hci-vm-snapshots",
+    summary = "查询超融合虚拟机可用快照列表",
+    tag = "HCI",
+    params(
+        ("cluster_id" = String, Path, description = "集群 ID"),
+        ("vm_id" = String, Path, description = "虚拟机 ID")
+    ),
+    responses((status = 200, body = HCISnapshotsResponse))
+)]
+async fn list_hci_vm_snapshots(
+    State(state): State<AppState>,
+    Path((cluster_id, vm_id)): Path<(String, String)>,
+) -> ApiResult<Json<HCISnapshotsResponse>> {
+    let items = state
+        .hci()?
+        .list_vm_snapshots(&cluster_id, &vm_id)
+        .await
+        .map_err(|e| ApiError::bad_gateway(e.to_string()))?;
+    Ok(Json(HCISnapshotsResponse { items }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/system/hci-clusters/{cluster_id}/templates",
+    operation_id = "list-hci-vm-templates",
+    summary = "查询集群动态克隆模板列表与实时克隆配额统计",
+    tag = "HCI",
+    params(("cluster_id" = String, Path, description = "集群 ID")),
+    responses((status = 200, body = HCITemplatesResponse))
+)]
+async fn list_hci_vm_templates(
+    State(state): State<AppState>,
+    Path(cluster_id): Path<String>,
+) -> ApiResult<Json<HCITemplatesResponse>> {
+    let items = state
+        .hci()?
+        .list_templates(&cluster_id)
+        .await
+        .map_err(|e| ApiError::from_service_error(e, "超融合集群不存在"))?;
+    Ok(Json(HCITemplatesResponse { items }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/system/hci-clusters/{cluster_id}/templates",
+    operation_id = "create-hci-vm-template",
+    summary = "新增超融合动态克隆模板",
+    tag = "HCI",
+    params(("cluster_id" = String, Path, description = "集群 ID")),
+    request_body = HCIVmTemplateRequest,
+    responses((status = 200, body = domain::HCIVmTemplate))
+)]
+async fn create_hci_vm_template(
+    State(state): State<AppState>,
+    Path(cluster_id): Path<String>,
+    ApiJson(body): ApiJson<HCIVmTemplateRequest>,
+) -> ApiResult<Json<domain::HCIVmTemplate>> {
+    let tpl = state
+        .hci()?
+        .create_template(&cluster_id, body.into())
+        .await
+        .map_err(|e| match e {
+            ServiceError::NotFound(_) => ApiError::not_found("超融合集群不存在"),
+            ServiceError::Conflict(_) => ApiError::conflict("同集群下模板名称已存在"),
+            other => ApiError::bad_request(other.to_string()),
+        })?;
+    Ok(Json(tpl))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/system/hci-clusters/{cluster_id}/templates/{template_id}",
+    operation_id = "update-hci-vm-template",
+    summary = "更新超融合动态克隆模板配置",
+    tag = "HCI",
+    params(
+        ("cluster_id" = String, Path, description = "集群 ID"),
+        ("template_id" = String, Path, description = "克隆模板 ID")
+    ),
+    request_body = HCIVmTemplateRequest,
+    responses((status = 200, body = domain::HCIVmTemplate))
+)]
+async fn update_hci_vm_template(
+    State(state): State<AppState>,
+    Path((cluster_id, template_id)): Path<(String, String)>,
+    ApiJson(body): ApiJson<HCIVmTemplateRequest>,
+) -> ApiResult<Json<domain::HCIVmTemplate>> {
+    let tpl = state
+        .hci()?
+        .update_template(&cluster_id, &template_id, body.into())
+        .await
+        .map_err(|e| match e {
+            ServiceError::NotFound(_) => ApiError::not_found("克隆模板不存在"),
+            ServiceError::Conflict(_) => ApiError::conflict("同集群下模板名称已存在"),
+            other => ApiError::bad_request(other.to_string()),
+        })?;
+    Ok(Json(tpl))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/system/hci-clusters/{cluster_id}/templates/{template_id}",
+    operation_id = "delete-hci-vm-template",
+    summary = "删除超融合动态克隆模板",
+    tag = "HCI",
+    params(
+        ("cluster_id" = String, Path, description = "集群 ID"),
+        ("template_id" = String, Path, description = "克隆模板 ID")
+    ),
+    responses((status = 200, body = SimpleAck))
+)]
+async fn delete_hci_vm_template(
+    State(state): State<AppState>,
+    Path((cluster_id, template_id)): Path<(String, String)>,
+) -> ApiResult<Json<SimpleAck>> {
+    state
+        .hci()?
+        .delete_template(&cluster_id, &template_id)
+        .await
+        .map_err(|e| ApiError::from_service_error(e, "克隆模板不存在"))?;
+    Ok(Json(SimpleAck {
+        ok: true,
+        message: "克隆模板已删除".to_string(),
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/system/hci-clusters/{cluster_id}/templates/{template_id}/clone",
+    operation_id = "manual-clone-hci-template",
+    summary = "按动态克隆模板发起一次或批量克隆扩容",
+    tag = "HCI",
+    params(
+        ("cluster_id" = String, Path, description = "集群 ID"),
+        ("template_id" = String, Path, description = "克隆模板 ID")
+    ),
+    request_body = HCIManualCloneRequest,
+    responses((status = 200, body = HCICloneOpsResponse))
+)]
+async fn manual_clone_hci_template(
+    State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
+    Path((cluster_id, template_id)): Path<(String, String)>,
+    OptJson(body): OptJson<HCIManualCloneRequest>,
+) -> ApiResult<Json<HCICloneOpsResponse>> {
+    let uid = current_user_id(&current_user_from_ext(cur));
+    let items = state
+        .hci()?
+        .manual_clone_from_template(
+            &cluster_id,
+            &template_id,
+            ManualCloneInput {
+                count: body.count.max(1),
+                clone_type: body.clone_type,
+                name_prefix: body.name_prefix,
+                project_ids: body.project_ids,
+                power_policy: body.power_policy,
+                reason: body.reason,
+                user_id: uid,
+            },
+        )
+        .await
+        .map_err(|e| ApiError::from_service_error(e, "克隆模板不存在"))?;
+    Ok(Json(HCICloneOpsResponse { items }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/system/hci-clusters/{cluster_id}/clone-operations",
+    operation_id = "list-hci-clone-operations",
+    summary = "查询超融合集群动态克隆、改配与销毁回收流水",
+    tag = "HCI",
+    params(
+        ("cluster_id" = String, Path, description = "集群 ID"),
+        HCIOpsQuery
+    ),
+    responses((status = 200, body = HCICloneOpsResponse))
+)]
+async fn list_hci_clone_operations(
+    State(state): State<AppState>,
+    Path(cluster_id): Path<String>,
+    Query(q): Query<HCIOpsQuery>,
+) -> ApiResult<Json<HCICloneOpsResponse>> {
+    let limit = q.limit.clamp(1, 200) as usize;
+    let items = state
+        .hci()?
+        .list_clone_operations(&cluster_id, limit)
+        .await
+        .map_err(|e| ApiError::internal(format!("查询克隆操作流水失败: {e}")))?;
+    Ok(Json(HCICloneOpsResponse { items }))
 }
 
 // --- 测试机级超融合绑定、电源控制与远程控制台 ---
@@ -810,6 +1179,63 @@ async fn close_machine_console(
     }))
 }
 
+#[utoipa::path(
+    put,
+    path = "/api/v1/machines/{machine_code}/hci-spec",
+    operation_id = "resize-machine-hci-spec",
+    summary = "关机态调整测试机超融合虚拟机 CPU 核数与内存大小",
+    tag = "Machines",
+    params(("machine_code" = String, Path, description = "机器码")),
+    request_body = MachineHCISpecRequest,
+    responses((status = 200, body = MachineHCISpecResponse))
+)]
+async fn resize_machine_hci_spec(
+    State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
+    Path(machine_code): Path<String>,
+    ApiJson(body): ApiJson<MachineHCISpecRequest>,
+) -> ApiResult<Json<MachineHCISpecResponse>> {
+    let uid = current_user_id(&current_user_from_ext(cur));
+    let (mut machine, operation) = state
+        .hci()?
+        .resize_machine_spec(&machine_code, body.vcpu, body.memory_mb, &body.reason, &uid)
+        .await
+        .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
+    if let Some(ref bridge) = state.bridge {
+        if let Ok(enriched) = bridge.enrich_machine(&uid, machine.clone()).await {
+            machine = enriched;
+        }
+    }
+    Ok(Json(MachineHCISpecResponse { machine, operation }))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/machines/{machine_code}/hci-clone",
+    operation_id = "destroy-machine-hci-clone",
+    summary = "安全销毁动态克隆生成的测试机（铁律禁止销毁存量机与模板源机）",
+    tag = "Machines",
+    params(
+        ("machine_code" = String, Path, description = "机器码"),
+        MachineHCIDestroyQuery
+    ),
+    responses((status = 200, body = domain::HCICloneOperation))
+)]
+async fn destroy_machine_hci_clone(
+    State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
+    Path(machine_code): Path<String>,
+    Query(q): Query<MachineHCIDestroyQuery>,
+) -> ApiResult<Json<domain::HCICloneOperation>> {
+    let uid = current_user_id(&current_user_from_ext(cur));
+    let op = state
+        .hci()?
+        .destroy_cloned_machine(&machine_code, q.force_delete, &q.reason, &uid)
+        .await
+        .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
+    Ok(Json(op))
+}
+
 pub fn openapi_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_hci_provider_types))
@@ -827,9 +1253,17 @@ pub fn openapi_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(list_hci_cluster_operations))
         .routes(routes!(preview_hci_reconcile))
         .routes(routes!(run_hci_reconcile))
+        .routes(routes!(get_hci_clone_limits))
+        .routes(routes!(list_hci_vm_snapshots))
+        .routes(routes!(list_hci_vm_templates, create_hci_vm_template))
+        .routes(routes!(update_hci_vm_template, delete_hci_vm_template))
+        .routes(routes!(manual_clone_hci_template))
+        .routes(routes!(list_hci_clone_operations))
         .routes(routes!(list_machine_hci_clusters))
         .routes(routes!(list_machine_hci_cluster_vms))
         .routes(routes!(update_machine_hci_binding))
+        .routes(routes!(resize_machine_hci_spec))
+        .routes(routes!(destroy_machine_hci_clone))
         .routes(routes!(power_on_machine))
         .routes(routes!(power_off_machine))
         .routes(routes!(reboot_machine))

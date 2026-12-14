@@ -10,14 +10,15 @@ use uuid::Uuid;
 use crate::crypto::Cipher;
 use crate::domain;
 use crate::hci::{
-    self, build_provider, reset_sangfor_scp_caches, ClusterConfig, ClusterHealth,
-    ConsoleProxyManager, Orchestrator, ReconcilePreviewResult, ServerGroup, SyncResult, VMInfo,
+    self, build_provider, reset_sangfor_scp_caches, CloneLimits, CloneService, ClusterConfig,
+    ClusterHealth, ConsoleProxyManager, ManualCloneInput, Orchestrator, ReconcilePreviewResult,
+    ServerGroup, SyncResult, TemplateWithStats, VMInfo, VMSnapshotInfo,
 };
 use crate::serde_helpers::is_false;
 use crate::service::{AlertService, ServiceError, ServiceResult};
 use crate::store::Store;
 
-/// HCIService 负责超融合集群配置加密管理、连通性测试、VM 绑定、电源控制与远程控制台会话编排。
+/// HCIService 负责超融合集群配置加密管理、连通性测试、VM 绑定、动态克隆、规格改配、电源控制与远程控制台会话编排。
 pub struct HCIService {
     repo: Arc<dyn Store>,
     cipher: Arc<Cipher>,
@@ -58,6 +59,36 @@ pub struct HCIClusterUpsertInput {
     pub warm_standby_count: Option<i32>,
 }
 
+/// 动态克隆模板创建/更新入参。
+#[derive(Debug, Clone, Default)]
+pub struct HCIVmTemplateUpsertInput {
+    pub name: String,
+    pub source_vm_id: String,
+    pub source_vm_name: String,
+    pub source_snapshot_id: Option<String>,
+    pub source_snapshot_name: Option<String>,
+    pub os_type: String,
+    pub clone_type: String,
+    pub name_prefix: String,
+    pub project_ids: Option<Vec<String>>,
+    pub target_group_id: Option<String>,
+    pub default_power_policy: String,
+    pub default_vcpu: Option<i32>,
+    pub min_vcpu: Option<i32>,
+    pub max_vcpu: Option<i32>,
+    pub default_memory_mb: Option<i32>,
+    pub min_memory_mb: Option<i32>,
+    pub max_memory_mb: Option<i32>,
+    pub max_cloned_vms: Option<i32>,
+    pub max_concurrent_cloning: Option<i32>,
+    pub enabled: Option<bool>,
+    pub auto_scale_enabled: Option<bool>,
+    pub reclaim_mode: String,
+    pub reclaim_idle_hours: Option<i32>,
+    pub reclaim_force_delete: Option<bool>,
+    pub description: Option<String>,
+}
+
 /// 在超融合 VM 信息上附加平台内已绑定的机器标识。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct ClusterVMItem {
@@ -67,6 +98,10 @@ pub struct ClusterVMItem {
     pub bound_machine_code: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bound_machine_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bound_os_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bound_power_policy: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,8 +150,9 @@ impl HCIService {
         let cipher = Arc::new(Cipher::new(secret_key));
         let console_proxy = Arc::new(ConsoleProxyManager::new(Arc::clone(&repo)));
         let cipher_for_orch = Arc::clone(&cipher);
-        let decrypt_fn: hci::ConfigLoader =
-            Arc::new(move |cluster: &domain::HCICluster| decrypt_with_cipher(&cipher_for_orch, cluster));
+        let decrypt_fn: hci::ConfigLoader = Arc::new(move |cluster: &domain::HCICluster| {
+            decrypt_with_cipher(&cipher_for_orch, cluster)
+        });
         let alert_raiser = alerts.map(|a| a as Arc<dyn hci::AlertRaiser>);
         let orchestrator = Arc::new(Orchestrator::new(
             Arc::clone(&repo),
@@ -134,6 +170,10 @@ impl HCIService {
 
     pub fn orchestrator(&self) -> Arc<Orchestrator> {
         Arc::clone(&self.orchestrator)
+    }
+
+    pub fn clone_service(&self) -> Arc<CloneService> {
+        self.orchestrator.clone_service()
     }
 
     pub fn console_proxy(&self) -> Arc<ConsoleProxyManager> {
@@ -166,6 +206,47 @@ impl HCIService {
             .encrypt(&raw)
             .map_err(|e| ServiceError::Internal(format!("加密附加请求头失败: {e}")))?;
         Ok((ct, nonce, keys))
+    }
+
+    async fn attach_managed_summaries(
+        &self,
+        mut clusters: Vec<domain::HCICluster>,
+    ) -> Vec<domain::HCICluster> {
+        if clusters.is_empty() {
+            return clusters;
+        }
+        let machines = self.repo.list_machines().await.unwrap_or_default();
+        let mut by_cluster: HashMap<String, domain::HCIClusterManagedSummary> = HashMap::new();
+        for m in machines {
+            if m.hci_cluster_id.is_empty() || m.hci_vm_id.is_empty() {
+                continue;
+            }
+            let entry = by_cluster.entry(m.hci_cluster_id.clone()).or_default();
+            entry.total += 1;
+            if m.hci_is_cloned {
+                entry.cloned += 1;
+            }
+            match m.hci_power_state.as_str() {
+                domain::HCI_POWER_RUNNING => {
+                    entry.running += 1;
+                    entry.managed_used_vcpu += m.hci_vcpu.max(1);
+                    entry.managed_used_memory_mb += m.hci_memory_mb.max(512);
+                }
+                domain::HCI_POWER_STARTING => {
+                    entry.starting += 1;
+                    entry.managed_used_vcpu += m.hci_vcpu.max(1);
+                    entry.managed_used_memory_mb += m.hci_memory_mb.max(512);
+                }
+                domain::HCI_POWER_STOPPED => {
+                    entry.stopped += 1;
+                }
+                _ => {}
+            }
+        }
+        for c in &mut clusters {
+            c.managed_summary = Some(by_cluster.remove(&c.id).unwrap_or_default());
+        }
+        clusters
     }
 
     fn apply_cluster_input(
@@ -211,6 +292,15 @@ impl HCIService {
         }
         if c.provider_type == domain::HCI_PROVIDER_MOCK {
             c.auth_type = "none".to_string();
+        } else if c.provider_type == domain::HCI_PROVIDER_SANGFOR_SCP {
+            if c.auth_type.is_empty() {
+                c.auth_type = "sangfor_ec2".to_string();
+            }
+            if !matches!(c.auth_type.as_str(), "sangfor_ec2" | "sangfor_token") {
+                return Err(ServiceError::InvalidInput(
+                    "深信服 SCP 驱动仅支持 sangfor_ec2 或 sangfor_token 鉴权方式".to_string(),
+                ));
+            }
         }
         if !input.auth_username.is_empty() {
             c.auth_username = input.auth_username.trim().to_string();
@@ -222,17 +312,34 @@ impl HCIService {
             c.auth_secret_ciphertext.clear();
             c.auth_secret_nonce.clear();
         } else if let Some(ref raw) = input.auth_secret {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
+            let secret_to_store = if c.auth_type == "sangfor_token" {
+                raw.as_str()
+            } else {
+                raw.trim()
+            };
+            if !secret_to_store.is_empty() {
                 let (ct, nonce) = self
                     .cipher
-                    .encrypt(trimmed)
+                    .encrypt(secret_to_store)
                     .map_err(|e| ServiceError::Internal(format!("加密超融合密钥失败: {e}")))?;
                 c.auth_secret_ciphertext = ct;
                 c.auth_secret_nonce = nonce;
             }
         }
         c.has_auth_secret = !c.auth_secret_ciphertext.is_empty();
+
+        if c.provider_type == domain::HCI_PROVIDER_SANGFOR_SCP {
+            let cred_label = if c.auth_type == "sangfor_ec2" {
+                "EC2 Access Key / Secret Key"
+            } else {
+                "登录账号 / 密码"
+            };
+            if c.auth_username.trim().is_empty() || !c.has_auth_secret {
+                return Err(ServiceError::InvalidInput(format!(
+                    "深信服 SCP 集群必须配置完整的 {cred_label}"
+                )));
+            }
+        }
 
         if input.clear_extra_headers {
             c.extra_headers_ciphertext.clear();
@@ -322,7 +429,9 @@ impl HCIService {
         let mut c = default_cluster_template();
         c.id = Uuid::new_v4().to_string();
         self.apply_cluster_input(&mut c, input)?;
-        Ok(self.repo.create_hci_cluster(c).await?)
+        let saved = self.repo.create_hci_cluster(c).await?;
+        let mut list = self.attach_managed_summaries(vec![saved]).await;
+        Ok(list.pop().unwrap_or_default())
     }
 
     pub async fn update_cluster(
@@ -333,15 +442,20 @@ impl HCIService {
         let mut c = self.repo.get_hci_cluster(id).await?;
         self.apply_cluster_input(&mut c, input)?;
         reset_sangfor_scp_caches();
-        Ok(self.repo.update_hci_cluster(c).await?)
+        let saved = self.repo.update_hci_cluster(c).await?;
+        let mut list = self.attach_managed_summaries(vec![saved]).await;
+        Ok(list.pop().unwrap_or_default())
     }
 
     pub async fn get_cluster(&self, id: &str) -> ServiceResult<domain::HCICluster> {
-        Ok(self.repo.get_hci_cluster(id).await?)
+        let c = self.repo.get_hci_cluster(id).await?;
+        let mut list = self.attach_managed_summaries(vec![c]).await;
+        Ok(list.pop().unwrap_or_default())
     }
 
     pub async fn list_clusters(&self) -> ServiceResult<Vec<domain::HCICluster>> {
-        Ok(self.repo.list_hci_clusters().await?)
+        let clusters = self.repo.list_hci_clusters().await?;
+        Ok(self.attach_managed_summaries(clusters).await)
     }
 
     pub async fn delete_cluster(&self, id: &str, force: bool) -> ServiceResult<()> {
@@ -358,11 +472,14 @@ impl HCIService {
                 m.hci_cluster_id.clear();
                 m.hci_vm_id.clear();
                 m.hci_vm_name.clear();
+                m.hci_template_id.clear();
+                m.hci_is_cloned = false;
                 m.hci_power_policy = domain::HCI_POLICY_UNMANAGED.to_string();
                 m.hci_power_state = domain::HCI_POWER_UNKNOWN.to_string();
                 let _ = self.repo.upsert_machine(m).await;
             }
         }
+        reset_sangfor_scp_caches();
         Ok(self.repo.delete_hci_cluster(id).await?)
     }
 
@@ -434,23 +551,35 @@ impl HCIService {
         let out = vms
             .into_iter()
             .map(|vm| {
-                let (code, name) = match bound_by_vm.get(&vm.vm_id) {
-                    Some(m) => (m.machine_code.clone(), m.display_name().to_string()),
-                    None => (String::new(), String::new()),
+                let (code, name, os_type, policy) = match bound_by_vm.get(&vm.vm_id) {
+                    Some(m) => (
+                        m.machine_code.clone(),
+                        m.display_name().to_string(),
+                        m.os_type.clone(),
+                        m.effective_hci_power_policy().to_string(),
+                    ),
+                    None => (String::new(), String::new(), String::new(), String::new()),
                 };
                 ClusterVMItem {
                     vm,
                     bound_machine_code: code,
                     bound_machine_name: name,
+                    bound_os_type: os_type,
+                    bound_power_policy: policy,
                 }
             })
             .collect();
         Ok(out)
     }
 
-    pub async fn sync_cluster(&self, id: &str, auto_bind: bool) -> ServiceResult<SyncResult> {
+    pub async fn sync_cluster(
+        &self,
+        id: &str,
+        auto_bind: bool,
+        default_policy: Option<&str>,
+    ) -> ServiceResult<SyncResult> {
         self.orchestrator
-            .sync_cluster(id, auto_bind)
+            .sync_cluster(id, auto_bind, default_policy)
             .await
             .map_err(|e| ServiceError::InvalidInput(e.to_string()))
     }
@@ -475,6 +604,300 @@ impl HCIService {
         limit: usize,
     ) -> ServiceResult<Vec<domain::HCIPowerOperation>> {
         Ok(self.repo.list_hci_power_operations(cluster_id, limit).await?)
+    }
+
+    // --- 动态克隆模板、快照、改配与回收 ---
+
+    pub async fn get_clone_limits(
+        &self,
+        cluster_id: &str,
+        refresh: bool,
+    ) -> ServiceResult<CloneLimits> {
+        let cluster = self.repo.get_hci_cluster(cluster_id).await?;
+        self.clone_service()
+            .compute_cluster_clone_limits(&cluster, None, refresh)
+            .await
+            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+    }
+
+    pub async fn list_vm_snapshots(
+        &self,
+        cluster_id: &str,
+        vm_id: &str,
+    ) -> ServiceResult<Vec<VMSnapshotInfo>> {
+        let cluster = self.repo.get_hci_cluster(cluster_id).await?;
+        let cfg = self.decrypt_cluster_config(&cluster)?;
+        let prov = build_provider(cfg)?;
+        Ok(prov.list_snapshots(vm_id).await?)
+    }
+
+    pub async fn list_templates(&self, cluster_id: &str) -> ServiceResult<Vec<TemplateWithStats>> {
+        let _ = self.repo.get_hci_cluster(cluster_id).await?;
+        self.clone_service()
+            .list_cluster_templates_with_stats(cluster_id)
+            .await
+            .map_err(|e| ServiceError::Internal(e.to_string()))
+    }
+
+    fn apply_template_input(
+        &self,
+        tpl: &mut domain::HCIVmTemplate,
+        input: HCIVmTemplateUpsertInput,
+    ) -> ServiceResult<()> {
+        if !input.name.trim().is_empty() {
+            tpl.name = input.name.trim().to_string();
+        }
+        if tpl.name.is_empty() {
+            return Err(ServiceError::InvalidInput("模板名称不能为空".to_string()));
+        }
+        if !input.source_vm_id.trim().is_empty() {
+            tpl.source_vm_id = input.source_vm_id.trim().to_string();
+        }
+        if tpl.source_vm_id.is_empty() {
+            return Err(ServiceError::InvalidInput("请选择源模板虚拟机".to_string()));
+        }
+        if !input.source_vm_name.trim().is_empty() {
+            tpl.source_vm_name = input.source_vm_name.trim().to_string();
+        }
+        if let Some(sid) = input.source_snapshot_id {
+            tpl.source_snapshot_id = sid.trim().to_string();
+        }
+        if let Some(sname) = input.source_snapshot_name {
+            tpl.source_snapshot_name = sname.trim().to_string();
+        }
+        if !input.os_type.trim().is_empty() {
+            tpl.os_type = input.os_type.trim().to_string();
+        }
+        if tpl.os_type.is_empty() {
+            return Err(ServiceError::InvalidInput("目标系统标识（os_type）不能为空".to_string()));
+        }
+        let ct = input.clone_type.trim().to_ascii_lowercase();
+        if !ct.is_empty() {
+            if !domain::valid_hci_clone_type(&ct) {
+                return Err(ServiceError::InvalidInput(format!("不支持的克隆方式: {ct}")));
+            }
+            tpl.clone_type = ct;
+        }
+        if tpl.clone_type.is_empty() {
+            tpl.clone_type = domain::HCI_CLONE_TYPE_LINK.into();
+        }
+        if !input.name_prefix.trim().is_empty() {
+            tpl.name_prefix = input.name_prefix.trim().to_string();
+        }
+        if tpl.name_prefix.is_empty() {
+            tpl.name_prefix = tpl.os_type.clone();
+        }
+        if let Some(pids) = input.project_ids {
+            tpl.project_ids = pids
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(gid) = input.target_group_id {
+            tpl.target_group_id = gid.trim().to_string();
+        }
+        let pol = input.default_power_policy.trim().to_ascii_lowercase();
+        if !pol.is_empty() {
+            if !matches!(
+                pol.as_str(),
+                domain::HCI_POLICY_ELASTIC | domain::HCI_POLICY_ALWAYS_ON | domain::HCI_POLICY_MANUAL
+            ) {
+                return Err(ServiceError::InvalidInput(
+                    "默认电源策略仅支持 elastic、always_on 或 manual".to_string(),
+                ));
+            }
+            tpl.default_power_policy = pol;
+        }
+        if tpl.default_power_policy.is_empty() {
+            tpl.default_power_policy = domain::HCI_POLICY_ELASTIC.into();
+        }
+        if let Some(v) = input.default_vcpu {
+            tpl.default_vcpu = v.max(1);
+        }
+        if let Some(v) = input.min_vcpu {
+            tpl.min_vcpu = v.max(1);
+        }
+        if let Some(v) = input.max_vcpu {
+            tpl.max_vcpu = v.max(1);
+        }
+        tpl.min_vcpu = tpl.min_vcpu.min(tpl.default_vcpu).max(1);
+        tpl.max_vcpu = tpl.max_vcpu.max(tpl.default_vcpu);
+
+        if let Some(v) = input.default_memory_mb {
+            tpl.default_memory_mb = v.max(512);
+        }
+        if let Some(v) = input.min_memory_mb {
+            tpl.min_memory_mb = v.max(512);
+        }
+        if let Some(v) = input.max_memory_mb {
+            tpl.max_memory_mb = v.max(512);
+        }
+        tpl.min_memory_mb = tpl.min_memory_mb.min(tpl.default_memory_mb).max(512);
+        tpl.max_memory_mb = tpl.max_memory_mb.max(tpl.default_memory_mb);
+
+        if let Some(v) = input.max_cloned_vms {
+            tpl.max_cloned_vms = v.clamp(1, 200);
+        }
+        if let Some(v) = input.max_concurrent_cloning {
+            tpl.max_concurrent_cloning = v.clamp(1, 20);
+        }
+        if let Some(v) = input.enabled {
+            tpl.enabled = v;
+        }
+        if let Some(v) = input.auto_scale_enabled {
+            tpl.auto_scale_enabled = v;
+        }
+        let rm = input.reclaim_mode.trim().to_ascii_lowercase();
+        if !rm.is_empty() {
+            if !domain::valid_hci_reclaim_mode(&rm) {
+                return Err(ServiceError::InvalidInput(format!("不支持的回收策略: {rm}")));
+            }
+            tpl.reclaim_mode = rm;
+        }
+        if tpl.reclaim_mode.is_empty() {
+            tpl.reclaim_mode = domain::HCI_RECLAIM_KEEP_STOPPED.into();
+        }
+        if let Some(v) = input.reclaim_idle_hours {
+            tpl.reclaim_idle_hours = v.max(1);
+        }
+        if let Some(v) = input.reclaim_force_delete {
+            tpl.reclaim_force_delete = v;
+        }
+        if let Some(desc) = input.description {
+            tpl.description = desc.trim().to_string();
+        }
+        Ok(())
+    }
+
+    pub async fn create_template(
+        &self,
+        cluster_id: &str,
+        input: HCIVmTemplateUpsertInput,
+    ) -> ServiceResult<domain::HCIVmTemplate> {
+        let cluster = self.repo.get_hci_cluster(cluster_id).await?;
+        let mut tpl = domain::HCIVmTemplate {
+            id: Uuid::new_v4().to_string(),
+            cluster_id: cluster.id.clone(),
+            clone_type: domain::HCI_CLONE_TYPE_LINK.into(),
+            default_power_policy: domain::HCI_POLICY_ELASTIC.into(),
+            default_vcpu: 4,
+            min_vcpu: 2,
+            max_vcpu: 16,
+            default_memory_mb: 8192,
+            min_memory_mb: 4096,
+            max_memory_mb: 32768,
+            max_cloned_vms: 10,
+            max_concurrent_cloning: 2,
+            enabled: true,
+            auto_scale_enabled: false,
+            reclaim_mode: domain::HCI_RECLAIM_KEEP_STOPPED.into(),
+            reclaim_idle_hours: 24,
+            reclaim_force_delete: false,
+            ..Default::default()
+        };
+        self.apply_template_input(&mut tpl, input)?;
+
+        // 自动探测源 VM 的真实名称和规格，补全默认值
+        if let Ok(cfg) = self.decrypt_cluster_config(&cluster) {
+            if let Ok(prov) = build_provider(cfg) {
+                if let Ok(vm) = prov.get_vm(&tpl.source_vm_id).await {
+                    if tpl.source_vm_name.is_empty() && !vm.name.is_empty() {
+                        tpl.source_vm_name = vm.name;
+                    }
+                    if vm.vcpu > 0 {
+                        tpl.default_vcpu = vm.vcpu;
+                        tpl.min_vcpu = tpl.min_vcpu.min(vm.vcpu).max(1);
+                        tpl.max_vcpu = tpl.max_vcpu.max(vm.vcpu);
+                    }
+                    if vm.memory_mb > 0 {
+                        tpl.default_memory_mb = vm.memory_mb;
+                        tpl.min_memory_mb = tpl.min_memory_mb.min(vm.memory_mb).max(512);
+                        tpl.max_memory_mb = tpl.max_memory_mb.max(vm.memory_mb);
+                    }
+                }
+            }
+        }
+        Ok(self.repo.create_hci_vm_template(tpl).await?)
+    }
+
+    pub async fn update_template(
+        &self,
+        cluster_id: &str,
+        template_id: &str,
+        input: HCIVmTemplateUpsertInput,
+    ) -> ServiceResult<domain::HCIVmTemplate> {
+        let mut tpl = self.repo.get_hci_vm_template(template_id).await?;
+        if tpl.cluster_id != cluster_id {
+            return Err(ServiceError::NotFound("克隆模板不存在".to_string()));
+        }
+        self.apply_template_input(&mut tpl, input)?;
+        Ok(self.repo.update_hci_vm_template(tpl).await?)
+    }
+
+    pub async fn delete_template(&self, cluster_id: &str, template_id: &str) -> ServiceResult<()> {
+        let tpl = self.repo.get_hci_vm_template(template_id).await?;
+        if tpl.cluster_id != cluster_id {
+            return Err(ServiceError::NotFound("克隆模板不存在".to_string()));
+        }
+        let active_ops = self
+            .repo
+            .list_active_hci_clone_operations()
+            .await
+            .unwrap_or_default();
+        if active_ops.iter().any(|op| op.template_id == template_id) {
+            return Err(ServiceError::InvalidInput(
+                "该模板仍有进行中的克隆或回收操作，请等待完成后再删除".to_string(),
+            ));
+        }
+        Ok(self.repo.delete_hci_vm_template(template_id).await?)
+    }
+
+    pub async fn manual_clone_from_template(
+        &self,
+        cluster_id: &str,
+        template_id: &str,
+        input: ManualCloneInput,
+    ) -> ServiceResult<Vec<domain::HCICloneOperation>> {
+        self.clone_service()
+            .request_manual_clone_from_template(cluster_id, template_id, input)
+            .await
+            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+    }
+
+    pub async fn list_clone_operations(
+        &self,
+        cluster_id: &str,
+        limit: usize,
+    ) -> ServiceResult<Vec<domain::HCICloneOperation>> {
+        Ok(self.repo.list_hci_clone_operations(cluster_id, limit).await?)
+    }
+
+    pub async fn resize_machine_spec(
+        &self,
+        machine_code: &str,
+        vcpu: i32,
+        memory_mb: i32,
+        reason: &str,
+        user_id: &str,
+    ) -> ServiceResult<(domain::Machine, domain::HCICloneOperation)> {
+        self.clone_service()
+            .request_machine_resize(machine_code, vcpu, memory_mb, reason, user_id)
+            .await
+            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+    }
+
+    pub async fn destroy_cloned_machine(
+        &self,
+        machine_code: &str,
+        force_delete: bool,
+        reason: &str,
+        user_id: &str,
+    ) -> ServiceResult<domain::HCICloneOperation> {
+        self.clone_service()
+            .request_destroy_cloned_machine(machine_code, force_delete, reason, user_id, "manual")
+            .await
+            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
     }
 
     pub async fn update_machine_hci_binding(
@@ -735,7 +1158,10 @@ impl HCIService {
     }
 }
 
-fn decrypt_with_cipher(cipher: &Cipher, cluster: &domain::HCICluster) -> anyhow::Result<ClusterConfig> {
+fn decrypt_with_cipher(
+    cipher: &Cipher,
+    cluster: &domain::HCICluster,
+) -> anyhow::Result<ClusterConfig> {
     let mut cfg = ClusterConfig {
         cluster: cluster.clone(),
         plain_auth_secret: String::new(),

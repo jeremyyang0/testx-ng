@@ -779,6 +779,64 @@ impl Store for PostgresStore {
         self.pg_list_active_hci_power_operations().await
     }
 
+    async fn create_hci_vm_template(
+        &self,
+        tpl: domain::HCIVmTemplate,
+    ) -> StoreResult<domain::HCIVmTemplate> {
+        self.pg_create_hci_vm_template(tpl).await
+    }
+
+    async fn update_hci_vm_template(
+        &self,
+        tpl: domain::HCIVmTemplate,
+    ) -> StoreResult<domain::HCIVmTemplate> {
+        self.pg_update_hci_vm_template(tpl).await
+    }
+
+    async fn get_hci_vm_template(&self, id: &str) -> StoreResult<domain::HCIVmTemplate> {
+        self.pg_get_hci_vm_template(id).await
+    }
+
+    async fn list_hci_vm_templates(
+        &self,
+        cluster_id: &str,
+    ) -> StoreResult<Vec<domain::HCIVmTemplate>> {
+        self.pg_list_hci_vm_templates(cluster_id).await
+    }
+
+    async fn delete_hci_vm_template(&self, id: &str) -> StoreResult<()> {
+        self.pg_delete_hci_vm_template(id).await
+    }
+
+    async fn create_hci_clone_operation(
+        &self,
+        op: domain::HCICloneOperation,
+    ) -> StoreResult<domain::HCICloneOperation> {
+        self.pg_create_hci_clone_operation(op).await
+    }
+
+    async fn update_hci_clone_operation(&self, op: domain::HCICloneOperation) -> StoreResult<()> {
+        self.pg_update_hci_clone_operation(op).await
+    }
+
+    async fn get_hci_clone_operation(&self, id: &str) -> StoreResult<domain::HCICloneOperation> {
+        self.pg_get_hci_clone_operation(id).await
+    }
+
+    async fn list_hci_clone_operations(
+        &self,
+        cluster_id: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<domain::HCICloneOperation>> {
+        self.pg_list_hci_clone_operations(cluster_id, limit).await
+    }
+
+    async fn list_active_hci_clone_operations(
+        &self,
+    ) -> StoreResult<Vec<domain::HCICloneOperation>> {
+        self.pg_list_active_hci_clone_operations().await
+    }
+
     // --- System Alerts ---
 
     async fn upsert_system_alert(

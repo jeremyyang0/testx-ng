@@ -140,7 +140,7 @@ async fn test_hci_auto_bind_mac_guard_external_delete_and_elastic_orchestration(
 
     // 1. 同步并自动绑定
     let sync_res = hci_svc
-        .sync_cluster(&cluster.id, true)
+        .sync_cluster(&cluster.id, true, None)
         .await
         .expect("sync_cluster");
     assert_eq!(
@@ -232,7 +232,7 @@ async fn test_hci_auto_bind_mac_guard_external_delete_and_elastic_orchestration(
     delete_mock_vm("mock://elastic-test", "vm-win10-01");
 
     let sync_res2 = hci_svc
-        .sync_cluster(&cluster.id, false)
+        .sync_cluster(&cluster.id, false, None)
         .await
         .expect("sync_cluster 2");
     assert_eq!(sync_res2.mac_mismatches, vec!["m-win-maint".to_string()]);

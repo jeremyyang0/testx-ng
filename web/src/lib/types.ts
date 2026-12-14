@@ -362,7 +362,35 @@ export interface HCICapacitySnapshot {
   running_vm_count: number
   max_host_vcpu?: number
   max_host_memory_mb?: number
+  min_host_vcpu?: number
+  min_host_memory_mb?: number
+  physical_cpu_cores?: number
+  logical_cpu_cores?: number
+  vcpu_allocated_all?: number | null
+  az_quota_occupied?: number | null
+  vcpu_capacity_source?: string
+  vcpu_usage_source?: string
+  host_count?: number
+  host_allocation_max_total?: number
+  host_mem_allocation_max_total?: number
+  az_cpu_limit?: number | null
+  az_cpu_total?: number | null
+  overview_cpu_limit?: number | null
+  overview_cpu_total?: number | null
+  overview_endpoint?: string
+  allocatable_memory_mb?: number
+  realtime_available_vcpu?: number | null
   sampled_at?: string
+}
+
+export interface HCIClusterManagedSummary {
+  total: number
+  running: number
+  stopped: number
+  starting: number
+  cloned: number
+  managed_used_vcpu: number
+  managed_used_memory_mb: number
 }
 
 export interface HCIProviderTypeOption {
@@ -403,6 +431,7 @@ export interface HCICluster {
   last_capacity_snapshot?: HCICapacitySnapshot | null
   last_synced_at?: string
   last_error?: string
+  managed_summary?: HCIClusterManagedSummary | null
   created_at?: string
   updated_at?: string
 }
@@ -431,6 +460,16 @@ export interface HCIVMItem {
   group_name?: string
   bound_machine_code?: string
   bound_machine_name?: string
+  bound_os_type?: string
+  bound_power_policy?: string
+}
+
+export interface HCIDeletedMachineItem {
+  machine_code: string
+  machine_name: string
+  vm_id: string
+  vm_name: string
+  reason: string
 }
 
 export interface HCISyncResult {
@@ -438,8 +477,18 @@ export interface HCISyncResult {
   cluster_name: string
   synced_vms: number
   updated_machines: number
-  auto_bound: Array<{ machine_code: string; vm_id: string; vm_name: string; match_by: string }>
+  auto_bound: Array<{
+    machine_code: string
+    machine_name?: string
+    vm_id: string
+    vm_name: string
+    match_by: string
+    matched_mac?: string
+    power_state?: string
+  }>
   unbound_deleted: string[]
+  deleted_machines?: HCIDeletedMachineItem[]
+  missing_vm_codes?: string[]
   mac_mismatches: string[]
   capacity?: HCICapacitySnapshot
 }
@@ -461,6 +510,138 @@ export interface HCIPowerOperation {
   error_message?: string
   created_at?: string
   updated_at?: string
+}
+
+export interface HCICloneLimits {
+  cluster_id: string
+  total_vcpu: number
+  allocated_vcpu: number
+  available_vcpu: number
+  total_memory_mb: number
+  allocated_memory_mb: number
+  allocatable_memory_mb: number
+  available_memory_mb: number
+  cpu_usage_percent?: number | null
+  memory_usage_percent?: number | null
+  max_cpu_usage_percent?: number | null
+  cpu_usage_blocked: boolean
+  realtime_available_vcpu?: number | null
+  vcpu_capacity_source?: string
+  physical_cpu_cores?: number
+  logical_cpu_cores?: number
+  single_vm_max_vcpu: number
+  single_vm_max_memory_mb: number
+  cluster_free_vcpu: number
+  cluster_free_memory_mb: number
+  effective_max_vcpu: number
+  effective_max_memory_mb: number
+  in_flight_clone_count: number
+  in_flight_clone_vcpu: number
+  in_flight_clone_memory_mb: number
+  has_capacity_snapshot: boolean
+}
+
+export interface HCIVMSnapshot {
+  snapshot_id: string
+  name: string
+  description?: string
+  created_at?: string
+  snapshot_type?: string
+  status?: string
+  is_latest?: boolean
+  is_protected?: boolean
+}
+
+export interface HCIVmTemplate {
+  id: string
+  cluster_id: string
+  name: string
+  source_vm_id: string
+  source_vm_name?: string
+  source_snapshot_id?: string
+  source_snapshot_name?: string
+  os_type: string
+  clone_type: 'link' | 'fast' | 'full' | string
+  name_prefix: string
+  project_ids?: string[]
+  project_names?: string[]
+  target_group_id?: string
+  default_power_policy: string
+  default_vcpu: number
+  min_vcpu: number
+  max_vcpu: number
+  default_memory_mb: number
+  min_memory_mb: number
+  max_memory_mb: number
+  max_cloned_vms: number
+  max_concurrent_cloning: number
+  enabled: boolean
+  auto_scale_enabled: boolean
+  reclaim_mode: 'keep_stopped' | 'delete_after_idle' | string
+  reclaim_idle_hours: number
+  reclaim_force_delete?: boolean
+  description?: string
+  cloned_total: number
+  cloned_running: number
+  cloned_stopped: number
+  active_cloning: number
+  remaining_quota: number
+  created_at?: string
+  updated_at?: string
+}
+
+export interface HCICloneOperation {
+  id: string
+  cluster_id: string
+  template_id?: string
+  action: 'clone' | 'resize' | 'delete' | string
+  status: string
+  trigger_source: string
+  trigger_task_id?: string
+  source_vm_id: string
+  source_snapshot_id?: string
+  clone_type?: string
+  target_vm_name: string
+  target_vcpu: number
+  target_memory_mb: number
+  target_project_ids?: string[]
+  target_power_policy?: string
+  new_vm_id?: string
+  new_mac_addresses?: string[]
+  claimed_machine_code?: string
+  provider_task_id?: string
+  requested_by_user_id?: string
+  reason?: string
+  error_message?: string
+  started_at?: string
+  completed_at?: string
+  created_at?: string
+  updated_at?: string
+}
+
+export interface HCIReconcileClonePlanItem {
+  operation_id?: string
+  template_id: string
+  template_name: string
+  os_type: string
+  target_vm_name: string
+  vcpu: number
+  memory_mb: number
+  clone_type: string
+  for_task_id?: string
+  reason: string
+}
+
+export interface HCIReconcileReclaimPlanItem {
+  operation_id?: string
+  machine_code: string
+  machine_name: string
+  vm_id: string
+  template_id: string
+  template_name: string
+  stopped_hours: number
+  force_delete?: boolean
+  reason: string
 }
 
 export interface HCIReconcilePlanItem {
@@ -489,6 +670,9 @@ export interface HCIReconcilePreview {
   planned_boots: HCIReconcilePlanItem[]
   planned_evictions: HCIReconcilePlanItem[]
   planned_idle_shutdowns: HCIReconcilePlanItem[]
+  planned_clones?: HCIReconcileClonePlanItem[]
+  planned_reclaims?: HCIReconcileReclaimPlanItem[]
+  deleted_machines?: HCIDeletedMachineItem[]
   blocked_reasons: string[]
 }
 

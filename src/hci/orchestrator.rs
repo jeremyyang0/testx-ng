@@ -14,8 +14,10 @@ use uuid::Uuid;
 
 use crate::domain;
 use crate::hci::{
-    build_provider, option_bool, option_string, ClusterConfig, Provider, VMInfo,
+    build_provider, option_bool, option_string, CloneService, ClusterConfig, Provider,
+    ReconcileClonePlanItem, ReconcileReclaimPlanItem, VMInfo,
 };
+use crate::serde_helpers::deserialize_null_default;
 use crate::store::{Store, StoreError};
 
 /// 解耦编排器与告警服务，便于单元测试注入与替换。
@@ -39,9 +41,25 @@ pub type ConfigLoader = Arc<dyn Fn(&domain::HCICluster) -> Result<ClusterConfig>
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct SyncBoundItem {
     pub machine_code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine_name: String,
     pub vm_id: String,
     pub vm_name: String,
     pub match_by: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub matched_mac: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub power_state: String,
+}
+
+/// 同步中确认已在超融合侧被删除并安全清理的机器记录。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct DeletedMachineItem {
+    pub machine_code: String,
+    pub machine_name: String,
+    pub vm_id: String,
+    pub vm_name: String,
+    pub reason: String,
 }
 
 /// 集群库存同步与自动绑定的结构化结果。
@@ -51,8 +69,15 @@ pub struct SyncResult {
     pub cluster_name: String,
     pub synced_vms: usize,
     pub updated_machines: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub auto_bound: Vec<SyncBoundItem>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub unbound_deleted: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub deleted_machines: Vec<DeletedMachineItem>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub missing_vm_codes: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mac_mismatches: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<domain::HCICapacitySnapshot>,
@@ -87,9 +112,19 @@ pub struct ReconcilePreviewResult {
     pub effective_free_memory_mb: i32,
     pub running_managed_count: i32,
     pub booting_count: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub planned_boots: Vec<ReconcilePlanItem>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub planned_evictions: Vec<ReconcilePlanItem>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub planned_idle_shutdowns: Vec<ReconcilePlanItem>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub planned_clones: Vec<ReconcileClonePlanItem>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub planned_reclaims: Vec<ReconcileReclaimPlanItem>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub deleted_machines: Vec<DeletedMachineItem>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub blocked_reasons: Vec<String>,
 }
 
@@ -99,11 +134,12 @@ struct TaskDemand {
     shortfall: i32,
 }
 
-/// 负责超融合集群状态巡检、MAC 强一致同步、电源操作状态机推进与弹性算力编排。
+/// 负责超融合集群状态巡检、MAC 强一致同步、电源操作状态机推进、动态克隆与弹性算力编排。
 pub struct Orchestrator {
     repo: Arc<dyn Store>,
     load_config: ConfigLoader,
     alerts: Option<Arc<dyn AlertRaiser>>,
+    clone_service: Arc<CloneService>,
     interval: Duration,
     wake: Arc<Notify>,
     reconcile_mu: Mutex<()>,
@@ -122,10 +158,16 @@ impl Orchestrator {
         } else {
             interval
         };
+        let clone_service = Arc::new(CloneService::new(
+            Arc::clone(&repo),
+            Arc::clone(&load_config),
+            alerts.clone(),
+        ));
         Self {
             repo,
             load_config,
             alerts,
+            clone_service,
             interval,
             wake: Arc::new(Notify::new()),
             reconcile_mu: Mutex::new(()),
@@ -133,11 +175,16 @@ impl Orchestrator {
         }
     }
 
+    pub fn clone_service(&self) -> Arc<CloneService> {
+        Arc::clone(&self.clone_service)
+    }
+
     pub fn wake_handle(&self) -> Arc<Notify> {
         self.wake.clone()
     }
 
     pub fn set_dispatch_wake(&self, wake: Arc<Notify>) {
+        self.clone_service.set_dispatch_wake(Arc::clone(&wake));
         *self.dispatch_wake.write().unwrap() = Some(wake);
     }
 
@@ -206,12 +253,23 @@ impl Orchestrator {
         }
     }
 
-    pub async fn sync_cluster(&self, cluster_id: &str, auto_bind: bool) -> Result<SyncResult> {
+    pub async fn sync_cluster(
+        &self,
+        cluster_id: &str,
+        auto_bind: bool,
+        default_policy: Option<&str>,
+    ) -> Result<SyncResult> {
         let _guard = self.reconcile_mu.lock().await;
-        self.sync_cluster_locked(cluster_id, auto_bind).await
+        self.sync_cluster_locked(cluster_id, auto_bind, default_policy)
+            .await
     }
 
-    async fn sync_cluster_locked(&self, cluster_id: &str, auto_bind: bool) -> Result<SyncResult> {
+    async fn sync_cluster_locked(
+        &self,
+        cluster_id: &str,
+        auto_bind: bool,
+        explicit_policy: Option<&str>,
+    ) -> Result<SyncResult> {
         let mut cluster = self.repo.get_hci_cluster(cluster_id).await?;
         let prov = self.build_provider(&cluster)?;
 
@@ -247,6 +305,8 @@ impl Orchestrator {
             updated_machines: 0,
             auto_bound: Vec::new(),
             unbound_deleted: Vec::new(),
+            deleted_machines: Vec::new(),
+            missing_vm_codes: Vec::new(),
             mac_mismatches: Vec::new(),
             capacity: cap_opt,
         };
@@ -261,6 +321,25 @@ impl Orchestrator {
         }
 
         let mut machines = self.repo.list_machines().await?;
+        let active_allocs = self
+            .repo
+            .list_active_allocations()
+            .await
+            .unwrap_or_default();
+        let busy_codes: HashSet<String> = active_allocs
+            .into_iter()
+            .map(|a| a.machine_code)
+            .collect();
+        let active_power_ops = self
+            .repo
+            .list_active_hci_power_operations()
+            .await
+            .unwrap_or_default();
+        let mut active_op_by_code: HashMap<String, domain::HCIPowerOperation> = HashMap::new();
+        for op in active_power_ops {
+            active_op_by_code.insert(op.machine_code.clone(), op);
+        }
+
         let mut bound_vm_ids: HashMap<String, String> = HashMap::new();
         for m in &machines {
             if m.hci_cluster_id == cluster.id && !m.hci_vm_id.is_empty() {
@@ -268,42 +347,98 @@ impl Orchestrator {
             }
         }
 
-        // 1. 刷新已绑定机器电源态、规格、MAC 一致性校验与外部删机感知
+        let mut deleted_codes: HashSet<String> = HashSet::new();
+
+        // 1. 刷新已绑定机器电源态、规格、MAC 一致性校验与三态外部删机感知
         for m in &mut machines {
             if m.hci_cluster_id != cluster.id || m.hci_vm_id.is_empty() {
                 continue;
             }
             let Some(vm) = vm_by_id.get(&m.hci_vm_id) else {
-                if let Err(g_err) = prov.get_vm(&m.hci_vm_id).await {
-                    if g_err.is_not_found() {
+                // 三态远端核实：仅明确确认已删除/在回收站 (Some(true)) 才清理，移至其他分组 (Some(false)) 或网络异常 (None) 保守保留
+                match prov.check_vm_deleted(&m.hci_vm_id).await {
+                    Some(true) => {
                         let old_vm_id = m.hci_vm_id.clone();
                         let old_vm_name = m.hci_vm_name.clone();
                         let disp = m.display_name().to_string();
-                        m.hci_cluster_id.clear();
-                        m.hci_vm_id.clear();
-                        m.hci_vm_name.clear();
-                        m.hci_power_policy = domain::HCI_POLICY_UNMANAGED.into();
-                        m.hci_power_state = domain::HCI_POWER_UNKNOWN.into();
-                        m.hci_last_error =
-                            format!("超融合侧虚拟机 {old_vm_id} 已不存在，已自动解除绑定");
-                        let _ = self.repo.upsert_machine(m.clone()).await;
-                        bound_vm_ids.remove(&old_vm_id);
-                        res.unbound_deleted.push(m.machine_code.clone());
-                        let mut payload = BTreeMap::new();
-                        payload.insert("cluster_id".into(), json!(cluster.id));
-                        payload.insert("machine_code".into(), json!(m.machine_code));
-                        payload.insert("vm_id".into(), json!(old_vm_id));
-                        self.raise_alert(
-                            domain::ALERT_LEVEL_WARNING,
-                            &format!("hci:vm_deleted:{}", m.machine_code),
-                            &format!("超融合虚拟机已被外部删除（{disp}）"),
-                            &format!(
-                                "集群「{}」中的虚拟机 {} ({}) 已不存在，平台已自动清除机器 {} 的超融合绑定，测试机与历史记录已保留。",
-                                cluster.name, old_vm_name, old_vm_id, m.machine_code
-                            ),
-                            payload,
-                        )
-                        .await;
+                        let is_busy = busy_codes.contains(&m.machine_code)
+                            || !m.current_task_id.is_empty()
+                            || !m.current_execution_id.is_empty()
+                            || matches!(
+                                m.execution_status.as_str(),
+                                "preparing" | "running" | "stopping"
+                            );
+                        if is_busy {
+                            let defer_msg =
+                                "超融合侧虚拟机已删除，待当前任务或租约结束后自动同步删除";
+                            m.hci_power_state = domain::HCI_POWER_UNKNOWN.into();
+                            m.hci_last_error = defer_msg.into();
+                            m.hci_power_updated_at = Some(now);
+                            let _ = self.repo.upsert_machine(m.clone()).await;
+                            res.missing_vm_codes.push(m.machine_code.clone());
+                            let mut payload = BTreeMap::new();
+                            payload.insert("cluster_id".into(), json!(cluster.id));
+                            payload.insert("machine_code".into(), json!(m.machine_code));
+                            payload.insert("vm_id".into(), json!(old_vm_id));
+                            self.raise_alert(
+                                domain::ALERT_LEVEL_WARNING,
+                                &format!("hci:vm_deleted_deferred:{}", m.machine_code),
+                                &format!("超融合虚拟机已被删除，暂缓清理测试机（{disp}）"),
+                                &format!(
+                                    "集群「{}」中的虚拟机 {} ({}) 已确认删除，但测试机 {} 当前有活跃任务/租约，待结束后将自动同步删除。",
+                                    cluster.name, old_vm_name, old_vm_id, m.machine_code
+                                ),
+                                payload,
+                            )
+                            .await;
+                        } else {
+                            // 取消残留活跃电源操作
+                            if let Some(mut act_op) = active_op_by_code.remove(&m.machine_code) {
+                                act_op.status = "cancelled".into();
+                                act_op.error_message = "超融合侧虚拟机已删除，自动取消电源操作".into();
+                                act_op.completed_at = Some(now);
+                                let _ = self.repo.update_hci_power_operation(act_op).await;
+                            }
+                            // 停用引用该源 VM 的动态克隆模板
+                            if let Ok(tpls) = self.repo.list_hci_vm_templates(&cluster.id).await {
+                                for mut tpl in tpls {
+                                    if tpl.source_vm_id == old_vm_id && tpl.enabled {
+                                        tpl.enabled = false;
+                                        tpl.auto_scale_enabled = false;
+                                        let _ = self.repo.update_hci_vm_template(tpl).await;
+                                    }
+                                }
+                            }
+                            let _ = self.repo.delete_machine(&m.machine_code).await;
+                            bound_vm_ids.remove(&old_vm_id);
+                            deleted_codes.insert(m.machine_code.clone());
+                            res.unbound_deleted.push(m.machine_code.clone());
+                            res.deleted_machines.push(DeletedMachineItem {
+                                machine_code: m.machine_code.clone(),
+                                machine_name: disp.clone(),
+                                vm_id: old_vm_id.clone(),
+                                vm_name: old_vm_name.clone(),
+                                reason: format!("超融合侧虚拟机 {old_vm_id} 已删除或移入回收站，已自动清理平台机器记录"),
+                            });
+                            let mut payload = BTreeMap::new();
+                            payload.insert("cluster_id".into(), json!(cluster.id));
+                            payload.insert("machine_code".into(), json!(m.machine_code));
+                            payload.insert("vm_id".into(), json!(old_vm_id));
+                            self.raise_alert(
+                                domain::ALERT_LEVEL_WARNING,
+                                &format!("hci:vm_deleted:{}", m.machine_code),
+                                &format!("超融合虚拟机已删除并同步移除测试机（{disp}）"),
+                                &format!(
+                                    "集群「{}」中的虚拟机 {} ({}) 已确认删除，平台已安全清理闲置测试机 {}。",
+                                    cluster.name, old_vm_name, old_vm_id, m.machine_code
+                                ),
+                                payload,
+                            )
+                            .await;
+                        }
+                    }
+                    Some(false) | None => {
+                        res.missing_vm_codes.push(m.machine_code.clone());
                     }
                 }
                 continue;
@@ -343,13 +478,29 @@ impl Orchestrator {
                 m.hci_memory_mb = vm.memory_mb;
             }
             let prev_state = m.hci_power_state.clone();
-            m.hci_power_state = vm.power_state.clone();
+            let preserve_starting = should_preserve_starting_state(
+                m,
+                &vm.power_state,
+                cluster.boot_timeout_seconds,
+                now,
+            );
+            if !preserve_starting {
+                m.hci_power_state = vm.power_state.clone();
+            }
             m.hci_power_updated_at = Some(now);
+
             if vm.power_state == domain::HCI_POWER_STOPPED {
                 if m.hci_stopped_since.is_none() || prev_state != domain::HCI_POWER_STOPPED {
                     m.hci_stopped_since = Some(now);
                 }
                 m.hci_idle_since = None;
+                // 超融合已确认关机，立即收敛 Agent 离线状态，避免等心跳超时才标记离线
+                if m.agent_status != "offline" {
+                    m.agent_status = "offline".into();
+                }
+                if m.execution_status != "maintenance" {
+                    m.execution_status = "unknown".into();
+                }
             } else if vm.power_state == domain::HCI_POWER_RUNNING {
                 m.hci_stopped_since = None;
                 if m.agent_status == "online"
@@ -363,13 +514,21 @@ impl Orchestrator {
             res.updated_machines += 1;
         }
 
-        // 2. 自动绑定存量未托管机器
+        if !deleted_codes.is_empty() {
+            machines.retain(|m| !deleted_codes.contains(&m.machine_code));
+        }
+
+        // 2. 自动绑定存量未托管机器（MAC 强一致 + 旧版 Agent 4 格式 MAC-MD5 反推 + 无 MAC 集群回退 IP/主机名）
         let should_auto_bind =
             auto_bind || option_bool(&cluster.provider_options, "auto_bind_enabled", false);
         if should_auto_bind {
-            let mut default_policy =
-                option_string(&cluster.provider_options, "auto_bind_default_policy")
-                    .to_ascii_lowercase();
+            let mut default_policy = explicit_policy
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| {
+                    option_string(&cluster.provider_options, "auto_bind_default_policy")
+                        .to_ascii_lowercase()
+                });
             if !domain::valid_hci_power_policy(&default_policy)
                 || default_policy == domain::HCI_POLICY_UNMANAGED
             {
@@ -377,29 +536,51 @@ impl Orchestrator {
             }
 
             let mut mac_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
+            let mut mac_md5_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
             let mut ip_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
             let mut host_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
             for vm in &vms {
                 if bound_vm_ids.contains_key(&vm.vm_id) {
                     continue;
                 }
-                for mac in &vm.mac_addresses {
-                    mac_to_vms.entry(mac.clone()).or_default().push(vm.clone());
-                }
-                for ip in &vm.ip_addresses {
-                    let ip_t = ip.trim();
-                    if !ip_t.is_empty() {
-                        ip_to_vms
-                            .entry(ip_t.to_string())
-                            .or_default()
-                            .push(vm.clone());
+                for raw_mac in &vm.mac_addresses {
+                    let norm = domain::normalize_mac_address(raw_mac);
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    mac_to_vms.entry(norm.clone()).or_default().push(vm.clone());
+                    for digest in domain::mac_md5_candidates(&norm) {
+                        mac_md5_to_vms.entry(digest).or_default().push(vm.clone());
                     }
                 }
-                for h in [&vm.hostname, &vm.name] {
-                    let key = h.trim().to_ascii_lowercase();
-                    if !key.is_empty() {
-                        host_to_vms.entry(key).or_default().push(vm.clone());
+                if !cluster_has_macs {
+                    for ip in &vm.ip_addresses {
+                        let ip_t = ip.trim().to_ascii_lowercase();
+                        if !ip_t.is_empty() {
+                            ip_to_vms.entry(ip_t).or_default().push(vm.clone());
+                        }
                     }
+                    for h in [&vm.hostname, &vm.name] {
+                        let key = h.trim().to_ascii_lowercase();
+                        if !key.is_empty() {
+                            host_to_vms.entry(key).or_default().push(vm.clone());
+                        }
+                    }
+                }
+            }
+
+            // 统计未绑定机器侧 MAC 唯一性，避免异常重复 MAC 机器抢占同一 VM
+            let mut machine_mac_owners: HashMap<String, HashSet<String>> = HashMap::new();
+            for m in &machines {
+                if m.is_hci_managed() {
+                    continue;
+                }
+                let (_, norm_macs) = domain::normalize_mac_list(&m.mac_address, &m.mac_addresses);
+                for mac in norm_macs {
+                    machine_mac_owners
+                        .entry(mac)
+                        .or_default()
+                        .insert(m.machine_code.clone());
                 }
             }
 
@@ -409,28 +590,61 @@ impl Orchestrator {
                 }
                 let mut matched_vm: Option<VMInfo> = None;
                 let mut match_by = "";
+                let mut matched_mac = String::new();
 
-                if !m.mac_addresses.is_empty() {
-                    let mut hits: HashMap<String, VMInfo> = HashMap::new();
-                    for mac in &m.mac_addresses {
+                let (_, machine_macs) =
+                    domain::normalize_mac_list(&m.mac_address, &m.mac_addresses);
+                if !machine_macs.is_empty() {
+                    let mut hits: HashMap<String, (VMInfo, String)> = HashMap::new();
+                    let mut ambiguous = false;
+                    for mac in &machine_macs {
+                        if machine_mac_owners
+                            .get(mac)
+                            .map(|owners| owners.len() > 1)
+                            .unwrap_or(false)
+                        {
+                            ambiguous = true;
+                            break;
+                        }
                         if let Some(list) = mac_to_vms.get(mac) {
-                            for vm in list {
-                                if !bound_vm_ids.contains_key(&vm.vm_id) {
-                                    hits.insert(vm.vm_id.clone(), vm.clone());
-                                }
+                            let cands = filter_unbound_vms(list, &bound_vm_ids);
+                            if cands.len() > 1 {
+                                ambiguous = true;
+                                break;
+                            }
+                            if let Some(vm) = cands.into_iter().next() {
+                                hits.insert(vm.vm_id.clone(), (vm, mac.clone()));
                             }
                         }
                     }
-                    if hits.len() == 1 {
-                        matched_vm = hits.into_values().next();
-                        match_by = "mac";
+                    if !ambiguous && hits.len() == 1 {
+                        if let Some((vm, mac)) = hits.into_values().next() {
+                            matched_vm = Some(vm);
+                            matched_mac = mac;
+                            match_by = "mac";
+                        }
+                    }
+                } else {
+                    // 未升级旧版 Agent 尚无明文 MAC：使用 4 种原始 MAC 格式 MD5 反推 machine_code
+                    let code_key = m.machine_code.trim().to_ascii_lowercase();
+                    if !code_key.is_empty() {
+                        if let Some(list) = mac_md5_to_vms.get(&code_key) {
+                            let mut uniq: HashMap<String, VMInfo> = HashMap::new();
+                            for vm in filter_unbound_vms(list, &bound_vm_ids) {
+                                uniq.insert(vm.vm_id.clone(), vm);
+                            }
+                            if uniq.len() == 1 {
+                                matched_vm = uniq.into_values().next();
+                                match_by = "mac_md5";
+                            }
+                        }
                     }
                 }
 
                 if matched_vm.is_none() && !cluster_has_macs {
-                    let ip = m.advertise_host.trim();
+                    let ip = m.advertise_host.trim().to_ascii_lowercase();
                     if !ip.is_empty() {
-                        if let Some(list) = ip_to_vms.get(ip) {
+                        if let Some(list) = ip_to_vms.get(&ip) {
                             let cands = filter_unbound_vms(list, &bound_vm_ids);
                             if cands.len() == 1 {
                                 matched_vm = Some(cands[0].clone());
@@ -438,13 +652,19 @@ impl Orchestrator {
                             }
                         }
                     }
-                    if matched_vm.is_none() && !m.hostname.trim().is_empty() {
-                        let hk = m.hostname.trim().to_ascii_lowercase();
-                        if let Some(list) = host_to_vms.get(&hk) {
-                            let cands = filter_unbound_vms(list, &bound_vm_ids);
-                            if cands.len() == 1 {
-                                matched_vm = Some(cands[0].clone());
-                                match_by = "hostname";
+                    if matched_vm.is_none() {
+                        for label in [&m.hostname, &m.name] {
+                            let hk = label.trim().to_ascii_lowercase();
+                            if hk.is_empty() {
+                                continue;
+                            }
+                            if let Some(list) = host_to_vms.get(&hk) {
+                                let cands = filter_unbound_vms(list, &bound_vm_ids);
+                                if cands.len() == 1 {
+                                    matched_vm = Some(cands[0].clone());
+                                    match_by = "hostname";
+                                    break;
+                                }
                             }
                         }
                     }
@@ -458,19 +678,30 @@ impl Orchestrator {
                 m.hci_vm_name = vm.name.clone();
                 m.hci_power_policy = default_policy.clone();
                 m.hci_power_state = vm.power_state.clone();
-                m.hci_vcpu = vm.vcpu;
-                m.hci_memory_mb = vm.memory_mb;
+                m.hci_vcpu = vm.vcpu.max(1);
+                m.hci_memory_mb = vm.memory_mb.max(512);
                 m.hci_power_updated_at = Some(now);
+                m.hci_last_error.clear();
                 if vm.power_state == domain::HCI_POWER_STOPPED {
                     m.hci_stopped_since = Some(now);
+                    m.hci_idle_since = None;
+                    if m.agent_status != "offline" {
+                        m.agent_status = "offline".into();
+                    }
+                    if m.execution_status != "maintenance" {
+                        m.execution_status = "unknown".into();
+                    }
                 }
                 if self.repo.upsert_machine(m.clone()).await.is_ok() {
                     bound_vm_ids.insert(vm.vm_id.clone(), m.machine_code.clone());
                     res.auto_bound.push(SyncBoundItem {
                         machine_code: m.machine_code.clone(),
+                        machine_name: m.display_name().to_string(),
                         vm_id: vm.vm_id,
                         vm_name: vm.name,
                         match_by: match_by.into(),
+                        matched_mac,
+                        power_state: m.hci_power_state.clone(),
                     });
                 }
             }
@@ -496,7 +727,8 @@ impl Orchestrator {
         };
 
         let cap_snap = if !dry_run {
-            let sync_res = self.sync_cluster_locked(cluster_id, false).await?;
+            let sync_res = self.sync_cluster_locked(cluster_id, false, None).await?;
+            preview.deleted_machines = sync_res.deleted_machines;
             if let Ok(refreshed) = self.repo.get_hci_cluster(cluster_id).await {
                 cluster = refreshed;
             }
@@ -512,6 +744,10 @@ impl Orchestrator {
 
         if !dry_run {
             self.progress_active_power_ops_locked(&cluster).await;
+            let _ = self
+                .clone_service
+                .converge_in_flight_clones(&cluster, false)
+                .await;
         }
 
         let machines = self.repo.list_machines().await?;
@@ -593,6 +829,10 @@ impl Orchestrator {
                 eff_free_mem_mb = eff_free_mem_mb.min(left);
             }
         }
+        let mut eff_free_slots = match cluster.max_running_vms {
+            Some(cap) if cap > 0 => (cap - running_managed_count - booting_count).max(0),
+            _ => 10_000,
+        };
 
         preview.effective_free_vcpu = eff_free_vcpu;
         preview.effective_free_memory_mb = eff_free_mem_mb;
@@ -630,6 +870,7 @@ impl Orchestrator {
 
         let mut planned_boot_codes: HashSet<String> = HashSet::new();
         let mut planned_evict_codes: HashSet<String> = HashSet::new();
+        let mut unfulfilled_demands: Vec<(domain::Task, i32)> = Vec::new();
 
         for d in &demands {
             let mut remaining = d.shortfall;
@@ -743,6 +984,7 @@ impl Orchestrator {
                 booting_count += 1;
                 eff_free_vcpu = (eff_free_vcpu - need_vcpu).max(0);
                 eff_free_mem_mb = (eff_free_mem_mb - need_mem).max(0);
+                eff_free_slots = (eff_free_slots - 1).max(0);
                 remaining -= 1;
 
                 if !dry_run {
@@ -758,7 +1000,34 @@ impl Orchestrator {
                         .await;
                 }
             }
+            if remaining > 0 {
+                unfulfilled_demands.push((d.task.clone(), remaining));
+            }
         }
+
+        // 3. 存量关机机唤醒后仍有缺口 → 按启用自动扩容的模板规划动态克隆
+        if !unfulfilled_demands.is_empty() {
+            if let Ok((clones, clone_blocks, new_vcpu, new_mem, _new_slots)) = self
+                .clone_service
+                .plan_auto_clones(
+                    &cluster,
+                    &unfulfilled_demands,
+                    &cluster_machines,
+                    eff_free_vcpu,
+                    eff_free_mem_mb,
+                    eff_free_slots,
+                    cpu_overheated,
+                    dry_run,
+                )
+                .await
+            {
+                preview.planned_clones = clones;
+                preview.blocked_reasons.extend(clone_blocks);
+                eff_free_vcpu = new_vcpu;
+                eff_free_mem_mb = new_mem;
+            }
+        }
+        let _ = (eff_free_vcpu, eff_free_mem_mb);
 
         // 4. 空闲冷却自动关机回收
         if cluster.idle_shutdown_minutes > 0 {
@@ -821,6 +1090,22 @@ impl Orchestrator {
                         .await;
                 }
             }
+        }
+
+        // 5. 第二阶段克隆机自动销毁回收（仅针对配置 delete_after_idle 的模板）
+        let active_power_codes: HashSet<String> = active_op_by_machine.keys().cloned().collect();
+        if let Ok(reclaims) = self
+            .clone_service
+            .plan_cloned_machine_reclaims(
+                &cluster,
+                &cluster_machines,
+                &busy_machines,
+                &active_power_codes,
+                dry_run,
+            )
+            .await
+        {
+            preview.planned_reclaims = reclaims;
         }
 
         Ok(preview)
@@ -1162,6 +1447,12 @@ impl Orchestrator {
                     op.completed_at = Some(done_at);
                     m.hci_power_state = domain::HCI_POWER_STOPPED.into();
                     m.hci_stopped_since = Some(done_at);
+                    if m.agent_status != "offline" {
+                        m.agent_status = "offline".into();
+                    }
+                    if m.execution_status != "maintenance" {
+                        m.execution_status = "unknown".into();
+                    }
                 } else {
                     op.status = "graceful_stopping".into();
                     m.hci_power_state = domain::HCI_POWER_STOPPING.into();
@@ -1174,6 +1465,12 @@ impl Orchestrator {
                     op.completed_at = Some(done_at);
                     m.hci_power_state = domain::HCI_POWER_STOPPED.into();
                     m.hci_stopped_since = Some(done_at);
+                    if m.agent_status != "offline" {
+                        m.agent_status = "offline".into();
+                    }
+                    if m.execution_status != "maintenance" {
+                        m.execution_status = "unknown".into();
+                    }
                 } else {
                     op.status = "dispatched".into();
                     m.hci_power_state = domain::HCI_POWER_STOPPING.into();
@@ -1192,6 +1489,30 @@ impl Orchestrator {
         let _ = self.repo.update_hci_power_operation(op.clone()).await;
         Ok(op)
     }
+}
+
+fn should_preserve_starting_state(
+    m: &domain::Machine,
+    remote_state: &str,
+    boot_timeout_seconds: i32,
+    now: DateTime<Utc>,
+) -> bool {
+    if m.hci_power_state != domain::HCI_POWER_STARTING {
+        return false;
+    }
+    if remote_state != domain::HCI_POWER_RUNNING {
+        return false;
+    }
+    if m.agent_status == "online" {
+        return false;
+    }
+    if m.hci_backoff_until.map(|u| u > now).unwrap_or(false) {
+        return false;
+    }
+    let Some(last_boot) = m.hci_last_boot_at else {
+        return false;
+    };
+    now - last_boot < ChronoDuration::seconds(boot_timeout_seconds.max(60) as i64)
 }
 
 fn is_auto_shutdown_protected(

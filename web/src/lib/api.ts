@@ -11,6 +11,8 @@ import type {
   FrameworkParamDef,
   GitCredential,
   HCICapacitySnapshot,
+  HCICloneLimits,
+  HCICloneOperation,
   HCICluster,
   HCIPowerOperation,
   HCIProviderTypeOption,
@@ -18,6 +20,8 @@ import type {
   HCIServerGroup,
   HCISyncResult,
   HCIVMItem,
+  HCIVMSnapshot,
+  HCIVmTemplate,
   LogBatch,
   Machine,
   MachineConsoleSession,
@@ -258,10 +262,16 @@ export const api = {
       { method: 'DELETE' },
     ),
   testHCICluster: (id: string) =>
-    request<{ health: { status: string; cluster_name?: string; provider_version?: string; message?: string }; capacity?: HCICapacitySnapshot }>(
-      `/api/v1/system/hci-clusters/${encodeURIComponent(id)}/test`,
-      { method: 'POST' },
-    ),
+    request<{
+      health: {
+        status: string
+        cluster_name?: string
+        provider_version?: string
+        message?: string
+        raw?: Record<string, unknown>
+      }
+      capacity?: HCICapacitySnapshot
+    }>(`/api/v1/system/hci-clusters/${encodeURIComponent(id)}/test`, { method: 'POST' }),
   getHCIClusterCapacity: (id: string, refresh = true) =>
     request<HCICapacitySnapshot>(
       `/api/v1/system/hci-clusters/${encodeURIComponent(id)}/capacity?refresh=${refresh ? 'true' : 'false'}`,
@@ -274,10 +284,10 @@ export const api = {
     request<{ items: HCIVMItem[] }>(`/api/v1/system/hci-clusters/${encodeURIComponent(id)}/vms`).then(
       (r) => r.items || [],
     ),
-  syncHCICluster: (id: string, auto_bind = false) =>
+  syncHCICluster: (id: string, auto_bind = false, default_policy = '') =>
     request<HCISyncResult>(`/api/v1/system/hci-clusters/${encodeURIComponent(id)}/sync`, {
       method: 'POST',
-      body: JSON.stringify({ auto_bind }),
+      body: JSON.stringify({ auto_bind, default_policy }),
     }),
   listHCIClusterOperations: (id: string, limit = 50) =>
     request<{ items: HCIPowerOperation[] }>(
@@ -291,6 +301,53 @@ export const api = {
     request<HCIReconcilePreview>(`/api/v1/system/hci-clusters/${encodeURIComponent(id)}/reconcile`, {
       method: 'POST',
     }),
+  getHCICloneLimits: (id: string, refresh = false) =>
+    request<HCICloneLimits>(
+      `/api/v1/system/hci-clusters/${encodeURIComponent(id)}/clone-limits?refresh=${refresh ? 'true' : 'false'}`,
+    ),
+  listHCIVMSnapshots: (clusterId: string, vmId: string) =>
+    request<{ items: HCIVMSnapshot[] }>(
+      `/api/v1/system/hci-clusters/${encodeURIComponent(clusterId)}/vms/${encodeURIComponent(vmId)}/snapshots`,
+    ).then((r) => r.items || []),
+  listHCITemplates: (clusterId: string) =>
+    request<{ items: HCIVmTemplate[] }>(
+      `/api/v1/system/hci-clusters/${encodeURIComponent(clusterId)}/templates`,
+    ).then((r) => r.items || []),
+  createHCITemplate: (clusterId: string, body: Record<string, unknown>) =>
+    request<HCIVmTemplate>(`/api/v1/system/hci-clusters/${encodeURIComponent(clusterId)}/templates`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateHCITemplate: (clusterId: string, templateId: string, body: Record<string, unknown>) =>
+    request<HCIVmTemplate>(
+      `/api/v1/system/hci-clusters/${encodeURIComponent(clusterId)}/templates/${encodeURIComponent(templateId)}`,
+      { method: 'PUT', body: JSON.stringify(body) },
+    ),
+  deleteHCITemplate: (clusterId: string, templateId: string) =>
+    request<{ ok: boolean; message?: string }>(
+      `/api/v1/system/hci-clusters/${encodeURIComponent(clusterId)}/templates/${encodeURIComponent(templateId)}`,
+      { method: 'DELETE' },
+    ),
+  manualCloneFromTemplate: (
+    clusterId: string,
+    templateId: string,
+    body: {
+      count: number
+      clone_type?: string
+      name_prefix?: string
+      project_ids?: string[]
+      power_policy?: string
+      reason?: string
+    },
+  ) =>
+    request<{ items: HCICloneOperation[] }>(
+      `/api/v1/system/hci-clusters/${encodeURIComponent(clusterId)}/templates/${encodeURIComponent(templateId)}/clone`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ).then((r) => r.items || []),
+  listHCICloneOperations: (clusterId: string, limit = 50) =>
+    request<{ items: HCICloneOperation[] }>(
+      `/api/v1/system/hci-clusters/${encodeURIComponent(clusterId)}/clone-operations?limit=${limit}`,
+    ).then((r) => r.items || []),
 
   // Machine-level HCI Binding, Power & Remote Console
   listMachineHCIClusters: () =>
@@ -309,6 +366,19 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(body),
     }),
+  resizeMachineHCISpec: (code: string, body: { vcpu: number; memory_mb: number; reason?: string }) =>
+    request<{ machine: Machine; operation: HCICloneOperation }>(
+      `/api/v1/machines/${encodeURIComponent(code)}/hci-spec`,
+      { method: 'PUT', body: JSON.stringify(body) },
+    ),
+  destroyMachineHCIClone: (code: string, force_delete = false, reason = '') => {
+    const qs = new URLSearchParams({ force_delete: force_delete ? 'true' : 'false' })
+    if (reason.trim()) qs.set('reason', reason.trim())
+    return request<HCICloneOperation>(
+      `/api/v1/machines/${encodeURIComponent(code)}/hci-clone?${qs.toString()}`,
+      { method: 'DELETE' },
+    )
+  },
   powerOnMachine: (code: string, reason?: string) =>
     request<HCIPowerOperation>(`/api/v1/machines/${encodeURIComponent(code)}/power-on`, {
       method: 'POST',

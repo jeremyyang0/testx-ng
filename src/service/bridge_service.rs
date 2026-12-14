@@ -7,6 +7,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::domain;
+use crate::hci::CloneService;
 use crate::service::open_run_service::derive_case_id;
 use crate::service::{Dispatcher, NotifierService, ServiceError, ServiceResult, TokenService};
 use crate::store::Store;
@@ -20,6 +21,7 @@ pub struct BridgeService {
     dispatcher: RwLock<Option<Arc<Dispatcher>>>,
     notifier: RwLock<Option<Arc<NotifierService>>>,
     hci_wake: RwLock<Option<WakeFn>>,
+    hci_clone: RwLock<Option<Arc<CloneService>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -110,6 +112,7 @@ impl BridgeService {
             dispatcher: RwLock::new(None),
             notifier: RwLock::new(None),
             hci_wake: RwLock::new(None),
+            hci_clone: RwLock::new(None),
         }
     }
 
@@ -126,6 +129,18 @@ impl BridgeService {
         F: Fn() + Send + Sync + 'static,
     {
         *self.hci_wake.write().unwrap() = Some(Arc::new(f));
+    }
+
+    pub fn set_hci_clone(&self, cs: Arc<CloneService>) {
+        *self.hci_clone.write().unwrap() = Some(cs);
+    }
+
+    async fn try_claim_hci_clone(&self, machine_code: &str) -> bool {
+        let cs = self.hci_clone.read().unwrap().clone();
+        if let Some(svc) = cs {
+            return svc.claim_cloned_machine(machine_code).await.unwrap_or(false);
+        }
+        false
     }
 
     fn notify_hci(&self) {
@@ -490,7 +505,12 @@ impl BridgeService {
                 m.hci_idle_since = Some(now);
             }
         }
-        let saved = self.repo.upsert_machine(m).await?;
+        let mut saved = self.repo.upsert_machine(m).await?;
+        if !saved.is_hci_managed() && self.try_claim_hci_clone(&saved.machine_code).await {
+            if let Ok(reloaded) = self.repo.get_machine(&saved.machine_code).await {
+                saved = reloaded;
+            }
+        }
 
         // 若 Agent 刚重启以 idle 状态注册，立即回收该机在数据库里遗留的旧活跃租约，避免排他索引长期卡死。
         if saved.execution_status == "idle" {
@@ -558,7 +578,12 @@ impl BridgeService {
                 m.hci_idle_since = None;
             }
         }
-        let updated = self.repo.upsert_machine(m).await?;
+        let mut updated = self.repo.upsert_machine(m).await?;
+        if !updated.is_hci_managed() && self.try_claim_hci_clone(&updated.machine_code).await {
+            if let Ok(reloaded) = self.repo.get_machine(&updated.machine_code).await {
+                updated = reloaded;
+            }
+        }
         if updated.execution_status == "idle" {
             self.notify_dispatcher();
         }

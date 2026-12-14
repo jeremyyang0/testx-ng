@@ -79,6 +79,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0009_machines_hci_and_alerts.sql",
         include_str!("../../migrations/0009_machines_hci_and_alerts.sql"),
     ),
+    (
+        "0010_hci_templates_and_clones.sql",
+        include_str!("../../migrations/0010_hci_templates_and_clones.sql"),
+    ),
 ];
 
 /// 平台核心领域仓储抽象（PostgreSQL 与 Memory 双实现）。
@@ -145,6 +149,32 @@ pub trait Store: Send + Sync + 'static {
         limit: usize,
     ) -> StoreResult<Vec<domain::HCIPowerOperation>>;
     async fn list_active_hci_power_operations(&self) -> StoreResult<Vec<domain::HCIPowerOperation>>;
+
+    // HCI Dynamic Clone Templates & Operations
+    async fn create_hci_vm_template(
+        &self,
+        tpl: domain::HCIVmTemplate,
+    ) -> StoreResult<domain::HCIVmTemplate>;
+    async fn update_hci_vm_template(
+        &self,
+        tpl: domain::HCIVmTemplate,
+    ) -> StoreResult<domain::HCIVmTemplate>;
+    async fn get_hci_vm_template(&self, id: &str) -> StoreResult<domain::HCIVmTemplate>;
+    async fn list_hci_vm_templates(&self, cluster_id: &str) -> StoreResult<Vec<domain::HCIVmTemplate>>;
+    async fn delete_hci_vm_template(&self, id: &str) -> StoreResult<()>;
+
+    async fn create_hci_clone_operation(
+        &self,
+        op: domain::HCICloneOperation,
+    ) -> StoreResult<domain::HCICloneOperation>;
+    async fn update_hci_clone_operation(&self, op: domain::HCICloneOperation) -> StoreResult<()>;
+    async fn get_hci_clone_operation(&self, id: &str) -> StoreResult<domain::HCICloneOperation>;
+    async fn list_hci_clone_operations(
+        &self,
+        cluster_id: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<domain::HCICloneOperation>>;
+    async fn list_active_hci_clone_operations(&self) -> StoreResult<Vec<domain::HCICloneOperation>>;
 
     // System Alerts
     async fn upsert_system_alert(

@@ -1,14 +1,14 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Once};
 use std::time::Duration;
 use utoipa::ToSchema;
 
 use crate::domain;
-use crate::serde_helpers::{deserialize_null_default, is_zero_i32};
+use crate::serde_helpers::{deserialize_null_default, is_false, is_zero_i32};
 
 static INIT_RUSTLS: Once = Once::new();
 
@@ -81,7 +81,7 @@ impl ProviderError {
     }
 
     pub fn is_not_found(&self) -> bool {
-        self.kind == ErrorKind::NotFound
+        self.kind == ErrorKind::NotFound || is_vm_not_found_error(self)
     }
 
     pub fn is_transient(&self) -> bool {
@@ -103,6 +103,102 @@ impl std::error::Error for ProviderError {}
 
 pub type ProviderResult<T> = Result<T, ProviderError>;
 
+const VM_NOT_FOUND_KEYWORDS: &[&str] = &[
+    "not found",
+    "does not exist",
+    "no such server",
+    "no such vm",
+    "vm not exist",
+    "server not exist",
+    "不存在",
+    "已删除",
+    "找不到云主机",
+    "找不到该云主机",
+    "虚拟机不存在",
+    "找不到",
+];
+
+const HCI_BUSY_RETRYABLE_KEYWORDS: &[&str] = &[
+    "正在克隆",
+    "正在关机",
+    "正在开机",
+    "正在重启",
+    "请稍后重试",
+    "稍后再试",
+    "稍后重试",
+    "正在快照",
+    "正在迁移",
+    "正在备份",
+    "正在调整",
+    "正在编辑",
+    "正在操作",
+    "正在执行",
+    "任务冲突",
+    "操作冲突",
+    "资源被锁定",
+    "已被锁定",
+    "繁忙",
+    "is cloning",
+    "being cloned",
+    "try again",
+    "retry later",
+    "another task is running",
+    "task is running",
+    "task in progress",
+    "operation in progress",
+    "resource is busy",
+    "server is busy",
+    "vm is busy",
+    "resource is locked",
+    "vm is locked",
+    "server is locked",
+    "busy",
+    "locked",
+];
+
+pub fn is_vm_not_found_message(message: &str) -> bool {
+    let text = message.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return false;
+    }
+    VM_NOT_FOUND_KEYWORDS.iter().any(|kw| text.contains(kw))
+}
+
+pub fn is_vm_not_found_error(err: &ProviderError) -> bool {
+    if matches!(err.kind, ErrorKind::Auth | ErrorKind::Transient) {
+        return false;
+    }
+    if err.kind == ErrorKind::NotFound || err.status_code == 404 {
+        return true;
+    }
+    is_vm_not_found_message(&err.message)
+}
+
+pub fn is_hci_busy_retryable_message(message: &str) -> bool {
+    let text = message.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return false;
+    }
+    HCI_BUSY_RETRYABLE_KEYWORDS.iter().any(|kw| text.contains(kw))
+}
+
+pub fn is_hci_busy_retryable_error(err: &ProviderError) -> bool {
+    if err.kind == ErrorKind::Auth {
+        return false;
+    }
+    if err.status_code == 423 {
+        return true;
+    }
+    is_hci_busy_retryable_message(&err.message)
+}
+
+pub fn is_deleted_vm_status(raw_status: &str) -> bool {
+    matches!(
+        raw_status.trim().to_ascii_lowercase().as_str(),
+        "deleted" | "soft_deleted" | "recycled" | "in_recycle" | "recycle"
+    )
+}
+
 /// 解密后的集群运行配置，仅在内存传递给南向驱动，严禁打印或序列化到接口响应。
 #[derive(Debug, Clone)]
 pub struct ClusterConfig {
@@ -122,6 +218,12 @@ pub struct ClusterHealth {
     pub provider_version: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub raw: BTreeMap<String, Value>,
 }
 
 /// 超融合云主机资源分组。
@@ -206,6 +308,103 @@ pub struct ProviderTaskStatus {
     pub task_id: String,
     #[serde(default)]
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<i32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub object_id: String,
+}
+
+/// 超融合虚拟机快照元数据。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct VMSnapshotInfo {
+    #[serde(default)]
+    pub snapshot_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub snapshot_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_latest: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_protected: bool,
+}
+
+/// 虚拟机动态克隆入参。
+#[derive(Debug, Clone, Default)]
+pub struct CloneVMRequest {
+    pub source_vm_id: String,
+    pub name: String,
+    pub count: i32,
+    pub clone_type: String,
+    pub snapshot_id: Option<String>,
+    pub group_id: Option<String>,
+    pub power_on: bool,
+    pub connect_network: bool,
+    pub description: String,
+    pub request_id: String,
+}
+
+/// 虚拟机克隆发起结果。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct CloneVMResult {
+    #[serde(default)]
+    pub accepted: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub vm_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider_task_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+/// 虚拟机规格与网卡连接调整入参。
+#[derive(Debug, Clone, Default)]
+pub struct ResizeVMRequest {
+    pub vcpu: Option<i32>,
+    pub memory_mb: Option<i32>,
+    pub sockets: Option<i32>,
+    pub name: Option<String>,
+    pub group_id: Option<String>,
+    pub ensure_network_connected: bool,
+    pub request_id: String,
+}
+
+/// 虚拟机规格调整结果。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct ResizeVMResult {
+    #[serde(default)]
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpu: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<i32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider_task_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+/// 虚拟机删除结果。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct DeleteVMResult {
+    #[serde(default)]
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub already_deleted: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider_task_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
 }
@@ -258,28 +457,128 @@ pub trait Provider: Send + Sync {
     ) -> ProviderResult<PowerActionResult>;
     async fn get_task(&self, provider_task_id: &str) -> ProviderResult<Option<ProviderTaskStatus>>;
     async fn get_console(&self, vm_id: &str) -> ProviderResult<ConsoleSession>;
+
+    async fn batch_get_vms(&self, vm_ids: &[String]) -> ProviderResult<HashMap<String, VMInfo>> {
+        let wanted: HashSet<String> = vm_ids
+            .iter()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect();
+        if wanted.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let vms = self.list_vms().await?;
+        Ok(vms
+            .into_iter()
+            .filter(|vm| wanted.contains(&vm.vm_id))
+            .map(|vm| (vm.vm_id.clone(), vm))
+            .collect())
+    }
+
+    /// 三态远端 VM 删除确认：
+    /// - `Some(true)`: 明确不存在 / 已软删 / 在回收站
+    /// - `Some(false)`: 远端确认依然存活（例如仅被移至其他分组）
+    /// - `None`: 鉴权、网络超时或 5xx 异常无法确认，调用方不得删除平台记录
+    async fn check_vm_deleted(&self, vm_id: &str) -> Option<bool> {
+        match self.get_vm(vm_id).await {
+            Ok(vm) => {
+                let raw_status = vm.tags.get("raw_status").map(String::as_str).unwrap_or("");
+                let is_deleted = vm
+                    .tags
+                    .get("is_deleted")
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+                    .unwrap_or(false);
+                let in_recycle = vm
+                    .tags
+                    .get("in_recycle")
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+                    .unwrap_or(false);
+                if is_deleted_vm_status(raw_status) || is_deleted || in_recycle {
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            }
+            Err(err) if is_vm_not_found_error(&err) => Some(true),
+            Err(_) => None,
+        }
+    }
+
+    async fn list_snapshots(&self, _vm_id: &str) -> ProviderResult<Vec<VMSnapshotInfo>> {
+        Ok(Vec::new())
+    }
+
+    async fn clone_vm(&self, _req: CloneVMRequest) -> ProviderResult<CloneVMResult> {
+        Err(ProviderError::new(
+            ErrorKind::Permanent,
+            "当前超融合驱动暂不支持虚拟机动态克隆接口",
+        ))
+    }
+
+    async fn resize_vm(
+        &self,
+        _vm_id: &str,
+        _req: ResizeVMRequest,
+    ) -> ProviderResult<ResizeVMResult> {
+        Err(ProviderError::new(
+            ErrorKind::Permanent,
+            "当前超融合驱动暂不支持虚拟机规格调整接口",
+        ))
+    }
+
+    async fn delete_vm(
+        &self,
+        _vm_id: &str,
+        _force: bool,
+        _request_id: &str,
+    ) -> ProviderResult<DeleteVMResult> {
+        Err(ProviderError::new(
+            ErrorKind::Permanent,
+            "当前超融合驱动暂不支持虚拟机删除接口",
+        ))
+    }
+
+    async fn ensure_vm_group(
+        &self,
+        _vm_id: &str,
+        _group_id: Option<&str>,
+        _request_id: &str,
+    ) -> bool {
+        false
+    }
 }
 
-/// 将各厂商常见的虚拟机电源状态别名归一化为标准 5 态。
+/// 将各厂商常见的虚拟机电源状态别名归一化为标准状态（含深信服 SCP 的 `stoping` 与 `suspend`）。
 pub fn normalize_power_state(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let cleaned = raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_");
+    match cleaned.as_str() {
         "running" | "on" | "active" | "powered_on" | "poweredon" | "started" | "power_on" => {
             domain::HCI_POWER_RUNNING.to_string()
         }
         "stopped" | "off" | "shutoff" | "shutdown" | "powered_off" | "poweredoff" | "halted"
-        | "power_off" => domain::HCI_POWER_STOPPED.to_string(),
+        | "power_off" | "poweroff" | "closed" => domain::HCI_POWER_STOPPED.to_string(),
         "starting" | "booting" | "powering_on" | "starting_up" | "building" => {
             domain::HCI_POWER_STARTING.to_string()
         }
-        "stopping" | "shutting_down" | "powering_off" | "suspending" => {
+        "stopping" | "stoping" | "shutting_down" | "powering_off" | "suspending" => {
             domain::HCI_POWER_STOPPING.to_string()
+        }
+        "suspended" | "suspend" | "paused" | "hibernated" => {
+            domain::HCI_POWER_SUSPENDED.to_string()
         }
         _ => domain::HCI_POWER_UNKNOWN.to_string(),
     }
 }
 
-/// 禁用环境代理并支持自签证书开关的 `reqwest::Client`。
-pub fn build_http_client(verify_ssl: bool, timeout: Duration, follow_redirects: bool) -> reqwest::Client {
+/// 禁用环境代理、支持自签证书开关，并强制 HTTP/1.1 Title-Case 请求头以完全兼容深信服 SCP 网关。
+pub fn build_http_client(
+    verify_ssl: bool,
+    timeout: Duration,
+    follow_redirects: bool,
+) -> reqwest::Client {
     ensure_rustls_provider();
     let timeout = if timeout.is_zero() {
         Duration::from_secs(30)
@@ -288,6 +587,8 @@ pub fn build_http_client(verify_ssl: bool, timeout: Duration, follow_redirects: 
     };
     let mut builder = reqwest::Client::builder()
         .no_proxy()
+        .http1_only()
+        .http1_title_case_headers()
         .danger_accept_invalid_certs(!verify_ssl)
         .timeout(timeout);
     if !follow_redirects {

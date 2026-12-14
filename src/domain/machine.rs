@@ -190,7 +190,7 @@ impl Machine {
     }
 }
 
-/// 将常见 MAC 格式归一化为小写冒号分隔（`aa:bb:cc:dd:ee:ff`），非法返回空串。
+/// 将常见 MAC 格式归一化为小写冒号分隔（`aa:bb:cc:dd:ee:ff`），非法/全零/广播返回空串。
 pub fn normalize_mac_address(raw: &str) -> String {
     let hex: String = raw
         .trim()
@@ -201,7 +201,7 @@ pub fn normalize_mac_address(raw: &str) -> String {
     if hex.len() != 12 {
         return String::new();
     }
-    format!(
+    let normalized = format!(
         "{}:{}:{}:{}:{}:{}",
         &hex[0..2],
         &hex[2..4],
@@ -209,7 +209,30 @@ pub fn normalize_mac_address(raw: &str) -> String {
         &hex[6..8],
         &hex[8..10],
         &hex[10..12]
-    )
+    );
+    if normalized == "00:00:00:00:00:00" || normalized == "ff:ff:ff:ff:ff:ff" {
+        return String::new();
+    }
+    normalized
+}
+
+/// 生成存量未升级旧版 PZAgent 可能使用的 4 种原始 MAC 格式 MD5（兼容 Windows 大写短横线与 Linux 小写冒号）。
+pub fn mac_md5_candidates(raw: &str) -> HashSet<String> {
+    use md5::{Digest, Md5};
+
+    let norm = normalize_mac_address(raw);
+    if norm.is_empty() {
+        return HashSet::new();
+    }
+    let upper = norm.to_ascii_uppercase();
+    let dash = norm.replace(':', "-");
+    let upper_dash = upper.replace(':', "-");
+    let mut out = HashSet::with_capacity(4);
+    for v in [norm, upper, dash, upper_dash] {
+        let digest = Md5::digest(v.as_bytes());
+        out.insert(hex::encode(digest));
+    }
+    out
 }
 
 /// 对主 MAC 与多网卡 MAC 列表做归一化并保序去重。

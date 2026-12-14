@@ -4,7 +4,7 @@ use sqlx::types::Json;
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
 
-use super::{decode_json, map_pg_err, to_json_value, PostgresStore};
+use super::{decode_json, map_pg_err, nullable_text, to_json_value, PostgresStore};
 use crate::domain;
 use crate::store::{Store, StoreError, StoreResult};
 
@@ -24,6 +24,23 @@ const HCI_POWER_OP_SELECT_COLUMNS: &str = r#"
 	id, cluster_id, machine_code, vm_id, action, status, trigger_source,
 	trigger_task_id, reason, provider_task_id, requested_by_user_id,
 	started_at, completed_at, error_message, created_at, updated_at
+"#;
+
+const HCI_TEMPLATE_SELECT_COLUMNS: &str = r#"
+	id, cluster_id, name, os_type, source_vm_id, source_vm_name,
+	source_snapshot_id, source_snapshot_name, target_group_id, clone_type, name_prefix,
+	project_ids, default_vcpu, min_vcpu, max_vcpu, default_memory_mb, min_memory_mb, max_memory_mb,
+	allow_downgrade_vcpu, max_cloned_vms, max_concurrent_cloning, auto_scale_enabled,
+	default_power_policy, reclaim_mode, reclaim_idle_hours, reclaim_force_delete,
+	enabled, description, created_at, updated_at
+"#;
+
+const HCI_CLONE_OP_SELECT_COLUMNS: &str = r#"
+	id, cluster_id, template_id, action, status, trigger_source, trigger_task_id,
+	source_vm_id, source_snapshot_id, clone_type, target_vm_name,
+	target_vcpu, target_memory_mb, target_project_ids, target_power_policy,
+	new_vm_id, new_mac_addresses, claimed_machine_code, provider_task_id,
+	requested_by_user_id, reason, error_message, started_at, completed_at, created_at, updated_at
 "#;
 
 fn scan_hci_cluster(row: &PgRow) -> StoreResult<domain::HCICluster> {
@@ -75,6 +92,7 @@ fn scan_hci_cluster(row: &PgRow) -> StoreResult<domain::HCICluster> {
         last_capacity_snapshot,
         last_synced_at: row.try_get("last_synced_at").map_err(map_pg_err)?,
         last_error: row.try_get("last_error").map_err(map_pg_err)?,
+        managed_summary: None,
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
         updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
     })
@@ -98,6 +116,77 @@ fn scan_hci_power_op(row: &PgRow) -> StoreResult<domain::HCIPowerOperation> {
         error_message: row.try_get("error_message").map_err(map_pg_err)?,
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
         updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+    })
+}
+
+fn scan_hci_vm_template(row: &PgRow) -> StoreResult<domain::HCIVmTemplate> {
+    Ok(domain::HCIVmTemplate {
+        id: row.try_get("id").map_err(map_pg_err)?,
+        cluster_id: row.try_get("cluster_id").map_err(map_pg_err)?,
+        name: row.try_get("name").map_err(map_pg_err)?,
+        os_type: row.try_get("os_type").map_err(map_pg_err)?,
+        source_vm_id: row.try_get("source_vm_id").map_err(map_pg_err)?,
+        source_vm_name: row.try_get("source_vm_name").map_err(map_pg_err)?,
+        source_snapshot_id: row.try_get("source_snapshot_id").map_err(map_pg_err)?,
+        source_snapshot_name: row.try_get("source_snapshot_name").map_err(map_pg_err)?,
+        target_group_id: row.try_get("target_group_id").map_err(map_pg_err)?,
+        clone_type: row.try_get("clone_type").map_err(map_pg_err)?,
+        name_prefix: row.try_get("name_prefix").map_err(map_pg_err)?,
+        project_ids: decode_json(row.try_get("project_ids").map_err(map_pg_err)?),
+        default_vcpu: row.try_get("default_vcpu").map_err(map_pg_err)?,
+        min_vcpu: row.try_get("min_vcpu").map_err(map_pg_err)?,
+        max_vcpu: row.try_get("max_vcpu").map_err(map_pg_err)?,
+        default_memory_mb: row.try_get("default_memory_mb").map_err(map_pg_err)?,
+        min_memory_mb: row.try_get("min_memory_mb").map_err(map_pg_err)?,
+        max_memory_mb: row.try_get("max_memory_mb").map_err(map_pg_err)?,
+        allow_downgrade_vcpu: row.try_get("allow_downgrade_vcpu").map_err(map_pg_err)?,
+        max_cloned_vms: row.try_get("max_cloned_vms").map_err(map_pg_err)?,
+        max_concurrent_cloning: row.try_get("max_concurrent_cloning").map_err(map_pg_err)?,
+        auto_scale_enabled: row.try_get("auto_scale_enabled").map_err(map_pg_err)?,
+        default_power_policy: row.try_get("default_power_policy").map_err(map_pg_err)?,
+        reclaim_mode: row.try_get("reclaim_mode").map_err(map_pg_err)?,
+        reclaim_idle_hours: row.try_get("reclaim_idle_hours").map_err(map_pg_err)?,
+        reclaim_force_delete: row.try_get("reclaim_force_delete").map_err(map_pg_err)?,
+        enabled: row.try_get("enabled").map_err(map_pg_err)?,
+        description: row.try_get("description").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+        ..Default::default()
+    })
+}
+
+fn scan_hci_clone_op(row: &PgRow) -> StoreResult<domain::HCICloneOperation> {
+    Ok(domain::HCICloneOperation {
+        id: row.try_get("id").map_err(map_pg_err)?,
+        cluster_id: row.try_get("cluster_id").map_err(map_pg_err)?,
+        template_id: row
+            .try_get::<Option<String>, _>("template_id")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
+        action: row.try_get("action").map_err(map_pg_err)?,
+        status: row.try_get("status").map_err(map_pg_err)?,
+        trigger_source: row.try_get("trigger_source").map_err(map_pg_err)?,
+        trigger_task_id: row.try_get("trigger_task_id").map_err(map_pg_err)?,
+        source_vm_id: row.try_get("source_vm_id").map_err(map_pg_err)?,
+        source_snapshot_id: row.try_get("source_snapshot_id").map_err(map_pg_err)?,
+        clone_type: row.try_get("clone_type").map_err(map_pg_err)?,
+        target_vm_name: row.try_get("target_vm_name").map_err(map_pg_err)?,
+        target_vcpu: row.try_get("target_vcpu").map_err(map_pg_err)?,
+        target_memory_mb: row.try_get("target_memory_mb").map_err(map_pg_err)?,
+        target_project_ids: decode_json(row.try_get("target_project_ids").map_err(map_pg_err)?),
+        target_power_policy: row.try_get("target_power_policy").map_err(map_pg_err)?,
+        new_vm_id: row.try_get("new_vm_id").map_err(map_pg_err)?,
+        new_mac_addresses: decode_json(row.try_get("new_mac_addresses").map_err(map_pg_err)?),
+        claimed_machine_code: row.try_get("claimed_machine_code").map_err(map_pg_err)?,
+        provider_task_id: row.try_get("provider_task_id").map_err(map_pg_err)?,
+        requested_by_user_id: row.try_get("requested_by_user_id").map_err(map_pg_err)?,
+        reason: row.try_get("reason").map_err(map_pg_err)?,
+        error_message: row.try_get("error_message").map_err(map_pg_err)?,
+        started_at: row.try_get("started_at").map_err(map_pg_err)?,
+        completed_at: row.try_get("completed_at").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+        ..Default::default()
     })
 }
 
@@ -687,6 +776,321 @@ impl PostgresStore {
             .await
             .map_err(map_pg_err)?;
         rows.iter().map(scan_hci_power_op).collect()
+    }
+
+    pub(crate) async fn pg_create_hci_vm_template(
+        &self,
+        mut t: domain::HCIVmTemplate,
+    ) -> StoreResult<domain::HCIVmTemplate> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO hci_vm_templates (
+                id, cluster_id, name, os_type, source_vm_id, source_vm_name,
+                source_snapshot_id, source_snapshot_name, target_group_id, clone_type, name_prefix,
+                project_ids, default_vcpu, min_vcpu, max_vcpu, default_memory_mb, min_memory_mb, max_memory_mb,
+                allow_downgrade_vcpu, max_cloned_vms, max_concurrent_cloning, auto_scale_enabled,
+                default_power_policy, reclaim_mode, reclaim_idle_hours, reclaim_force_delete,
+                enabled, description
+            ) VALUES (
+                $1,$2,$3,$4,$5,$6,
+                $7,$8,$9,$10,$11,
+                $12,$13,$14,$15,$16,$17,$18,
+                $19,$20,$21,$22,
+                $23,$24,$25,$26,
+                $27,$28
+            )
+            RETURNING created_at, updated_at
+            "#,
+        )
+        .bind(&t.id)
+        .bind(&t.cluster_id)
+        .bind(&t.name)
+        .bind(&t.os_type)
+        .bind(&t.source_vm_id)
+        .bind(&t.source_vm_name)
+        .bind(&t.source_snapshot_id)
+        .bind(&t.source_snapshot_name)
+        .bind(&t.target_group_id)
+        .bind(&t.clone_type)
+        .bind(&t.name_prefix)
+        .bind(Json(to_json_value(&t.project_ids)))
+        .bind(t.default_vcpu)
+        .bind(t.min_vcpu)
+        .bind(t.max_vcpu)
+        .bind(t.default_memory_mb)
+        .bind(t.min_memory_mb)
+        .bind(t.max_memory_mb)
+        .bind(t.allow_downgrade_vcpu)
+        .bind(t.max_cloned_vms)
+        .bind(t.max_concurrent_cloning)
+        .bind(t.auto_scale_enabled)
+        .bind(&t.default_power_policy)
+        .bind(&t.reclaim_mode)
+        .bind(t.reclaim_idle_hours)
+        .bind(t.reclaim_force_delete)
+        .bind(t.enabled)
+        .bind(&t.description)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        t.created_at = row.try_get("created_at").map_err(map_pg_err)?;
+        t.updated_at = row.try_get("updated_at").map_err(map_pg_err)?;
+        Ok(t)
+    }
+
+    pub(crate) async fn pg_update_hci_vm_template(
+        &self,
+        mut t: domain::HCIVmTemplate,
+    ) -> StoreResult<domain::HCIVmTemplate> {
+        let row = sqlx::query(
+            r#"
+            UPDATE hci_vm_templates SET
+                name = $2, os_type = $3, source_vm_id = $4, source_vm_name = $5,
+                source_snapshot_id = $6, source_snapshot_name = $7, target_group_id = $8,
+                clone_type = $9, name_prefix = $10, project_ids = $11,
+                default_vcpu = $12, min_vcpu = $13, max_vcpu = $14,
+                default_memory_mb = $15, min_memory_mb = $16, max_memory_mb = $17,
+                allow_downgrade_vcpu = $18, max_cloned_vms = $19, max_concurrent_cloning = $20,
+                auto_scale_enabled = $21, default_power_policy = $22, reclaim_mode = $23,
+                reclaim_idle_hours = $24, reclaim_force_delete = $25, enabled = $26,
+                description = $27, updated_at = NOW()
+            WHERE id = $1
+            RETURNING created_at, updated_at
+            "#,
+        )
+        .bind(&t.id)
+        .bind(&t.name)
+        .bind(&t.os_type)
+        .bind(&t.source_vm_id)
+        .bind(&t.source_vm_name)
+        .bind(&t.source_snapshot_id)
+        .bind(&t.source_snapshot_name)
+        .bind(&t.target_group_id)
+        .bind(&t.clone_type)
+        .bind(&t.name_prefix)
+        .bind(Json(to_json_value(&t.project_ids)))
+        .bind(t.default_vcpu)
+        .bind(t.min_vcpu)
+        .bind(t.max_vcpu)
+        .bind(t.default_memory_mb)
+        .bind(t.min_memory_mb)
+        .bind(t.max_memory_mb)
+        .bind(t.allow_downgrade_vcpu)
+        .bind(t.max_cloned_vms)
+        .bind(t.max_concurrent_cloning)
+        .bind(t.auto_scale_enabled)
+        .bind(&t.default_power_policy)
+        .bind(&t.reclaim_mode)
+        .bind(t.reclaim_idle_hours)
+        .bind(t.reclaim_force_delete)
+        .bind(t.enabled)
+        .bind(&t.description)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        t.created_at = row.try_get("created_at").map_err(map_pg_err)?;
+        t.updated_at = row.try_get("updated_at").map_err(map_pg_err)?;
+        Ok(t)
+    }
+
+    pub(crate) async fn pg_get_hci_vm_template(
+        &self,
+        id: &str,
+    ) -> StoreResult<domain::HCIVmTemplate> {
+        let sql =
+            format!("SELECT {HCI_TEMPLATE_SELECT_COLUMNS} FROM hci_vm_templates WHERE id = $1");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
+        scan_hci_vm_template(&row)
+    }
+
+    pub(crate) async fn pg_list_hci_vm_templates(
+        &self,
+        cluster_id: &str,
+    ) -> StoreResult<Vec<domain::HCIVmTemplate>> {
+        let rows = if !cluster_id.trim().is_empty() {
+            let sql = format!(
+                "SELECT {HCI_TEMPLATE_SELECT_COLUMNS} FROM hci_vm_templates WHERE cluster_id = $1 ORDER BY created_at ASC, name ASC"
+            );
+            sqlx::query(&sql)
+                .bind(cluster_id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_pg_err)?
+        } else {
+            let sql = format!(
+                "SELECT {HCI_TEMPLATE_SELECT_COLUMNS} FROM hci_vm_templates ORDER BY created_at ASC, name ASC"
+            );
+            sqlx::query(&sql)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_pg_err)?
+        };
+        rows.iter().map(scan_hci_vm_template).collect()
+    }
+
+    pub(crate) async fn pg_delete_hci_vm_template(&self, id: &str) -> StoreResult<()> {
+        let _ = sqlx::query("UPDATE machines SET hci_template_id = '' WHERE hci_template_id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
+        let res = sqlx::query("DELETE FROM hci_vm_templates WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn pg_create_hci_clone_operation(
+        &self,
+        mut op: domain::HCICloneOperation,
+    ) -> StoreResult<domain::HCICloneOperation> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO hci_clone_operations (
+                id, cluster_id, template_id, action, status, trigger_source, trigger_task_id,
+                source_vm_id, source_snapshot_id, clone_type, target_vm_name,
+                target_vcpu, target_memory_mb, target_project_ids, target_power_policy,
+                new_vm_id, new_mac_addresses, claimed_machine_code, provider_task_id,
+                requested_by_user_id, reason, error_message, started_at, completed_at
+            ) VALUES (
+                $1,$2,$3,$4,$5,$6,$7,
+                $8,$9,$10,$11,
+                $12,$13,$14,$15,
+                $16,$17,$18,$19,
+                $20,$21,$22,$23,$24
+            )
+            RETURNING created_at, updated_at
+            "#,
+        )
+        .bind(&op.id)
+        .bind(&op.cluster_id)
+        .bind(nullable_text(&op.template_id))
+        .bind(&op.action)
+        .bind(&op.status)
+        .bind(&op.trigger_source)
+        .bind(&op.trigger_task_id)
+        .bind(&op.source_vm_id)
+        .bind(&op.source_snapshot_id)
+        .bind(&op.clone_type)
+        .bind(&op.target_vm_name)
+        .bind(op.target_vcpu)
+        .bind(op.target_memory_mb)
+        .bind(Json(to_json_value(&op.target_project_ids)))
+        .bind(&op.target_power_policy)
+        .bind(&op.new_vm_id)
+        .bind(Json(to_json_value(&op.new_mac_addresses)))
+        .bind(&op.claimed_machine_code)
+        .bind(&op.provider_task_id)
+        .bind(&op.requested_by_user_id)
+        .bind(&op.reason)
+        .bind(&op.error_message)
+        .bind(op.started_at)
+        .bind(op.completed_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        op.created_at = row.try_get("created_at").map_err(map_pg_err)?;
+        op.updated_at = row.try_get("updated_at").map_err(map_pg_err)?;
+        Ok(op)
+    }
+
+    pub(crate) async fn pg_update_hci_clone_operation(
+        &self,
+        op: domain::HCICloneOperation,
+    ) -> StoreResult<()> {
+        let res = sqlx::query(
+            r#"
+            UPDATE hci_clone_operations SET
+                status = $2, target_vcpu = $3, target_memory_mb = $4,
+                new_vm_id = $5, new_mac_addresses = $6, claimed_machine_code = $7,
+                provider_task_id = $8, reason = $9, error_message = $10,
+                started_at = $11, completed_at = $12, updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(&op.id)
+        .bind(&op.status)
+        .bind(op.target_vcpu)
+        .bind(op.target_memory_mb)
+        .bind(&op.new_vm_id)
+        .bind(Json(to_json_value(&op.new_mac_addresses)))
+        .bind(&op.claimed_machine_code)
+        .bind(&op.provider_task_id)
+        .bind(&op.reason)
+        .bind(&op.error_message)
+        .bind(op.started_at)
+        .bind(op.completed_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn pg_get_hci_clone_operation(
+        &self,
+        id: &str,
+    ) -> StoreResult<domain::HCICloneOperation> {
+        let sql =
+            format!("SELECT {HCI_CLONE_OP_SELECT_COLUMNS} FROM hci_clone_operations WHERE id = $1");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
+        scan_hci_clone_op(&row)
+    }
+
+    pub(crate) async fn pg_list_hci_clone_operations(
+        &self,
+        cluster_id: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<domain::HCICloneOperation>> {
+        let limit = if limit == 0 || limit > 500 { 100 } else { limit };
+        let rows = if !cluster_id.trim().is_empty() {
+            let sql = format!(
+                "SELECT {HCI_CLONE_OP_SELECT_COLUMNS} FROM hci_clone_operations WHERE cluster_id = $1 ORDER BY created_at DESC LIMIT $2"
+            );
+            sqlx::query(&sql)
+                .bind(cluster_id)
+                .bind(limit as i64)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_pg_err)?
+        } else {
+            let sql = format!(
+                "SELECT {HCI_CLONE_OP_SELECT_COLUMNS} FROM hci_clone_operations ORDER BY created_at DESC LIMIT $1"
+            );
+            sqlx::query(&sql)
+                .bind(limit as i64)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_pg_err)?
+        };
+        rows.iter().map(scan_hci_clone_op).collect()
+    }
+
+    pub(crate) async fn pg_list_active_hci_clone_operations(
+        &self,
+    ) -> StoreResult<Vec<domain::HCICloneOperation>> {
+        let sql = format!(
+            "SELECT {HCI_CLONE_OP_SELECT_COLUMNS} FROM hci_clone_operations WHERE status IN ('pending', 'cloning', 'configuring', 'booting', 'waiting_claim') ORDER BY created_at ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(scan_hci_clone_op).collect()
     }
 
     pub(crate) async fn pg_upsert_system_alert(

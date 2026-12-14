@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { MonitorPlay, Power, PowerOff, RotateCw, Unlink } from 'lucide-react'
+import { Cpu, MonitorPlay, Power, PowerOff, RotateCw, Trash2, Unlink } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatTime } from '@/lib/api'
 import { useAuth } from '@/app/auth'
@@ -9,6 +9,7 @@ import type { Machine, Project } from '@/lib/types'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -38,6 +39,8 @@ export function MachineDetailDrawer({
   const canPowerOff = can('post/api/v1/machines/{machine_code}/power-off')
   const canReboot = can('post/api/v1/machines/{machine_code}/reboot')
   const canConsole = can('post/api/v1/machines/{machine_code}/console')
+  const canResizeSpec = can('put/api/v1/machines/{machine_code}/hci-spec')
+  const canDestroyClone = can('delete/api/v1/machines/{machine_code}/hci-clone')
 
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
@@ -48,6 +51,14 @@ export function MachineDetailDrawer({
   const [vmId, setVmId] = useState('')
   const [policy, setPolicy] = useState('elastic')
 
+  const [specVcpu, setSpecVcpu] = useState(4)
+  const [specMemGb, setSpecMemGb] = useState(8)
+  const [specReason, setSpecReason] = useState('')
+
+  const [destroyOpen, setDestroyOpen] = useState(false)
+  const [destroyForce, setDestroyForce] = useState(false)
+  const [destroyReason, setDestroyReason] = useState('')
+
   useEffect(() => {
     if (!machine) return
     setName(machine.name || machine.hostname || '')
@@ -57,6 +68,12 @@ export function MachineDetailDrawer({
     setClusterId(machine.hci_cluster_id || '')
     setVmId(machine.hci_vm_id || '')
     setPolicy(machine.hci_power_policy && machine.hci_power_policy !== 'unmanaged' ? machine.hci_power_policy : 'elastic')
+    setSpecVcpu(machine.hci_vcpu || 4)
+    setSpecMemGb(Math.max(1, Math.round((machine.hci_memory_mb || 8192) / 1024)))
+    setSpecReason('')
+    setDestroyOpen(false)
+    setDestroyForce(false)
+    setDestroyReason('')
   }, [machine])
 
   const { data: tasks = [] } = useQuery({
@@ -134,6 +151,34 @@ export function MachineDetailDrawer({
     onError: (e: Error) => toast.error(e.message),
   })
 
+  const resizeSpecMutation = useMutation({
+    mutationFn: () =>
+      api.resizeMachineHCISpec(machine!.machine_code, {
+        vcpu: Math.max(1, Number(specVcpu) || 1),
+        memory_mb: Math.max(512, Math.round((Number(specMemGb) || 1) * 1024)),
+        reason: specReason.trim(),
+      }),
+    onSuccess: () => {
+      toast.success('虚拟机规格已调整并同步')
+      setSpecReason('')
+      void qc.invalidateQueries({ queryKey: ['machines'] })
+      void qc.invalidateQueries({ queryKey: ['hci-clusters'] })
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  const destroyCloneMutation = useMutation({
+    mutationFn: () => api.destroyMachineHCIClone(machine!.machine_code, destroyForce, destroyReason.trim()),
+    onSuccess: () => {
+      toast.success('已发起动态克隆机销毁回收任务，稍后将从机器池移除')
+      setDestroyOpen(false)
+      void qc.invalidateQueries({ queryKey: ['machines'] })
+      void qc.invalidateQueries({ queryKey: ['hci-clusters'] })
+      onClose()
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
   const toggleProject = (pid: string) => {
     setSelectedProjects((prev) => (prev.includes(pid) ? prev.filter((id) => id !== pid) : [...prev, pid]))
   }
@@ -142,8 +187,13 @@ export function MachineDetailDrawer({
     <Sheet open={Boolean(machine)} onOpenChange={(v) => !v && onClose()}>
       <SheetContent className="flex w-full flex-col overflow-hidden sm:max-w-2xl data-[side=right]:sm:max-w-2xl">
         <SheetHeader>
-          <SheetTitle className="flex items-center gap-2">
+          <SheetTitle className="flex flex-wrap items-center gap-2">
             <span>{machine ? machineDisplayName(machine) : ''}</span>
+            {machine?.hci_is_cloned && (
+              <Badge className="bg-violet-600/15 text-violet-700 hover:bg-violet-600/20 dark:text-violet-300">
+                动态克隆机
+              </Badge>
+            )}
             {machine && <span className="font-mono text-xs font-normal text-muted-foreground">{machine.machine_code}</span>}
           </SheetTitle>
         </SheetHeader>
@@ -416,6 +466,77 @@ export function MachineDetailDrawer({
                   </div>
                 )}
               </div>
+
+              {/* 关机态规格改配 */}
+              {isHCIManaged(machine) && canResizeSpec && (
+                <div className="space-y-3 rounded-lg border p-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <Cpu className="size-3.5 text-muted-foreground" /> 关机态 CPU / 内存规格改配
+                    </span>
+                    {machine.hci_power_state !== 'stopped' && (
+                      <Badge variant="outline" className="text-[10px] text-amber-600">
+                        需先安全关机
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <Label className="text-xs">目标 vCPU (核)</Label>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={128}
+                        value={specVcpu}
+                        onChange={(e) => setSpecVcpu(Number(e.target.value))}
+                        disabled={machine.hci_power_state !== 'stopped'}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">目标内存 (GB)</Label>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={512}
+                        value={specMemGb}
+                        onChange={(e) => setSpecMemGb(Number(e.target.value))}
+                        disabled={machine.hci_power_state !== 'stopped'}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      value={specReason}
+                      onChange={(e) => setSpecReason(e.target.value)}
+                      placeholder="改配原因（可选）"
+                      disabled={machine.hci_power_state !== 'stopped'}
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => resizeSpecMutation.mutate()}
+                      disabled={machine.hci_power_state !== 'stopped' || resizeSpecMutation.isPending}
+                    >
+                      {resizeSpecMutation.isPending ? '调整中...' : '应用规格'}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {/* 动态克隆机安全销毁回收 */}
+              {isHCIManaged(machine) && machine.hci_is_cloned && canDestroyClone && (
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs">
+                  <div>
+                    <div className="font-medium text-destructive">销毁动态克隆机</div>
+                    <div className="text-muted-foreground">
+                      仅平台动态克隆生成的测试机支持此操作；将先断电并调用超融合删除 VM，再清理平台记录。
+                    </div>
+                  </div>
+                  <Button size="sm" variant="destructive" onClick={() => setDestroyOpen(true)}>
+                    <Trash2 className="mr-1 size-3.5" /> 销毁回收
+                  </Button>
+                </div>
+              )}
             </TabsContent>
 
             <TabsContent value="tasks" className="flex-1 overflow-auto pt-3">
@@ -460,6 +581,44 @@ export function MachineDetailDrawer({
           </Tabs>
         )}
       </SheetContent>
+
+      <Dialog open={destroyOpen} onOpenChange={setDestroyOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>销毁动态克隆测试机 · {machine ? machineDisplayName(machine) : ''}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 py-1 text-xs">
+            <p className="text-muted-foreground">
+              确认后将先对虚拟机 <span className="font-mono">{machine?.hci_vm_name || machine?.hci_vm_id}</span>{' '}
+              执行断电并向超融合发起删除，随后移除该测试机记录。
+            </p>
+            <label className="flex items-center gap-2">
+              <Checkbox checked={destroyForce} onCheckedChange={(v) => setDestroyForce(Boolean(v))} />
+              彻底删除（不进入超融合回收站）
+            </label>
+            <div className="space-y-1">
+              <Label>销毁原因（可选）</Label>
+              <Input
+                value={destroyReason}
+                onChange={(e) => setDestroyReason(e.target.value)}
+                placeholder="如：版本回归完成释放临时克隆机"
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDestroyOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={() => destroyCloneMutation.mutate()}
+              disabled={destroyCloneMutation.isPending}
+            >
+              {destroyCloneMutation.isPending ? '销毁中...' : '确认销毁'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </Sheet>
   )
 }

@@ -962,6 +962,8 @@ fn is_tester_default_api(a: &domain::APIRoute) -> bool {
         || a.path.starts_with("/api/v1/git-credentials")
         || a.path.starts_with("/api/v1/webhooks")
         || a.path.ends_with("/self-update")
+        || a.path.ends_with("/hci-spec")
+        || a.path.ends_with("/hci-clone")
         || (a.method.eq_ignore_ascii_case("DELETE") && a.path == "/api/v1/machines/{machine_code}")
     {
         return false;

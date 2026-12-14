@@ -38,6 +38,8 @@ struct MemState {
     favorites: HashMap<String, HashMap<String, DateTime<Utc>>>,
     hci_clusters: HashMap<String, domain::HCICluster>,
     hci_power_ops: HashMap<String, domain::HCIPowerOperation>,
+    hci_vm_templates: HashMap<String, domain::HCIVmTemplate>,
+    hci_clone_ops: HashMap<String, domain::HCICloneOperation>,
     system_alerts: HashMap<String, domain::SystemAlert>,
 }
 
@@ -408,6 +410,8 @@ impl Store for MemoryStore {
             return Err(StoreError::NotFound);
         }
         st.hci_power_ops.retain(|_, op| op.cluster_id != id);
+        st.hci_vm_templates.retain(|_, t| t.cluster_id != id);
+        st.hci_clone_ops.retain(|_, op| op.cluster_id != id);
         for m in st.machines.values_mut() {
             if m.hci_cluster_id == id {
                 m.hci_cluster_id.clear();
@@ -488,6 +492,161 @@ impl Store for MemoryStore {
             .hci_power_ops
             .values()
             .filter(|op| domain::is_active_hci_operation_status(&op.status))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(out)
+    }
+
+    // --- HCI Dynamic Clone Templates & Operations ---
+
+    async fn create_hci_vm_template(
+        &self,
+        mut tpl: domain::HCIVmTemplate,
+    ) -> StoreResult<domain::HCIVmTemplate> {
+        let mut st = self.state.write().unwrap();
+        if st.hci_vm_templates.values().any(|t| {
+            t.cluster_id == tpl.cluster_id && t.name.eq_ignore_ascii_case(&tpl.name)
+        }) {
+            return Err(StoreError::Conflict);
+        }
+        let now = Utc::now();
+        tpl.created_at = now;
+        tpl.updated_at = now;
+        st.hci_vm_templates.insert(tpl.id.clone(), tpl.clone());
+        Ok(tpl)
+    }
+
+    async fn update_hci_vm_template(
+        &self,
+        mut tpl: domain::HCIVmTemplate,
+    ) -> StoreResult<domain::HCIVmTemplate> {
+        let mut st = self.state.write().unwrap();
+        let created_at = st
+            .hci_vm_templates
+            .get(&tpl.id)
+            .ok_or(StoreError::NotFound)?
+            .created_at;
+        if st.hci_vm_templates.iter().any(|(id, other)| {
+            id != &tpl.id
+                && other.cluster_id == tpl.cluster_id
+                && other.name.eq_ignore_ascii_case(&tpl.name)
+        }) {
+            return Err(StoreError::Conflict);
+        }
+        tpl.created_at = created_at;
+        tpl.updated_at = Utc::now();
+        st.hci_vm_templates.insert(tpl.id.clone(), tpl.clone());
+        Ok(tpl)
+    }
+
+    async fn get_hci_vm_template(&self, id: &str) -> StoreResult<domain::HCIVmTemplate> {
+        let st = self.state.read().unwrap();
+        st.hci_vm_templates
+            .get(id)
+            .cloned()
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn list_hci_vm_templates(
+        &self,
+        cluster_id: &str,
+    ) -> StoreResult<Vec<domain::HCIVmTemplate>> {
+        let st = self.state.read().unwrap();
+        let mut out: Vec<_> = st
+            .hci_vm_templates
+            .values()
+            .filter(|t| cluster_id.is_empty() || t.cluster_id == cluster_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(out)
+    }
+
+    async fn delete_hci_vm_template(&self, id: &str) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        if st.hci_vm_templates.remove(id).is_none() {
+            return Err(StoreError::NotFound);
+        }
+        for m in st.machines.values_mut() {
+            if m.hci_template_id == id {
+                m.hci_template_id.clear();
+            }
+        }
+        for op in st.hci_clone_ops.values_mut() {
+            if op.template_id == id {
+                op.template_id.clear();
+            }
+        }
+        Ok(())
+    }
+
+    async fn create_hci_clone_operation(
+        &self,
+        mut op: domain::HCICloneOperation,
+    ) -> StoreResult<domain::HCICloneOperation> {
+        let mut st = self.state.write().unwrap();
+        let now = Utc::now();
+        op.created_at = now;
+        op.updated_at = now;
+        st.hci_clone_ops.insert(op.id.clone(), op.clone());
+        Ok(op)
+    }
+
+    async fn update_hci_clone_operation(
+        &self,
+        mut op: domain::HCICloneOperation,
+    ) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        let created_at = st
+            .hci_clone_ops
+            .get(&op.id)
+            .ok_or(StoreError::NotFound)?
+            .created_at;
+        op.created_at = created_at;
+        op.updated_at = Utc::now();
+        st.hci_clone_ops.insert(op.id.clone(), op);
+        Ok(())
+    }
+
+    async fn get_hci_clone_operation(&self, id: &str) -> StoreResult<domain::HCICloneOperation> {
+        let st = self.state.read().unwrap();
+        st.hci_clone_ops
+            .get(id)
+            .cloned()
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn list_hci_clone_operations(
+        &self,
+        cluster_id: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<domain::HCICloneOperation>> {
+        let st = self.state.read().unwrap();
+        let limit = if limit == 0 || limit > 500 { 100 } else { limit };
+        let mut out: Vec<_> = st
+            .hci_clone_ops
+            .values()
+            .filter(|op| cluster_id.is_empty() || op.cluster_id == cluster_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    async fn list_active_hci_clone_operations(
+        &self,
+    ) -> StoreResult<Vec<domain::HCICloneOperation>> {
+        let st = self.state.read().unwrap();
+        let mut out: Vec<_> = st
+            .hci_clone_ops
+            .values()
+            .filter(|op| domain::is_active_hci_clone_status(&op.status))
             .cloned()
             .collect();
         out.sort_by(|a, b| a.created_at.cmp(&b.created_at));

@@ -7,6 +7,7 @@ import {
   Eye,
   FolderTree,
   History,
+  Layers,
   Pencil,
   Play,
   Plus,
@@ -18,7 +19,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatTime } from '@/lib/api'
-import type { HCICluster, HCIReconcilePreview } from '@/lib/types'
+import type { HCICluster, HCIReconcilePreview, HCISyncResult } from '@/lib/types'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -34,11 +35,22 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { HelpTip } from '@/shared/help-tip'
 import { StatusBadge } from '@/shared/status-badge'
+import { HCICloneTemplatesDrawer } from './hci-clone-templates-drawer'
 
 const PROVIDER_LABELS: Record<string, string> = {
   sangfor_scp: '深信服 SCP 直连',
   generic_http: '标准 HTTP 适配器',
   mock: 'Mock 演练驱动',
+}
+
+const AUTH_LABELS: Record<string, string> = {
+  sangfor_ec2: 'EC2 AK/SK',
+  sangfor_token: 'RSA Token',
+  bearer_token: 'Bearer',
+  api_key: 'API Key',
+  basic: 'Basic',
+  custom_headers: '自定义头',
+  none: '无鉴权',
 }
 
 const AUTH_OPTIONS_BY_PROVIDER: Record<string, Array<{ value: string; label: string }>> = {
@@ -75,6 +87,8 @@ interface ClusterFormState {
   group_id: string
   az_id: string
   project_id: string
+  region: string
+  service: string
   include_child_groups: boolean
   auto_bind_enabled: boolean
   auto_bind_default_policy: string
@@ -112,6 +126,8 @@ function defaultForm(): ClusterFormState {
     group_id: '',
     az_id: '',
     project_id: '',
+    region: 'cn-south-1',
+    service: 'open-api',
     include_child_groups: true,
     auto_bind_enabled: false,
     auto_bind_default_policy: 'elastic',
@@ -150,6 +166,8 @@ function clusterToForm(c: HCICluster): ClusterFormState {
     group_id: String(opts.group_id || ''),
     az_id: String(opts.az_id || ''),
     project_id: String(opts.project_id || ''),
+    region: String(opts.region || 'cn-south-1'),
+    service: String(opts.service || 'open-api'),
     include_child_groups: opts.include_child_groups !== false,
     auto_bind_enabled: Boolean(opts.auto_bind_enabled),
     auto_bind_default_policy: String(opts.auto_bind_default_policy || 'elastic'),
@@ -183,9 +201,15 @@ export default function HciClustersPage() {
   const [vmsCluster, setVmsCluster] = useState<HCICluster | null>(null)
   const [opsCluster, setOpsCluster] = useState<HCICluster | null>(null)
   const [groupsCluster, setGroupsCluster] = useState<HCICluster | null>(null)
+  const [cloneCluster, setCloneCluster] = useState<HCICluster | null>(null)
   const [previewData, setPreviewData] = useState<HCIReconcilePreview | null>(null)
   const [deletingCluster, setDeletingCluster] = useState<HCICluster | null>(null)
   const [forceDelete, setForceDelete] = useState(false)
+
+  const [syncTarget, setSyncTarget] = useState<HCICluster | null>(null)
+  const [syncAutoBind, setSyncAutoBind] = useState(true)
+  const [syncDefaultPolicy, setSyncDefaultPolicy] = useState('elastic')
+  const [syncResult, setSyncResult] = useState<HCISyncResult | null>(null)
 
   const { data: vms = [], isFetching: loadingVMs, refetch: refetchVMs } = useQuery({
     queryKey: ['hci-cluster-vms', vmsCluster?.id],
@@ -207,15 +231,26 @@ export default function HciClustersPage() {
 
   const saveMutation = useMutation({
     mutationFn: () => {
+      // 保留原有高级 provider_options 字段（如 signed_headers / include_query_string / use_cookie / mock_*），避免编辑覆盖丢失
       const provider_options: Record<string, unknown> = {
+        ...(editing?.provider_options || {}),
         include_child_groups: form.include_child_groups,
         auto_bind_enabled: form.auto_bind_enabled,
         auto_bind_default_policy: form.auto_bind_default_policy,
       }
-      if (form.group_name.trim()) provider_options.group_name = form.group_name.trim()
-      if (form.group_id.trim()) provider_options.group_id = form.group_id.trim()
-      if (form.az_id.trim()) provider_options.az_id = form.az_id.trim()
-      if (form.project_id.trim()) provider_options.project_id = form.project_id.trim()
+      const setOrDelete = (key: string, val: string) => {
+        const trimmed = val.trim()
+        if (trimmed) provider_options[key] = trimmed
+        else delete provider_options[key]
+      }
+      setOrDelete('group_name', form.group_name)
+      setOrDelete('group_id', form.group_id)
+      setOrDelete('az_id', form.az_id)
+      setOrDelete('project_id', form.project_id)
+      if (form.provider_type === 'sangfor_scp') {
+        setOrDelete('region', form.region || 'cn-south-1')
+        setOrDelete('service', form.service || 'open-api')
+      }
 
       const payload: Record<string, unknown> = {
         name: form.name.trim(),
@@ -244,8 +279,8 @@ export default function HciClustersPage() {
         graceful_shutdown_timeout_seconds: Number(form.graceful_shutdown_timeout_seconds),
         warm_standby_count: Number(form.warm_standby_count),
       }
-      if (form.auth_secret.trim()) {
-        payload.auth_secret = form.auth_secret.trim()
+      if (form.auth_secret.length > 0) {
+        payload.auth_secret = form.auth_type === 'sangfor_token' ? form.auth_secret : form.auth_secret.trim()
       }
       return editing ? api.updateHCICluster(editing.id, payload) : api.createHCICluster(payload)
     },
@@ -262,17 +297,24 @@ export default function HciClustersPage() {
     onSuccess: (res) => {
       const cap = res.capacity
       const extra = cap ? ` · 可用 ${cap.available_vcpu}/${cap.total_vcpu} vCPU` : ''
-      toast.success(`${res.health.message || '连接成功'}${res.health.provider_version ? ` (${res.health.provider_version})` : ''}${extra}`)
+      const prof = res.health.raw?.ec2_profile ? ` · 签名 ${String(res.health.raw.ec2_profile)}` : ''
+      toast.success(
+        `${res.health.message || '连接成功'}${res.health.provider_version ? ` (${res.health.provider_version})` : ''}${prof}${extra}`,
+      )
       void qc.invalidateQueries({ queryKey: ['hci-clusters'] })
     },
     onError: (e: Error) => toast.error(e.message),
   })
 
   const syncMutation = useMutation({
-    mutationFn: ({ id, autoBind }: { id: string; autoBind: boolean }) => api.syncHCICluster(id, autoBind),
+    mutationFn: ({ id, autoBind, defaultPolicy }: { id: string; autoBind: boolean; defaultPolicy?: string }) =>
+      api.syncHCICluster(id, autoBind, defaultPolicy || ''),
     onSuccess: (res) => {
+      setSyncResult(res)
+      const delCount = res.deleted_machines?.length ?? res.unbound_deleted.length
       toast.success(
         `已同步 ${res.synced_vms} 台 VM，刷新 ${res.updated_machines} 台机器，自动绑定 ${res.auto_bound.length} 台` +
+          (delCount > 0 ? `，清理已删 ${delCount} 台` : '') +
           (res.mac_mismatches.length > 0 ? `，MAC 冲突 ${res.mac_mismatches.length} 台` : ''),
       )
       void qc.invalidateQueries({ queryKey: ['hci-clusters'] })
@@ -293,7 +335,9 @@ export default function HciClustersPage() {
     mutationFn: (id: string) => api.runHCIReconcile(id),
     onSuccess: (data) => {
       toast.success(
-        `编排完成：计划开机 ${data.planned_boots.length}，驱逐 ${data.planned_evictions.length}，空闲回收 ${data.planned_idle_shutdowns.length}`,
+        `编排完成：开机 ${data.planned_boots.length}，驱逐 ${data.planned_evictions.length}，空闲回收 ${data.planned_idle_shutdowns.length}` +
+          ((data.planned_clones?.length || 0) > 0 ? `，动态克隆 ${data.planned_clones?.length}` : '') +
+          ((data.planned_reclaims?.length || 0) > 0 ? `，销毁回收 ${data.planned_reclaims?.length}` : ''),
       )
       setPreviewData(data)
       void qc.invalidateQueries({ queryKey: ['hci-clusters'] })
@@ -326,6 +370,13 @@ export default function HciClustersPage() {
     setEditorOpen(true)
   }
 
+  const openSyncDialog = (c: HCICluster) => {
+    setSyncTarget(c)
+    setSyncAutoBind(true)
+    setSyncDefaultPolicy(String(c.provider_options?.auto_bind_default_policy || 'elastic'))
+    setSyncResult(null)
+  }
+
   const authOptions = AUTH_OPTIONS_BY_PROVIDER[form.provider_type] || AUTH_OPTIONS_BY_PROVIDER.generic_http
 
   return (
@@ -333,7 +384,7 @@ export default function HciClustersPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <h1 className="text-2xl font-semibold tracking-tight">超融合集群</h1>
-          <HelpTip content="接入深信服 SCP、标准 HTTP 适配器或 Mock 演练集群，按实盘开机核数自动调度虚拟机的按需拉起、跨系统空闲置换与空闲冷却回收；凭据以 AES-256-GCM 加密存储。" />
+          <HelpTip content="接入深信服 SCP、标准 HTTP 适配器或 Mock 演练集群，支持按实盘开机核数自动调度虚拟机的按需拉起、跨系统空闲置换、动态克隆扩容与双阶段回收；凭据以 AES-256-GCM 加密存储。" />
         </div>
         <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" onClick={() => refetch()} disabled={isFetching}>
@@ -359,11 +410,16 @@ export default function HciClustersPage() {
         <div className="grid gap-4 md:grid-cols-2">
           {clusters.map((c) => {
             const cap = c.last_capacity_snapshot
+            const summary = c.managed_summary
             const vcpuPct = cap && cap.total_vcpu > 0 ? Math.min(100, Math.round((cap.allocated_vcpu / cap.total_vcpu) * 100)) : 0
             const memPct =
               cap && cap.total_memory_mb > 0
                 ? Math.min(100, Math.round((cap.allocated_memory_mb / cap.total_memory_mb) * 100))
                 : 0
+            const budgetPct =
+              c.max_vcpu_budget && c.max_vcpu_budget > 0 && summary
+                ? Math.min(100, Math.round((summary.managed_used_vcpu / c.max_vcpu_budget) * 100))
+                : null
             const groupLabel = String(c.provider_options?.group_name || c.provider_options?.group_id || '')
 
             return (
@@ -373,6 +429,11 @@ export default function HciClustersPage() {
                     <div className="flex flex-wrap items-center gap-1.5">
                       <CardTitle className="text-base">{c.name}</CardTitle>
                       <Badge variant="outline">{PROVIDER_LABELS[c.provider_type] || c.provider_type}</Badge>
+                      {c.provider_type !== 'mock' && (
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          {AUTH_LABELS[c.auth_type] || c.auth_type}
+                        </Badge>
+                      )}
                       <Badge variant={c.enabled ? 'secondary' : 'outline'}>{c.enabled ? '已启用' : '已停用'}</Badge>
                       {c.auto_schedule_enabled && (
                         <Badge className="bg-emerald-600/15 text-emerald-700 hover:bg-emerald-600/20 dark:text-emerald-300">
@@ -406,13 +467,31 @@ export default function HciClustersPage() {
 
                 <CardContent className="flex flex-1 flex-col justify-between gap-4">
                   <div className="space-y-3">
+                    {summary && (
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                        <span>
+                          已纳管 <strong className="text-foreground">{summary.total}</strong> 台
+                        </span>
+                        <span>· 运行 {summary.running}</span>
+                        {summary.starting > 0 && <span>· 启动中 {summary.starting}</span>}
+                        <span>· 关机 {summary.stopped}</span>
+                        {summary.cloned > 0 && (
+                          <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                            动态克隆机 {summary.cloned}
+                          </Badge>
+                        )}
+                      </div>
+                    )}
+
                     {cap ? (
                       <div className="space-y-2 rounded-lg border bg-muted/30 p-3 text-xs">
                         <div className="flex items-center justify-between">
                           <span className="inline-flex items-center gap-1 font-medium">
                             <Cpu className="size-3.5 text-muted-foreground" />
                             实盘已占 vCPU
-                            <HelpTip content="分子为该可用区当前实际开机云主机总核数（不含已关机机）；分母为超融合可用区可分配上限。" />
+                            <HelpTip
+                              content={`分子为该可用区当前实际开机云主机总核数（不含已关机机）；分母为超融合可分配上限${cap.vcpu_capacity_source ? `（来源: ${cap.vcpu_capacity_source}）` : ''}。`}
+                            />
                           </span>
                           <span className="font-mono tabular-nums">
                             {cap.allocated_vcpu} / {cap.total_vcpu} 核（余 {cap.available_vcpu}）
@@ -420,8 +499,22 @@ export default function HciClustersPage() {
                         </div>
                         <Progress value={vcpuPct} className="h-1.5" />
 
+                        {budgetPct !== null && summary && (
+                          <div className="space-y-1 pt-0.5">
+                            <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                              <span>平台预算占用 (受管开机)</span>
+                              <span className="font-mono tabular-nums">
+                                {summary.managed_used_vcpu} / {c.max_vcpu_budget} 核
+                              </span>
+                            </div>
+                            <Progress value={budgetPct} className="h-1" />
+                          </div>
+                        )}
+
                         <div className="flex items-center justify-between pt-1">
-                          <span className="text-muted-foreground">内存占用</span>
+                          <span className="text-muted-foreground">
+                            物理内存（余 {(cap.available_memory_mb / 1024).toFixed(1)} GB）
+                          </span>
                           <span className="font-mono tabular-nums">
                             {(cap.allocated_memory_mb / 1024).toFixed(1)} / {(cap.total_memory_mb / 1024).toFixed(1)} GB
                           </span>
@@ -430,6 +523,12 @@ export default function HciClustersPage() {
 
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-muted-foreground">
                           <span>运行中 VM: {cap.running_vm_count} 台</span>
+                          {(cap.physical_cpu_cores || 0) > 0 && (
+                            <span>
+                              物理/逻辑核: {cap.physical_cpu_cores}/{cap.logical_cpu_cores || cap.physical_cpu_cores}
+                              {(cap.host_count || 0) > 0 ? ` (${cap.host_count}主机)` : ''}
+                            </span>
+                          )}
                           {cap.cpu_usage_percent !== undefined && (
                             <span>
                               物理 CPU: {cap.cpu_usage_percent.toFixed(1)}% / 熔断 {c.max_cpu_usage_percent}%
@@ -468,13 +567,11 @@ export default function HciClustersPage() {
                     >
                       <Wifi className="mr-1 size-3.5" /> 测试连接
                     </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => syncMutation.mutate({ id: c.id, autoBind: true })}
-                      disabled={syncMutation.isPending}
-                    >
-                      <CheckCircle2 className="mr-1 size-3.5" /> 同步并自动绑定
+                    <Button size="sm" variant="outline" onClick={() => openSyncDialog(c)}>
+                      <CheckCircle2 className="mr-1 size-3.5" /> 同步绑定
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => setCloneCluster(c)}>
+                      <Layers className="mr-1 size-3.5" /> 动态克隆
                     </Button>
                     <Button size="sm" variant="outline" onClick={() => setVmsCluster(c)}>
                       <Server className="mr-1 size-3.5" /> VM 清单
@@ -644,8 +741,42 @@ export default function HciClustersPage() {
                       placeholder="留空自动从目标分组推导"
                     />
                   </div>
-                  <div className="flex items-center justify-between pt-5">
-                    <Label>包含子分组</Label>
+                  <div className="space-y-1.5">
+                    <Label>租户 / 项目 ID (project_id，可选)</Label>
+                    <Input
+                      value={form.project_id}
+                      onChange={(e) => setForm({ ...form, project_id: e.target.value })}
+                      placeholder="租户账号可按需指定"
+                    />
+                  </div>
+                  {form.auth_type === 'sangfor_ec2' && (
+                    <>
+                      <div className="space-y-1.5">
+                        <Label className="inline-flex items-center gap-1">
+                          EC2 Region
+                          <HelpTip content="深信服 SCP AWS4 签名域，默认 cn-south-1。" />
+                        </Label>
+                        <Input
+                          value={form.region}
+                          onChange={(e) => setForm({ ...form, region: e.target.value })}
+                          placeholder="cn-south-1"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label className="inline-flex items-center gap-1">
+                          EC2 Service
+                          <HelpTip content="深信服 SCP 开放 API 服务名，默认 open-api（驱动会自动探测兼容 sdk-api）。" />
+                        </Label>
+                        <Input
+                          value={form.service}
+                          onChange={(e) => setForm({ ...form, service: e.target.value })}
+                          placeholder="open-api"
+                        />
+                      </div>
+                    </>
+                  )}
+                  <div className="flex items-center justify-between pt-2 sm:col-span-2">
+                    <Label>包含子分组虚拟机</Label>
                     <Switch
                       checked={form.include_child_groups}
                       onCheckedChange={(v) => setForm({ ...form, include_child_groups: v })}
@@ -679,7 +810,7 @@ export default function HciClustersPage() {
                 <div className="flex items-center justify-between rounded-md border px-3 py-2">
                   <Label className="inline-flex items-center gap-1">
                     新机自动 MAC 绑定
-                    <HelpTip content="开启后，后台周期同步时会自动将未托管且 MAC 唯一匹配的测试机绑定到对应 VM。" />
+                    <HelpTip content="开启后，后台周期同步时会自动将未托管且 MAC（或旧版 MAC-MD5）唯一匹配的测试机绑定到对应 VM。" />
                   </Label>
                   <Switch
                     checked={form.auto_bind_enabled}
@@ -822,6 +953,104 @@ export default function HciClustersPage() {
         </DialogContent>
       </Dialog>
 
+      {/* 同步与 MAC 自动绑定 Dialog */}
+      <Dialog open={Boolean(syncTarget)} onOpenChange={(v) => !v && setSyncTarget(null)}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>同步虚拟机与 MAC 自动绑定 · {syncTarget?.name}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 text-xs">
+            <div className="flex items-center justify-between rounded-md border px-3 py-2.5">
+              <div>
+                <div className="font-medium">自动绑定未托管测试机</div>
+                <div className="text-muted-foreground">
+                  优先明文 MAC 精确 1:1 匹配；兼容旧版 Agent 的 4 格式 MAC-MD5 反推，严禁在集群提供 MAC 时按 IP 误绑。
+                </div>
+              </div>
+              <Switch checked={syncAutoBind} onCheckedChange={setSyncAutoBind} />
+            </div>
+            {syncAutoBind && (
+              <div className="space-y-1.5">
+                <Label>自动绑定后默认电源策略</Label>
+                <Select value={syncDefaultPolicy} onValueChange={setSyncDefaultPolicy}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="elastic">弹性调度 (elastic)</SelectItem>
+                    <SelectItem value="always_on">常驻保护 (always_on)</SelectItem>
+                    <SelectItem value="manual">仅手动控制 (manual)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+
+            {syncResult && (
+              <div className="space-y-2 rounded-lg border bg-muted/20 p-3">
+                <div className="font-medium">
+                  同步完成：发现 {syncResult.synced_vms} 台 VM · 更新 {syncResult.updated_machines} 台 · 新绑定{' '}
+                  {syncResult.auto_bound.length} 台 · 清理已删 {syncResult.deleted_machines?.length ?? 0} 台
+                </div>
+                {syncResult.auto_bound.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-muted-foreground">自动绑定明细：</div>
+                    {syncResult.auto_bound.map((b) => (
+                      <div key={b.machine_code} className="flex items-center justify-between rounded border px-2 py-1">
+                        <span>
+                          {b.machine_name || b.machine_code} → {b.vm_name}
+                        </span>
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          {b.match_by}
+                        </Badge>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {(syncResult.deleted_machines || []).length > 0 && (
+                  <div className="space-y-1 text-amber-700 dark:text-amber-300">
+                    <div>已确认远端删除并清理：</div>
+                    {(syncResult.deleted_machines || []).map((d) => (
+                      <div key={d.machine_code}>
+                        • {d.machine_name} ({d.vm_name || d.vm_id})：{d.reason}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {(syncResult.missing_vm_codes || []).length > 0 && (
+                  <div className="text-amber-700 dark:text-amber-300">
+                    未出现在受控分组（保守保留）：{syncResult.missing_vm_codes?.join(', ')}
+                  </div>
+                )}
+                {syncResult.mac_mismatches.length > 0 && (
+                  <div className="text-destructive">MAC 冲突告警：{syncResult.mac_mismatches.join(', ')}</div>
+                )}
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setSyncTarget(null)}>
+              关闭
+            </Button>
+            <Button
+              onClick={() =>
+                syncTarget &&
+                syncMutation.mutate({
+                  id: syncTarget.id,
+                  autoBind: syncAutoBind,
+                  defaultPolicy: syncDefaultPolicy,
+                })
+              }
+              disabled={syncMutation.isPending}
+            >
+              {syncMutation.isPending ? '同步中...' : '立即同步'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 动态克隆模板与流水 Drawer */}
+      <HCICloneTemplatesDrawer cluster={cloneCluster} onClose={() => setCloneCluster(null)} />
+
       {/* VM 清单 Sheet */}
       <Sheet open={Boolean(vmsCluster)} onOpenChange={(v) => !v && setVmsCluster(null)}>
         <SheetContent className="flex w-full flex-col sm:max-w-3xl data-[side=right]:sm:max-w-3xl">
@@ -872,7 +1101,15 @@ export default function HciClustersPage() {
                     </TableCell>
                     <TableCell className="text-xs">
                       {vm.bound_machine_code ? (
-                        <Badge variant="secondary">{vm.bound_machine_name || vm.bound_machine_code}</Badge>
+                        <div className="space-y-0.5">
+                          <Badge variant="secondary">{vm.bound_machine_name || vm.bound_machine_code}</Badge>
+                          {vm.bound_os_type && (
+                            <div className="text-[10px] text-muted-foreground">
+                              {vm.bound_os_type}
+                              {vm.bound_power_policy ? ` · ${vm.bound_power_policy}` : ''}
+                            </div>
+                          )}
+                        </div>
                       ) : (
                         <span className="text-muted-foreground">未绑定</span>
                       )}
@@ -985,7 +1222,7 @@ export default function HciClustersPage() {
         </SheetContent>
       </Sheet>
 
-      {/* Dry-Run 演练预览 Dialog */}
+      {/* Dry-Run 演练预览 / 执行结果 Dialog */}
       <Dialog open={Boolean(previewData)} onOpenChange={(v) => !v && setPreviewData(null)}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
           <DialogHeader>
@@ -1052,6 +1289,67 @@ export default function HciClustersPage() {
                   )}
                 </div>
               ))}
+
+              {/* 计划自动动态克隆 */}
+              <div className="space-y-1.5">
+                <div className="font-medium">
+                  计划自动动态克隆扩容（{(previewData.planned_clones || []).length}）
+                </div>
+                {(previewData.planned_clones || []).length === 0 ? (
+                  <div className="rounded border border-dashed px-3 py-2 text-muted-foreground">无</div>
+                ) : (
+                  <div className="space-y-1">
+                    {(previewData.planned_clones || []).map((c, idx) => (
+                      <div key={c.target_vm_name + idx} className="flex items-center justify-between rounded border px-3 py-2">
+                        <div>
+                          <span className="font-medium">{c.target_vm_name}</span>{' '}
+                          <span className="text-muted-foreground">
+                            (模板 {c.template_name} · {c.os_type} · {c.vcpu}c/{(c.memory_mb / 1024).toFixed(0)}G)
+                          </span>
+                          <div className="text-[11px] text-muted-foreground">{c.reason}</div>
+                        </div>
+                        <Badge variant="secondary">{c.clone_type}</Badge>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 计划克隆机第二阶段销毁回收 */}
+              <div className="space-y-1.5">
+                <div className="font-medium">
+                  计划克隆机超期销毁回收（{(previewData.planned_reclaims || []).length}）
+                </div>
+                {(previewData.planned_reclaims || []).length === 0 ? (
+                  <div className="rounded border border-dashed px-3 py-2 text-muted-foreground">无</div>
+                ) : (
+                  <div className="space-y-1">
+                    {(previewData.planned_reclaims || []).map((r) => (
+                      <div key={r.machine_code} className="flex items-center justify-between rounded border px-3 py-2">
+                        <div>
+                          <span className="font-medium">{r.machine_name}</span>{' '}
+                          <span className="text-muted-foreground">(已停机 {r.stopped_hours}h)</span>
+                          <div className="text-[11px] text-muted-foreground">{r.reason}</div>
+                        </div>
+                        <Badge variant="destructive">{r.force_delete ? '彻底删除' : '软删进回收站'}</Badge>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {(previewData.deleted_machines || []).length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="font-medium">本次同步已清理的远端删机（{previewData.deleted_machines?.length}）</div>
+                  <div className="space-y-1">
+                    {(previewData.deleted_machines || []).map((d) => (
+                      <div key={d.machine_code} className="rounded border px-3 py-2 text-muted-foreground">
+                        {d.machine_name} ({d.vm_name || d.vm_id})：{d.reason}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
           <DialogFooter>
