@@ -1,6 +1,8 @@
 .git
 .gitignore
 bin/
+target/
+tests/
 examples/
 web/node_modules/
 web/dist/

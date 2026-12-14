@@ -1,8 +1,8 @@
-# testx-ng — 中心化测试框架编排内核与能力驱动控制台（Go + React）
+# testx-ng — 中心化测试框架编排内核与能力驱动控制台（Rust + React）
 
 新一代 `testx` 是语言无关、契约驱动的中心化测试执行平台内核与 Web 控制台：
 
-- **技术栈**：Go 1.23+（`chi/v5` + `huma/v2` OpenAPI 3.1 + `pgx/v5` PostgreSQL 16）+ React 19 / TypeScript / Vite / Tailwind CSS v4。
+- **技术栈**：Rust（`Axum 0.8` + `utoipa` OpenAPI 3.1 / Scalar UI + `sqlx 0.8` PostgreSQL 16 + `casbin` RBAC + `rustls`）+ React 19 / TypeScript / Vite / Tailwind CSS v4。
 - **权威 OpenAPI 3.1 契约**：
   - [`api/openapi/open-run-v1.yaml`](./api/openapi/open-run-v1.yaml)（v1.2.0）：开放给任意测试框架直连的 HTTP 协议（Core、平台原生 `xrun` 用例队列 `cases:register` / `batches:claim` / `heartbeat` / `settle`、`cases:batch`、多机 `shards` 分片产物、`custom_coordinator`）。
   - [`api/openapi/agent-bridge-v1.yaml`](./api/openapi/agent-bridge-v1.yaml)（v1.2.0）：与 [jeremyyang0/pzagent-ng](https://github.com/jeremyyang0/pzagent-ng) 之间的单机桥接协议。
@@ -15,7 +15,7 @@
 > 关联项目：[jeremyyang0/pzproc](https://github.com/jeremyyang0/pzproc)（Rust 进程树底座 & Python SDK） · [jeremyyang0/pzagent-ng](https://github.com/jeremyyang0/pzagent-ng)（Rust 单机桥接端）
 > 生产切流与旧架构下线指南：[`docs/MIGRATION_CUTOVER.md`](./docs/MIGRATION_CUTOVER.md)
 
-## Docker Compose 一键启动（Go 内核 + React 控制台 + PostgreSQL 16）
+## Docker Compose 一键启动（Rust 内核 + React 控制台 + PostgreSQL 16）
 
 ```bash
 docker compose up -d --build
@@ -26,9 +26,9 @@ docker compose up -d --build
 ## 本地开发
 
 ```bash
-# 1. 运行 Go 后端单元测试 & 启动（未配 TESTX_DATABASE_URL 时自动使用内存存储）
-go test ./...
-go run ./cmd/server
+# 1. 运行 Rust 后端单元与集成测试 & 启动（未配 TESTX_DATABASE_URL 时自动使用内存存储）
+cargo test
+cargo run --bin testx
 
 # 2. 启动前端开发服务
 cd web && npm install && npm run dev

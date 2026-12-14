@@ -1,0 +1,1304 @@
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::Duration;
+use tokio::sync::{Mutex, Notify};
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::domain;
+use crate::hci::{
+    build_provider, option_bool, option_string, ClusterConfig, Provider, VMInfo,
+};
+use crate::store::{Store, StoreError};
+
+/// 解耦编排器与告警服务，便于单元测试注入与替换。
+#[async_trait]
+pub trait AlertRaiser: Send + Sync {
+    async fn raise(
+        &self,
+        level: &str,
+        source: &str,
+        fingerprint: &str,
+        title: &str,
+        message: &str,
+        payload: BTreeMap<String, Value>,
+    ) -> Result<domain::SystemAlert>;
+    async fn resolve_by_fingerprint(&self, fingerprint: &str, resolved_by: &str) -> Result<()>;
+}
+
+pub type ConfigLoader = Arc<dyn Fn(&domain::HCICluster) -> Result<ClusterConfig> + Send + Sync>;
+
+/// 自动绑定命中的单条映射结果。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct SyncBoundItem {
+    pub machine_code: String,
+    pub vm_id: String,
+    pub vm_name: String,
+    pub match_by: String,
+}
+
+/// 集群库存同步与自动绑定的结构化结果。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct SyncResult {
+    pub cluster_id: String,
+    pub cluster_name: String,
+    pub synced_vms: usize,
+    pub updated_machines: usize,
+    pub auto_bound: Vec<SyncBoundItem>,
+    pub unbound_deleted: Vec<String>,
+    pub mac_mismatches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<domain::HCICapacitySnapshot>,
+}
+
+/// 一次编排（或 Dry-Run 预览）计划执行的单台虚拟机动作。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct ReconcilePlanItem {
+    pub machine_code: String,
+    pub machine_name: String,
+    pub vm_id: String,
+    pub os_type: String,
+    pub vcpu: i32,
+    pub memory_mb: i32,
+    pub action: String,
+    pub trigger_source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trigger_task_id: String,
+    pub reason: String,
+}
+
+/// 编排演练预览或实际执行后的决策摘要。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct ReconcilePreviewResult {
+    pub cluster_id: String,
+    pub cluster_name: String,
+    pub dry_run: bool,
+    pub auto_schedule_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<domain::HCICapacitySnapshot>,
+    pub effective_free_vcpu: i32,
+    pub effective_free_memory_mb: i32,
+    pub running_managed_count: i32,
+    pub booting_count: i32,
+    pub planned_boots: Vec<ReconcilePlanItem>,
+    pub planned_evictions: Vec<ReconcilePlanItem>,
+    pub planned_idle_shutdowns: Vec<ReconcilePlanItem>,
+    pub blocked_reasons: Vec<String>,
+}
+
+struct TaskDemand {
+    task: domain::Task,
+    project: domain::Project,
+    shortfall: i32,
+}
+
+/// 负责超融合集群状态巡检、MAC 强一致同步、电源操作状态机推进与弹性算力编排。
+pub struct Orchestrator {
+    repo: Arc<dyn Store>,
+    load_config: ConfigLoader,
+    alerts: Option<Arc<dyn AlertRaiser>>,
+    interval: Duration,
+    wake: Arc<Notify>,
+    reconcile_mu: Mutex<()>,
+    dispatch_wake: StdRwLock<Option<Arc<Notify>>>,
+}
+
+impl Orchestrator {
+    pub fn new(
+        repo: Arc<dyn Store>,
+        load_config: ConfigLoader,
+        alerts: Option<Arc<dyn AlertRaiser>>,
+        interval: Duration,
+    ) -> Self {
+        let interval = if interval < Duration::from_secs(2) {
+            Duration::from_secs(10)
+        } else {
+            interval
+        };
+        Self {
+            repo,
+            load_config,
+            alerts,
+            interval,
+            wake: Arc::new(Notify::new()),
+            reconcile_mu: Mutex::new(()),
+            dispatch_wake: StdRwLock::new(None),
+        }
+    }
+
+    pub fn wake_handle(&self) -> Arc<Notify> {
+        self.wake.clone()
+    }
+
+    pub fn set_dispatch_wake(&self, wake: Arc<Notify>) {
+        *self.dispatch_wake.write().unwrap() = Some(wake);
+    }
+
+    pub fn notify(&self) {
+        self.wake.notify_one();
+    }
+
+    fn notify_dispatcher(&self) {
+        if let Some(w) = self.dispatch_wake.read().unwrap().as_ref() {
+            w.notify_one();
+        }
+    }
+
+    pub async fn run(&self, cancel: CancellationToken) {
+        let mut ticker = tokio::time::interval(self.interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = self.wake.notified() => {
+                    self.reconcile_all().await;
+                }
+                _ = ticker.tick() => {
+                    self.reconcile_all().await;
+                }
+            }
+        }
+    }
+
+    pub async fn reconcile_all(&self) {
+        let Ok(clusters) = self.repo.list_hci_clusters().await else {
+            return;
+        };
+        for c in clusters {
+            if !c.enabled {
+                continue;
+            }
+            if let Err(err) = self.reconcile_cluster(&c.id, false).await {
+                warn!(cluster_id = %c.id, cluster = %c.name, error = %err, "超融合集群巡检编排失败");
+            }
+        }
+    }
+
+    fn build_provider(&self, cluster: &domain::HCICluster) -> Result<Box<dyn Provider>> {
+        let cfg = (self.load_config)(cluster)?;
+        build_provider(cfg).map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn raise_alert(
+        &self,
+        level: &str,
+        fp: &str,
+        title: &str,
+        msg: &str,
+        payload: BTreeMap<String, Value>,
+    ) {
+        if let Some(alerts) = &self.alerts {
+            let _ = alerts.raise(level, "hci", fp, title, msg, payload).await;
+        }
+    }
+
+    async fn resolve_alert(&self, fp: &str) {
+        if let Some(alerts) = &self.alerts {
+            let _ = alerts.resolve_by_fingerprint(fp, "system").await;
+        }
+    }
+
+    pub async fn sync_cluster(&self, cluster_id: &str, auto_bind: bool) -> Result<SyncResult> {
+        let _guard = self.reconcile_mu.lock().await;
+        self.sync_cluster_locked(cluster_id, auto_bind).await
+    }
+
+    async fn sync_cluster_locked(&self, cluster_id: &str, auto_bind: bool) -> Result<SyncResult> {
+        let mut cluster = self.repo.get_hci_cluster(cluster_id).await?;
+        let prov = self.build_provider(&cluster)?;
+
+        let now = Utc::now();
+        let cap_res = prov.get_capacity().await;
+        let vms = match prov.list_vms().await {
+            Ok(v) => v,
+            Err(err) => {
+                cluster.last_error = err.to_string();
+                let _ = self.repo.update_hci_cluster(cluster).await;
+                return Err(anyhow!("{err}"));
+            }
+        };
+
+        let mut cap_opt = None;
+        match &cap_res {
+            Ok(snap) => {
+                cluster.last_capacity_snapshot = Some(snap.clone());
+                cluster.last_error.clear();
+                cap_opt = Some(snap.clone());
+            }
+            Err(err) => {
+                cluster.last_error = format!("采集集群容量告警: {err}");
+            }
+        }
+        cluster.last_synced_at = Some(now);
+        let _ = self.repo.update_hci_cluster(cluster.clone()).await;
+
+        let mut res = SyncResult {
+            cluster_id: cluster.id.clone(),
+            cluster_name: cluster.name.clone(),
+            synced_vms: vms.len(),
+            updated_machines: 0,
+            auto_bound: Vec::new(),
+            unbound_deleted: Vec::new(),
+            mac_mismatches: Vec::new(),
+            capacity: cap_opt,
+        };
+
+        let mut vm_by_id: HashMap<String, VMInfo> = HashMap::with_capacity(vms.len());
+        let mut cluster_has_macs = false;
+        for vm in &vms {
+            if !vm.mac_addresses.is_empty() {
+                cluster_has_macs = true;
+            }
+            vm_by_id.insert(vm.vm_id.clone(), vm.clone());
+        }
+
+        let mut machines = self.repo.list_machines().await?;
+        let mut bound_vm_ids: HashMap<String, String> = HashMap::new();
+        for m in &machines {
+            if m.hci_cluster_id == cluster.id && !m.hci_vm_id.is_empty() {
+                bound_vm_ids.insert(m.hci_vm_id.clone(), m.machine_code.clone());
+            }
+        }
+
+        // 1. 刷新已绑定机器电源态、规格、MAC 一致性校验与外部删机感知
+        for m in &mut machines {
+            if m.hci_cluster_id != cluster.id || m.hci_vm_id.is_empty() {
+                continue;
+            }
+            let Some(vm) = vm_by_id.get(&m.hci_vm_id) else {
+                if let Err(g_err) = prov.get_vm(&m.hci_vm_id).await {
+                    if g_err.is_not_found() {
+                        let old_vm_id = m.hci_vm_id.clone();
+                        let old_vm_name = m.hci_vm_name.clone();
+                        let disp = m.display_name().to_string();
+                        m.hci_cluster_id.clear();
+                        m.hci_vm_id.clear();
+                        m.hci_vm_name.clear();
+                        m.hci_power_policy = domain::HCI_POLICY_UNMANAGED.into();
+                        m.hci_power_state = domain::HCI_POWER_UNKNOWN.into();
+                        m.hci_last_error =
+                            format!("超融合侧虚拟机 {old_vm_id} 已不存在，已自动解除绑定");
+                        let _ = self.repo.upsert_machine(m.clone()).await;
+                        bound_vm_ids.remove(&old_vm_id);
+                        res.unbound_deleted.push(m.machine_code.clone());
+                        let mut payload = BTreeMap::new();
+                        payload.insert("cluster_id".into(), json!(cluster.id));
+                        payload.insert("machine_code".into(), json!(m.machine_code));
+                        payload.insert("vm_id".into(), json!(old_vm_id));
+                        self.raise_alert(
+                            domain::ALERT_LEVEL_WARNING,
+                            &format!("hci:vm_deleted:{}", m.machine_code),
+                            &format!("超融合虚拟机已被外部删除（{disp}）"),
+                            &format!(
+                                "集群「{}」中的虚拟机 {} ({}) 已不存在，平台已自动清除机器 {} 的超融合绑定，测试机与历史记录已保留。",
+                                cluster.name, old_vm_name, old_vm_id, m.machine_code
+                            ),
+                            payload,
+                        )
+                        .await;
+                    }
+                }
+                continue;
+            };
+
+            if !m.mac_addresses.is_empty() && !vm.mac_addresses.is_empty() {
+                let fp = format!("hci:mac_mismatch:{}", m.machine_code);
+                if !has_mac_intersection(&m.mac_addresses, &vm.mac_addresses) {
+                    res.mac_mismatches.push(m.machine_code.clone());
+                    let mut payload = BTreeMap::new();
+                    payload.insert("cluster_id".into(), json!(cluster.id));
+                    payload.insert("machine_code".into(), json!(m.machine_code));
+                    payload.insert("vm_id".into(), json!(vm.vm_id));
+                    payload.insert("agent_macs".into(), json!(m.mac_addresses));
+                    payload.insert("vm_macs".into(), json!(vm.mac_addresses));
+                    self.raise_alert(
+                        domain::ALERT_LEVEL_WARNING,
+                        &fp,
+                        &format!("机器 MAC 与超融合 VM 不一致（{}）", m.display_name()),
+                        &format!(
+                            "机器 {} 上报 MAC {:?} 与集群「{}」VM {} ({}) 的 MAC {:?} 不匹配，请人工核对，平台未自动解绑。",
+                            m.machine_code, m.mac_addresses, cluster.name, vm.name, vm.vm_id, vm.mac_addresses
+                        ),
+                        payload,
+                    )
+                    .await;
+                } else {
+                    self.resolve_alert(&fp).await;
+                }
+            }
+
+            m.hci_vm_name = vm.name.clone();
+            if vm.vcpu > 0 {
+                m.hci_vcpu = vm.vcpu;
+            }
+            if vm.memory_mb > 0 {
+                m.hci_memory_mb = vm.memory_mb;
+            }
+            let prev_state = m.hci_power_state.clone();
+            m.hci_power_state = vm.power_state.clone();
+            m.hci_power_updated_at = Some(now);
+            if vm.power_state == domain::HCI_POWER_STOPPED {
+                if m.hci_stopped_since.is_none() || prev_state != domain::HCI_POWER_STOPPED {
+                    m.hci_stopped_since = Some(now);
+                }
+                m.hci_idle_since = None;
+            } else if vm.power_state == domain::HCI_POWER_RUNNING {
+                m.hci_stopped_since = None;
+                if m.agent_status == "online"
+                    && m.execution_status == "idle"
+                    && m.hci_idle_since.is_none()
+                {
+                    m.hci_idle_since = Some(now);
+                }
+            }
+            let _ = self.repo.upsert_machine(m.clone()).await;
+            res.updated_machines += 1;
+        }
+
+        // 2. 自动绑定存量未托管机器
+        let should_auto_bind =
+            auto_bind || option_bool(&cluster.provider_options, "auto_bind_enabled", false);
+        if should_auto_bind {
+            let mut default_policy =
+                option_string(&cluster.provider_options, "auto_bind_default_policy")
+                    .to_ascii_lowercase();
+            if !domain::valid_hci_power_policy(&default_policy)
+                || default_policy == domain::HCI_POLICY_UNMANAGED
+            {
+                default_policy = domain::HCI_POLICY_ELASTIC.into();
+            }
+
+            let mut mac_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
+            let mut ip_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
+            let mut host_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
+            for vm in &vms {
+                if bound_vm_ids.contains_key(&vm.vm_id) {
+                    continue;
+                }
+                for mac in &vm.mac_addresses {
+                    mac_to_vms.entry(mac.clone()).or_default().push(vm.clone());
+                }
+                for ip in &vm.ip_addresses {
+                    let ip_t = ip.trim();
+                    if !ip_t.is_empty() {
+                        ip_to_vms
+                            .entry(ip_t.to_string())
+                            .or_default()
+                            .push(vm.clone());
+                    }
+                }
+                for h in [&vm.hostname, &vm.name] {
+                    let key = h.trim().to_ascii_lowercase();
+                    if !key.is_empty() {
+                        host_to_vms.entry(key).or_default().push(vm.clone());
+                    }
+                }
+            }
+
+            for m in &mut machines {
+                if m.is_hci_managed() {
+                    continue;
+                }
+                let mut matched_vm: Option<VMInfo> = None;
+                let mut match_by = "";
+
+                if !m.mac_addresses.is_empty() {
+                    let mut hits: HashMap<String, VMInfo> = HashMap::new();
+                    for mac in &m.mac_addresses {
+                        if let Some(list) = mac_to_vms.get(mac) {
+                            for vm in list {
+                                if !bound_vm_ids.contains_key(&vm.vm_id) {
+                                    hits.insert(vm.vm_id.clone(), vm.clone());
+                                }
+                            }
+                        }
+                    }
+                    if hits.len() == 1 {
+                        matched_vm = hits.into_values().next();
+                        match_by = "mac";
+                    }
+                }
+
+                if matched_vm.is_none() && !cluster_has_macs {
+                    let ip = m.advertise_host.trim();
+                    if !ip.is_empty() {
+                        if let Some(list) = ip_to_vms.get(ip) {
+                            let cands = filter_unbound_vms(list, &bound_vm_ids);
+                            if cands.len() == 1 {
+                                matched_vm = Some(cands[0].clone());
+                                match_by = "ip";
+                            }
+                        }
+                    }
+                    if matched_vm.is_none() && !m.hostname.trim().is_empty() {
+                        let hk = m.hostname.trim().to_ascii_lowercase();
+                        if let Some(list) = host_to_vms.get(&hk) {
+                            let cands = filter_unbound_vms(list, &bound_vm_ids);
+                            if cands.len() == 1 {
+                                matched_vm = Some(cands[0].clone());
+                                match_by = "hostname";
+                            }
+                        }
+                    }
+                }
+
+                let Some(vm) = matched_vm else {
+                    continue;
+                };
+                m.hci_cluster_id = cluster.id.clone();
+                m.hci_vm_id = vm.vm_id.clone();
+                m.hci_vm_name = vm.name.clone();
+                m.hci_power_policy = default_policy.clone();
+                m.hci_power_state = vm.power_state.clone();
+                m.hci_vcpu = vm.vcpu;
+                m.hci_memory_mb = vm.memory_mb;
+                m.hci_power_updated_at = Some(now);
+                if vm.power_state == domain::HCI_POWER_STOPPED {
+                    m.hci_stopped_since = Some(now);
+                }
+                if self.repo.upsert_machine(m.clone()).await.is_ok() {
+                    bound_vm_ids.insert(vm.vm_id.clone(), m.machine_code.clone());
+                    res.auto_bound.push(SyncBoundItem {
+                        machine_code: m.machine_code.clone(),
+                        vm_id: vm.vm_id,
+                        vm_name: vm.name,
+                        match_by: match_by.into(),
+                    });
+                }
+            }
+        }
+
+        Ok(res)
+    }
+
+    pub async fn reconcile_cluster(
+        &self,
+        cluster_id: &str,
+        dry_run: bool,
+    ) -> Result<ReconcilePreviewResult> {
+        let _guard = self.reconcile_mu.lock().await;
+        let mut cluster = self.repo.get_hci_cluster(cluster_id).await?;
+
+        let mut preview = ReconcilePreviewResult {
+            cluster_id: cluster.id.clone(),
+            cluster_name: cluster.name.clone(),
+            dry_run,
+            auto_schedule_enabled: cluster.auto_schedule_enabled,
+            ..Default::default()
+        };
+
+        let cap_snap = if !dry_run {
+            let sync_res = self.sync_cluster_locked(cluster_id, false).await?;
+            if let Ok(refreshed) = self.repo.get_hci_cluster(cluster_id).await {
+                cluster = refreshed;
+            }
+            sync_res.capacity
+        } else {
+            let live = match self.build_provider(&cluster) {
+                Ok(prov) => prov.get_capacity().await.ok(),
+                Err(_) => None,
+            };
+            live.or_else(|| cluster.last_capacity_snapshot.clone())
+        };
+        preview.capacity = cap_snap.clone();
+
+        if !dry_run {
+            self.progress_active_power_ops_locked(&cluster).await;
+        }
+
+        let machines = self.repo.list_machines().await?;
+        let active_allocs = self
+            .repo
+            .list_active_allocations()
+            .await
+            .unwrap_or_default();
+        let active_ops = self
+            .repo
+            .list_active_hci_power_operations()
+            .await
+            .unwrap_or_default();
+
+        let mut busy_machines: HashSet<String> = HashSet::with_capacity(active_allocs.len());
+        let mut active_count_by_task: HashMap<String, i32> = HashMap::new();
+        for a in &active_allocs {
+            busy_machines.insert(a.machine_code.clone());
+            *active_count_by_task.entry(a.task_id.clone()).or_insert(0) += 1;
+        }
+
+        let mut active_op_by_machine: HashMap<String, domain::HCIPowerOperation> =
+            HashMap::with_capacity(active_ops.len());
+        let mut booting_count = 0i32;
+        let mut booting_vcpu = 0i32;
+        let mut booting_mem_mb = 0i32;
+        for op in active_ops {
+            if op.cluster_id == cluster.id
+                && matches!(op.action.as_str(), "power_on" | "reboot" | "force_reboot")
+            {
+                booting_count += 1;
+            }
+            active_op_by_machine.insert(op.machine_code.clone(), op);
+        }
+
+        let now = Utc::now();
+        let mut cluster_machines = Vec::new();
+        let mut running_managed_count = 0i32;
+        let mut running_managed_vcpu = 0i32;
+        let mut running_managed_mem_mb = 0i32;
+
+        for m in machines {
+            if m.hci_cluster_id != cluster.id || m.hci_vm_id.is_empty() {
+                continue;
+            }
+            if m.hci_power_state == domain::HCI_POWER_RUNNING
+                || m.hci_power_state == domain::HCI_POWER_STARTING
+            {
+                running_managed_count += 1;
+                running_managed_vcpu += m.hci_vcpu.max(1);
+                running_managed_mem_mb += m.hci_memory_mb.max(1024);
+            }
+            if let Some(op) = active_op_by_machine.get(&m.machine_code) {
+                if op.action == "power_on" && m.hci_power_state == domain::HCI_POWER_STOPPED {
+                    booting_vcpu += m.hci_vcpu.max(1);
+                    booting_mem_mb += m.hci_memory_mb.max(1024);
+                }
+            }
+            cluster_machines.push(m);
+        }
+
+        let mut eff_free_vcpu = 100_000;
+        let mut eff_free_mem_mb = 100_000_000;
+        if let Some(ref snap) = cap_snap {
+            eff_free_vcpu = (snap.available_vcpu - cluster.min_free_vcpu_reserve - booting_vcpu).max(0);
+            eff_free_mem_mb =
+                (snap.available_memory_mb - cluster.min_free_memory_mb_reserve - booting_mem_mb)
+                    .max(0);
+        }
+        if let Some(budget) = cluster.max_vcpu_budget {
+            if budget > 0 {
+                let left = (budget - running_managed_vcpu - booting_vcpu).max(0);
+                eff_free_vcpu = eff_free_vcpu.min(left);
+            }
+        }
+        if let Some(budget) = cluster.max_memory_mb_budget {
+            if budget > 0 {
+                let left = (budget - running_managed_mem_mb - booting_mem_mb).max(0);
+                eff_free_mem_mb = eff_free_mem_mb.min(left);
+            }
+        }
+
+        preview.effective_free_vcpu = eff_free_vcpu;
+        preview.effective_free_memory_mb = eff_free_mem_mb;
+        preview.running_managed_count = running_managed_count;
+        preview.booting_count = booting_count;
+
+        if !cluster.auto_schedule_enabled {
+            preview.blocked_reasons.push(
+                "集群未开启自动弹性开关机编排（auto_schedule_enabled=false）".into(),
+            );
+            return Ok(preview);
+        }
+
+        let cpu_overheated = cap_snap
+            .as_ref()
+            .and_then(|s| s.cpu_usage_percent)
+            .map(|pct| cluster.max_cpu_usage_percent > 0.0 && pct >= cluster.max_cpu_usage_percent)
+            .unwrap_or(false);
+        if cpu_overheated {
+            if let Some(pct) = cap_snap.as_ref().and_then(|s| s.cpu_usage_percent) {
+                preview.blocked_reasons.push(format!(
+                    "集群物理 CPU 使用率 {:.1}% 已达到熔断线 {:.1}%，暂停自动开机",
+                    pct, cluster.max_cpu_usage_percent
+                ));
+            }
+        }
+
+        let demands = self.collect_task_demands(&active_count_by_task).await;
+        let mut demanded_os: HashSet<String> = HashSet::new();
+        for d in &demands {
+            for os_name in &d.task.target_os_types {
+                demanded_os.insert(os_name.trim().to_ascii_lowercase());
+            }
+        }
+
+        let mut planned_boot_codes: HashSet<String> = HashSet::new();
+        let mut planned_evict_codes: HashSet<String> = HashSet::new();
+
+        for d in &demands {
+            let mut remaining = d.shortfall;
+            for m in &cluster_machines {
+                if remaining <= 0 {
+                    break;
+                }
+                if planned_boot_codes.contains(&m.machine_code)
+                    || active_op_by_machine.contains_key(&m.machine_code)
+                    || m.hci_power_state != domain::HCI_POWER_STOPPED
+                {
+                    continue;
+                }
+                let policy = m.effective_hci_power_policy();
+                if policy != domain::HCI_POLICY_ELASTIC && policy != domain::HCI_POLICY_ALWAYS_ON {
+                    continue;
+                }
+                if m.hci_backoff_until.map_or(false, |u| u > now) {
+                    continue;
+                }
+                if !matches_task_machine_scope(m, &d.project, &d.task) {
+                    continue;
+                }
+
+                let need_vcpu = m.hci_vcpu.max(1);
+                let need_mem = m.hci_memory_mb.max(1024);
+
+                if booting_count >= cluster.max_concurrent_booting.max(1) {
+                    preview.blocked_reasons.push(format!(
+                        "已达单集群最大并发开机上限 ({})",
+                        cluster.max_concurrent_booting
+                    ));
+                    break;
+                }
+                if cpu_overheated {
+                    break;
+                }
+                let vm_cap_hit = cluster
+                    .max_running_vms
+                    .map(|cap| cap > 0 && (running_managed_count + booting_count) >= cap)
+                    .unwrap_or(false);
+                let resource_short = eff_free_vcpu < need_vcpu || eff_free_mem_mb < need_mem;
+
+                if vm_cap_hit || resource_short {
+                    if let Some(victim) = find_evictable_victim(
+                        &cluster,
+                        &cluster_machines,
+                        &busy_machines,
+                        &active_op_by_machine,
+                        &planned_evict_codes,
+                        &m.os_type,
+                        &demanded_os,
+                        now,
+                    ) {
+                        let reason = format!(
+                            "为任务「{}」({}) 腾出算力，安全关闭空闲异构机 {}",
+                            d.task.name,
+                            m.os_type,
+                            victim.display_name()
+                        );
+                        preview.planned_evictions.push(ReconcilePlanItem {
+                            machine_code: victim.machine_code.clone(),
+                            machine_name: victim.display_name().to_string(),
+                            vm_id: victim.hci_vm_id.clone(),
+                            os_type: victim.os_type.clone(),
+                            vcpu: victim.hci_vcpu,
+                            memory_mb: victim.hci_memory_mb,
+                            action: "power_off".into(),
+                            trigger_source: "auto_evict".into(),
+                            trigger_task_id: d.task.id.clone(),
+                            reason: reason.clone(),
+                        });
+                        planned_evict_codes.insert(victim.machine_code.clone());
+                        if !dry_run {
+                            let _ = self
+                                .dispatch_power_action_locked(
+                                    victim.clone(),
+                                    "power_off",
+                                    "auto_evict",
+                                    &d.task.id,
+                                    &reason,
+                                    "",
+                                )
+                                .await;
+                        }
+                    } else {
+                        preview.blocked_reasons.push(format!(
+                            "拉起 {} 需要 {} vCPU / {} MB，当前余量不足且无可安全置换的空闲机",
+                            m.display_name(),
+                            need_vcpu,
+                            need_mem
+                        ));
+                    }
+                    continue;
+                }
+
+                let reason = format!("响应任务「{}」算力需求按需唤醒虚拟机", d.task.name);
+                preview.planned_boots.push(ReconcilePlanItem {
+                    machine_code: m.machine_code.clone(),
+                    machine_name: m.display_name().to_string(),
+                    vm_id: m.hci_vm_id.clone(),
+                    os_type: m.os_type.clone(),
+                    vcpu: need_vcpu,
+                    memory_mb: need_mem,
+                    action: "power_on".into(),
+                    trigger_source: "auto_demand".into(),
+                    trigger_task_id: d.task.id.clone(),
+                    reason: reason.clone(),
+                });
+                planned_boot_codes.insert(m.machine_code.clone());
+                booting_count += 1;
+                eff_free_vcpu = (eff_free_vcpu - need_vcpu).max(0);
+                eff_free_mem_mb = (eff_free_mem_mb - need_mem).max(0);
+                remaining -= 1;
+
+                if !dry_run {
+                    let _ = self
+                        .dispatch_power_action_locked(
+                            m.clone(),
+                            "power_on",
+                            "auto_demand",
+                            &d.task.id,
+                            &reason,
+                            "",
+                        )
+                        .await;
+                }
+            }
+        }
+
+        // 4. 空闲冷却自动关机回收
+        if cluster.idle_shutdown_minutes > 0 {
+            let idle_threshold = ChronoDuration::minutes(cluster.idle_shutdown_minutes as i64);
+            let mut idle_candidates: Vec<&domain::Machine> = Vec::new();
+            let mut running_elastic_online = 0i32;
+            for m in &cluster_machines {
+                if m.hci_power_state == domain::HCI_POWER_RUNNING
+                    && m.effective_hci_power_policy() == domain::HCI_POLICY_ELASTIC
+                {
+                    running_elastic_online += 1;
+                }
+                if planned_evict_codes.contains(&m.machine_code)
+                    || active_op_by_machine.contains_key(&m.machine_code)
+                    || is_auto_shutdown_protected(&cluster, m, &busy_machines, now)
+                {
+                    continue;
+                }
+                let Some(idle_since) = m.hci_idle_since else {
+                    continue;
+                };
+                if now - idle_since < idle_threshold {
+                    continue;
+                }
+                idle_candidates.push(m);
+            }
+            idle_candidates.sort_by_key(|m| m.hci_idle_since);
+            let mut remain_online = running_elastic_online - planned_evict_codes.len() as i32;
+            for m in idle_candidates {
+                if remain_online <= cluster.warm_standby_count.max(0) {
+                    break;
+                }
+                let reason = format!(
+                    "空闲超过 {} 分钟，优雅关机回收集群算力",
+                    cluster.idle_shutdown_minutes
+                );
+                preview.planned_idle_shutdowns.push(ReconcilePlanItem {
+                    machine_code: m.machine_code.clone(),
+                    machine_name: m.display_name().to_string(),
+                    vm_id: m.hci_vm_id.clone(),
+                    os_type: m.os_type.clone(),
+                    vcpu: m.hci_vcpu,
+                    memory_mb: m.hci_memory_mb,
+                    action: "power_off".into(),
+                    trigger_source: "auto_idle".into(),
+                    trigger_task_id: String::new(),
+                    reason: reason.clone(),
+                });
+                remain_online -= 1;
+                if !dry_run {
+                    let _ = self
+                        .dispatch_power_action_locked(
+                            m.clone(),
+                            "power_off",
+                            "auto_idle",
+                            "",
+                            &reason,
+                            "",
+                        )
+                        .await;
+                }
+            }
+        }
+
+        Ok(preview)
+    }
+
+    async fn collect_task_demands(
+        &self,
+        active_count_by_task: &HashMap<String, i32>,
+    ) -> Vec<TaskDemand> {
+        let Ok(tasks) = self.repo.list_tasks().await else {
+            return Vec::new();
+        };
+        let mut demands = Vec::new();
+        for t in tasks {
+            if domain::is_terminal_task_status(&t.status) {
+                continue;
+            }
+            let Ok(proj) = self.repo.get_project(&t.project_id).await else {
+                continue;
+            };
+            if t.status == "aggregating" {
+                let allocs = self
+                    .repo
+                    .list_allocations_by_task(&t.id)
+                    .await
+                    .unwrap_or_default();
+                if !allocs.iter().any(|a| a.role == "aggregator") {
+                    demands.push(TaskDemand {
+                        task: t,
+                        project: proj,
+                        shortfall: 1,
+                    });
+                }
+                continue;
+            }
+            let mut desired = t.parallelism.max(1);
+            let active_now = *active_count_by_task.get(&t.id).unwrap_or(&0);
+            if t.queue_state == "ready" {
+                if let Ok(cases) = self.repo.list_cases_by_task(&t.id).await {
+                    let pending = cases
+                        .iter()
+                        .filter(|c| c.status == "pending" && c.lease_batch_id.is_empty())
+                        .count() as i32;
+                    if pending == 0 {
+                        continue;
+                    }
+                    let needed_total = active_now + pending;
+                    if needed_total < desired {
+                        desired = needed_total;
+                    }
+                }
+            }
+            let shortfall = desired - active_now;
+            if shortfall > 0 {
+                demands.push(TaskDemand {
+                    task: t,
+                    project: proj,
+                    shortfall,
+                });
+            }
+        }
+        demands.sort_by(|a, b| {
+            b.task
+                .priority
+                .cmp(&a.task.priority)
+                .then_with(|| a.task.created_at.cmp(&b.task.created_at))
+        });
+        demands
+    }
+
+    async fn progress_active_power_ops_locked(&self, cluster: &domain::HCICluster) {
+        let Ok(ops) = self.repo.list_active_hci_power_operations().await else {
+            return;
+        };
+        let now = Utc::now();
+        let boot_timeout = ChronoDuration::seconds(cluster.boot_timeout_seconds.max(30) as i64);
+        let graceful_timeout =
+            ChronoDuration::seconds(cluster.graceful_shutdown_timeout_seconds.max(15) as i64);
+
+        for mut op in ops {
+            if op.cluster_id != cluster.id {
+                continue;
+            }
+            let Ok(mut m) = self.repo.get_machine(&op.machine_code).await else {
+                op.status = "cancelled".into();
+                op.error_message = "目标机器已不存在".into();
+                op.completed_at = Some(now);
+                let _ = self.repo.update_hci_power_operation(op).await;
+                continue;
+            };
+            let ref_time = op.started_at.unwrap_or(op.created_at);
+
+            match op.action.as_str() {
+                "power_on" => {
+                    if m.agent_status == "online" {
+                        op.status = "succeeded".into();
+                        op.completed_at = Some(now);
+                        let _ = self.repo.update_hci_power_operation(op).await;
+                        m.hci_power_state = domain::HCI_POWER_RUNNING.into();
+                        m.hci_boot_failures = 0;
+                        m.hci_backoff_until = None;
+                        m.hci_last_error.clear();
+                        let _ = self.repo.upsert_machine(m.clone()).await;
+                        self.resolve_alert(&format!("hci:boot_timeout:{}", m.machine_code))
+                            .await;
+                        self.notify_dispatcher();
+                    } else if now - ref_time > boot_timeout {
+                        op.status = "failed".into();
+                        op.error_message = format!(
+                            "开机超过 {} 秒仍未收到 PZAgent 心跳就绪",
+                            cluster.boot_timeout_seconds
+                        );
+                        op.completed_at = Some(now);
+                        let err_msg = op.error_message.clone();
+                        let _ = self.repo.update_hci_power_operation(op).await;
+
+                        m.hci_boot_failures += 1;
+                        let backoff_min =
+                            (5.0 * 2f64.powi(m.hci_boot_failures - 1)).min(30.0) as i64;
+                        m.hci_backoff_until = Some(now + ChronoDuration::minutes(backoff_min));
+                        m.hci_last_error = err_msg;
+                        let disp = m.display_name().to_string();
+                        let _ = self.repo.upsert_machine(m.clone()).await;
+
+                        let mut payload = BTreeMap::new();
+                        payload.insert("cluster_id".into(), json!(cluster.id));
+                        payload.insert("machine_code".into(), json!(m.machine_code));
+                        payload.insert("vm_id".into(), json!(m.hci_vm_id));
+                        payload.insert("failures".into(), json!(m.hci_boot_failures));
+                        payload.insert("backoff_minutes".into(), json!(backoff_min));
+                        self.raise_alert(
+                            domain::ALERT_LEVEL_ERROR,
+                            &format!("hci:boot_timeout:{}", m.machine_code),
+                            &format!("虚拟机开机超时进入退避（{disp}）"),
+                            &format!(
+                                "虚拟机 {} ({}) 开机等待 Agent 超时（连续失败 {} 次），已进入 {} 分钟退避冷却。",
+                                disp, m.machine_code, m.hci_boot_failures, backoff_min
+                            ),
+                            payload,
+                        )
+                        .await;
+                    }
+                }
+                "power_off" => {
+                    if m.hci_power_state == domain::HCI_POWER_STOPPED {
+                        op.status = "succeeded".into();
+                        op.completed_at = Some(now);
+                        let _ = self.repo.update_hci_power_operation(op).await;
+                    } else if now - ref_time > graceful_timeout {
+                        op.status = "cancelled".into();
+                        op.error_message = format!(
+                            "ACPI 优雅关机超过 {} 秒未停机，自动升级强制断电",
+                            cluster.graceful_shutdown_timeout_seconds
+                        );
+                        op.completed_at = Some(now);
+                        let reason = op.error_message.clone();
+                        let trigger_src = op.trigger_source.clone();
+                        let trigger_task = op.trigger_task_id.clone();
+                        let req_user = op.requested_by_user_id.clone();
+                        let _ = self.repo.update_hci_power_operation(op).await;
+                        let _ = self
+                            .dispatch_power_action_locked(
+                                m,
+                                "force_power_off",
+                                &trigger_src,
+                                &trigger_task,
+                                &reason,
+                                &req_user,
+                            )
+                            .await;
+                    }
+                }
+                "force_power_off" => {
+                    if m.hci_power_state == domain::HCI_POWER_STOPPED {
+                        op.status = "succeeded".into();
+                        op.completed_at = Some(now);
+                        let _ = self.repo.update_hci_power_operation(op).await;
+                    } else if now - ref_time > ChronoDuration::seconds(120) {
+                        op.status = "failed".into();
+                        op.error_message = "强制断电超时未收敛至 stopped".into();
+                        op.completed_at = Some(now);
+                        let _ = self.repo.update_hci_power_operation(op).await;
+                    }
+                }
+                "reboot" | "force_reboot" => {
+                    if m.hci_power_state == domain::HCI_POWER_RUNNING
+                        && m.agent_status == "online"
+                        && now - ref_time > ChronoDuration::seconds(5)
+                    {
+                        op.status = "succeeded".into();
+                        op.completed_at = Some(now);
+                        let _ = self.repo.update_hci_power_operation(op).await;
+                    } else if now - ref_time > boot_timeout {
+                        op.status = "failed".into();
+                        op.error_message = "重启超时未恢复在线".into();
+                        op.completed_at = Some(now);
+                        let _ = self.repo.update_hci_power_operation(op).await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub async fn dispatch_manual_power(
+        &self,
+        machine_code: &str,
+        action: &str,
+        reason: &str,
+        user_id: &str,
+    ) -> Result<domain::HCIPowerOperation> {
+        let _guard = self.reconcile_mu.lock().await;
+        let mut m = self.repo.get_machine(machine_code).await?;
+        if !m.is_hci_managed() {
+            return Err(anyhow!("该机器尚未绑定超融合集群与虚拟机"));
+        }
+
+        if matches!(
+            action,
+            "power_off" | "force_power_off" | "reboot" | "force_reboot"
+        ) {
+            if let Ok(active_allocs) = self.repo.list_active_allocations().await {
+                if active_allocs.iter().any(|a| a.machine_code == machine_code) {
+                    return Err(anyhow!("该机器正在执行自动化测试任务，严禁关机或重启"));
+                }
+            }
+            if matches!(action, "reboot" | "force_reboot")
+                && m.hci_power_state == domain::HCI_POWER_STOPPED
+            {
+                return Err(anyhow!("虚拟机当前处于已关机状态，请直接执行开机"));
+            }
+        }
+
+        if action == "power_on" {
+            m.hci_boot_failures = 0;
+            m.hci_backoff_until = None;
+            m.hci_last_error.clear();
+            let _ = self.repo.upsert_machine(m.clone()).await;
+        }
+
+        self.dispatch_power_action_locked(m, action, "manual", "", reason, user_id)
+            .await
+    }
+
+    async fn dispatch_power_action_locked(
+        &self,
+        mut m: domain::Machine,
+        action: &str,
+        trigger_source: &str,
+        trigger_task_id: &str,
+        reason: &str,
+        user_id: &str,
+    ) -> Result<domain::HCIPowerOperation> {
+        let cluster = self.repo.get_hci_cluster(&m.hci_cluster_id).await?;
+        let prov = self.build_provider(&cluster)?;
+
+        let now = Utc::now();
+        let mut op = domain::HCIPowerOperation {
+            id: Uuid::new_v4().to_string(),
+            cluster_id: cluster.id.clone(),
+            machine_code: m.machine_code.clone(),
+            vm_id: m.hci_vm_id.clone(),
+            action: action.into(),
+            status: "pending".into(),
+            trigger_source: trigger_source.into(),
+            trigger_task_id: trigger_task_id.into(),
+            reason: reason.trim().into(),
+            requested_by_user_id: user_id.into(),
+            started_at: Some(now),
+            ..Default::default()
+        };
+        op = match self.repo.create_hci_power_operation(op).await {
+            Ok(created) => created,
+            Err(StoreError::Conflict) => {
+                return Err(anyhow!("该机器已有进行中的电源操作，请稍候重试"));
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let call_res = match action {
+            "power_on" => prov.power_on(&m.hci_vm_id, &op.id).await.map_err(|e| anyhow!("{e}")),
+            "power_off" => prov
+                .shutdown(&m.hci_vm_id, &op.id, &op.reason)
+                .await
+                .map_err(|e| anyhow!("{e}")),
+            "force_power_off" => prov
+                .power_off(&m.hci_vm_id, &op.id, &op.reason)
+                .await
+                .map_err(|e| anyhow!("{e}")),
+            "reboot" => prov
+                .reboot(&m.hci_vm_id, &op.id, false)
+                .await
+                .map_err(|e| anyhow!("{e}")),
+            "force_reboot" => prov
+                .reboot(&m.hci_vm_id, &op.id, true)
+                .await
+                .map_err(|e| anyhow!("{e}")),
+            other => Err(anyhow!("不支持的电源动作: {other}")),
+        };
+
+        let res = match call_res {
+            Ok(r) => r,
+            Err(err) => {
+                let fail_at = Utc::now();
+                op.status = "failed".into();
+                op.error_message = err.to_string();
+                op.completed_at = Some(fail_at);
+                let _ = self.repo.update_hci_power_operation(op).await;
+                m.hci_last_error = err.to_string();
+                let _ = self.repo.upsert_machine(m).await;
+                return Err(err);
+            }
+        };
+
+        op.provider_task_id = res.provider_task_id;
+        let done_at = Utc::now();
+        match action {
+            "power_on" => {
+                m.hci_last_boot_at = Some(done_at);
+                m.hci_stopped_since = None;
+                m.hci_last_error.clear();
+                if res.already_in_state && m.agent_status == "online" {
+                    op.status = "succeeded".into();
+                    op.completed_at = Some(done_at);
+                    m.hci_power_state = domain::HCI_POWER_RUNNING.into();
+                } else {
+                    op.status = "waiting_ready".into();
+                    m.hci_power_state = if res.power_state == domain::HCI_POWER_RUNNING {
+                        domain::HCI_POWER_RUNNING.into()
+                    } else {
+                        domain::HCI_POWER_STARTING.into()
+                    };
+                }
+            }
+            "power_off" => {
+                m.hci_idle_since = None;
+                if res.already_in_state || res.power_state == domain::HCI_POWER_STOPPED {
+                    op.status = "succeeded".into();
+                    op.completed_at = Some(done_at);
+                    m.hci_power_state = domain::HCI_POWER_STOPPED.into();
+                    m.hci_stopped_since = Some(done_at);
+                } else {
+                    op.status = "graceful_stopping".into();
+                    m.hci_power_state = domain::HCI_POWER_STOPPING.into();
+                }
+            }
+            "force_power_off" => {
+                m.hci_idle_since = None;
+                if res.already_in_state || res.power_state == domain::HCI_POWER_STOPPED {
+                    op.status = "succeeded".into();
+                    op.completed_at = Some(done_at);
+                    m.hci_power_state = domain::HCI_POWER_STOPPED.into();
+                    m.hci_stopped_since = Some(done_at);
+                } else {
+                    op.status = "dispatched".into();
+                    m.hci_power_state = domain::HCI_POWER_STOPPING.into();
+                }
+            }
+            "reboot" | "force_reboot" => {
+                m.hci_last_boot_at = Some(done_at);
+                m.hci_idle_since = None;
+                op.status = "waiting_ready".into();
+                m.hci_power_state = domain::HCI_POWER_STARTING.into();
+            }
+            _ => {}
+        }
+        m.hci_power_updated_at = Some(done_at);
+        let _ = self.repo.upsert_machine(m).await;
+        let _ = self.repo.update_hci_power_operation(op.clone()).await;
+        Ok(op)
+    }
+}
+
+fn is_auto_shutdown_protected(
+    cluster: &domain::HCICluster,
+    m: &domain::Machine,
+    busy: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> bool {
+    if m.hci_power_state != domain::HCI_POWER_RUNNING {
+        return true;
+    }
+    if m.effective_hci_power_policy() != domain::HCI_POLICY_ELASTIC {
+        return true;
+    }
+    if busy.contains(&m.machine_code)
+        || !m.current_task_id.is_empty()
+        || !m.current_execution_id.is_empty()
+    {
+        return true;
+    }
+    if m.execution_status == "maintenance" {
+        return true;
+    }
+    if m.agent_status == "online" && m.execution_status != "idle" {
+        return true;
+    }
+    if m.hci_console_active_until.map_or(false, |u| u > now) {
+        return true;
+    }
+    if cluster.min_boot_hold_minutes > 0 {
+        if let Some(boot_at) = m.hci_last_boot_at {
+            if now - boot_at < ChronoDuration::minutes(cluster.min_boot_hold_minutes as i64) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_evictable_victim<'a>(
+    cluster: &domain::HCICluster,
+    cluster_machines: &'a [domain::Machine],
+    busy: &HashSet<String>,
+    active_ops: &HashMap<String, domain::HCIPowerOperation>,
+    already_planned: &HashSet<String>,
+    want_os: &str,
+    demanded_os: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> Option<&'a domain::Machine> {
+    let mut candidates: Vec<&domain::Machine> = cluster_machines
+        .iter()
+        .filter(|m| !already_planned.contains(&m.machine_code))
+        .filter(|m| !active_ops.contains_key(&m.machine_code))
+        .filter(|m| !is_auto_shutdown_protected(cluster, m, busy, now))
+        .filter(|m| !m.os_type.trim().eq_ignore_ascii_case(want_os.trim()))
+        .filter(|m| !demanded_os.contains(&m.os_type.trim().to_ascii_lowercase()))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| match (a.hci_idle_since, b.hci_idle_since) {
+        (Some(ta), Some(tb)) => ta.cmp(&tb),
+        _ => b.hci_vcpu.cmp(&a.hci_vcpu),
+    });
+    candidates.first().copied()
+}
+
+fn matches_task_machine_scope(
+    m: &domain::Machine,
+    proj: &domain::Project,
+    task: &domain::Task,
+) -> bool {
+    let pref = task.preferred_machine_code.trim();
+    if !pref.is_empty() && task.parallelism.max(1) == 1 && !m.machine_code.eq_ignore_ascii_case(pref)
+    {
+        return false;
+    }
+    if !proj.machine_codes.is_empty() && !proj.machine_codes.iter().any(|c| c == &m.machine_code) {
+        return false;
+    }
+    if !task.target_os_types.is_empty()
+        && !task
+            .target_os_types
+            .iter()
+            .any(|os| os.trim().eq_ignore_ascii_case(m.os_type.trim()))
+    {
+        return false;
+    }
+    true
+}
+
+fn has_mac_intersection(a: &[String], b: &[String]) -> bool {
+    let set: HashSet<String> = a
+        .iter()
+        .map(|s| domain::normalize_mac_address(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    b.iter()
+        .map(|s| domain::normalize_mac_address(s))
+        .filter(|s| !s.is_empty())
+        .any(|n| set.contains(&n))
+}
+
+fn filter_unbound_vms(list: &[VMInfo], bound: &HashMap<String, String>) -> Vec<VMInfo> {
+    list.iter()
+        .filter(|vm| !bound.contains_key(&vm.vm_id))
+        .cloned()
+        .collect()
+}

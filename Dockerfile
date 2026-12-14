@@ -1,8 +1,12 @@
 # ==============================================================================
-# TestX NG 生产多阶段镜像（Go 执行内核 + 能力驱动 Web 控制台，单镜像 ~27MB）
+# TestX NG 生产多阶段镜像（Rust + Axum 执行内核 + 能力驱动 Web 控制台）
 # ==============================================================================
 
-FROM node:22-alpine AS web-builder
+ARG NODE_IMAGE=mirror.gcr.io/library/node:22-alpine
+ARG RUST_BUILDER_IMAGE=ghcr.io/pyo3/maturin:latest
+ARG RUNTIME_IMAGE=mirror.gcr.io/library/debian:bookworm-slim
+
+FROM ${NODE_IMAGE} AS web-builder
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 WORKDIR /web
 COPY web/package.json web/package-lock.json* ./
@@ -10,24 +14,28 @@ RUN npm config set registry "${NPM_REGISTRY}" && npm install --no-audit --no-fun
 COPY web/ ./
 RUN npm run build
 
-FROM golang:1.24-alpine AS go-builder
-ARG GOPROXY=https://goproxy.cn,direct
-ENV GOPROXY=${GOPROXY} \
-    CGO_ENABLED=0
+FROM ${RUST_BUILDER_IMAGE} AS rust-builder
 WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
-COPY cmd ./cmd
-COPY internal ./internal
-COPY migrations ./migrations
-RUN go build -trimpath -ldflags="-s -w" -o /out/testx ./cmd/server
+ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
 
-FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata wget && \
-    cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
-    echo "Asia/Shanghai" > /etc/timezone
+COPY Cargo.toml Cargo.lock ./
+COPY migrations ./migrations
+COPY src ./src
+
+RUN --mount=type=cache,id=testx-cargo-registry,target=/root/.cargo/registry \
+    --mount=type=cache,id=testx-cargo-git,target=/root/.cargo/git \
+    --mount=type=cache,id=testx-cargo-target,target=/src/target \
+    cargo build --release --locked --bin testx && \
+    cp /src/target/release/testx /out_testx
+
+FROM ${RUNTIME_IMAGE}
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates tzdata curl && \
+    ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
+    echo "Asia/Shanghai" > /etc/timezone && \
+    rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY --from=go-builder /out/testx /app/testx
+COPY --from=rust-builder /out_testx /app/testx
 COPY --from=web-builder /web/dist /app/web/dist
 
 ENV TESTX_SERVER_ADDR=:8080 \
@@ -37,6 +45,6 @@ ENV TESTX_SERVER_ADDR=:8080 \
 EXPOSE 8080
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1
+    CMD curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1
 
 ENTRYPOINT ["/app/testx"]

@@ -1,0 +1,262 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use utoipa::ToSchema;
+
+use crate::serde_helpers::{deserialize_null_default, is_false, is_zero_i32};
+
+/// 心跳采集的宿主机资源占用。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct MachineResources {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_percent: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub disk_path: String,
+}
+
+/// 单次心跳的资源采样，用于前端展示最近 10 次迷你趋势图。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct ResourceSample {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_percent: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub disk_path: String,
+    #[serde(default)]
+    pub sampled_at: DateTime<Utc>,
+}
+
+/// 统一资源池中的一台 PZAgent 机器（含三维度状态：Agent 控制域、执行域、超融合电源域）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct Machine {
+    #[serde(default)]
+    pub machine_code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub protocol_version: i32,
+    #[serde(default)]
+    pub agent_instance_id: String,
+    #[serde(default)]
+    pub agent_version: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub os_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub os_raw: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub advertise_host: String,
+    #[serde(default)]
+    pub api_port: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mac_address: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub mac_addresses: Vec<String>,
+    #[serde(default)]
+    pub agent_sync_version: i64,
+    #[serde(default)]
+    pub agent_status: String,
+    #[serde(default)]
+    pub execution_status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub current_execution_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub current_task_id: String,
+    #[serde(default)]
+    pub screen_available: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub screen_reason: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub resources: MachineResources,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub resource_history: Vec<ResourceSample>,
+    #[serde(default)]
+    pub last_heartbeat_at: DateTime<Utc>,
+    #[serde(default)]
+    pub updated_at: DateTime<Utc>,
+
+    // 超融合基础架构电源状态域
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hci_cluster_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hci_vm_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hci_vm_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hci_power_policy: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hci_power_state: String,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub hci_vcpu: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub hci_memory_mb: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hci_power_updated_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hci_last_boot_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hci_idle_since: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hci_stopped_since: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub hci_boot_failures: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hci_backoff_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hci_last_error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hci_console_active_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hci_template_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hci_is_cloned: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hci_name_locked: bool,
+
+    // 聚合展示字段（由服务/API层按上下文填充）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hci_cluster_name: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub project_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_favorite: bool,
+}
+
+impl Machine {
+    pub fn display_name(&self) -> &str {
+        for candidate in [
+            self.name.as_str(),
+            self.hostname.as_str(),
+            self.hci_vm_name.as_str(),
+            self.machine_code.as_str(),
+        ] {
+            let s = candidate.trim();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        &self.machine_code
+    }
+
+    pub fn is_hci_managed(&self) -> bool {
+        !self.hci_cluster_id.trim().is_empty() && !self.hci_vm_id.trim().is_empty()
+    }
+
+    pub fn is_managed_stopped(&self) -> bool {
+        self.is_hci_managed()
+            && self.hci_power_state.eq_ignore_ascii_case("stopped")
+            && self.agent_status != "online"
+    }
+
+    pub fn effective_hci_power_policy(&self) -> &'static str {
+        match self.hci_power_policy.trim().to_ascii_lowercase().as_str() {
+            "elastic" => "elastic",
+            "always_on" => "always_on",
+            "manual" => "manual",
+            _ => "unmanaged",
+        }
+    }
+}
+
+/// 将常见 MAC 格式归一化为小写冒号分隔（`aa:bb:cc:dd:ee:ff`），非法返回空串。
+pub fn normalize_mac_address(raw: &str) -> String {
+    let hex: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+    if hex.len() != 12 {
+        return String::new();
+    }
+    format!(
+        "{}:{}:{}:{}:{}:{}",
+        &hex[0..2],
+        &hex[2..4],
+        &hex[4..6],
+        &hex[6..8],
+        &hex[8..10],
+        &hex[10..12]
+    )
+}
+
+/// 对主 MAC 与多网卡 MAC 列表做归一化并保序去重。
+pub fn normalize_mac_list(primary: &str, all: &[String]) -> (String, Vec<String>) {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(all.len() + 1);
+    let mut add = |raw: &str| {
+        let norm = normalize_mac_address(raw);
+        if norm.is_empty() || !seen.insert(norm.clone()) {
+            return;
+        }
+        out.push(norm);
+    };
+    add(primary);
+    for item in all {
+        add(item);
+    }
+    if out.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let first = out[0].clone();
+    (first, out)
+}
+
+/// 任务对一台资源池机器的排他租约。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct Allocation {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub machine_code: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_url: String,
+    #[serde(default)]
+    pub batches_completed: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub failure_reason: String,
+    #[serde(default)]
+    pub allocated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<DateTime<Utc>>,
+}
