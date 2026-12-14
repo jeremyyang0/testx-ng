@@ -139,7 +139,7 @@ export function BatchDebugSheet({
           <SheetTitle>批量远程命令调试（在线 {onlineMachines.length} / 已选 {machines.length} 台，最多 4 并发）</SheetTitle>
         </SheetHeader>
 
-        <div className="mt-3 flex flex-1 flex-col gap-3 overflow-hidden">
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
           <div className="flex flex-wrap items-center gap-2">
             <ShellSelect scope="any" value={shell} onChange={setShell} className="h-8" />
             <Input

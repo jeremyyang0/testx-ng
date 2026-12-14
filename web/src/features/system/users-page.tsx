@@ -265,7 +265,7 @@ export default function UsersPage() {
           <SheetHeader>
             <SheetTitle>{editing ? `编辑用户 · ${editing.username}` : '新建用户'}</SheetTitle>
           </SheetHeader>
-          <div className="flex-1 space-y-4 overflow-y-auto px-4 py-2">
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-0.5 py-1">
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label>用户名</Label>
@@ -346,7 +346,7 @@ export default function UsersPage() {
               <Switch checked={isSuperuser} onCheckedChange={setIsSuperuser} />
             </div>
           </div>
-          <SheetFooter className="border-t px-4 py-3">
+          <SheetFooter className="-mx-6 -mb-6 border-t px-6 py-4">
             <Button variant="outline" onClick={() => setSheetOpen(false)}>
               取消
             </Button>

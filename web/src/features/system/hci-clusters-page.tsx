@@ -1054,7 +1054,7 @@ export default function HciClustersPage() {
       {/* VM 清单 Sheet */}
       <Sheet open={Boolean(vmsCluster)} onOpenChange={(v) => !v && setVmsCluster(null)}>
         <SheetContent className="flex w-full flex-col sm:max-w-3xl data-[side=right]:sm:max-w-3xl">
-          <SheetHeader className="flex flex-row items-center justify-between pr-6">
+          <SheetHeader className="flex flex-row items-center justify-between gap-2 pr-10">
             <SheetTitle>虚拟机清单 · {vmsCluster?.name}</SheetTitle>
             <div className="flex items-center gap-2">
               <Button size="sm" variant="outline" onClick={() => refetchVMs()} disabled={loadingVMs}>
@@ -1071,7 +1071,7 @@ export default function HciClustersPage() {
               )}
             </div>
           </SheetHeader>
-          <div className="mt-4 flex-1 overflow-auto rounded-lg border">
+          <div className="min-h-0 flex-1 overflow-auto rounded-lg border">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -1135,7 +1135,7 @@ export default function HciClustersPage() {
           <SheetHeader>
             <SheetTitle>云主机分组 · {groupsCluster?.name}</SheetTitle>
           </SheetHeader>
-          <div className="mt-4 flex-1 overflow-auto rounded-lg border">
+          <div className="min-h-0 flex-1 overflow-auto rounded-lg border">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -1168,13 +1168,13 @@ export default function HciClustersPage() {
       {/* 电源操作流水 Sheet */}
       <Sheet open={Boolean(opsCluster)} onOpenChange={(v) => !v && setOpsCluster(null)}>
         <SheetContent className="flex w-full flex-col sm:max-w-3xl data-[side=right]:sm:max-w-3xl">
-          <SheetHeader className="flex flex-row items-center justify-between pr-6">
+          <SheetHeader className="flex flex-row items-center justify-between gap-2 pr-10">
             <SheetTitle>电源操作流水 · {opsCluster?.name}</SheetTitle>
             <Button size="sm" variant="outline" onClick={() => refetchOps()} disabled={loadingOps}>
               <RefreshCw className={`mr-1 size-3.5 ${loadingOps ? 'animate-spin' : ''}`} /> 刷新
             </Button>
           </SheetHeader>
-          <div className="mt-4 flex-1 overflow-auto rounded-lg border">
+          <div className="min-h-0 flex-1 overflow-auto rounded-lg border">
             <Table>
               <TableHeader>
                 <TableRow>

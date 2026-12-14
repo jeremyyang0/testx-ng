@@ -199,14 +199,14 @@ export function MachineDetailDrawer({
         </SheetHeader>
 
         {machine && (
-          <Tabs defaultValue="basic" className="mt-3 flex flex-1 flex-col overflow-hidden">
+          <Tabs defaultValue="basic" className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <TabsList className="grid w-full grid-cols-3">
               <TabsTrigger value="basic">基础与项目</TabsTrigger>
               <TabsTrigger value="hci">超融合托管</TabsTrigger>
               <TabsTrigger value="tasks">历史任务 ({tasks.length})</TabsTrigger>
             </TabsList>
 
-            <TabsContent value="basic" className="flex-1 space-y-4 overflow-y-auto pt-3">
+            <TabsContent value="basic" className="flex-1 space-y-4 overflow-y-auto px-0.5 pt-3 pb-1">
               <div className="grid grid-cols-2 gap-2 rounded-lg border bg-muted/20 p-3 text-xs">
                 <div>
                   <span className="text-muted-foreground">主机名：</span>
@@ -290,7 +290,7 @@ export function MachineDetailDrawer({
               </div>
             </TabsContent>
 
-            <TabsContent value="hci" className="flex-1 space-y-4 overflow-y-auto pt-3">
+            <TabsContent value="hci" className="flex-1 space-y-4 overflow-y-auto px-0.5 pt-3 pb-1">
               {isHCIManaged(machine) && (
                 <div className="space-y-2.5 rounded-lg border bg-muted/20 p-3 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">

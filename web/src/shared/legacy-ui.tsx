@@ -108,8 +108,8 @@ export function Editor({
 }) {
   return wide ? (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className={cn('editor-sheet', className)}>
-        <SheetHeader className="border-b px-6 py-4">
+      <SheetContent className={cn('editor-sheet p-0', className)}>
+        <SheetHeader className="border-b px-6 py-4 pr-14">
           <SheetTitle>{title}</SheetTitle>
           <SheetDescription className="sr-only">{title}</SheetDescription>
         </SheetHeader>

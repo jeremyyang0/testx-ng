@@ -135,7 +135,7 @@ function RoleAuthorizationDrawer({
         {isPending ? (
           <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">正在加载权限清单...</div>
         ) : (
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <Tabs defaultValue="menus" className="flex min-h-0 flex-1 flex-col">
               <TabsList className="grid w-full grid-cols-2">
                 <TabsTrigger value="menus">菜单权限 ({selectedMenus.length}/{menus.length})</TabsTrigger>
@@ -265,7 +265,7 @@ function RoleAuthorizationDrawer({
           </div>
         )}
 
-        <SheetFooter className="border-t px-4 py-3">
+        <SheetFooter className="-mx-6 -mb-6 border-t px-6 py-4">
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>

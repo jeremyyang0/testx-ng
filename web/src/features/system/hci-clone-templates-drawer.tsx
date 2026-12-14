@@ -366,7 +366,7 @@ export function HCICloneTemplatesDrawer({
     <>
       <Sheet open={open} onOpenChange={(v) => !v && onClose()}>
         <SheetContent className="flex w-full flex-col overflow-hidden sm:max-w-5xl data-[side=right]:sm:max-w-5xl">
-          <SheetHeader className="flex flex-row items-center justify-between gap-2 pr-6">
+          <SheetHeader className="flex flex-row items-center justify-between gap-2 pr-10">
             <SheetTitle className="flex items-center gap-2">
               <Layers className="size-4" />
               动态克隆模板与扩容流水 · {cluster?.name}
@@ -395,7 +395,7 @@ export function HCICloneTemplatesDrawer({
 
           {/* 集群硬件上限与余量概览条 */}
           {limits && (
-            <div className="mt-3 grid gap-2 rounded-lg border bg-muted/25 p-3 text-xs sm:grid-cols-4">
+            <div className="grid gap-2 rounded-lg border bg-muted/25 p-3 text-xs sm:grid-cols-4">
               <div>
                 <div className="text-muted-foreground">单宿主机上限 (单机封顶)</div>
                 <div className="mt-0.5 font-mono font-semibold tabular-nums">
@@ -432,7 +432,7 @@ export function HCICloneTemplatesDrawer({
           <Tabs
             value={tab}
             onValueChange={(v) => setTab(v as 'templates' | 'ops')}
-            className="mt-3 flex flex-1 flex-col overflow-hidden"
+            className="flex min-h-0 flex-1 flex-col overflow-hidden"
           >
             <TabsList className="grid w-full grid-cols-2">
               <TabsTrigger value="templates">

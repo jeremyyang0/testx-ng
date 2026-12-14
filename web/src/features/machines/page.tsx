@@ -875,7 +875,7 @@ export default function MachinesPage() {
               <HelpTip content="直连测试机流式 NDJSON 调试接口，与测试执行槽位相互独立，互不阻塞。" />
             </SheetTitle>
           </SheetHeader>
-          <div className="mt-2 flex flex-1 flex-col gap-3 overflow-hidden pb-2">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
             <div className="flex flex-wrap items-center gap-2">
               <ShellSelect
                 scope={inferShellScopeFromOS(terminalMachine?.os_type)}
@@ -929,7 +929,7 @@ export default function MachinesPage() {
               <HelpTip content="支持盘符/工作区浏览、新建目录、重命名、上传与流式下载，自动保护系统核心路径。" />
             </SheetTitle>
           </SheetHeader>
-          <div className="mt-3 flex-1 overflow-hidden">
+          <div className="min-h-0 flex-1 overflow-hidden">
             {filesMachine && <MachineFilesPanel machineCode={filesMachine.machine_code} />}
           </div>
         </SheetContent>
