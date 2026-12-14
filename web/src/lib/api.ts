@@ -1,5 +1,6 @@
 import type {
   AgentFileList,
+  AgentFileRoots,
   Allocation,
   AnalyticsOverview,
   AuthMe,
@@ -9,8 +10,17 @@ import type {
   Framework,
   FrameworkParamDef,
   GitCredential,
+  HCICapacitySnapshot,
+  HCICluster,
+  HCIPowerOperation,
+  HCIProviderTypeOption,
+  HCIReconcilePreview,
+  HCIServerGroup,
+  HCISyncResult,
+  HCIVMItem,
   LogBatch,
   Machine,
+  MachineConsoleSession,
   NotificationWebhook,
   Project,
   RBACAPIRoute,
@@ -19,6 +29,7 @@ import type {
   RBACRolePermissions,
   RBACUser,
   ShardMeta,
+  SystemAlert,
   Task,
   TaskTemplate,
 } from './types'
@@ -171,6 +182,33 @@ export const api = {
 
   // Machines & Agent Ops Proxy
   listMachines: () => request<{ items: Machine[] }>('/api/v1/machines').then((r) => r.items || []),
+  getMachine: (code: string) => request<Machine>(`/api/v1/machines/${encodeURIComponent(code)}`),
+  updateMachine: (
+    code: string,
+    body: { name?: string; description?: string; hci_name_locked?: boolean; project_ids?: string[] },
+  ) => request<Machine>(`/api/v1/machines/${encodeURIComponent(code)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteMachine: (code: string) =>
+    request<{ ok: boolean; message?: string }>(`/api/v1/machines/${encodeURIComponent(code)}`, { method: 'DELETE' }),
+  listMachineTasks: (code: string, limit = 30) =>
+    request<{ items: Task[] }>(`/api/v1/machines/${encodeURIComponent(code)}/tasks?limit=${limit}`).then(
+      (r) => r.items || [],
+    ),
+  batchEditMachines: (body: {
+    machine_codes: string[]
+    project_mode?: 'keep' | 'append' | 'remove' | 'replace'
+    project_ids?: string[]
+    hci_power_policy?: string
+  }) =>
+    request<{ items: Array<{ machine_code: string; ok: boolean; error?: string }> }>('/api/v1/machines/batch-edit', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }).then((r) => r.items || []),
+  listFavoriteMachines: () =>
+    request<{ machine_codes: string[] }>('/api/v1/machines/favorites').then((r) => r.machine_codes || []),
+  addFavoriteMachine: (code: string) =>
+    request<{ ok: boolean }>(`/api/v1/machines/${encodeURIComponent(code)}/favorite`, { method: 'POST' }),
+  removeFavoriteMachine: (code: string) =>
+    request<{ ok: boolean }>(`/api/v1/machines/${encodeURIComponent(code)}/favorite`, { method: 'DELETE' }),
   setMachineMaintenance: (code: string, enabled: boolean, reason?: string) =>
     request<{ maintenance: boolean; reason?: string; active_operations: number }>(
       `/api/v1/machines/${encodeURIComponent(code)}/maintenance`,
@@ -181,6 +219,8 @@ export const api = {
       `/api/v1/machines/${encodeURIComponent(code)}/debug/commands/${encodeURIComponent(execId)}/cancel`,
       { method: 'POST' },
     ),
+  listMachineFileRoots: (code: string) =>
+    request<AgentFileRoots>(`/api/v1/machines/${encodeURIComponent(code)}/files/roots`),
   listMachineFiles: (code: string, path?: string) =>
     request<AgentFileList>(
       `/api/v1/machines/${encodeURIComponent(code)}/files/list${path ? `?path=${encodeURIComponent(path)}` : ''}`,
@@ -190,11 +230,131 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ path }),
     }),
+  renameMachineFile: (code: string, body: { path: string; new_name?: string; target_path?: string; overwrite?: boolean }) =>
+    request<{ ok: boolean; old_path: string; new_path: string }>(
+      `/api/v1/machines/${encodeURIComponent(code)}/files/rename`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
   deleteMachineFile: (code: string, path: string) =>
     request<{ ok: boolean; message?: string }>(
       `/api/v1/machines/${encodeURIComponent(code)}/files?path=${encodeURIComponent(path)}`,
       { method: 'DELETE' },
     ),
+
+  // HCI Clusters (System Admin)
+  listHCIProviderTypes: () =>
+    request<{ items: HCIProviderTypeOption[] }>('/api/v1/system/hci-clusters/provider-types').then((r) => r.items || []),
+  listHCIClusters: () => request<{ items: HCICluster[] }>('/api/v1/system/hci-clusters').then((r) => r.items || []),
+  createHCICluster: (body: Record<string, unknown>) =>
+    request<HCICluster>('/api/v1/system/hci-clusters', { method: 'POST', body: JSON.stringify(body) }),
+  updateHCICluster: (id: string, body: Record<string, unknown>) =>
+    request<HCICluster>(`/api/v1/system/hci-clusters/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteHCICluster: (id: string, force = false) =>
+    request<{ ok: boolean; message?: string }>(
+      `/api/v1/system/hci-clusters/${encodeURIComponent(id)}?force=${force ? 'true' : 'false'}`,
+      { method: 'DELETE' },
+    ),
+  testHCICluster: (id: string) =>
+    request<{ health: { status: string; cluster_name?: string; provider_version?: string; message?: string }; capacity?: HCICapacitySnapshot }>(
+      `/api/v1/system/hci-clusters/${encodeURIComponent(id)}/test`,
+      { method: 'POST' },
+    ),
+  getHCIClusterCapacity: (id: string, refresh = true) =>
+    request<HCICapacitySnapshot>(
+      `/api/v1/system/hci-clusters/${encodeURIComponent(id)}/capacity?refresh=${refresh ? 'true' : 'false'}`,
+    ),
+  listHCIClusterGroups: (id: string) =>
+    request<{ items: HCIServerGroup[] }>(`/api/v1/system/hci-clusters/${encodeURIComponent(id)}/groups`).then(
+      (r) => r.items || [],
+    ),
+  listHCIClusterVMs: (id: string) =>
+    request<{ items: HCIVMItem[] }>(`/api/v1/system/hci-clusters/${encodeURIComponent(id)}/vms`).then(
+      (r) => r.items || [],
+    ),
+  syncHCICluster: (id: string, auto_bind = false) =>
+    request<HCISyncResult>(`/api/v1/system/hci-clusters/${encodeURIComponent(id)}/sync`, {
+      method: 'POST',
+      body: JSON.stringify({ auto_bind }),
+    }),
+  listHCIClusterOperations: (id: string, limit = 50) =>
+    request<{ items: HCIPowerOperation[] }>(
+      `/api/v1/system/hci-clusters/${encodeURIComponent(id)}/operations?limit=${limit}`,
+    ).then((r) => r.items || []),
+  previewHCIReconcile: (id: string) =>
+    request<HCIReconcilePreview>(`/api/v1/system/hci-clusters/${encodeURIComponent(id)}/reconcile-preview`, {
+      method: 'POST',
+    }),
+  runHCIReconcile: (id: string) =>
+    request<HCIReconcilePreview>(`/api/v1/system/hci-clusters/${encodeURIComponent(id)}/reconcile`, {
+      method: 'POST',
+    }),
+
+  // Machine-level HCI Binding, Power & Remote Console
+  listMachineHCIClusters: () =>
+    request<{ items: Array<{ id: string; name: string; provider_type: string; enabled: boolean; auto_schedule_enabled: boolean }> }>(
+      '/api/v1/machines/hci/clusters',
+    ).then((r) => r.items || []),
+  listMachineHCIClusterVMs: (clusterId: string) =>
+    request<{ items: HCIVMItem[] }>(`/api/v1/machines/hci/clusters/${encodeURIComponent(clusterId)}/vms`).then(
+      (r) => r.items || [],
+    ),
+  updateMachineHCIBinding: (
+    code: string,
+    body: { cluster_id?: string; vm_id?: string; vm_name?: string; power_policy?: string; vcpu?: number; memory_mb?: number },
+  ) =>
+    request<Machine>(`/api/v1/machines/${encodeURIComponent(code)}/hci-binding`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  powerOnMachine: (code: string, reason?: string) =>
+    request<HCIPowerOperation>(`/api/v1/machines/${encodeURIComponent(code)}/power-on`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  powerOffMachine: (code: string, force = false, reason?: string) =>
+    request<HCIPowerOperation>(`/api/v1/machines/${encodeURIComponent(code)}/power-off`, {
+      method: 'POST',
+      body: JSON.stringify({ force, reason }),
+    }),
+  rebootMachine: (code: string, force = false, reason?: string) =>
+    request<HCIPowerOperation>(`/api/v1/machines/${encodeURIComponent(code)}/reboot`, {
+      method: 'POST',
+      body: JSON.stringify({ force, reason }),
+    }),
+  openMachineConsole: (code: string, body?: { auto_wake?: boolean; read_only?: boolean }) =>
+    request<MachineConsoleSession>(`/api/v1/machines/${encodeURIComponent(code)}/console`, {
+      method: 'POST',
+      body: JSON.stringify({ auto_wake: body?.auto_wake ?? true, read_only: body?.read_only }),
+    }),
+  heartbeatMachineConsole: (code: string, sessionId: string, read_only?: boolean) =>
+    request<{ ok: boolean }>(
+      `/api/v1/machines/${encodeURIComponent(code)}/console/${encodeURIComponent(sessionId)}/heartbeat`,
+      { method: 'POST', body: JSON.stringify(read_only === undefined ? {} : { read_only }) },
+    ),
+  closeMachineConsole: (code: string, sessionId: string) =>
+    request<{ ok: boolean }>(
+      `/api/v1/machines/${encodeURIComponent(code)}/console/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' },
+    ),
+
+  // System Alerts
+  listSystemAlerts: (status = '', source = '', limit = 50) => {
+    const qs = new URLSearchParams({ limit: String(limit) })
+    if (status) qs.set('status', status)
+    if (source) qs.set('source', source)
+    return request<{ items: SystemAlert[]; open_count: number }>(`/api/v1/alerts?${qs.toString()}`)
+  },
+  getOpenAlertsCount: () => request<{ open_count: number }>('/api/v1/alerts/unread-count'),
+  resolveSystemAlert: (id: string) =>
+    request<SystemAlert>(`/api/v1/alerts/${encodeURIComponent(id)}/resolve`, { method: 'POST' }),
+  resolveSystemAlertsBatch: (ids: string[] = []) =>
+    request<{ resolved: number }>('/api/v1/alerts/resolve-batch', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   uploadMachineFile: (code: string, dir: string, file: File) => {
     const fd = new FormData()
     fd.append('dir', dir)

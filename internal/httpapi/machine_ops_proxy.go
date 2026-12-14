@@ -140,11 +140,13 @@ func registerMachineOpsProxyRoutes(r *chi.Mux, bridge *service.BridgeService) {
 		proxyJSONOrStream(shortClient, "/api/v1/agent/debug/commands/"+execID+"/cancel", false)(w, req)
 	})
 
-	// 3. 受控流式文件服务
+	// 3. 受控流式文件服务（读/写权限分离）
+	r.Get("/api/v1/machines/{machine_code}/files/roots", proxyJSONOrStream(shortClient, "/api/v1/agent/files/roots", false))
 	r.Get("/api/v1/machines/{machine_code}/files/list", proxyJSONOrStream(shortClient, "/api/v1/agent/files/list", false))
 	r.Get("/api/v1/machines/{machine_code}/files/download", proxyJSONOrStream(streamClient, "/api/v1/agent/files/download", false))
 	r.Post("/api/v1/machines/{machine_code}/files/upload", proxyJSONOrStream(streamClient, "/api/v1/agent/files/upload", false))
 	r.Post("/api/v1/machines/{machine_code}/files/mkdir", proxyJSONOrStream(shortClient, "/api/v1/agent/files/mkdir", false))
+	r.Post("/api/v1/machines/{machine_code}/files/rename", proxyJSONOrStream(shortClient, "/api/v1/agent/files/rename", false))
 	r.Delete("/api/v1/machines/{machine_code}/files", proxyJSONOrStream(shortClient, "/api/v1/agent/files", false))
 
 	// 4. 单二进制原子自升级

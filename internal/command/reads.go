@@ -151,7 +151,19 @@ func readCommands(deps Deps) []Command {
 				},
 			),
 			listCmd("project.list", "project", "查询项目列表", "列出所有自动化测试项目及其绑定的测试框架和代码仓库", "/api/v1/projects", []string{"项目列表", "projects"}, deps.Bridge.ListProjects),
-			listCmd("machine.list", "machine", "查询测试机池列表", "列出已注册测试机的在线状态、执行状态、OS 类型与资源占用", "/api/v1/machines", []string{"机器列表", "测试机", "资源池", "machines"}, deps.Bridge.ListMachines),
+			listCmd("machine.list", "machine", "查询测试机池列表", "列出已注册测试机的在线状态、执行状态、超融合电源状态、OS 类型与资源占用", "/api/v1/machines", []string{"机器列表", "测试机", "资源池", "machines"}, deps.Bridge.ListMachines),
+			readCmd("machine.get", "machine", "查看测试机详情", "查看单台测试机的三维度状态、MAC、资源趋势、所属项目及超融合绑定详情", "/api/v1/machines/{machine_code}",
+				[]string{"机器详情", "查看机器", "machine detail"},
+				map[string]any{"machine_code": map[string]any{"type": "string"}}, []string{"machine_code"},
+				func(ctx context.Context, p map[string]any) (any, error) {
+					m, err := deps.Bridge.GetMachine(ctx, strVal(p, "machine_code"))
+					if err != nil {
+						return nil, mapServiceError(err, "机器不存在", "")
+					}
+					enriched, _ := deps.Bridge.EnrichMachine(ctx, "", m)
+					return enriched, nil
+				},
+			),
 		)
 	}
 	if deps.Frameworks != nil {

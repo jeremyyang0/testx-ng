@@ -40,6 +40,10 @@ type Store struct {
 	rbacRoles       map[string]domain.Role            // id -> Role
 	rbacAPIs        map[string]domain.APIRoute        // "METHOD path" -> APIRoute
 	casbinRules     []domain.CasbinRule
+	favorites       map[string]map[string]time.Time   // user_id -> machine_code -> created_at
+	hciClusters     map[string]domain.HCICluster      // id -> HCICluster
+	hciPowerOps     map[string]domain.HCIPowerOperation // id -> HCIPowerOperation
+	systemAlerts    map[string]domain.SystemAlert     // id -> SystemAlert
 }
 
 func New() *Store {
@@ -63,6 +67,10 @@ func New() *Store {
 		rbacRoles:       make(map[string]domain.Role),
 		rbacAPIs:        make(map[string]domain.APIRoute),
 		casbinRules:     make([]domain.CasbinRule, 0),
+		favorites:       make(map[string]map[string]time.Time),
+		hciClusters:     make(map[string]domain.HCICluster),
+		hciPowerOps:     make(map[string]domain.HCIPowerOperation),
+		systemAlerts:    make(map[string]domain.SystemAlert),
 	}
 }
 
@@ -172,6 +180,10 @@ func (s *Store) UpsertMachine(_ context.Context, m domain.Machine) (domain.Machi
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m.UpdatedAt = time.Now().UTC()
+	m.HCIPowerPolicy = m.EffectiveHCIPowerPolicy()
+	if strings.TrimSpace(m.HCIPowerState) == "" {
+		m.HCIPowerState = domain.HCIPowerUnknown
+	}
 	s.machines[m.MachineCode] = m
 	return m, nil
 }

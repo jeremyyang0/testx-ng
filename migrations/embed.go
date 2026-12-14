@@ -41,3 +41,8 @@ var LegacyUIParitySQL string
 //
 //go:embed 0008_command_shells.sql
 var CommandShellsSQL string
+
+// MachinesHCIAndAlertsSQL 嵌入超融合集群、弹性电源操作、机器管理增强、个人收藏与站内告警中心增量迁移脚本。
+//
+//go:embed 0009_machines_hci_and_alerts.sql
+var MachinesHCIAndAlertsSQL string

@@ -208,7 +208,7 @@ func TestFormEnginePathsValidationCoercionAndSchema(t *testing.T) {
 
 func TestMachineExecCommandAgainstFakePZAgent(t *testing.T) {
 	fakeAgent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/agent/debug/commands/stream" {
+		if r.URL.Path != "/api/v1/agent/debug/commands" {
 			http.NotFound(w, r)
 			return
 		}

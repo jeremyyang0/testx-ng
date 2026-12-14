@@ -10,8 +10,10 @@ import ExecutionListPage from '@/features/execution/page'
 import ExecutionDetailPage from '@/features/execution/detail'
 import TemplatesPage from '@/features/templates/page'
 import MachinesPage from '@/features/machines/page'
+import MachineConsolePage from '@/features/machines/machine-console-page'
 import FrameworksPage from '@/features/frameworks/page'
 import ProjectsPage from '@/features/projects/page'
+import HciClustersPage from '@/features/system/hci-clusters-page'
 import SettingsPage from '@/features/system/settings-page'
 import UsersPage from '@/features/system/users-page'
 import RolesPage from '@/features/system/roles-page'
@@ -54,6 +56,8 @@ export default function App() {
 
   return (
     <Routes>
+      {/* 独立全屏超融合远程控制台路由（不套侧边导航栏） */}
+      <Route path="/test/machines/:machineCode/console" element={<MachineConsolePage />} />
       <Route element={<AppLayout />}>
         <Route path="/" element={<Navigate to="/workbench" replace />} />
         <Route
@@ -110,6 +114,14 @@ export default function App() {
           element={
             <RequireMenu path="/project/management">
               <ProjectsPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/system/hci-clusters"
+          element={
+            <RequireMenu path="/system/hci-clusters">
+              <HciClustersPage />
             </RequireMenu>
           }
         />

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"testx/internal/domain"
+	"testx/internal/service"
 )
 
 const (
@@ -593,7 +594,7 @@ func machineCommands(deps Deps) []Command {
 				}
 				reqCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSecs+15)*time.Second)
 				defer cancel()
-				resp, err := postPZAgent(reqCtx, deps, code, "/api/v1/agent/debug/commands/stream", reqBody, 0)
+				resp, err := postPZAgent(reqCtx, deps, code, "/api/v1/agent/debug/commands", reqBody, 0)
 				if err != nil {
 					return CommandResult{}, err
 				}
@@ -649,6 +650,200 @@ func machineCommands(deps Deps) []Command {
 					Data:    map[string]any{"machine_code": code, "execution_id": execID, "succeeded": ok, "return_code": rc, "timed_out": timedOut, "killed": killed, "errors": errs, "truncated": truncated, "output": text},
 					Message: fmt.Sprintf("远程命令执行完成（succeeded=%v）", ok), Summary: map[string]any{"machine_code": code, "succeeded": ok, "return_code": rc},
 				}, nil
+			},
+		},
+		&Spec{
+			Info: Meta{
+				ID: "machine.update", Domain: "machine", Label: "编辑测试机信息",
+				Summary: "更新测试机展示名、备注及所属项目列表", Keywords: []string{"编辑机器", "机器名称", "机器备注", "machine update"},
+				Mode: ModeWrite, Batchable: true, Permission: Permission{http.MethodPut, "/api/v1/machines/{machine_code}"}, FormTitle: "编辑测试机", SubmitLabel: "保存",
+			},
+			FieldsFn: func(ctx context.Context, _ CommandContext, v map[string]any) ([]FormField, error) {
+				var curName, curDesc string
+				if m, err := deps.Bridge.GetMachine(ctx, strVal(v, "machine_code")); err == nil {
+					curName, curDesc = m.Name, m.Description
+				}
+				return []FormField{
+					fReadonly("machine_code", "机器码"),
+					fText("name", "展示名称", "基础信息", false, curName, 150, ""),
+					fArea("description", "备注说明", "基础信息", false, curDesc, 1000, ""),
+				}, nil
+			},
+			PrecheckFn: entityPrecheck("machine_code", "机器码", "机器不存在", deps.Bridge.GetMachine, nil),
+			TargetFn:   entityTarget("machine_code", "机器不存在", deps.Bridge.GetMachine, func(m domain.Machine, _ map[string]any) TargetInfo { return machineTargetInfo(m, "") }),
+			ValidateFn: func(_ context.Context, _ CommandContext, p map[string]any) error {
+				return requireFields(p, "缺少机器码", "machine_code", "请填写机器码")
+			},
+			ExecuteFn: func(ctx context.Context, _ CommandContext, p map[string]any) (CommandResult, error) {
+				code := strVal(p, "machine_code")
+				var in service.UpdateMachineInput
+				if _, ok := p["name"]; ok {
+					s := strVal(p, "name")
+					in.Name = &s
+				}
+				if _, ok := p["description"]; ok {
+					s := strVal(p, "description")
+					in.Description = &s
+				}
+				if _, ok := p["project_ids"]; ok {
+					pids := strSliceVal(p, "project_ids")
+					in.ProjectIDs = &pids
+				}
+				updated, err := deps.Bridge.UpdateMachine(ctx, code, in)
+				if err != nil {
+					return CommandResult{}, mapServiceError(err, "机器不存在", "")
+				}
+				return CommandResult{Data: updated, Message: "测试机信息已更新", Summary: map[string]any{"machine_code": code, "name": updated.DisplayName()}}, nil
+			},
+		},
+		deleteCmd(
+			Meta{
+				ID: "machine.delete", Domain: "machine", Label: "删除测试机记录",
+				Summary: "删除已下线或废弃的测试机记录（有活跃任务时拒绝删除）", Keywords: []string{"删除机器", "移除测试机", "delete machine"},
+				Mode: ModeWrite, Danger: true, Batchable: true, Permission: Permission{http.MethodDelete, "/api/v1/machines/{machine_code}"}, FormTitle: "确认删除测试机", SubmitLabel: "确认删除",
+			},
+			"machine_code", "机器码", "机器不存在", "删除后该机器记录及项目关联将被移除。", "测试机已删除",
+			deps.Bridge.GetMachine, nil,
+			func(m domain.Machine) TargetInfo { return machineTargetInfo(m, "") },
+			deps.Bridge.DeleteMachine, "machine_code",
+		),
+		&Spec{
+			Info: Meta{
+				ID: "machine.hci_binding", Domain: "machine", Label: "配置机器超融合绑定",
+				Summary: "为测试机绑定/解绑超融合集群、虚拟机 ID 与电源策略", Keywords: []string{"超融合绑定", "电源策略", "hci binding", "elastic", "always_on"},
+				Mode: ModeWrite, Batchable: true, Permission: Permission{http.MethodPut, "/api/v1/machines/{machine_code}/hci-binding"}, FormTitle: "配置超融合绑定与电源策略", SubmitLabel: "保存绑定",
+			},
+			FieldsFn: func(ctx context.Context, _ CommandContext, v map[string]any) ([]FormField, error) {
+				polOpts := []Option{
+					Opt(domain.HCIPolicyElastic, "弹性调度 (elastic)"),
+					Opt(domain.HCIPolicyAlwaysOn, "常驻保护 (always_on)"),
+					Opt(domain.HCIPolicyManual, "仅手动控制 (manual)"),
+					Opt(domain.HCIPolicyUnmanaged, "未托管 (unmanaged)"),
+				}
+				return []FormField{
+					fReadonly("machine_code", "机器码"),
+					fText("cluster_id", "超融合集群 ID（留空解绑）", "超融合配置", false, nil, 64, ""),
+					fText("vm_id", "超融合虚拟机 ID（留空解绑）", "超融合配置", false, nil, 128, ""),
+					fChoice("power_policy", "电源策略", WidgetSelect, "超融合配置", false, domain.HCIPolicyElastic, polOpts, ""),
+				}, nil
+			},
+			PrecheckFn: entityPrecheck("machine_code", "机器码", "机器不存在", deps.Bridge.GetMachine, nil),
+			TargetFn:   entityTarget("machine_code", "机器不存在", deps.Bridge.GetMachine, func(m domain.Machine, _ map[string]any) TargetInfo { return machineTargetInfo(m, "") }),
+			ValidateFn: func(_ context.Context, _ CommandContext, p map[string]any) error {
+				return requireFields(p, "缺少机器码", "machine_code", "请填写机器码")
+			},
+			ExecuteFn: func(ctx context.Context, _ CommandContext, p map[string]any) (CommandResult, error) {
+				if deps.HCI == nil {
+					return CommandResult{}, NewError(http.StatusServiceUnavailable, "超融合服务未启用")
+				}
+				code := strVal(p, "machine_code")
+				saved, err := deps.HCI.UpdateMachineHCIBinding(ctx, code, service.MachineHCIBindingInput{
+					ClusterID:   strVal(p, "cluster_id"),
+					VMID:        strVal(p, "vm_id"),
+					VMName:      strVal(p, "vm_name"),
+					PowerPolicy: strVal(p, "power_policy"),
+					VCPU:        intVal(p, "vcpu", 0),
+					MemoryMB:    intVal(p, "memory_mb", 0),
+				})
+				if err != nil {
+					return CommandResult{}, mapServiceError(err, "机器不存在", "")
+				}
+				return CommandResult{Data: saved, Message: "超融合绑定已保存", Summary: map[string]any{"machine_code": code, "hci_vm_id": saved.HCIVMID, "hci_power_policy": saved.HCIPowerPolicy}}, nil
+			},
+		},
+		&Spec{
+			Info: Meta{
+				ID: "machine.power_on", Domain: "machine", Label: "超融合虚拟机开机",
+				Summary: "手动拉起已绑定超融合的测试机并清除历史开机退避", Keywords: []string{"开机", "唤醒", "power on", "启动虚拟机"},
+				Mode: ModeWrite, Batchable: true, Permission: Permission{http.MethodPost, "/api/v1/machines/{machine_code}/power-on"}, FormTitle: "确认拉起虚拟机", SubmitLabel: "立即开机",
+			},
+			FieldsFn: func(context.Context, CommandContext, map[string]any) ([]FormField, error) {
+				return []FormField{fReadonly("machine_code", "机器码"), fText("reason", "操作原因（可选）", "电源控制", false, nil, 300, "")}, nil
+			},
+			PrecheckFn: entityPrecheck("machine_code", "机器码", "机器不存在", deps.Bridge.GetMachine, nil),
+			TargetFn:   entityTarget("machine_code", "机器不存在", deps.Bridge.GetMachine, func(m domain.Machine, _ map[string]any) TargetInfo { return machineTargetInfo(m, "") }),
+			ValidateFn: func(_ context.Context, _ CommandContext, p map[string]any) error {
+				return requireFields(p, "缺少机器码", "machine_code", "请填写机器码")
+			},
+			ExecuteFn: func(ctx context.Context, cc CommandContext, p map[string]any) (CommandResult, error) {
+				if deps.HCI == nil {
+					return CommandResult{}, NewError(http.StatusServiceUnavailable, "超融合服务未启用")
+				}
+				uid := ""
+				if cc.User != nil {
+					uid = cc.User.ID
+				}
+				op, err := deps.HCI.PowerOnMachine(ctx, strVal(p, "machine_code"), strVal(p, "reason"), uid)
+				if err != nil {
+					return CommandResult{}, mapServiceError(err, "机器不存在", "")
+				}
+				return CommandResult{Data: op, Message: "已发送开机指令", Summary: map[string]any{"machine_code": op.MachineCode, "operation_id": op.ID, "status": op.Status}}, nil
+			},
+		},
+		&Spec{
+			Info: Meta{
+				ID: "machine.power_off", Domain: "machine", Label: "超融合虚拟机关机",
+				Summary: "对已绑定超融合且无运行中任务的测试机执行优雅关机或强制断电", Keywords: []string{"关机", "断电", "power off", "shutdown"},
+				Mode: ModeWrite, Danger: true, Batchable: true, Permission: Permission{http.MethodPost, "/api/v1/machines/{machine_code}/power-off"}, FormTitle: "确认关闭虚拟机", SubmitLabel: "确认关机",
+			},
+			FieldsFn: func(context.Context, CommandContext, map[string]any) ([]FormField, error) {
+				return []FormField{
+					fReadonly("machine_code", "机器码"),
+					fSwitch("force", "强制断电（跳过 ACPI 优雅关机）", "电源控制", false, ""),
+					fText("reason", "操作原因（可选）", "电源控制", false, nil, 300, ""),
+				}, nil
+			},
+			PrecheckFn: entityPrecheck("machine_code", "机器码", "机器不存在", deps.Bridge.GetMachine, nil),
+			TargetFn:   entityTarget("machine_code", "机器不存在", deps.Bridge.GetMachine, func(m domain.Machine, _ map[string]any) TargetInfo { return machineTargetInfo(m, "请确认该机无未保存的手动排障现场。") }),
+			ValidateFn: func(_ context.Context, _ CommandContext, p map[string]any) error {
+				return requireFields(p, "缺少机器码", "machine_code", "请填写机器码")
+			},
+			ExecuteFn: func(ctx context.Context, cc CommandContext, p map[string]any) (CommandResult, error) {
+				if deps.HCI == nil {
+					return CommandResult{}, NewError(http.StatusServiceUnavailable, "超融合服务未启用")
+				}
+				uid := ""
+				if cc.User != nil {
+					uid = cc.User.ID
+				}
+				op, err := deps.HCI.PowerOffMachine(ctx, strVal(p, "machine_code"), boolVal(p, "force", false), strVal(p, "reason"), uid)
+				if err != nil {
+					return CommandResult{}, mapServiceError(err, "机器不存在", "")
+				}
+				return CommandResult{Data: op, Message: "已发送关机指令", Summary: map[string]any{"machine_code": op.MachineCode, "operation_id": op.ID, "status": op.Status}}, nil
+			},
+		},
+		&Spec{
+			Info: Meta{
+				ID: "machine.reboot", Domain: "machine", Label: "超融合虚拟机重启",
+				Summary: "对已绑定超融合且无运行中任务的测试机执行优雅或强制重启", Keywords: []string{"重启", "reboot", "重启虚拟机"},
+				Mode: ModeWrite, Danger: true, Batchable: true, Permission: Permission{http.MethodPost, "/api/v1/machines/{machine_code}/reboot"}, FormTitle: "确认重启虚拟机", SubmitLabel: "确认重启",
+			},
+			FieldsFn: func(context.Context, CommandContext, map[string]any) ([]FormField, error) {
+				return []FormField{
+					fReadonly("machine_code", "机器码"),
+					fSwitch("force", "强制重启", "电源控制", false, ""),
+					fText("reason", "操作原因（可选）", "电源控制", false, nil, 300, ""),
+				}, nil
+			},
+			PrecheckFn: entityPrecheck("machine_code", "机器码", "机器不存在", deps.Bridge.GetMachine, nil),
+			TargetFn:   entityTarget("machine_code", "机器不存在", deps.Bridge.GetMachine, func(m domain.Machine, _ map[string]any) TargetInfo { return machineTargetInfo(m, "") }),
+			ValidateFn: func(_ context.Context, _ CommandContext, p map[string]any) error {
+				return requireFields(p, "缺少机器码", "machine_code", "请填写机器码")
+			},
+			ExecuteFn: func(ctx context.Context, cc CommandContext, p map[string]any) (CommandResult, error) {
+				if deps.HCI == nil {
+					return CommandResult{}, NewError(http.StatusServiceUnavailable, "超融合服务未启用")
+				}
+				uid := ""
+				if cc.User != nil {
+					uid = cc.User.ID
+				}
+				op, err := deps.HCI.RebootMachine(ctx, strVal(p, "machine_code"), boolVal(p, "force", false), strVal(p, "reason"), uid)
+				if err != nil {
+					return CommandResult{}, mapServiceError(err, "机器不存在", "")
+				}
+				return CommandResult{Data: op, Message: "已发送重启指令", Summary: map[string]any{"machine_code": op.MachineCode, "operation_id": op.ID, "status": op.Status}}, nil
 			},
 		},
 	}

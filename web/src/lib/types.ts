@@ -108,8 +108,18 @@ export interface MachineResources {
   disk_path?: string
 }
 
+export interface ResourceSample {
+  cpu_percent?: number
+  memory_percent?: number
+  disk_percent?: number
+  disk_path?: string
+  sampled_at: string
+}
+
 export interface Machine {
   machine_code: string
+  name?: string
+  description?: string
   protocol_version: number
   agent_instance_id: string
   agent_version: string
@@ -119,6 +129,8 @@ export interface Machine {
   arch: string
   advertise_host: string
   api_port: number
+  mac_address?: string
+  mac_addresses?: string[]
   agent_status: string
   execution_status: string
   current_execution_id?: string
@@ -126,8 +138,30 @@ export interface Machine {
   screen_available: boolean
   screen_reason?: string
   resources?: MachineResources
+  resource_history?: ResourceSample[]
   last_heartbeat_at?: string
   updated_at?: string
+  hci_cluster_id?: string
+  hci_cluster_name?: string
+  hci_vm_id?: string
+  hci_vm_name?: string
+  hci_power_policy?: 'unmanaged' | 'elastic' | 'always_on' | 'manual' | string
+  hci_power_state?: 'running' | 'starting' | 'stopping' | 'stopped' | 'unknown' | string
+  hci_vcpu?: number
+  hci_memory_mb?: number
+  hci_power_updated_at?: string
+  hci_last_boot_at?: string
+  hci_idle_since?: string
+  hci_stopped_since?: string
+  hci_boot_failures?: number
+  hci_backoff_until?: string
+  hci_last_error?: string
+  hci_console_active_until?: string
+  hci_template_id?: string
+  hci_is_cloned?: boolean
+  hci_name_locked?: boolean
+  project_ids?: string[]
+  is_favorite?: boolean
 }
 
 export interface Task {
@@ -291,12 +325,203 @@ export interface AgentFileEntry {
   is_dir: boolean
   size: number
   modified_at?: string
+  protected?: boolean
+}
+
+export interface AgentFileRootEntry {
+  name: string
+  path: string
+  kind: string
+  total_bytes?: number
+  available_bytes?: number
+}
+
+export interface AgentFileRoots {
+  allow_full_disk: boolean
+  workspace_dir: string
+  home_dir?: string
+  roots: AgentFileRootEntry[]
+  shortcuts: AgentFileRootEntry[]
 }
 
 export interface AgentFileList {
   path: string
   parent?: string
   entries: AgentFileEntry[]
+}
+
+export interface HCICapacitySnapshot {
+  total_vcpu: number
+  allocated_vcpu: number
+  available_vcpu: number
+  total_memory_mb: number
+  allocated_memory_mb: number
+  available_memory_mb: number
+  cpu_usage_percent?: number
+  memory_usage_percent?: number
+  running_vm_count: number
+  max_host_vcpu?: number
+  max_host_memory_mb?: number
+  sampled_at?: string
+}
+
+export interface HCIProviderTypeOption {
+  type: string
+  label: string
+  description: string
+  auth_types: string[]
+}
+
+export interface HCICluster {
+  id: string
+  name: string
+  provider_type: 'sangfor_scp' | 'generic_http' | 'mock' | string
+  base_url: string
+  auth_type: string
+  auth_username?: string
+  has_auth_secret: boolean
+  auth_header_name?: string
+  extra_header_keys?: string[]
+  provider_options?: Record<string, unknown>
+  verify_ssl: boolean
+  timeout_seconds: number
+  enabled: boolean
+  auto_schedule_enabled: boolean
+  description?: string
+  max_vcpu_budget?: number | null
+  max_memory_mb_budget?: number | null
+  max_running_vms?: number | null
+  min_free_vcpu_reserve: number
+  min_free_memory_mb_reserve: number
+  max_cpu_usage_percent: number
+  max_concurrent_booting: number
+  idle_shutdown_minutes: number
+  min_boot_hold_minutes: number
+  boot_timeout_seconds: number
+  graceful_shutdown_timeout_seconds: number
+  warm_standby_count: number
+  last_capacity_snapshot?: HCICapacitySnapshot | null
+  last_synced_at?: string
+  last_error?: string
+  created_at?: string
+  updated_at?: string
+}
+
+export interface HCIServerGroup {
+  id: string
+  name: string
+  parent_id?: string
+  path?: string
+  az_id?: string
+  vm_count?: number
+}
+
+export interface HCIVMItem {
+  vm_id: string
+  name: string
+  power_state: string
+  vcpu: number
+  memory_mb: number
+  ip_addresses?: string[]
+  mac_addresses?: string[]
+  hostname?: string
+  os_family?: string
+  host_name?: string
+  group_id?: string
+  group_name?: string
+  bound_machine_code?: string
+  bound_machine_name?: string
+}
+
+export interface HCISyncResult {
+  cluster_id: string
+  cluster_name: string
+  synced_vms: number
+  updated_machines: number
+  auto_bound: Array<{ machine_code: string; vm_id: string; vm_name: string; match_by: string }>
+  unbound_deleted: string[]
+  mac_mismatches: string[]
+  capacity?: HCICapacitySnapshot
+}
+
+export interface HCIPowerOperation {
+  id: string
+  cluster_id: string
+  machine_code: string
+  vm_id: string
+  action: string
+  status: string
+  trigger_source: string
+  trigger_task_id?: string
+  reason?: string
+  provider_task_id?: string
+  requested_by_user_id?: string
+  started_at?: string
+  completed_at?: string
+  error_message?: string
+  created_at?: string
+  updated_at?: string
+}
+
+export interface HCIReconcilePlanItem {
+  machine_code: string
+  machine_name: string
+  vm_id: string
+  os_type: string
+  vcpu: number
+  memory_mb: number
+  action: string
+  trigger_source: string
+  trigger_task_id?: string
+  reason: string
+}
+
+export interface HCIReconcilePreview {
+  cluster_id: string
+  cluster_name: string
+  dry_run: boolean
+  auto_schedule_enabled: boolean
+  capacity?: HCICapacitySnapshot
+  effective_free_vcpu: number
+  effective_free_memory_mb: number
+  running_managed_count: number
+  booting_count: number
+  planned_boots: HCIReconcilePlanItem[]
+  planned_evictions: HCIReconcilePlanItem[]
+  planned_idle_shutdowns: HCIReconcilePlanItem[]
+  blocked_reasons: string[]
+}
+
+export interface MachineConsoleSession {
+  status: 'ready' | 'waking'
+  session_id?: string
+  proxy_url?: string
+  protocol?: string
+  console_type?: string
+  read_only: boolean
+  auto_read_only: boolean
+  is_mock?: boolean
+  machine_code: string
+  machine_name: string
+  power_state: string
+  execution_status: string
+  power_operation_id?: string
+  message?: string
+}
+
+export interface SystemAlert {
+  id: string
+  level: 'info' | 'warning' | 'error' | 'critical' | string
+  status: 'open' | 'resolved' | string
+  source: string
+  fingerprint?: string
+  title: string
+  message: string
+  payload?: Record<string, unknown>
+  resolved_at?: string
+  resolved_by?: string
+  created_at?: string
+  updated_at?: string
 }
 
 export interface RBACRoleRef {

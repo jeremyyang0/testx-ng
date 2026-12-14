@@ -66,6 +66,8 @@ var guestReadPatterns = []struct {
 	{Method: "GET", Path: "/api/v1/templates/{id}"},
 	{Method: "GET", Path: "/api/v1/templates/{id}/tasks"},
 	{Method: "GET", Path: "/api/v1/machines"},
+	{Method: "GET", Path: "/api/v1/machines/{machine_code}"},
+	{Method: "GET", Path: "/api/v1/machines/{machine_code}/tasks"},
 	{Method: "GET", Path: "/api/v1/frameworks"},
 	{Method: "GET", Path: "/api/v1/frameworks/{name}"},
 	{Method: "GET", Path: "/api/v1/projects"},
@@ -309,6 +311,7 @@ func isViewerDefaultAPI(a domain.APIRoute) bool {
 		return false
 	}
 	if strings.HasPrefix(a.Path, "/api/v1/rbac/") ||
+		strings.HasPrefix(a.Path, "/api/v1/system/hci-clusters") ||
 		strings.HasPrefix(a.Path, "/api/v1/git-credentials") ||
 		strings.HasPrefix(a.Path, "/api/v1/webhooks") ||
 		strings.Contains(a.Path, "/files/") {
@@ -319,9 +322,11 @@ func isViewerDefaultAPI(a domain.APIRoute) bool {
 
 func isTesterDefaultAPI(a domain.APIRoute) bool {
 	if strings.HasPrefix(a.Path, "/api/v1/rbac/") ||
+		strings.HasPrefix(a.Path, "/api/v1/system/hci-clusters") ||
 		strings.HasPrefix(a.Path, "/api/v1/git-credentials") ||
 		strings.HasPrefix(a.Path, "/api/v1/webhooks") ||
-		strings.HasSuffix(a.Path, "/self-update") {
+		strings.HasSuffix(a.Path, "/self-update") ||
+		(strings.EqualFold(a.Method, "DELETE") && a.Path == "/api/v1/machines/{machine_code}") {
 		return false
 	}
 	return true

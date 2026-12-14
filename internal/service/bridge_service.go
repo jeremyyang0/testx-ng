@@ -18,6 +18,7 @@ type BridgeService struct {
 	tokens     *TokenService
 	dispatcher *Dispatcher
 	notifier   *NotifierService
+	hciWake    func()
 }
 
 func NewBridgeService(repo store.Store, tokens *TokenService) *BridgeService {
@@ -30,6 +31,16 @@ func (s *BridgeService) SetDispatcher(d *Dispatcher) {
 
 func (s *BridgeService) SetNotifier(n *NotifierService) {
 	s.notifier = n
+}
+
+func (s *BridgeService) SetHCIWake(fn func()) {
+	s.hciWake = fn
+}
+
+func (s *BridgeService) notifyHCI() {
+	if s.hciWake != nil {
+		s.hciWake()
+	}
 }
 
 func (s *BridgeService) notifyTerminal(ctx context.Context, task domain.Task) {
@@ -90,21 +101,312 @@ func (s *BridgeService) UpdateMachineStatus(ctx context.Context, machineCode, ex
 	if err != nil {
 		return err
 	}
+	now := time.Now().UTC()
 	m.ExecutionStatus = executionStatus
+	if executionStatus == "idle" {
+		if m.HCIIdleSince == nil {
+			m.HCIIdleSince = &now
+		}
+	} else {
+		m.HCIIdleSince = nil
+	}
 	_, err = s.repo.UpsertMachine(ctx, m)
 	if err == nil && executionStatus == "idle" {
 		s.notifyDispatcher()
+		s.notifyHCI()
 	}
 	return err
 }
 
+// UpdateMachineInput 用于管理面更新机器展示名、备注、名称锁定与所属项目列表。
+type UpdateMachineInput struct {
+	Name          *string
+	Description   *string
+	HCINameLocked *bool
+	ProjectIDs    *[]string
+}
+
+func (s *BridgeService) UpdateMachine(ctx context.Context, machineCode string, in UpdateMachineInput) (domain.Machine, error) {
+	m, err := s.repo.GetMachine(ctx, machineCode)
+	if err != nil {
+		return domain.Machine{}, err
+	}
+	if in.Name != nil {
+		m.Name = strings.TrimSpace(*in.Name)
+		if m.Name != "" && in.HCINameLocked == nil {
+			m.HCINameLocked = true
+		}
+	}
+	if in.Description != nil {
+		m.Description = strings.TrimSpace(*in.Description)
+	}
+	if in.HCINameLocked != nil {
+		m.HCINameLocked = *in.HCINameLocked
+	}
+	saved, err := s.repo.UpsertMachine(ctx, m)
+	if err != nil {
+		return domain.Machine{}, err
+	}
+	if in.ProjectIDs != nil {
+		if err := s.repo.SetMachineProjects(ctx, machineCode, *in.ProjectIDs); err != nil {
+			return domain.Machine{}, err
+		}
+	}
+	enriched, _ := s.EnrichMachine(ctx, "", saved)
+	return enriched, nil
+}
+
+func (s *BridgeService) DeleteMachine(ctx context.Context, machineCode string) error {
+	if _, err := s.repo.GetMachine(ctx, machineCode); err != nil {
+		return err
+	}
+	if activeAllocs, err := s.repo.ListActiveAllocations(ctx); err == nil {
+		for _, alloc := range activeAllocs {
+			if alloc.MachineCode == machineCode {
+				return errors.New("该机器当前持有活跃任务租约，请先取消任务后再删除")
+			}
+		}
+	}
+	return s.repo.DeleteMachine(ctx, machineCode)
+}
+
+// BatchEditMachinesInput 支持批量修改机器项目归属（keep/append/remove/replace）与超融合电源策略。
+type BatchEditMachinesInput struct {
+	MachineCodes   []string
+	ProjectMode    string // keep / append / remove / replace
+	ProjectIDs     []string
+	HCIPowerPolicy string // 空表示不改
+}
+
+type BatchEditResultItem struct {
+	MachineCode string `json:"machine_code"`
+	OK          bool   `json:"ok"`
+	Error       string `json:"error,omitempty"`
+}
+
+func (s *BridgeService) BatchEditMachines(ctx context.Context, in BatchEditMachinesInput) []BatchEditResultItem {
+	mode := strings.ToLower(strings.TrimSpace(in.ProjectMode))
+	if mode == "" {
+		mode = "keep"
+	}
+	policy := strings.ToLower(strings.TrimSpace(in.HCIPowerPolicy))
+	projMap, _ := s.repo.ListMachineProjectMap(ctx)
+	results := make([]BatchEditResultItem, 0, len(in.MachineCodes))
+
+	for _, raw := range in.MachineCodes {
+		code := strings.TrimSpace(raw)
+		if code == "" {
+			continue
+		}
+		m, err := s.repo.GetMachine(ctx, code)
+		if err != nil {
+			results = append(results, BatchEditResultItem{MachineCode: code, OK: false, Error: "机器不存在"})
+			continue
+		}
+		if policy != "" {
+			if !domain.ValidHCIPowerPolicy(policy) {
+				results = append(results, BatchEditResultItem{MachineCode: code, OK: false, Error: "无效电源策略"})
+				continue
+			}
+			if policy != domain.HCIPolicyUnmanaged && !m.IsHCIManaged() {
+				results = append(results, BatchEditResultItem{MachineCode: code, OK: false, Error: "未绑定超融合 VM，仅允许设为 unmanaged"})
+				continue
+			}
+			m.HCIPowerPolicy = policy
+			if _, err := s.repo.UpsertMachine(ctx, m); err != nil {
+				results = append(results, BatchEditResultItem{MachineCode: code, OK: false, Error: err.Error()})
+				continue
+			}
+		}
+		if mode != "keep" {
+			curSet := make(map[string]bool)
+			for _, pid := range projMap[code] {
+				curSet[pid] = true
+			}
+			switch mode {
+			case "replace":
+				curSet = make(map[string]bool)
+				for _, pid := range in.ProjectIDs {
+					if id := strings.TrimSpace(pid); id != "" {
+						curSet[id] = true
+					}
+				}
+			case "append":
+				for _, pid := range in.ProjectIDs {
+					if id := strings.TrimSpace(pid); id != "" {
+						curSet[id] = true
+					}
+				}
+			case "remove":
+				for _, pid := range in.ProjectIDs {
+					delete(curSet, strings.TrimSpace(pid))
+				}
+			}
+			nextIDs := make([]string, 0, len(curSet))
+			for pid := range curSet {
+				nextIDs = append(nextIDs, pid)
+			}
+			if err := s.repo.SetMachineProjects(ctx, code, nextIDs); err != nil {
+				results = append(results, BatchEditResultItem{MachineCode: code, OK: false, Error: err.Error()})
+				continue
+			}
+		}
+		results = append(results, BatchEditResultItem{MachineCode: code, OK: true})
+	}
+	return results
+}
+
+func (s *BridgeService) ListTasksByMachine(ctx context.Context, machineCode string, limit int) ([]domain.Task, error) {
+	return s.repo.ListTasksByMachine(ctx, machineCode, limit)
+}
+
+func (s *BridgeService) ListFavoriteMachineCodes(ctx context.Context, userID string) ([]string, error) {
+	if strings.TrimSpace(userID) == "" {
+		return []string{}, nil
+	}
+	return s.repo.ListFavoriteMachineCodes(ctx, userID)
+}
+
+func (s *BridgeService) AddFavoriteMachine(ctx context.Context, userID, machineCode string) error {
+	if strings.TrimSpace(userID) == "" {
+		return errors.New("未识别当前登录用户")
+	}
+	return s.repo.AddFavoriteMachine(ctx, userID, machineCode)
+}
+
+func (s *BridgeService) RemoveFavoriteMachine(ctx context.Context, userID, machineCode string) error {
+	if strings.TrimSpace(userID) == "" {
+		return errors.New("未识别当前登录用户")
+	}
+	return s.repo.RemoveFavoriteMachine(ctx, userID, machineCode)
+}
+
+func (s *BridgeService) EnrichMachine(ctx context.Context, userID string, m domain.Machine) (domain.Machine, error) {
+	list, err := s.EnrichMachines(ctx, userID, []domain.Machine{m})
+	if err != nil || len(list) == 0 {
+		return m, err
+	}
+	return list[0], nil
+}
+
+// EnrichMachines 为机器列表补充所属项目 ID、超融合集群名称与当前用户收藏标记。
+func (s *BridgeService) EnrichMachines(ctx context.Context, userID string, list []domain.Machine) ([]domain.Machine, error) {
+	if len(list) == 0 {
+		return list, nil
+	}
+	projMap, _ := s.repo.ListMachineProjectMap(ctx)
+	clusterNames := make(map[string]string)
+	if clusters, err := s.repo.ListHCIClusters(ctx); err == nil {
+		for _, c := range clusters {
+			clusterNames[c.ID] = c.Name
+		}
+	}
+	favSet := make(map[string]bool)
+	if strings.TrimSpace(userID) != "" {
+		if codes, err := s.repo.ListFavoriteMachineCodes(ctx, userID); err == nil {
+			for _, code := range codes {
+				favSet[code] = true
+			}
+		}
+	}
+	out := make([]domain.Machine, len(list))
+	for i, m := range list {
+		if pids := projMap[m.MachineCode]; len(pids) > 0 {
+			m.ProjectIDs = pids
+		} else {
+			m.ProjectIDs = []string{}
+		}
+		if m.HCIClusterID != "" {
+			m.HCIClusterName = clusterNames[m.HCIClusterID]
+		}
+		m.IsFavorite = favSet[m.MachineCode]
+		out[i] = m
+	}
+	return out, nil
+}
+
+func appendResourceHistory(history []domain.ResourceSample, res domain.MachineResources, now time.Time) []domain.ResourceSample {
+	if res.CPUPercent == nil && res.MemoryPercent == nil && res.DiskPercent == nil {
+		return history
+	}
+	next := append([]domain.ResourceSample(nil), history...)
+	next = append(next, domain.ResourceSample{
+		CPUPercent:    res.CPUPercent,
+		MemoryPercent: res.MemoryPercent,
+		DiskPercent:   res.DiskPercent,
+		DiskPath:      res.DiskPath,
+		SampledAt:     now,
+	})
+	const maxSamples = 10
+	if len(next) > maxSamples {
+		next = next[len(next)-maxSamples:]
+	}
+	return next
+}
+
+func mergeExistingMachineFields(target *domain.Machine, existing domain.Machine, isHeartbeat bool) {
+	// 保留管理面维护的展示名、备注、资源历史与超融合全量状态域
+	target.Description = existing.Description
+	target.ResourceHistory = existing.ResourceHistory
+	target.HCIClusterID = existing.HCIClusterID
+	target.HCIVMID = existing.HCIVMID
+	target.HCIVMName = existing.HCIVMName
+	target.HCIPowerPolicy = existing.EffectiveHCIPowerPolicy()
+	target.HCIPowerState = existing.HCIPowerState
+	target.HCIVCPU = existing.HCIVCPU
+	target.HCIMemoryMB = existing.HCIMemoryMB
+	target.HCIPowerUpdatedAt = existing.HCIPowerUpdatedAt
+	target.HCILastBootAt = existing.HCILastBootAt
+	target.HCIIdleSince = existing.HCIIdleSince
+	target.HCIStoppedSince = existing.HCIStoppedSince
+	target.HCIBootFailures = existing.HCIBootFailures
+	target.HCIBackoffUntil = existing.HCIBackoffUntil
+	target.HCILastError = existing.HCILastError
+	target.HCIConsoleActiveUntil = existing.HCIConsoleActiveUntil
+	target.HCITemplateID = existing.HCITemplateID
+	target.HCIIsCloned = existing.HCIIsCloned
+	target.HCINameLocked = existing.HCINameLocked
+
+	if existing.HCINameLocked || strings.TrimSpace(existing.Name) != "" {
+		target.Name = existing.Name
+	}
+	if isHeartbeat {
+		target.OSType = existing.OSType
+		target.OSRaw = existing.OSRaw
+		target.Arch = existing.Arch
+		target.AgentVersion = existing.AgentVersion
+	}
+	// 若本次上报未带 MAC（如兼容旧版 v0.1.0 心跳），保留已有 MAC 记录
+	if target.MACAddress == "" && len(target.MACAddresses) == 0 {
+		target.MACAddress = existing.MACAddress
+		target.MACAddresses = existing.MACAddresses
+	}
+}
+
 func (s *BridgeService) RegisterMachine(ctx context.Context, m domain.Machine) (domain.Machine, error) {
 	now := time.Now().UTC()
+	m.MACAddress, m.MACAddresses = domain.NormalizeMACList(m.MACAddress, m.MACAddresses)
+	if existing, err := s.repo.GetMachine(ctx, m.MachineCode); err == nil {
+		mergeExistingMachineFields(&m, existing, false)
+	}
+	if strings.TrimSpace(m.Name) == "" {
+		m.Name = strings.TrimSpace(m.Hostname)
+	}
 	m.AgentStatus = "online"
 	if m.ExecutionStatus == "" {
 		m.ExecutionStatus = "idle"
 	}
 	m.LastHeartbeatAt = now
+	if m.IsHCIManaged() {
+		m.HCIPowerState = domain.HCIPowerRunning
+		m.HCIPowerUpdatedAt = &now
+		m.HCIStoppedSince = nil
+		m.HCIBootFailures = 0
+		m.HCIBackoffUntil = nil
+		if m.ExecutionStatus == "idle" && m.HCIIdleSince == nil {
+			m.HCIIdleSince = &now
+		}
+	}
 	saved, err := s.repo.UpsertMachine(ctx, m)
 	if err == nil {
 		// 若 Agent 刚重启以 idle 状态注册，立即回收该机在数据库里遗留的旧活跃租约，避免排他索引长期卡死。
@@ -126,20 +428,39 @@ func (s *BridgeService) RegisterMachine(ctx context.Context, m domain.Machine) (
 			}
 		}
 		s.notifyDispatcher()
+		s.notifyHCI()
 	}
 	return saved, err
 }
 
 func (s *BridgeService) MachineHeartbeat(ctx context.Context, m domain.Machine) (domain.Machine, []string, error) {
-	existing, err := s.repo.GetMachine(ctx, m.MachineCode)
-	if err == nil {
-		m.OSType = existing.OSType
-		m.OSRaw = existing.OSRaw
-		m.Arch = existing.Arch
-		m.AgentVersion = existing.AgentVersion
+	now := time.Now().UTC()
+	m.MACAddress, m.MACAddresses = domain.NormalizeMACList(m.MACAddress, m.MACAddresses)
+	if existing, err := s.repo.GetMachine(ctx, m.MachineCode); err == nil {
+		mergeExistingMachineFields(&m, existing, true)
+	}
+	if strings.TrimSpace(m.Name) == "" {
+		m.Name = strings.TrimSpace(m.Hostname)
 	}
 	m.AgentStatus = "online"
-	m.LastHeartbeatAt = time.Now().UTC()
+	m.LastHeartbeatAt = now
+	m.ResourceHistory = appendResourceHistory(m.ResourceHistory, m.Resources, now)
+	if m.IsHCIManaged() {
+		if m.HCIPowerState != domain.HCIPowerStopping {
+			m.HCIPowerState = domain.HCIPowerRunning
+			m.HCIPowerUpdatedAt = &now
+			m.HCIStoppedSince = nil
+		}
+		m.HCIBootFailures = 0
+		m.HCIBackoffUntil = nil
+		if m.ExecutionStatus == "idle" {
+			if m.HCIIdleSince == nil {
+				m.HCIIdleSince = &now
+			}
+		} else {
+			m.HCIIdleSince = nil
+		}
+	}
 	updated, err := s.repo.UpsertMachine(ctx, m)
 	if err != nil {
 		return domain.Machine{}, nil, err
@@ -277,6 +598,7 @@ func (s *BridgeService) CreateTask(ctx context.Context, in CreateTaskInput) (dom
 	}
 
 	s.notifyDispatcher()
+	s.notifyHCI()
 	return created, nil
 }
 
@@ -497,9 +819,11 @@ func (s *BridgeService) HandleExecutionLifecycle(ctx context.Context, in Lifecyc
 				m.ExecutionStatus = "idle"
 				m.CurrentExecID = ""
 				m.CurrentTaskID = ""
+				m.HCIIdleSince = &now
 				_, _ = s.repo.UpsertMachine(ctx, m)
 			}
 			s.notifyDispatcher()
+			s.notifyHCI()
 			return nil
 		}
 
@@ -534,10 +858,12 @@ func (s *BridgeService) HandleExecutionLifecycle(ctx context.Context, in Lifecyc
 			m.ExecutionStatus = "idle"
 			m.CurrentExecID = ""
 			m.CurrentTaskID = ""
+			m.HCIIdleSince = &now
 			_, _ = s.repo.UpsertMachine(ctx, m)
 		}
 		_ = s.tokens.RevokeTask(ctx, task.ID, "owner_exited")
 		s.notifyDispatcher()
+		s.notifyHCI()
 	}
 	return nil
 }

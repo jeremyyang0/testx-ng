@@ -28,6 +28,7 @@ func (s *Store) UpdateProject(ctx context.Context, proj domain.Project) (domain.
 	if err != nil {
 		return domain.Project{}, mapPGError(err)
 	}
+	s.syncProjectMachinesFromProject(ctx, proj.ID, proj.MachineCodes)
 	return proj, nil
 }
 

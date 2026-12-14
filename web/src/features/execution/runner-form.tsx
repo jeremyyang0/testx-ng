@@ -60,8 +60,13 @@ function isMachineIdle(m: Machine): boolean {
 }
 
 function machineStatusLabel(m: Machine): string {
+  if (m.hci_cluster_id && m.hci_vm_id && m.hci_power_state === 'stopped' && m.agent_status !== 'online') {
+    return '已关机待唤醒'
+  }
+  if (m.hci_cluster_id && m.hci_vm_id && m.hci_power_state === 'starting') return '开机中'
   if (m.agent_status !== 'online') return '离线'
   if (m.execution_status === 'idle') return '空闲'
+  if (m.execution_status === 'maintenance') return '维护中'
   return m.execution_status || '忙碌'
 }
 

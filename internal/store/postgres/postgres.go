@@ -73,7 +73,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, migrations.LegacyUIParitySQL); err != nil {
 		return err
 	}
-	_, err := s.pool.Exec(ctx, migrations.CommandShellsSQL)
+	if _, err := s.pool.Exec(ctx, migrations.CommandShellsSQL); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, migrations.MachinesHCIAndAlertsSQL)
 	return err
 }
 
@@ -217,6 +220,7 @@ func (s *Store) CreateProject(ctx context.Context, proj domain.Project) (domain.
 	if err != nil {
 		return domain.Project{}, mapPGError(err)
 	}
+	s.syncProjectMachinesFromProject(ctx, proj.ID, proj.MachineCodes)
 	return proj, nil
 }
 
@@ -295,60 +299,142 @@ func nonNilStringSlice(in []string) []string {
 
 // --- Machines & Allocations ---
 
+func nullableText(s string) *string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
+}
+
 func (s *Store) UpsertMachine(ctx context.Context, m domain.Machine) (domain.Machine, error) {
 	resJSON, _ := json.Marshal(m.Resources)
+	macsJSON, _ := json.Marshal(nonNilStringSlice(m.MACAddresses))
+	hist := m.ResourceHistory
+	if hist == nil {
+		hist = []domain.ResourceSample{}
+	}
+	histJSON, _ := json.Marshal(hist)
+	policy := m.EffectiveHCIPowerPolicy()
+	powerState := strings.TrimSpace(m.HCIPowerState)
+	if powerState == "" {
+		powerState = domain.HCIPowerUnknown
+	}
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO machines (
-			machine_code, hostname, os_type, os_raw, arch, advertise_host, api_port,
+			machine_code, name, description, hostname, os_type, os_raw, arch, advertise_host, api_port,
+			mac_address, mac_addresses,
 			protocol_version, agent_instance_id, agent_version, agent_sync_version,
-			agent_status, execution_status, screen_available, screen_reason, resources, last_heartbeat_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+			agent_status, execution_status, current_execution_id, current_task_id,
+			screen_available, screen_reason, resources, resource_history, last_heartbeat_at,
+			hci_cluster_id, hci_vm_id, hci_vm_name, hci_power_policy, hci_power_state,
+			hci_vcpu, hci_memory_mb, hci_power_updated_at, hci_last_boot_at,
+			hci_idle_since, hci_stopped_since, hci_boot_failures, hci_backoff_until,
+			hci_last_error, hci_console_active_until, hci_template_id, hci_is_cloned, hci_name_locked
+		) VALUES (
+			$1,$2,$3,$4,$5,$6,$7,$8,$9,
+			$10,$11,
+			$12,$13,$14,$15,
+			$16,$17,$18,$19,
+			$20,$21,$22,$23,$24,
+			$25,$26,$27,$28,$29,
+			$30,$31,$32,$33,
+			$34,$35,$36,$37,
+			$38,$39,$40,$41,$42
+		)
 		ON CONFLICT (machine_code) DO UPDATE SET
+			name = EXCLUDED.name,
+			description = EXCLUDED.description,
 			hostname = EXCLUDED.hostname,
 			os_type = EXCLUDED.os_type,
 			os_raw = EXCLUDED.os_raw,
 			arch = EXCLUDED.arch,
 			advertise_host = EXCLUDED.advertise_host,
 			api_port = EXCLUDED.api_port,
+			mac_address = EXCLUDED.mac_address,
+			mac_addresses = EXCLUDED.mac_addresses,
 			protocol_version = EXCLUDED.protocol_version,
 			agent_instance_id = EXCLUDED.agent_instance_id,
 			agent_version = EXCLUDED.agent_version,
 			agent_sync_version = GREATEST(machines.agent_sync_version, EXCLUDED.agent_sync_version),
 			agent_status = EXCLUDED.agent_status,
 			execution_status = EXCLUDED.execution_status,
+			current_execution_id = EXCLUDED.current_execution_id,
+			current_task_id = EXCLUDED.current_task_id,
 			screen_available = EXCLUDED.screen_available,
 			screen_reason = EXCLUDED.screen_reason,
 			resources = EXCLUDED.resources,
+			resource_history = EXCLUDED.resource_history,
 			last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+			hci_cluster_id = EXCLUDED.hci_cluster_id,
+			hci_vm_id = EXCLUDED.hci_vm_id,
+			hci_vm_name = EXCLUDED.hci_vm_name,
+			hci_power_policy = EXCLUDED.hci_power_policy,
+			hci_power_state = EXCLUDED.hci_power_state,
+			hci_vcpu = EXCLUDED.hci_vcpu,
+			hci_memory_mb = EXCLUDED.hci_memory_mb,
+			hci_power_updated_at = EXCLUDED.hci_power_updated_at,
+			hci_last_boot_at = EXCLUDED.hci_last_boot_at,
+			hci_idle_since = EXCLUDED.hci_idle_since,
+			hci_stopped_since = EXCLUDED.hci_stopped_since,
+			hci_boot_failures = EXCLUDED.hci_boot_failures,
+			hci_backoff_until = EXCLUDED.hci_backoff_until,
+			hci_last_error = EXCLUDED.hci_last_error,
+			hci_console_active_until = EXCLUDED.hci_console_active_until,
+			hci_template_id = EXCLUDED.hci_template_id,
+			hci_is_cloned = EXCLUDED.hci_is_cloned,
+			hci_name_locked = EXCLUDED.hci_name_locked,
 			updated_at = NOW()
 		RETURNING updated_at
-	`, m.MachineCode, m.Hostname, m.OSType, m.OSRaw, m.Arch, m.AdvertiseHost, m.APIPort,
+	`,
+		m.MachineCode, m.Name, m.Description, m.Hostname, m.OSType, m.OSRaw, m.Arch, m.AdvertiseHost, m.APIPort,
+		m.MACAddress, macsJSON,
 		m.ProtocolVersion, m.AgentInstanceID, m.AgentVersion, m.AgentSyncVersion,
-		m.AgentStatus, m.ExecutionStatus, m.ScreenAvailable, m.ScreenReason, resJSON, m.LastHeartbeatAt,
+		m.AgentStatus, m.ExecutionStatus, m.CurrentExecID, m.CurrentTaskID,
+		m.ScreenAvailable, m.ScreenReason, resJSON, histJSON, m.LastHeartbeatAt,
+		nullableText(m.HCIClusterID), m.HCIVMID, m.HCIVMName, policy, powerState,
+		m.HCIVCPU, m.HCIMemoryMB, m.HCIPowerUpdatedAt, m.HCILastBootAt,
+		m.HCIIdleSince, m.HCIStoppedSince, m.HCIBootFailures, m.HCIBackoffUntil,
+		m.HCILastError, m.HCIConsoleActiveUntil, m.HCITemplateID, m.HCIIsCloned, m.HCINameLocked,
 	).Scan(&m.UpdatedAt)
 	if err != nil {
 		return domain.Machine{}, mapPGError(err)
 	}
+	m.HCIPowerPolicy = policy
+	m.HCIPowerState = powerState
 	return m, nil
 }
 
-func (s *Store) GetMachine(ctx context.Context, machineCode string) (domain.Machine, error) {
+const machineSelectColumns = `
+	machine_code, name, description, hostname, os_type, os_raw, arch, advertise_host, api_port,
+	mac_address, mac_addresses,
+	protocol_version, agent_instance_id, agent_version, agent_sync_version,
+	agent_status, execution_status, current_execution_id, current_task_id,
+	screen_available, screen_reason, resources, resource_history, last_heartbeat_at, updated_at,
+	hci_cluster_id, hci_vm_id, hci_vm_name, hci_power_policy, hci_power_state,
+	hci_vcpu, hci_memory_mb, hci_power_updated_at, hci_last_boot_at,
+	hci_idle_since, hci_stopped_since, hci_boot_failures, hci_backoff_until,
+	hci_last_error, hci_console_active_until, hci_template_id, hci_is_cloned, hci_name_locked
+`
+
+func scanMachineRow(scanner interface{ Scan(dest ...any) error }) (domain.Machine, error) {
 	var m domain.Machine
-	var osRaw, instID, ver, screenReason *string
-	var resB []byte
+	var osRaw, instID, ver, screenReason, clusterID *string
+	var macsB, resB, histB []byte
 	var lastHB *time.Time
-	err := s.pool.QueryRow(ctx, `
-		SELECT machine_code, hostname, os_type, os_raw, arch, advertise_host, api_port,
-		       protocol_version, agent_instance_id, agent_version, agent_sync_version,
-		       agent_status, execution_status, screen_available, screen_reason, resources, last_heartbeat_at, updated_at
-		FROM machines WHERE machine_code = $1
-	`, machineCode).Scan(
-		&m.MachineCode, &m.Hostname, &m.OSType, &osRaw, &m.Arch, &m.AdvertiseHost, &m.APIPort,
+	err := scanner.Scan(
+		&m.MachineCode, &m.Name, &m.Description, &m.Hostname, &m.OSType, &osRaw, &m.Arch, &m.AdvertiseHost, &m.APIPort,
+		&m.MACAddress, &macsB,
 		&m.ProtocolVersion, &instID, &ver, &m.AgentSyncVersion,
-		&m.AgentStatus, &m.ExecutionStatus, &m.ScreenAvailable, &screenReason, &resB, &lastHB, &m.UpdatedAt,
+		&m.AgentStatus, &m.ExecutionStatus, &m.CurrentExecID, &m.CurrentTaskID,
+		&m.ScreenAvailable, &screenReason, &resB, &histB, &lastHB, &m.UpdatedAt,
+		&clusterID, &m.HCIVMID, &m.HCIVMName, &m.HCIPowerPolicy, &m.HCIPowerState,
+		&m.HCIVCPU, &m.HCIMemoryMB, &m.HCIPowerUpdatedAt, &m.HCILastBootAt,
+		&m.HCIIdleSince, &m.HCIStoppedSince, &m.HCIBootFailures, &m.HCIBackoffUntil,
+		&m.HCILastError, &m.HCIConsoleActiveUntil, &m.HCITemplateID, &m.HCIIsCloned, &m.HCINameLocked,
 	)
 	if err != nil {
-		return domain.Machine{}, mapPGError(err)
+		return domain.Machine{}, err
 	}
 	if osRaw != nil {
 		m.OSRaw = *osRaw
@@ -362,53 +448,42 @@ func (s *Store) GetMachine(ctx context.Context, machineCode string) (domain.Mach
 	if screenReason != nil {
 		m.ScreenReason = *screenReason
 	}
+	if clusterID != nil {
+		m.HCIClusterID = *clusterID
+	}
 	if lastHB != nil {
 		m.LastHeartbeatAt = *lastHB
 	}
+	_ = json.Unmarshal(macsB, &m.MACAddresses)
 	_ = json.Unmarshal(resB, &m.Resources)
+	_ = json.Unmarshal(histB, &m.ResourceHistory)
+	m.HCIPowerPolicy = m.EffectiveHCIPowerPolicy()
+	if strings.TrimSpace(m.HCIPowerState) == "" {
+		m.HCIPowerState = domain.HCIPowerUnknown
+	}
+	return m, nil
+}
+
+func (s *Store) GetMachine(ctx context.Context, machineCode string) (domain.Machine, error) {
+	m, err := scanMachineRow(s.pool.QueryRow(ctx, `SELECT `+machineSelectColumns+` FROM machines WHERE machine_code = $1`, machineCode))
+	if err != nil {
+		return domain.Machine{}, mapPGError(err)
+	}
 	return m, nil
 }
 
 func (s *Store) ListMachines(ctx context.Context) ([]domain.Machine, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT machine_code, hostname, os_type, os_raw, arch, advertise_host, api_port,
-		       protocol_version, agent_instance_id, agent_version, agent_sync_version,
-		       agent_status, execution_status, screen_available, screen_reason, resources, last_heartbeat_at, updated_at
-		FROM machines ORDER BY machine_code ASC
-	`)
+	rows, err := s.pool.Query(ctx, `SELECT `+machineSelectColumns+` FROM machines ORDER BY machine_code ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []domain.Machine
 	for rows.Next() {
-		var m domain.Machine
-		var osRaw, instID, ver, screenReason *string
-		var resB []byte
-		var lastHB *time.Time
-		if err := rows.Scan(
-			&m.MachineCode, &m.Hostname, &m.OSType, &osRaw, &m.Arch, &m.AdvertiseHost, &m.APIPort,
-			&m.ProtocolVersion, &instID, &ver, &m.AgentSyncVersion,
-			&m.AgentStatus, &m.ExecutionStatus, &m.ScreenAvailable, &screenReason, &resB, &lastHB, &m.UpdatedAt,
-		); err != nil {
+		m, err := scanMachineRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		if osRaw != nil {
-			m.OSRaw = *osRaw
-		}
-		if instID != nil {
-			m.AgentInstanceID = *instID
-		}
-		if ver != nil {
-			m.AgentVersion = *ver
-		}
-		if screenReason != nil {
-			m.ScreenReason = *screenReason
-		}
-		if lastHB != nil {
-			m.LastHeartbeatAt = *lastHB
-		}
-		_ = json.Unmarshal(resB, &m.Resources)
 		out = append(out, m)
 	}
 	return out, rows.Err()

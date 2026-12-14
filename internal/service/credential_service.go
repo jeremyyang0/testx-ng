@@ -2,19 +2,14 @@ package service
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"strings"
 
 	"github.com/google/uuid"
 
+	icrypto "testx/internal/crypto"
 	"testx/internal/domain"
 	"testx/internal/store"
 )
@@ -22,13 +17,13 @@ import (
 // CredentialService 管理加密落盘的 Git 凭据（AES-256-GCM），仅在派发阶段按需解密注入。
 type CredentialService struct {
 	repo   store.Store
-	aesKey [32]byte
+	cipher *icrypto.Cipher
 }
 
 func NewCredentialService(repo store.Store, secretKey string) *CredentialService {
 	return &CredentialService{
 		repo:   repo,
-		aesKey: sha256.Sum256([]byte(secretKey)),
+		cipher: icrypto.NewCipher(secretKey),
 	}
 }
 
@@ -122,42 +117,9 @@ func InjectCredentialsIntoRepoURL(rawRepo, username, secret string) string {
 }
 
 func (s *CredentialService) encrypt(plaintext string) (string, string, error) {
-	block, err := aes.NewCipher(s.aesKey[:])
-	if err != nil {
-		return "", "", err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", "", err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", "", err
-	}
-	sealed := gcm.Seal(nil, nonce, []byte(plaintext), nil)
-	return base64.StdEncoding.EncodeToString(sealed), base64.StdEncoding.EncodeToString(nonce), nil
+	return s.cipher.Encrypt(plaintext)
 }
 
 func (s *CredentialService) decrypt(ciphertextB64, nonceB64 string) (string, error) {
-	ciphertext, err := base64.StdEncoding.DecodeString(ciphertextB64)
-	if err != nil {
-		return "", err
-	}
-	nonce, err := base64.StdEncoding.DecodeString(nonceB64)
-	if err != nil {
-		return "", err
-	}
-	block, err := aes.NewCipher(s.aesKey[:])
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
-	if err != nil {
-		return "", err
-	}
-	return string(plain), nil
+	return s.cipher.Decrypt(ciphertextB64, nonceB64)
 }

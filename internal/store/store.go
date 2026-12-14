@@ -33,6 +33,36 @@ type Store interface {
 	UpsertMachine(ctx context.Context, m domain.Machine) (domain.Machine, error)
 	GetMachine(ctx context.Context, machineCode string) (domain.Machine, error)
 	ListMachines(ctx context.Context) ([]domain.Machine, error)
+	DeleteMachine(ctx context.Context, machineCode string) error
+	SetMachineProjects(ctx context.Context, machineCode string, projectIDs []string) error
+	ListMachineProjectMap(ctx context.Context) (map[string][]string, error)
+	ListTasksByMachine(ctx context.Context, machineCode string, limit int) ([]domain.Task, error)
+
+	// User Machine Favorites
+	ListFavoriteMachineCodes(ctx context.Context, userID string) ([]string, error)
+	AddFavoriteMachine(ctx context.Context, userID, machineCode string) error
+	RemoveFavoriteMachine(ctx context.Context, userID, machineCode string) error
+
+	// HCI Clusters & Power Operations
+	CreateHCICluster(ctx context.Context, cluster domain.HCICluster) (domain.HCICluster, error)
+	UpdateHCICluster(ctx context.Context, cluster domain.HCICluster) (domain.HCICluster, error)
+	GetHCICluster(ctx context.Context, id string) (domain.HCICluster, error)
+	ListHCIClusters(ctx context.Context) ([]domain.HCICluster, error)
+	DeleteHCICluster(ctx context.Context, id string) error
+
+	CreateHCIPowerOperation(ctx context.Context, op domain.HCIPowerOperation) (domain.HCIPowerOperation, error)
+	UpdateHCIPowerOperation(ctx context.Context, op domain.HCIPowerOperation) error
+	GetHCIPowerOperation(ctx context.Context, id string) (domain.HCIPowerOperation, error)
+	ListHCIPowerOperations(ctx context.Context, clusterID string, limit int) ([]domain.HCIPowerOperation, error)
+	ListActiveHCIPowerOperations(ctx context.Context) ([]domain.HCIPowerOperation, error)
+
+	// System Alerts
+	UpsertSystemAlert(ctx context.Context, alert domain.SystemAlert) (domain.SystemAlert, error)
+	GetSystemAlert(ctx context.Context, id string) (domain.SystemAlert, error)
+	ListSystemAlerts(ctx context.Context, status, source string, limit int) ([]domain.SystemAlert, error)
+	ResolveSystemAlert(ctx context.Context, id, resolvedBy string) (domain.SystemAlert, error)
+	ResolveSystemAlertsBatch(ctx context.Context, ids []string, resolvedBy string) (int, error)
+	CountOpenSystemAlerts(ctx context.Context) (int, error)
 
 	CreateAllocation(ctx context.Context, alloc domain.Allocation) (domain.Allocation, error)
 	GetAllocation(ctx context.Context, id string) (domain.Allocation, error)

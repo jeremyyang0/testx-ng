@@ -41,13 +41,17 @@ func authMiddleware(auth *service.AuthService, rbac *service.RBACService) func(h
 				p == "/api/v1/auth/login" ||
 				p == "/api/v1/auth/me" ||
 				strings.HasPrefix(p, "/api/v1/open/") ||
-				strings.HasPrefix(p, "/api/v1/agent/") {
+				strings.HasPrefix(p, "/api/v1/agent/") ||
+				strings.HasPrefix(p, "/api/v1/machines/console-proxy/") {
 				next.ServeHTTP(w, r)
 				return
 			}
 
 			token := extractBearerToken(r.Header.Get("Authorization"), r.URL.Query().Get("token"))
-			isSelfAuthAPI := p == "/api/v1/auth/profile" || p == "/api/v1/auth/password"
+			isSelfAuthAPI := p == "/api/v1/auth/profile" ||
+				p == "/api/v1/auth/password" ||
+				p == "/api/v1/machines/favorites" ||
+				(strings.HasPrefix(p, "/api/v1/machines/") && strings.HasSuffix(p, "/favorite"))
 			isCommandBusAPI := p == "/api/v1/commands" || strings.HasPrefix(p, "/api/v1/commands/")
 
 			// 1. 携带 Token 时：无论是否开启 TESTX_AUTH_ENABLED，均严格校验证书与 Casbin 策略
@@ -139,6 +143,7 @@ func collectManagedAPIs(api huma.API) []domain.APIRoute {
 			strings.HasPrefix(p, "/api/v1/auth/") ||
 			strings.HasPrefix(p, "/api/v1/open/") ||
 			strings.HasPrefix(p, "/api/v1/agent/") ||
+			strings.HasPrefix(p, "/api/v1/machines/console-proxy/") ||
 			p == "/api/v1/commands" ||
 			strings.HasPrefix(p, "/api/v1/commands/") {
 			return
@@ -190,8 +195,10 @@ func collectManagedAPIs(api huma.API) []domain.APIRoute {
 		{Method: http.MethodPost, Path: "/api/v1/machines/{machine_code}/maintenance", Summary: "切换测试机维护模式", Tags: "Machines"},
 		{Method: http.MethodPost, Path: "/api/v1/machines/{machine_code}/debug/commands", Summary: "测试机远程调试命令（NDJSON）", Tags: "Machines"},
 		{Method: http.MethodPost, Path: "/api/v1/machines/{machine_code}/debug/commands/{exec_id}/cancel", Summary: "中止测试机远程调试命令", Tags: "Machines"},
+		{Method: http.MethodGet, Path: "/api/v1/machines/{machine_code}/files/roots", Summary: "查看测试机磁盘根目录与快捷路径", Tags: "Machines"},
 		{Method: http.MethodGet, Path: "/api/v1/machines/{machine_code}/files/list", Summary: "浏览测试机工作区文件", Tags: "Machines"},
 		{Method: http.MethodPost, Path: "/api/v1/machines/{machine_code}/files/mkdir", Summary: "在测试机工作区创建目录", Tags: "Machines"},
+		{Method: http.MethodPost, Path: "/api/v1/machines/{machine_code}/files/rename", Summary: "重命名测试机文件或目录", Tags: "Machines"},
 		{Method: http.MethodDelete, Path: "/api/v1/machines/{machine_code}/files", Summary: "删除测试机工作区文件", Tags: "Machines"},
 		{Method: http.MethodPost, Path: "/api/v1/machines/{machine_code}/files/upload", Summary: "上传文件至测试机工作区", Tags: "Machines"},
 		{Method: http.MethodGet, Path: "/api/v1/machines/{machine_code}/files/download", Summary: "下载测试机工作区文件", Tags: "Machines"},

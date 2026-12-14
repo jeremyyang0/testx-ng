@@ -6,6 +6,7 @@ import {
   Download,
   ExternalLink,
   LoaderCircle,
+  MonitorPlay,
   RefreshCw,
   RotateCcw,
   X,
@@ -28,6 +29,7 @@ import { StatusBadge } from '@/shared/status-badge'
 import { AnsiLog } from '@/features/execution/ansi-log'
 import { TaskActions, isTerminalTask, unhandledFailure } from '@/features/execution/actions'
 import { FailureAnalysisForm } from '@/features/failures/analysis-form'
+import { isHCIManaged, machineDisplayName } from '@/features/machines/machine-utils'
 
 export default function ExecutionDetailPage() {
   const { taskId = '' } = useParams()
@@ -59,6 +61,13 @@ export default function ExecutionDetailPage() {
     refetchInterval: (q) => (isTerminalTask(q.state.data) ? false : 3000),
   })
   const { data: projects = [] } = useQuery({ queryKey: ['projects'], queryFn: api.listProjects })
+  const { data: machines = [] } = useQuery({ queryKey: ['machines'], queryFn: api.listMachines })
+  const canConsole = can('post/api/v1/machines/{machine_code}/console')
+  const machineMap = useMemo(() => {
+    const map = new Map<string, (typeof machines)[number]>()
+    for (const m of machines) map.set(m.machine_code, m)
+    return map
+  }, [machines])
 
   const isTerminal = isTerminalTask(task)
   const caps = task?.framework_snapshot?.capabilities
@@ -555,20 +564,38 @@ export default function ExecutionDetailPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {allocations.map((a) => (
-                      <TableRow key={a.id}>
-                        <TableCell>
-                          <StatusBadge value={a.role} />
-                        </TableCell>
-                        <TableCell className="font-mono text-xs">{a.machine_code}</TableCell>
-                        <TableCell>
-                          <StatusBadge value={a.status} />
-                        </TableCell>
-                        <TableCell className="tabular-nums">{a.batches_completed}</TableCell>
-                        <TableCell className="text-xs text-muted-foreground">{formatTime(a.allocated_at)}</TableCell>
-                        <TableCell className="text-xs text-muted-foreground">{a.failure_reason || '-'}</TableCell>
-                      </TableRow>
-                    ))}
+                    {allocations.map((a) => {
+                      const m = machineMap.get(a.machine_code)
+                      return (
+                        <TableRow key={a.id}>
+                          <TableCell>
+                            <StatusBadge value={a.role} />
+                          </TableCell>
+                          <TableCell className="text-xs">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono">{m ? `${machineDisplayName(m)} (${a.machine_code})` : a.machine_code}</span>
+                              {m && isHCIManaged(m) && canConsole && (
+                                <Button size="icon" variant="ghost" className="size-6" asChild title="打开远程控制台（运行中默认观摩只读）">
+                                  <a
+                                    href={`/test/machines/${encodeURIComponent(a.machine_code)}/console`}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                  >
+                                    <MonitorPlay className="size-3.5 text-primary" />
+                                  </a>
+                                </Button>
+                              )}
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <StatusBadge value={a.status} />
+                          </TableCell>
+                          <TableCell className="tabular-nums">{a.batches_completed}</TableCell>
+                          <TableCell className="text-xs text-muted-foreground">{formatTime(a.allocated_at)}</TableCell>
+                          <TableCell className="text-xs text-muted-foreground">{a.failure_reason || '-'}</TableCell>
+                        </TableRow>
+                      )
+                    })}
                   </TableBody>
                 </Table>
               </div>

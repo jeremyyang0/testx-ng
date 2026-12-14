@@ -10,6 +10,7 @@ import {
   LogOut,
   Monitor,
   Moon,
+  ServerCog,
   Settings2,
   ShieldCheck,
   Sun,
@@ -51,6 +52,7 @@ import { Separator } from '@/components/ui/separator'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { ProfileDialog } from '@/features/account/profile-dialog'
+import { AlertsBell } from '@/features/alerts/alerts-bell'
 import { useTheme } from './theme'
 import { useAuth } from './auth'
 
@@ -74,6 +76,7 @@ const NAV_GROUPS = [
   {
     label: '平台配置',
     items: [
+      { path: '/system/hci-clusters', title: '超融合集群', icon: ServerCog },
       { path: '/system/settings', title: '凭据与通知', icon: Settings2 },
       { path: '/system/users', title: '用户管理', icon: Users },
       { path: '/system/roles', title: '角色与权限', icon: ShieldCheck },
@@ -88,6 +91,7 @@ const TITLES: Record<string, string> = {
   '/test/machines': '测试机池',
   '/test/framework': '框架管理',
   '/project/management': '项目管理',
+  '/system/hci-clusters': '超融合集群',
   '/system/settings': '凭据与通知',
   '/system/users': '用户管理',
   '/system/roles': '角色与权限',
@@ -234,6 +238,7 @@ export function AppLayout() {
             </BreadcrumbList>
           </Breadcrumb>
           <div className="ml-auto flex items-center gap-2">
+            <AlertsBell />
             {me.guest && (
               <Button size="sm" variant="outline" onClick={() => navigate('/login')}>
                 <LogIn className="mr-1.5 size-3.5" /> 登录

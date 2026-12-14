@@ -42,7 +42,7 @@ var (
 		"framework": "测试框架", "machine": "测试机器", "analytics": "质量度量",
 	}
 	// ForbiddenPermissionPrefixes 禁止暴露给 AI/MCP 命令总线的系统管理与凭据敏感前缀。
-	ForbiddenPermissionPrefixes = []string{"/api/v1/rbac/", "/api/v1/auth/", "/api/v1/git-credentials", "/api/v1/webhooks"}
+	ForbiddenPermissionPrefixes = []string{"/api/v1/rbac/", "/api/v1/auth/", "/api/v1/git-credentials", "/api/v1/webhooks", "/api/v1/system/hci-clusters"}
 )
 
 func IsForbiddenPermissionPath(path string) bool {
@@ -249,6 +249,7 @@ type Deps struct {
 	Templates  *service.TemplateService
 	Analytics  *service.AnalyticsService
 	RBAC       *service.RBACService
+	HCI        *service.HCIService
 	HTTPClient *http.Client
 }
 

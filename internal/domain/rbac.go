@@ -98,8 +98,9 @@ func BuiltinMenus() []MenuItem {
 		{Key: "/test/machines", Name: "测试机池", Group: "资产与调度", Order: 4, GuestAllowed: true},
 		{Key: "/test/framework", Name: "框架管理", Group: "资产与调度", Order: 5, GuestAllowed: true},
 		{Key: "/project/management", Name: "项目管理", Group: "资产与调度", Order: 6, GuestAllowed: true},
-		{Key: "/system/settings", Name: "凭据与通知", Group: "平台配置", Order: 7, GuestAllowed: false},
-		{Key: "/system/users", Name: "用户管理", Group: "平台配置", Order: 8, GuestAllowed: false},
-		{Key: "/system/roles", Name: "角色与权限", Group: "平台配置", Order: 9, GuestAllowed: false},
+		{Key: "/system/hci-clusters", Name: "超融合集群", Group: "平台配置", Order: 7, GuestAllowed: false},
+		{Key: "/system/settings", Name: "凭据与通知", Group: "平台配置", Order: 8, GuestAllowed: false},
+		{Key: "/system/users", Name: "用户管理", Group: "平台配置", Order: 9, GuestAllowed: false},
+		{Key: "/system/roles", Name: "角色与权限", Group: "平台配置", Order: 10, GuestAllowed: false},
 	}
 }

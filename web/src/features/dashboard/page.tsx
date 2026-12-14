@@ -11,6 +11,7 @@ import { StatusBadge } from '@/shared/status-badge'
 import { HelpTip } from '@/shared/help-tip'
 import { CaseSummary } from '@/features/execution/case-summary'
 import { MachineSystem } from '@/features/machines/system-icon'
+import { isManagedStopped, machineDisplayName, machinePrimaryStatusKey } from '@/features/machines/machine-utils'
 
 export default function DashboardPage() {
   const { data: tasks = [] } = useQuery({ queryKey: ['tasks'], queryFn: api.listTasks, refetchInterval: 5000 })
@@ -24,6 +25,7 @@ export default function DashboardPage() {
   const onlineMachines = machines.filter((m) => m.agent_status === 'online')
   const idleMachines = onlineMachines.filter((m) => m.execution_status === 'idle')
   const maintenanceMachines = onlineMachines.filter((m) => m.execution_status === 'maintenance')
+  const standbyWakeMachines = machines.filter(isManagedStopped)
   const activeTasks = tasks.filter((t) => !['completed', 'failed', 'error', 'cancelled', 'timeout'].includes(t.status))
 
   const trendData = (overview?.daily_trends || []).map((pt) => ({
@@ -55,7 +57,7 @@ export default function DashboardPage() {
               {onlineMachines.length} / {machines.length}
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              空闲 {idleMachines.length} · 维护 {maintenanceMachines.length}
+              空闲 {idleMachines.length} · 维护 {maintenanceMachines.length} · 待唤醒 {standbyWakeMachines.length}
             </p>
           </CardContent>
         </Card>
@@ -235,8 +237,8 @@ export default function DashboardPage() {
               <div key={m.machine_code} className="flex items-center justify-between rounded-lg border p-3">
                 <div className="min-w-0 space-y-1">
                   <div className="flex items-center gap-2">
-                    <span className="truncate text-sm font-medium">{m.hostname || m.machine_code}</span>
-                    <StatusBadge value={m.agent_status === 'online' ? m.execution_status : 'offline'} />
+                    <span className="truncate text-sm font-medium">{machineDisplayName(m)}</span>
+                    <StatusBadge value={machinePrimaryStatusKey(m)} />
                   </div>
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
                     <MachineSystem machine={m} />

@@ -23,8 +23,10 @@ type Config struct {
 	AuthEnabled      bool
 	GuestReadEnabled bool
 	AdminUsername    string
-	AdminPassword    string
-	JWTSecret        string
+	AdminPassword           string
+	JWTSecret               string
+	HCIEnabled              bool
+	HCIOrchestratorInterval time.Duration
 }
 
 // LoadFromEnv 从环境变量加载运行配置并提供本地开发默认值。
@@ -102,22 +104,34 @@ func LoadFromEnv() Config {
 	if raw := strings.TrimSpace(os.Getenv("TESTX_GUEST_READ_ENABLED")); raw != "" {
 		guestReadEnabled = strings.EqualFold(raw, "true") || raw == "1"
 	}
+	hciEnabled := true
+	if raw := strings.TrimSpace(os.Getenv("TESTX_HCI_ENABLED")); raw != "" {
+		hciEnabled = strings.EqualFold(raw, "true") || raw == "1"
+	}
+	hciIntervalSecs := 10
+	if raw := strings.TrimSpace(os.Getenv("TESTX_HCI_ORCHESTRATOR_INTERVAL_SECS")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 2 {
+			hciIntervalSecs = parsed
+		}
+	}
 
 	return Config{
-		ServerAddr:       addr,
-		DatabaseURL:      strings.TrimSpace(os.Getenv("TESTX_DATABASE_URL")),
-		OpenAPIBaseURL:   strings.TrimRight(openBase, "/"),
-		PublicBaseURL:    strings.TrimRight(publicBase, "/"),
-		WebDistDir:       webDist,
-		ShardDir:         shardDir,
-		ReportDir:        reportDir,
-		ArtifactTTLDays:  ttlDays,
-		HeartbeatTimeout: time.Duration(hbTimeoutSecs) * time.Second,
-		SecretKey:        secretKey,
-		AuthEnabled:      authEnabled,
-		GuestReadEnabled: guestReadEnabled,
-		AdminUsername:    adminUser,
-		AdminPassword:    adminPass,
-		JWTSecret:        jwtSecret,
+		ServerAddr:              addr,
+		DatabaseURL:             strings.TrimSpace(os.Getenv("TESTX_DATABASE_URL")),
+		OpenAPIBaseURL:          strings.TrimRight(openBase, "/"),
+		PublicBaseURL:           strings.TrimRight(publicBase, "/"),
+		WebDistDir:              webDist,
+		ShardDir:                shardDir,
+		ReportDir:               reportDir,
+		ArtifactTTLDays:         ttlDays,
+		HeartbeatTimeout:        time.Duration(hbTimeoutSecs) * time.Second,
+		SecretKey:               secretKey,
+		AuthEnabled:             authEnabled,
+		GuestReadEnabled:        guestReadEnabled,
+		AdminUsername:           adminUser,
+		AdminPassword:           adminPass,
+		JWTSecret:               jwtSecret,
+		HCIEnabled:              hciEnabled,
+		HCIOrchestratorInterval: time.Duration(hciIntervalSecs) * time.Second,
 	}
 }

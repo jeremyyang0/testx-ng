@@ -24,6 +24,13 @@ export const statusLabels: Record<string, string> = {
   idle: '空闲',
   busy: '忙碌',
   maintenance: '维护中',
+  powered_off_managed: '已关机待唤醒',
+  starting: '开机中',
+  stopping: '关机中',
+  stopped: '已关机',
+  graceful_stopping: '优雅关机中',
+  waiting_ready: '等待就绪',
+  succeeded: '成功',
   allocated: '已分配',
   releasing: '释放中',
   released: '已释放',
@@ -49,7 +56,7 @@ export const statusLabels: Record<string, string> = {
 }
 
 function resolveTone(key: string): 'success' | 'danger' | 'warning' | 'info' | 'neutral' {
-  if (['completed', 'passed', 'success', 'idle', 'online', 'handled', 'resolved'].includes(key)) return 'success'
+  if (['completed', 'passed', 'success', 'succeeded', 'idle', 'online', 'handled', 'resolved'].includes(key)) return 'success'
   if (['failed', 'error', 'timeout', 'critical'].includes(key)) return 'danger'
   if (
     [
@@ -60,6 +67,8 @@ function resolveTone(key: string): 'success' | 'danger' | 'warning' | 'info' | '
       'collecting',
       'aggregating',
       'busy',
+      'starting',
+      'waiting_ready',
       'master',
       'collector',
       'allocated',
@@ -69,7 +78,19 @@ function resolveTone(key: string): 'success' | 'danger' | 'warning' | 'info' | '
   ) {
     return 'info'
   }
-  if (['warning', 'maintenance', 'pending_handle', 'cancelling', 'waiting_resources', 'releasing', 'skipped'].includes(key)) {
+  if (
+    [
+      'warning',
+      'maintenance',
+      'stopping',
+      'graceful_stopping',
+      'pending_handle',
+      'cancelling',
+      'waiting_resources',
+      'releasing',
+      'skipped',
+    ].includes(key)
+  ) {
     return 'warning'
   }
   return 'neutral'

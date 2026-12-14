@@ -59,6 +59,8 @@ func main() {
 	authSvc.SetGuestReadEnabled(cfg.GuestReadEnabled)
 	credSvc := service.NewCredentialService(repo, cfg.SecretKey)
 	notifierSvc := service.NewNotifierService(repo, cfg.PublicBaseURL, logger)
+	alertSvc := service.NewAlertService(repo)
+	hciSvc := service.NewHCIService(repo, cfg.SecretKey, alertSvc, cfg.HCIOrchestratorInterval, logger)
 	reportStorage := service.NewLocalReportStorage(cfg.ReportDir, cfg.ShardDir, cfg.PublicBaseURL, logger)
 
 	openRunSvc := service.NewOpenRunService(repo, tokenSvc)
@@ -74,6 +76,11 @@ func main() {
 
 	bridgeSvc.SetDispatcher(dispatcher)
 	openRunSvc.SetDispatcher(dispatcher)
+	if cfg.HCIEnabled {
+		dispatcher.SetHCIWake(hciSvc.Orchestrator().Notify)
+		bridgeSvc.SetHCIWake(hciSvc.Orchestrator().Notify)
+		hciSvc.Orchestrator().SetDispatchWake(dispatcher.Notify)
+	}
 
 	templateSvc := service.NewTemplateService(repo, bridgeSvc, logger)
 	analyticsSvc := service.NewAnalyticsService(repo)
@@ -83,6 +90,7 @@ func main() {
 		Templates:  templateSvc,
 		Analytics:  analyticsSvc,
 		RBAC:       rbacSvc,
+		HCI:        hciSvc,
 	})
 	if err != nil {
 		logger.Error("初始化统一命令总线失败", "error", err)
@@ -93,6 +101,9 @@ func main() {
 	go dispatcher.Run(ctx)
 	go templateSvc.RunCronLoop(ctx)
 	go reportStorage.RunTTLCleaner(ctx, cfg.ArtifactTTLDays)
+	if cfg.HCIEnabled {
+		go hciSvc.Orchestrator().Run(ctx)
+	}
 
 	handler := httpapi.NewRouter(httpapi.Dependencies{
 		Frameworks:  frameworkSvc,
@@ -105,6 +116,8 @@ func main() {
 		Notifier:    notifierSvc,
 		Templates:   templateSvc,
 		Analytics:   analyticsSvc,
+		HCI:         hciSvc,
+		Alerts:      alertSvc,
 		Commands:    cmdBus,
 		Reports:     reportStorage,
 		WebDistDir:  cfg.WebDistDir,

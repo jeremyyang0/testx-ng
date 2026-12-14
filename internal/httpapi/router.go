@@ -29,6 +29,8 @@ type Dependencies struct {
 	Notifier    *service.NotifierService
 	Templates   *service.TemplateService
 	Analytics   *service.AnalyticsService
+	HCI         *service.HCIService
+	Alerts      *service.AlertService
 	Commands    *command.Bus
 	Reports     service.ReportStorage
 	WebDistDir  string
@@ -64,6 +66,7 @@ func NewRouter(deps Dependencies) http.Handler {
 			Templates:  deps.Templates,
 			Analytics:  deps.Analytics,
 			RBAC:       deps.RBAC,
+			HCI:        deps.HCI,
 		}); err == nil {
 			bus = built
 		}
@@ -74,6 +77,8 @@ func NewRouter(deps Dependencies) http.Handler {
 	registerProjectRoutes(api, deps.Bridge, bus, deps.Auth)
 	registerMachineRoutes(api, deps.Bridge)
 	registerMachineOpsProxyRoutes(r, deps.Bridge)
+	registerHCIRoutes(r, api, deps.HCI, deps.Bridge)
+	registerAlertRoutes(api, deps.Alerts)
 	registerTaskRoutes(r, api, deps.Bridge, bus, deps.Auth)
 	registerAgentBridgeRoutes(api, deps.Bridge)
 	registerOpenRunRoutes(r, api, deps.OpenRuns, deps.Tokens)

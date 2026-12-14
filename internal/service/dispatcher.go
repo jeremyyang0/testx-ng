@@ -30,7 +30,18 @@ type Dispatcher struct {
 	httpClient       *http.Client
 	logger           *slog.Logger
 	wakeCh           chan struct{}
+	hciWake          func()
 	reconcileMu      sync.Mutex
+}
+
+func (d *Dispatcher) SetHCIWake(fn func()) {
+	d.hciWake = fn
+}
+
+func (d *Dispatcher) notifyHCI() {
+	if d.hciWake != nil {
+		d.hciWake()
+	}
 }
 
 func (d *Dispatcher) SetCredentials(c *CredentialService) {
@@ -168,6 +179,7 @@ func (d *Dispatcher) reapStaleMachines(ctx context.Context) {
 			m.ExecutionStatus = "unknown"
 			m.CurrentExecID = ""
 			m.CurrentTaskID = ""
+			m.HCIIdleSince = nil
 			_, _ = d.repo.UpsertMachine(ctx, m)
 			d.logger.Warn("检测到 PZAgent 心跳超时，已置为 offline", "machine_code", m.MachineCode)
 		}
@@ -433,6 +445,7 @@ func (d *Dispatcher) dispatchPendingTasks(ctx context.Context) {
 				m.ExecutionStatus = "preparing"
 				m.CurrentExecID = allocID
 				m.CurrentTaskID = task.ID
+				m.HCIIdleSince = nil
 				_, _ = d.repo.UpsertMachine(ctx, m)
 				d.logger.Info("已向 PZAgent 派发后置聚合阶段 (aggregator)",
 					"task_id", task.ID, "allocation_id", allocID, "machine", m.MachineCode,
@@ -583,6 +596,7 @@ func (d *Dispatcher) dispatchPendingTasks(ctx context.Context) {
 			m.ExecutionStatus = "preparing"
 			m.CurrentExecID = allocID
 			m.CurrentTaskID = task.ID
+			m.HCIIdleSince = nil
 			_, _ = d.repo.UpsertMachine(ctx, m)
 
 			if task.Status == "queued" {
@@ -597,6 +611,9 @@ func (d *Dispatcher) dispatchPendingTasks(ctx context.Context) {
 				"dispatch_mode", dispatchMode,
 				"has_collect", collectCmd != "",
 			)
+		}
+		if activeCountByTask[task.ID] < desired {
+			d.notifyHCI()
 		}
 	}
 }
@@ -776,6 +793,10 @@ func (d *Dispatcher) withResolvedGitCredential(ctx context.Context, proj domain.
 
 func isMachineEligible(m domain.Machine, proj domain.Project, task domain.Task, busy map[string]bool) bool {
 	if m.AgentStatus != "online" || m.ExecutionStatus != "idle" || busy[m.MachineCode] {
+		return false
+	}
+	// 关机途中或已关机的超融合托管机不得抢占新任务，防止与优雅关机竞态。
+	if m.IsHCIManaged() && (m.HCIPowerState == domain.HCIPowerStopping || m.HCIPowerState == domain.HCIPowerStopped) {
 		return false
 	}
 	if reqScreen, ok := task.Params["require_screen"].(bool); ok && reqScreen && !m.ScreenAvailable {
