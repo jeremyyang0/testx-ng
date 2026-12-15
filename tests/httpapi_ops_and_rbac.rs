@@ -762,7 +762,16 @@ async fn test_offline_docs_and_bundled_scalar_assets() {
     let docs_resp = ts.req(Method::GET, "/docs", None, None).await;
     assert_eq!(docs_resp.status().as_u16(), 200);
     let html = docs_resp.text().await.unwrap();
-    assert!(html.contains(r#"<script src="/docs/scalar.js"></script>"#));
+    let polyfill_pos = html
+        .find("URL.canParse")
+        .expect("docs HTML must include URL.canParse polyfill for older intranet browsers");
+    let scalar_script_pos = html
+        .find(r#"<script src="/docs/scalar.js"></script>"#)
+        .expect("docs HTML must load local /docs/scalar.js");
+    assert!(polyfill_pos < scalar_script_pos);
+    assert!(html.contains("AbortSignal.any"));
+    assert!(html.contains("Array.prototype.toSorted"));
+    assert!(html.contains("globalThis.structuredClone"));
     assert!(html.contains(r#""telemetry":false"#));
     assert!(html.contains(r#""withDefaultFonts":false"#));
     assert!(html.contains(r#""proxyUrl":"""#));

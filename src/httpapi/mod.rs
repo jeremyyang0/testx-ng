@@ -693,6 +693,200 @@ const SCALAR_OFFLINE_HTML: &str = r#"<!doctype html>
     <meta name="viewport" content="width=device-width, initial-scale=1"/>
 </head>
 <body>
+<script>
+(function () {
+    // 兼容纯内网旧版浏览器（如 Chrome 90–119 / Win7 Chrome 109 / 旧版 Edge）缺失的现代 Web/ES API
+    if (typeof URL === "function" && typeof URL.canParse !== "function") {
+        URL.canParse = function (url, base) {
+            try {
+                if (arguments.length < 2 || base === undefined) {
+                    new URL(url);
+                } else {
+                    new URL(url, base);
+                }
+                return true;
+            } catch (_) {
+                return false;
+            }
+        };
+    }
+    if (typeof Object.hasOwn !== "function") {
+        Object.hasOwn = function (obj, prop) {
+            if (obj === null || obj === undefined) {
+                throw new TypeError("Cannot convert undefined or null to object");
+            }
+            return Object.prototype.hasOwnProperty.call(Object(obj), prop);
+        };
+    }
+    if (typeof Array.prototype.at !== "function") {
+        Object.defineProperty(Array.prototype, "at", {
+            configurable: true,
+            writable: true,
+            value: function (n) {
+                var len = this.length >>> 0;
+                var i = Math.trunc(n) || 0;
+                if (i < 0) i += len;
+                return i < 0 || i >= len ? undefined : this[i];
+            }
+        });
+    }
+    if (typeof String.prototype.at !== "function") {
+        Object.defineProperty(String.prototype, "at", {
+            configurable: true,
+            writable: true,
+            value: function (n) {
+                var s = String(this);
+                var len = s.length;
+                var i = Math.trunc(n) || 0;
+                if (i < 0) i += len;
+                return i < 0 || i >= len ? undefined : s.charAt(i);
+            }
+        });
+    }
+    if (typeof Array.prototype.findLast !== "function") {
+        Object.defineProperty(Array.prototype, "findLast", {
+            configurable: true,
+            writable: true,
+            value: function (fn, thisArg) {
+                for (var i = this.length - 1; i >= 0; i--) {
+                    if (fn.call(thisArg, this[i], i, this)) return this[i];
+                }
+                return undefined;
+            }
+        });
+    }
+    if (typeof Array.prototype.findLastIndex !== "function") {
+        Object.defineProperty(Array.prototype, "findLastIndex", {
+            configurable: true,
+            writable: true,
+            value: function (fn, thisArg) {
+                for (var i = this.length - 1; i >= 0; i--) {
+                    if (fn.call(thisArg, this[i], i, this)) return i;
+                }
+                return -1;
+            }
+        });
+    }
+    if (typeof Array.prototype.toSorted !== "function") {
+        Object.defineProperty(Array.prototype, "toSorted", {
+            configurable: true,
+            writable: true,
+            value: function (cmp) {
+                return Array.prototype.slice.call(this).sort(cmp);
+            }
+        });
+    }
+    if (typeof Array.prototype.toReversed !== "function") {
+        Object.defineProperty(Array.prototype, "toReversed", {
+            configurable: true,
+            writable: true,
+            value: function () {
+                return Array.prototype.slice.call(this).reverse();
+            }
+        });
+    }
+    if (typeof Array.prototype.toSpliced !== "function") {
+        Object.defineProperty(Array.prototype, "toSpliced", {
+            configurable: true,
+            writable: true,
+            value: function () {
+                var copy = Array.prototype.slice.call(this);
+                Array.prototype.splice.apply(copy, arguments);
+                return copy;
+            }
+        });
+    }
+    if (typeof Array.prototype.with !== "function") {
+        Object.defineProperty(Array.prototype, "with", {
+            configurable: true,
+            writable: true,
+            value: function (idx, val) {
+                var copy = Array.prototype.slice.call(this);
+                var i = Math.trunc(idx) || 0;
+                if (i < 0) i += copy.length;
+                if (i < 0 || i >= copy.length) throw new RangeError("Invalid index");
+                copy[i] = val;
+                return copy;
+            }
+        });
+    }
+    if (typeof AbortSignal === "function") {
+        if (typeof AbortSignal.prototype.throwIfAborted !== "function") {
+            AbortSignal.prototype.throwIfAborted = function () {
+                if (this.aborted) {
+                    throw this.reason !== undefined
+                        ? this.reason
+                        : new DOMException("Aborted", "AbortError");
+                }
+            };
+        }
+        if (typeof AbortSignal.timeout !== "function") {
+            AbortSignal.timeout = function (ms) {
+                var ctrl = new AbortController();
+                setTimeout(function () {
+                    ctrl.abort(new DOMException("Signal timed out", "TimeoutError"));
+                }, ms);
+                return ctrl.signal;
+            };
+        }
+        if (typeof AbortSignal.any !== "function") {
+            AbortSignal.any = function (signals) {
+                var ctrl = new AbortController();
+                var list = Array.from(signals || []);
+                for (var i = 0; i < list.length; i++) {
+                    if (list[i] && list[i].aborted) {
+                        ctrl.abort(list[i].reason);
+                        return ctrl.signal;
+                    }
+                }
+                list.forEach(function (sig) {
+                    if (sig && typeof sig.addEventListener === "function") {
+                        sig.addEventListener("abort", function () {
+                            ctrl.abort(sig.reason);
+                        }, { once: true });
+                    }
+                });
+                return ctrl.signal;
+            };
+        }
+    }
+    if (typeof globalThis.structuredClone !== "function") {
+        globalThis.structuredClone = function clone(val, seen) {
+            if (val === null || typeof val !== "object") return val;
+            seen = seen || new WeakMap();
+            if (seen.has(val)) return seen.get(val);
+            if (val instanceof Date) return new Date(val.getTime());
+            if (val instanceof RegExp) return new RegExp(val.source, val.flags);
+            if (val instanceof Map) {
+                var m = new Map();
+                seen.set(val, m);
+                val.forEach(function (v, k) { m.set(clone(k, seen), clone(v, seen)); });
+                return m;
+            }
+            if (val instanceof Set) {
+                var s = new Set();
+                seen.set(val, s);
+                val.forEach(function (v) { s.add(clone(v, seen)); });
+                return s;
+            }
+            if (ArrayBuffer.isView(val)) {
+                return new val.constructor(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));
+            }
+            if (val instanceof ArrayBuffer) return val.slice(0);
+            if (Array.isArray(val)) {
+                var arr = [];
+                seen.set(val, arr);
+                for (var i = 0; i < val.length; i++) arr[i] = clone(val[i], seen);
+                return arr;
+            }
+            var out = {};
+            seen.set(val, out);
+            Object.keys(val).forEach(function (k) { out[k] = clone(val[k], seen); });
+            return out;
+        };
+    }
+})();
+</script>
 <script
         id="api-reference"
         type="application/json"
