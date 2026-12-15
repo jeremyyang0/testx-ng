@@ -19,6 +19,7 @@ WORKDIR /src
 ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
 
 COPY Cargo.toml Cargo.lock ./
+COPY assets ./assets
 COPY migrations ./migrations
 COPY src ./src
 

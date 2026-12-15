@@ -742,3 +742,91 @@ async fn test_rbac_casbin_full_workflow() {
         400
     );
 }
+
+#[tokio::test]
+async fn test_offline_docs_and_bundled_scalar_assets() {
+    let auth_svc = Arc::new(AuthService::new(
+        true,
+        "admin",
+        "secret-pass",
+        "jwt-docs-secret",
+    ));
+    let router = build_router(Dependencies {
+        auth: Some(auth_svc),
+        ..Default::default()
+    })
+    .await;
+    let ts = common::TestServer::spawn(router).await;
+
+    // 1. /docs 在开启强鉴权时也无需登录，且不依赖任何外部 CDN
+    let docs_resp = ts.req(Method::GET, "/docs", None, None).await;
+    assert_eq!(docs_resp.status().as_u16(), 200);
+    let html = docs_resp.text().await.unwrap();
+    assert!(html.contains(r#"<script src="/docs/scalar.js"></script>"#));
+    assert!(html.contains(r#""telemetry":false"#));
+    assert!(html.contains(r#""withDefaultFonts":false"#));
+    assert!(html.contains(r#""proxyUrl":"""#));
+    assert!(html.contains("\"openapi\""));
+    assert!(!html.contains("cdn.jsdelivr.net"));
+    assert!(!html.contains("unpkg.com"));
+    assert!(!html.contains("fonts.googleapis.com"));
+    assert!(!html.contains("fonts.scalar.com"));
+
+    // 2. /docs/scalar.js 默认返回解压后的 JS（适用于不带 gzip 的客户端）
+    let plain_client = reqwest::Client::builder().build().unwrap();
+    let plain_resp = plain_client
+        .get(format!("{}/docs/scalar.js", ts.base_url))
+        .header(header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain_resp.status().as_u16(), 200);
+    assert!(plain_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("application/javascript"));
+    assert!(plain_resp.headers().get(header::CONTENT_ENCODING).is_none());
+    let plain_bytes = plain_resp.bytes().await.unwrap();
+    assert!(plain_bytes.len() > 1_000_000);
+    let plain_text = std::str::from_utf8(&plain_bytes).unwrap();
+    assert!(plain_text.contains("createApiReference"));
+    assert!(!plain_text.contains("sourceMappingURL=standalone.js.map"));
+
+    // 3. /docs/scalar.js 带 Accept-Encoding: gzip 时直出预压缩 gzip 载荷
+    let gz_resp = plain_client
+        .get(format!("{}/docs/scalar.js", ts.base_url))
+        .header(header::ACCEPT_ENCODING, "gzip, deflate")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gz_resp.status().as_u16(), 200);
+    assert_eq!(
+        gz_resp
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "gzip"
+    );
+    assert_eq!(
+        gz_resp
+            .headers()
+            .get(header::VARY)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "Accept-Encoding"
+    );
+    let gz_bytes = gz_resp.bytes().await.unwrap();
+    assert!(gz_bytes.len() > 500_000 && gz_bytes.len() < plain_bytes.len());
+    assert_eq!(&gz_bytes[..2], &[0x1f, 0x8b]);
+
+    let mut decoder = flate2::read::GzDecoder::new(&gz_bytes[..]);
+    let mut decoded = Vec::new();
+    std::io::Read::read_to_end(&mut decoder, &mut decoded).unwrap();
+    assert_eq!(decoded, plain_bytes.as_ref());
+}

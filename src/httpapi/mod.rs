@@ -15,15 +15,17 @@ pub mod tasks;
 use axum::body::Body;
 use axum::extract::{FromRequest, Request};
 use axum::http::header::{self, HeaderValue};
-use axum::http::{Method, Response, StatusCode};
+use axum::http::{HeaderMap, Method, Response, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
+use flate2::read::GzDecoder;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -568,7 +570,8 @@ pub async fn build_router(deps: Dependencies) -> Router {
                 }
             }),
         )
-        .merge(Scalar::with_url("/docs", openapi));
+        .route("/docs/scalar.js", get(serve_scalar_js))
+        .merge(Scalar::with_url("/docs", openapi).custom_html(SCALAR_OFFLINE_HTML));
 
     // 自动扫描受控 API 并幂等初始化默认超管/角色/策略
     if let Some(ref rbac) = state.rbac {
@@ -664,6 +667,7 @@ fn mount_web_spa(router: Router<AppState>, dist_dir: &str) -> Router<AppState> {
                 || p == "/openapi.yaml"
                 || p == "/openapi.json"
                 || p == "/docs"
+                || p.starts_with("/docs/")
                 || p == "/healthz"
             {
                 return StatusCode::NOT_FOUND.into_response();
@@ -677,6 +681,100 @@ fn mount_web_spa(router: Router<AppState>, dist_dir: &str) -> Router<AppState> {
     };
 
     router.fallback(serve_spa)
+}
+
+const SCALAR_JS_GZ: &[u8] = include_bytes!("../../assets/scalar-api-reference.js.gz");
+
+const SCALAR_OFFLINE_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+    <title>TestX API Docs</title>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1"/>
+</head>
+<body>
+<script
+        id="api-reference"
+        type="application/json"
+        data-configuration='{"telemetry":false,"withDefaultFonts":false,"hideClientButton":true,"agent":{"disabled":true},"proxyUrl":""}'>$spec</script>
+<script src="/docs/scalar.js"></script>
+</body>
+</html>"#;
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let Some(val) = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    val.split(',').any(|item| {
+        let mut parts = item.split(';');
+        let encoding = parts.next().unwrap_or("").trim();
+        if !encoding.eq_ignore_ascii_case("gzip") {
+            return false;
+        }
+        for param in parts {
+            let mut kv = param.splitn(2, '=');
+            let k = kv.next().unwrap_or("").trim();
+            let v = kv.next().unwrap_or("").trim();
+            if k.eq_ignore_ascii_case("q") {
+                if let Ok(q) = v.parse::<f32>() {
+                    return q > 0.0;
+                }
+            }
+        }
+        true
+    })
+}
+
+async fn serve_scalar_js(headers: HeaderMap) -> Response<Body> {
+    if accepts_gzip(&headers) {
+        return (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/javascript; charset=utf-8"),
+                ),
+                (header::CONTENT_ENCODING, HeaderValue::from_static("gzip")),
+                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=86400"),
+                ),
+            ],
+            SCALAR_JS_GZ,
+        )
+            .into_response();
+    }
+
+    let mut decoder = GzDecoder::new(SCALAR_JS_GZ);
+    let mut raw = Vec::new();
+    if let Err(err) = decoder.read_to_end(&mut raw) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to decode scalar asset: {err}"),
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            ),
+            (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            ),
+        ],
+        raw,
+    )
+        .into_response()
 }
 
 /// 将任意 Serialize 结构转为 CommandBus 所需的 `JsonMap`，并可附加键值对。
