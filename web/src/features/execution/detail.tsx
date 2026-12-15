@@ -182,7 +182,12 @@ export default function ExecutionDetailPage() {
       caps?.report_link ||
       caps?.custom_coordinator,
   )
-  const activeWorkerCount = allocations.filter((a) => a.role === 'worker' || a.role === 'standalone').length
+  const activeWorkerCount = allocations.filter(
+    (a) =>
+      (a.role === 'worker' || a.role === 'standalone') &&
+      ['allocated', 'preparing', 'running', 'releasing'].includes(a.status),
+  ).length
+  const uniqueMachineCount = new Set(allocations.map((a) => a.machine_code).filter(Boolean)).size
 
   const allowedTabs = [
     ...(caps?.case_results ? ['results'] : []),
@@ -528,7 +533,7 @@ export default function ExecutionDetailPage() {
               ['执行模式', isDistributed ? `分布式（目标并行 ${parallelism}）` : '独立节点（并行 1）'],
               ['目标系统', targetOsTypes.length ? targetOsTypes.join('、') : '不限'],
               ...(task.preferred_machine_code ? [['指定机器', task.preferred_machine_code]] : []),
-              ['代码分支', task.branch || 'main'],
+              ['代码分支', task.branch || '默认分支'],
               ['超时', `${task.timeout_seconds || 0} 秒`],
               ['优先级', task.priority || 1],
               ['创建时间', formatTime(task.created_at)],
@@ -548,7 +553,11 @@ export default function ExecutionDetailPage() {
               <h2 className="text-base font-medium">
                 {caps?.case_queue_distributed || caps?.custom_coordinator || isDistributed ? '执行拓扑' : '执行节点'}
               </h2>
-              <span className="text-xs text-muted-foreground">共分配 {allocations.length} 台机器</span>
+              <span className="text-xs text-muted-foreground">
+                {allocations.length > uniqueMachineCount
+                  ? `共 ${uniqueMachineCount} 台机器 · ${allocations.length} 条记录`
+                  : `共分配 ${uniqueMachineCount} 台机器`}
+              </span>
             </div>
             {allocations.length > 0 ? (
               <div className="table-scroll">

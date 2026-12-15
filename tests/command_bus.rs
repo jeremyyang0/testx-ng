@@ -75,6 +75,7 @@ async fn test_registry_security_and_uniqueness_invariants() {
         analytics: Some(ana_svc),
         rbac: Some(rbac_svc),
         hci: None,
+        credentials: None,
         http_client: None,
     })
     .expect("Bus::new_registry");
@@ -297,6 +298,7 @@ async fn test_machine_exec_command_against_fake_pzagent() {
         analytics: None,
         rbac: None,
         hci: None,
+        credentials: None,
         http_client: Some(fake_agent.client.clone()),
     })
     .expect("Bus::new_registry");

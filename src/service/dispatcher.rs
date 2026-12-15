@@ -33,6 +33,7 @@ pub struct Dispatcher {
     wake: Arc<Notify>,
     hci_wake: RwLock<Option<WakeFn>>,
     reconcile_mu: Mutex<()>,
+    collector_allocs: RwLock<HashMap<String, String>>,
 }
 
 impl Dispatcher {
@@ -64,6 +65,7 @@ impl Dispatcher {
             wake: Arc::new(Notify::new()),
             hci_wake: RwLock::new(None),
             reconcile_mu: Mutex::new(()),
+            collector_allocs: RwLock::new(HashMap::new()),
         }
     }
 
@@ -132,6 +134,7 @@ impl Dispatcher {
 
     /// 向任务所有活跃租约的 PZAgent 并发发送取消命令。
     pub async fn cancel_task_agents(&self, task_id: &str, reason: &str) {
+        self.collector_allocs.write().unwrap().remove(task_id);
         let Ok(allocs) = self.repo.list_allocations_by_task(task_id).await else {
             return;
         };
@@ -282,6 +285,7 @@ impl Dispatcher {
                 let tid = task.id.clone();
                 let _ = self.repo.update_task(task.clone()).await;
                 let _ = self.tokens.revoke_task(&tid, "queue_empty").await;
+                self.collector_allocs.write().unwrap().remove(&tid);
                 self.notify_terminal(task).await;
                 continue;
             }
@@ -385,6 +389,7 @@ impl Dispatcher {
             let result_label = task.result.clone();
             let _ = self.repo.update_task(task.clone()).await;
             let _ = self.tokens.revoke_task(&tid, "task_completed").await;
+            self.collector_allocs.write().unwrap().remove(&tid);
             self.notify_terminal(task).await;
             info!(
                 task_id = %tid,
@@ -566,17 +571,51 @@ impl Dispatcher {
                 .unwrap_or_default();
             let mut has_ever_allocated = !all_task_allocs.is_empty();
 
+            // 记录当前任务已失败的 worker 机器（禁止同任务无限重派同一坏机），以及仍在活跃的租约/收集者
+            let mut failed_worker_machines: HashSet<String> = HashSet::new();
+            let mut active_task_alloc_ids: HashSet<String> = HashSet::new();
+            let mut active_task_machines: HashSet<String> = HashSet::new();
+            let mut last_failure_reason = String::new();
+            for a in &all_task_allocs {
+                if is_allocation_active(&a.status) {
+                    active_task_alloc_ids.insert(a.id.clone());
+                    active_task_machines.insert(a.machine_code.clone());
+                } else if a.role == "worker" && a.status == "failed" {
+                    failed_worker_machines.insert(a.machine_code.clone());
+                    if !a.failure_reason.trim().is_empty() {
+                        last_failure_reason = a.failure_reason.trim().to_string();
+                    }
+                }
+            }
+            let mut has_active_collector = if use_batch_queue && task.queue_state == "collecting" {
+                let recorded = self.collector_allocs.read().unwrap().get(&task.id).cloned();
+                match recorded {
+                    Some(cid) => active_task_alloc_ids.contains(&cid),
+                    None => !active_task_alloc_ids.is_empty(),
+                }
+            } else {
+                true
+            };
+
+            let pref = task.preferred_machine_code.trim().to_string();
+            let pref_failed = !pref.is_empty()
+                && failed_worker_machines
+                    .iter()
+                    .any(|code| code.eq_ignore_ascii_case(&pref));
+
             for m in &machines {
                 if *active_count_by_task.get(&task.id).unwrap_or(&0) >= desired {
                     break;
                 }
+                if use_batch_queue && failed_worker_machines.contains(&m.machine_code) {
+                    continue;
+                }
                 if !is_machine_eligible(m, &proj, &task, &busy_machines) {
                     continue;
                 }
-                let pref = task.preferred_machine_code.trim();
                 if !pref.is_empty()
-                    && (desired == 1 || !has_ever_allocated)
-                    && !m.machine_code.eq_ignore_ascii_case(pref)
+                    && (desired == 1 || (!has_ever_allocated && !pref_failed))
+                    && !m.machine_code.eq_ignore_ascii_case(&pref)
                 {
                     continue;
                 }
@@ -586,7 +625,7 @@ impl Dispatcher {
                         "worker",
                         "execute",
                         "batch_worker",
-                        task.queue_state == "collecting" && !has_ever_allocated,
+                        task.queue_state == "collecting" && !has_active_collector,
                     )
                 } else {
                     ("standalone", "standalone", "oneshot", false)
@@ -683,8 +722,16 @@ impl Dispatcher {
                 }
 
                 busy_machines.insert(m.machine_code.clone());
+                active_task_machines.insert(m.machine_code.clone());
                 *active_count_by_task.entry(task.id.clone()).or_insert(0) += 1;
                 has_ever_allocated = true;
+                if assign_collector {
+                    self.collector_allocs
+                        .write()
+                        .unwrap()
+                        .insert(task.id.clone(), alloc_id.clone());
+                    has_active_collector = true;
+                }
 
                 let mut updated_m = m.clone();
                 updated_m.execution_status = "preparing".to_string();
@@ -706,6 +753,62 @@ impl Dispatcher {
                     has_collect = !collect_cmd.is_empty(),
                     "已向 PZAgent 派发执行指令"
                 );
+            }
+
+            // 失败熔断：若已有 worker 失败且不再存在任何未失败的潜在可用候选机，
+            // 立即将任务收敛为 error（避免无限重派坏机或让其他 worker 死等 collecting）。
+            if use_batch_queue && !failed_worker_machines.is_empty() {
+                let active_cnt = *active_count_by_task.get(&task.id).unwrap_or(&0);
+                let has_remaining_candidate = machines.iter().any(|m| {
+                    is_machine_potential_candidate(
+                        m,
+                        &proj,
+                        &task,
+                        desired,
+                        &pref,
+                        &failed_worker_machines,
+                        &active_task_machines,
+                    )
+                });
+                let no_active_and_no_candidate = active_cnt == 0 && !has_remaining_candidate;
+                let collector_deadlocked = task.queue_state == "collecting"
+                    && !has_active_collector
+                    && !has_remaining_candidate;
+
+                if no_active_and_no_candidate || collector_deadlocked {
+                    let now = Utc::now();
+                    let reason = if last_failure_reason.is_empty() {
+                        format!(
+                            "全部可用执行机均执行失败（已失败 {} 台），任务已自动中止",
+                            failed_worker_machines.len()
+                        )
+                    } else {
+                        format!(
+                            "全部可用执行机均执行失败（已失败 {} 台），最后错误: {}",
+                            failed_worker_machines.len(),
+                            last_failure_reason
+                        )
+                    };
+                    task.status = "error".to_string();
+                    task.result = "error".to_string();
+                    task.error_message = reason.clone();
+                    task.completed_at = Some(now);
+                    let tid = task.id.clone();
+                    let _ = self.repo.update_task(task.clone()).await;
+                    let _ = self.tokens.revoke_task(&tid, "all_workers_failed").await;
+                    self.collector_allocs.write().unwrap().remove(&tid);
+                    if collector_deadlocked && active_cnt > 0 {
+                        self.cancel_task_agents(&tid, &reason).await;
+                    }
+                    self.notify_terminal(task).await;
+                    warn!(
+                        task_id = %tid,
+                        failed_machines = failed_worker_machines.len(),
+                        reason = %reason,
+                        "所有候选执行机均已失败，已熔断收敛任务为 error"
+                    );
+                    continue;
+                }
             }
 
             if *active_count_by_task.get(&task.id).unwrap_or(&0) < desired {
@@ -950,6 +1053,65 @@ fn is_machine_eligible(
         return false;
     }
     true
+}
+
+/// 判断机器是否仍有潜力承接当前任务（排除已在本任务失败的机器和已持有本任务活跃租约的机器；
+/// 暂时正忙于其他任务的在线机或可按需唤醒的 HCI 关机 VM 仍计为潜在候选）。
+fn is_machine_potential_candidate(
+    m: &domain::Machine,
+    proj: &domain::Project,
+    task: &domain::Task,
+    desired: i32,
+    pref: &str,
+    failed_machines: &HashSet<String>,
+    active_task_machines: &HashSet<String>,
+) -> bool {
+    if failed_machines.contains(&m.machine_code) || active_task_machines.contains(&m.machine_code) {
+        return false;
+    }
+    if !pref.is_empty() && desired == 1 && !m.machine_code.eq_ignore_ascii_case(pref) {
+        return false;
+    }
+    if !proj.machine_codes.is_empty()
+        && !proj.machine_codes.iter().any(|code| code == &m.machine_code)
+    {
+        return false;
+    }
+    if !task.target_os_types.is_empty()
+        && !task
+            .target_os_types
+            .iter()
+            .any(|os| os.trim().eq_ignore_ascii_case(m.os_type.trim()))
+    {
+        return false;
+    }
+    let require_screen = task
+        .params
+        .get("require_screen")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if m.agent_status == "online" {
+        if m.execution_status == "maintenance" {
+            return false;
+        }
+        if require_screen && !m.screen_available {
+            return false;
+        }
+        if m.is_hci_managed()
+            && (m.hci_power_state == domain::HCI_POWER_STOPPING
+                || m.hci_power_state == domain::HCI_POWER_STOPPED)
+        {
+            return false;
+        }
+        return true;
+    }
+    // 离线但受超融合按需开机托管的 VM 仍可被自动唤醒接盘
+    m.is_hci_managed()
+        && m.effective_hci_power_policy() != domain::HCI_POLICY_UNMANAGED
+        && matches!(
+            m.hci_power_state.as_str(),
+            domain::HCI_POWER_STOPPED | domain::HCI_POWER_STARTING | domain::HCI_POWER_RUNNING
+        )
 }
 
 fn is_allocation_active(status: &str) -> bool {

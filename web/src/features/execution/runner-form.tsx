@@ -1,7 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Plus, X } from 'lucide-react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { LoaderCircle, Plus, RefreshCw, X } from 'lucide-react'
 import { toast } from 'sonner'
-import type { Framework, Machine, Project, TaskTemplate, TemplateScheduleType } from '@/lib/types'
+import { api } from '@/lib/api'
+import type {
+  Framework,
+  Machine,
+  Project,
+  ProjectBranchesResponse,
+  TaskTemplate,
+  TemplateScheduleType,
+} from '@/lib/types'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -119,12 +128,15 @@ export function RunnerForm({
   onSubmit: (payload: RunnerFormSubmitPayload) => Promise<void> | void
 }) {
   const isTemplate = mode === 'template'
+  const queryClient = useQueryClient()
   const [activeTab, setActiveTab] = useState<'basic' | 'execution' | 'schedule'>('basic')
 
   const [name, setName] = useState(initial?.name || '')
   const [description, setDescription] = useState(initial?.description || '')
   const [projectId, setProjectId] = useState(initial?.project_id || '')
-  const [branch, setBranch] = useState(initial?.branch || 'main')
+  const [branch, setBranch] = useState(initial?.branch || '')
+  const [refreshingBranches, setRefreshingBranches] = useState(false)
+  const [branchRefreshError, setBranchRefreshError] = useState<string | null>(null)
   const [parallelism, setParallelism] = useState(initial?.parallelism || 1)
   const [preferredMachine, setPreferredMachine] = useState(initial?.preferred_machine_code || '')
   const [selectedOS, setSelectedOS] = useState<string[]>(initial?.target_os_types || [])
@@ -153,6 +165,7 @@ export function RunnerForm({
   const [cronEnabled, setCronEnabled] = useState(Boolean(initial?.cron_enabled))
 
   const selectedProject = useMemo(() => projects.find((p) => p.id === projectId), [projects, projectId])
+  const hasRepository = Boolean(selectedProject?.repository?.trim())
   const selectedFramework = useMemo(() => {
     const fwName = (selectedProject?.framework_name || '').trim().toLowerCase()
     if (!fwName) return undefined
@@ -162,6 +175,67 @@ export function RunnerForm({
     selectedProject?.support_distributed &&
       (selectedFramework?.capabilities.case_queue_distributed || selectedFramework?.capabilities.custom_coordinator),
   )
+
+  const branchesQuery = useQuery<ProjectBranchesResponse>({
+    queryKey: ['project-branches', projectId],
+    queryFn: () => api.listProjectBranches(projectId, false),
+    enabled: Boolean(projectId && hasRepository),
+    staleTime: 30_000,
+    retry: false,
+  })
+
+  const remoteBranches = useMemo(
+    () => (hasRepository && branchesQuery.data?.configured ? branchesQuery.data.branches || [] : []),
+    [hasRepository, branchesQuery.data],
+  )
+  const remoteDefaultBranch = hasRepository ? branchesQuery.data?.default_branch || '' : ''
+  const branchesLoading = hasRepository && (branchesQuery.isLoading || refreshingBranches)
+  const branchesErrorMsg = useMemo(() => {
+    if (!hasRepository) return null
+    if (branchRefreshError) return branchRefreshError
+    if (branchesQuery.error) {
+      return branchesQuery.error instanceof Error ? branchesQuery.error.message : String(branchesQuery.error)
+    }
+    return null
+  }, [hasRepository, branchRefreshError, branchesQuery.error])
+
+  const warnedMissingBranchRef = useRef<string>('')
+  useEffect(() => {
+    if (!hasRepository || !branchesQuery.data?.configured) return
+    const available = branchesQuery.data.branches || []
+    if (available.length === 0) return
+    const current = branch.trim()
+    if (!current) {
+      const next = branchesQuery.data.default_branch || available[0] || ''
+      if (next) setBranch(next)
+      return
+    }
+    if (!available.includes(current)) {
+      const warnKey = `${projectId}:${current}`
+      if (warnedMissingBranchRef.current !== warnKey) {
+        warnedMissingBranchRef.current = warnKey
+        toast.warning(`原分支「${current}」已不在远端仓库中，请重新选择`)
+      }
+      setBranch('')
+    }
+  }, [hasRepository, projectId, branchesQuery.data, branch])
+
+  const refreshBranches = async () => {
+    if (!projectId || !hasRepository || refreshingBranches) return
+    setRefreshingBranches(true)
+    setBranchRefreshError(null)
+    try {
+      const fresh = await api.listProjectBranches(projectId, true)
+      queryClient.setQueryData(['project-branches', projectId], fresh)
+      toast.success(`已获取 ${fresh.branches.length} 个远端分支`)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setBranchRefreshError(msg)
+      toast.error(`获取分支失败：${msg}`)
+    } finally {
+      setRefreshingBranches(false)
+    }
+  }
 
   // 框架列表异步加载或项目绑定的框架变化时，自动补齐该框架的参数默认值（不覆盖用户已填值）
   const prevFwNameRef = useRef<string>(selectedFramework?.name || '')
@@ -204,6 +278,9 @@ export function RunnerForm({
 
   const handleProjectChange = (nextProjectId: string) => {
     setProjectId(nextProjectId)
+    setBranch('')
+    setBranchRefreshError(null)
+    warnedMissingBranchRef.current = ''
     const proj = projects.find((p) => p.id === nextProjectId)
     const fwName = (proj?.framework_name || '').trim().toLowerCase()
     const fw = frameworks.find((f) => f.name.toLowerCase() === fwName)
@@ -232,7 +309,9 @@ export function RunnerForm({
     setName(`${tpl.name} (${new Date().toLocaleTimeString('zh-CN', { hour12: false })})`)
     setDescription(tpl.description || '')
     setProjectId(tpl.project_id)
-    setBranch(tpl.branch || 'main')
+    setBranch(tpl.branch || '')
+    setBranchRefreshError(null)
+    warnedMissingBranchRef.current = ''
     setParallelism(tpl.parallelism || 1)
     setPreferredMachine(tpl.preferred_machine_code || '')
     setSelectedOS(tpl.target_os_types || [])
@@ -293,7 +372,7 @@ export function RunnerForm({
       name: name.trim(),
       description: description.trim(),
       project_id: projectId,
-      branch: branch.trim() || 'main',
+      branch: branch.trim(),
       parallelism: canDistributed ? Math.max(1, parallelism) : 1,
       preferred_machine_code: preferredMachine.trim(),
       target_os_types: selectedOS,
@@ -544,8 +623,88 @@ export function RunnerForm({
             </div>
 
             <div className="space-y-1.5">
-              <Label>代码分支</Label>
-              <Input value={branch} onChange={(e) => setBranch(e.target.value)} placeholder="main" />
+              <Label className="inline-flex items-center gap-1">
+                代码分支
+                <HelpTip
+                  content={
+                    hasRepository
+                      ? '自动从项目配置的 Git 仓库获取远端可选分支（默认分支置顶）；点击右侧按钮可强制实时刷新。获取失败时可直接手动填写。'
+                      : '当前项目未配置代码仓库地址，可留空或按需手动填写分支名。'
+                  }
+                />
+              </Label>
+              {hasRepository ? (
+                <div className="space-y-1">
+                  <div className="flex items-center gap-1.5">
+                    {remoteBranches.length > 0 && !branchesErrorMsg ? (
+                      <Select
+                        value={branch || undefined}
+                        onValueChange={setBranch}
+                        disabled={branchesLoading}
+                      >
+                        <SelectTrigger className="w-full">
+                          <SelectValue
+                            placeholder={branchesLoading ? '正在获取远端分支...' : '请选择代码分支'}
+                          />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {remoteBranches.map((b) => (
+                            <SelectItem key={b} value={b}>
+                              <span className="inline-flex items-center gap-1.5">
+                                <span className="font-mono text-xs">{b}</span>
+                                {b === remoteDefaultBranch && (
+                                  <Badge variant="secondary" className="px-1 py-0 text-[10px]">
+                                    默认
+                                  </Badge>
+                                )}
+                              </span>
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : branchesLoading ? (
+                      <Select disabled>
+                        <SelectTrigger className="w-full">
+                          <SelectValue placeholder="正在获取远端分支..." />
+                        </SelectTrigger>
+                      </Select>
+                    ) : (
+                      <Input
+                        value={branch}
+                        onChange={(e) => setBranch(e.target.value)}
+                        placeholder="可手动填写分支（留空使用默认分支）"
+                      />
+                    )}
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="outline"
+                      className="shrink-0"
+                      title="刷新远端分支"
+                      aria-label="刷新远端分支"
+                      disabled={!projectId || branchesLoading}
+                      onClick={() => void refreshBranches()}
+                    >
+                      {branchesLoading ? (
+                        <LoaderCircle className="size-4 animate-spin" />
+                      ) : (
+                        <RefreshCw className="size-4" />
+                      )}
+                    </Button>
+                  </div>
+                  {branchesErrorMsg && (
+                    <p className="text-xs text-destructive break-all">
+                      获取分支失败：{branchesErrorMsg}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <Input
+                  value={branch}
+                  onChange={(e) => setBranch(e.target.value)}
+                  placeholder="留空使用默认分支"
+                />
+              )}
             </div>
 
             <div className="flex h-9 items-center justify-between self-end rounded-md border px-3">

@@ -54,6 +54,7 @@ const GUEST_READ_PATTERNS: &[(&str, &str)] = &[
     ("GET", "/api/v1/frameworks/{name}"),
     ("GET", "/api/v1/projects"),
     ("GET", "/api/v1/projects/{id}"),
+    ("GET", "/api/v1/projects/{id}/branches"),
     ("GET", "/api/v1/agent-releases"),
     ("GET", "/api/v1/agent-releases/check-updates"),
 ];
@@ -373,6 +374,23 @@ impl RBACService {
                         a.method.to_ascii_uppercase(),
                     ])
                     .await;
+            }
+            // 为升级已有数据库的内置角色同步补齐项目分支只读查询接口（仅在其拥有项目只读权限时追加）
+            for builtin_role in [&tester_role, &viewer_role] {
+                let rsub = role_subject(&builtin_role.id);
+                if enf.has_policy(vec![
+                    rsub.clone(),
+                    "/api/v1/projects".to_string(),
+                    "GET".to_string(),
+                ]) {
+                    let _ = enf
+                        .add_policy(vec![
+                            rsub,
+                            "/api/v1/projects/{id}/branches".to_string(),
+                            "GET".to_string(),
+                        ])
+                        .await;
+                }
             }
         }
 

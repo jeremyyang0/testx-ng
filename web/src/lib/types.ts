@@ -101,6 +101,13 @@ export interface Project {
   updated_at?: string
 }
 
+export interface ProjectBranchesResponse {
+  configured: boolean
+  branches: string[]
+  default_branch?: string | null
+  cached?: boolean
+}
+
 export interface MachineResources {
   cpu_percent?: number
   memory_percent?: number

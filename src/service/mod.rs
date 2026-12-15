@@ -7,6 +7,7 @@ pub mod credential_service;
 pub mod dispatcher;
 pub mod framework_seeds;
 pub mod framework_service;
+pub mod git_branches;
 pub mod hci_service;
 pub mod notifier_service;
 pub mod open_run_service;
@@ -32,6 +33,10 @@ pub use framework_seeds::default_framework_seeds;
 pub use framework_service::{
     build_stage_cli_args, resolve_execution_commands, resolve_execution_commands_with_extra,
     FrameworkService, ResolvedCommands,
+};
+pub use git_branches::{
+    parse_ls_remote_output, query_project_branches, validate_repository_address,
+    GitBranchQueryResult,
 };
 pub use hci_service::{
     ClusterVMItem, CreateConsoleResult, HCIClusterUpsertInput, HCIService, HCIVmTemplateUpsertInput,

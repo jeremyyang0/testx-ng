@@ -31,7 +31,7 @@ RUN --mount=type=cache,id=testx-cargo-registry,target=/root/.cargo/registry \
 
 FROM ${RUNTIME_IMAGE}
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates tzdata curl && \
+    apt-get install -y --no-install-recommends ca-certificates tzdata curl git && \
     ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
     echo "Asia/Shanghai" > /etc/timezone && \
     rm -rf /var/lib/apt/lists/*

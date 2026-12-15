@@ -1,4 +1,4 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ use crate::domain;
 use crate::httpapi::commands::web_command_context;
 use crate::httpapi::{struct_to_payload, ApiError, ApiJson, ApiResult, AppState, CurrentUser};
 use crate::serde_helpers::deserialize_null_default;
+use crate::service::{query_project_branches, GitBranchQueryResult};
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct ProjectPayload {
@@ -40,6 +41,12 @@ pub struct ProjectPayload {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ProjectListResponse {
     pub items: Vec<domain::Project>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectBranchesQuery {
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 #[utoipa::path(
@@ -162,8 +169,38 @@ async fn get_project(
     Ok(Json(proj))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/projects/{id}/branches",
+    operation_id = "list-project-branches",
+    summary = "查询项目关联 Git 仓库的可选远端分支列表（默认分支置顶，支持 60s 缓存与强制刷新）",
+    tag = "Projects",
+    params(
+        ("id" = String, Path, description = "项目 ID"),
+        ("refresh" = Option<bool>, Query, description = "是否绕过短期缓存实时查询远端分支")
+    ),
+    responses((status = 200, body = GitBranchQueryResult))
+)]
+async fn list_project_branches(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ProjectBranchesQuery>,
+) -> ApiResult<Json<GitBranchQueryResult>> {
+    let proj = state
+        .bridge()?
+        .get_project(&id)
+        .await
+        .map_err(|e| ApiError::from_service_error(e, "项目不存在"))?;
+    let creds = state.credentials.as_deref();
+    let res = query_project_branches(&proj, creds, query.refresh)
+        .await
+        .map_err(|e| ApiError::from_service_error(e, "项目不存在"))?;
+    Ok(Json(res))
+}
+
 pub fn openapi_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_projects, create_project))
         .routes(routes!(get_project, update_project, delete_project))
+        .routes(routes!(list_project_branches))
 }

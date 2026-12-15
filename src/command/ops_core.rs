@@ -152,6 +152,66 @@ async fn build_run_config_fields(
         f
     };
 
+    let mut branch_opts: Vec<OptionItem> = Vec::new();
+    let mut default_branch_opt: Option<String> = None;
+    let mut branch_notice: Option<String> = None;
+    if let Some(ref proj) = selected_proj {
+        if !proj.repository.trim().is_empty() {
+            match crate::service::query_project_branches(proj, deps.credentials.as_deref(), false)
+                .await
+            {
+                Ok(res) if !res.branches.is_empty() => {
+                    default_branch_opt = res.default_branch;
+                    branch_opts = res.branches.into_iter().map(|b| opt(b.clone(), &b)).collect();
+                    let saved = str_val(defaults, "branch");
+                    if !saved.is_empty() && !branch_opts.iter().any(|o| o.value == json!(saved)) {
+                        branch_opts.push(opt(saved.clone(), &saved));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    branch_notice = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    let branch_field = if !branch_opts.is_empty() {
+        let def_val = get_path(defaults, "branch")
+            .cloned()
+            .filter(|v| !v.as_str().unwrap_or_default().trim().is_empty())
+            .or_else(|| default_branch_opt.map(|b| json!(b)));
+        with_deps(
+            f_choice(
+                "branch",
+                "代码分支",
+                WIDGET_SELECT,
+                "运行环境",
+                false,
+                def_val,
+                branch_opts,
+                "从项目配置的 Git 仓库实时获取的可选分支",
+            ),
+            &["project_id"],
+        )
+    } else {
+        let desc = branch_notice
+            .map(|e| format!("暂未获取到远端分支（{e}），可手动填写或留空使用默认分支"))
+            .unwrap_or_else(|| "留空使用仓库默认分支".to_string());
+        with_deps(
+            f_text(
+                "branch",
+                "代码分支",
+                "运行环境",
+                false,
+                get_path(defaults, "branch").cloned(),
+                255,
+                &desc,
+            ),
+            &["project_id"],
+        )
+    };
+
     let mut fields = vec![
         f_choice(
             "project_id",
@@ -203,18 +263,7 @@ async fn build_run_config_fields(
             ),
             &["project_id", "target_os_types"],
         ),
-        with_deps(
-            f_text(
-                "branch",
-                "代码分支",
-                "运行环境",
-                false,
-                get_path(defaults, "branch").cloned(),
-                255,
-                "留空使用仓库默认分支",
-            ),
-            &["project_id"],
-        ),
+        branch_field,
         f_num(
             "timeout_seconds",
             "超时秒数（0 为不限）",

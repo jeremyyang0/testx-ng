@@ -16,8 +16,8 @@ use utoipa::ToSchema;
 use crate::domain;
 use crate::hci::ensure_rustls_provider;
 use crate::service::{
-    AnalyticsService, BridgeService, FrameworkService, HCIService, RBACService, ServiceError,
-    TemplateService,
+    AnalyticsService, BridgeService, CredentialService, FrameworkService, HCIService, RBACService,
+    ServiceError, TemplateService,
 };
 
 pub type JsonMap = Map<String, Value>;
@@ -306,6 +306,7 @@ pub struct Deps {
     pub analytics: Option<Arc<AnalyticsService>>,
     pub rbac: Option<Arc<RBACService>>,
     pub hci: Option<Arc<HCIService>>,
+    pub credentials: Option<Arc<CredentialService>>,
     pub http_client: Option<reqwest::Client>,
 }
 

@@ -954,7 +954,23 @@ impl BridgeService {
                         alloc.status = "released".to_string();
                     } else {
                         alloc.status = "failed".to_string();
-                        alloc.failure_reason = input.error_message.clone();
+                        let msg = input.error_message.trim();
+                        alloc.failure_reason = if msg.is_empty() {
+                            let stage = if input.stage.trim().is_empty() {
+                                "run"
+                            } else {
+                                input.stage.trim()
+                            };
+                            if input.timed_out {
+                                format!("阶段 {stage} 执行超时")
+                            } else if input.cancelled {
+                                "执行被取消".to_string()
+                            } else {
+                                format!("阶段 {stage} 执行失败 (exit_code={:?})", input.exit_code)
+                            }
+                        } else {
+                            msg.to_string()
+                        };
                     }
                     alloc.released_at = Some(now);
                     let alloc_id = alloc.id.clone();

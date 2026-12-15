@@ -424,6 +424,7 @@ pub async fn build_router(deps: Dependencies) -> Router {
             analytics: deps.analytics.clone(),
             rbac: deps.rbac.clone(),
             hci: deps.hci.clone(),
+            credentials: deps.credentials.clone(),
             http_client: None,
         })
         .ok()

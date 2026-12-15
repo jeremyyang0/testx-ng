@@ -47,6 +47,7 @@ async fn test_hci_clusters_machines_console_alerts_and_rbac() {
             analytics: Some(Arc::clone(&analytics)),
             rbac: Some(Arc::clone(&rbac_svc)),
             hci: Some(Arc::clone(&hci_svc)),
+            credentials: None,
             http_client: None,
         })
         .unwrap(),

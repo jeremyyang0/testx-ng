@@ -33,6 +33,7 @@ import type {
   ManagedUpgradeResult,
   NotificationWebhook,
   Project,
+  ProjectBranchesResponse,
   RBACAPIRoute,
   RBACMenuItem,
   RBACRole,
@@ -184,6 +185,10 @@ export const api = {
 
   // Projects
   listProjects: () => request<{ items: Project[] }>('/api/v1/projects').then((r) => r.items || []),
+  listProjectBranches: (id: string, refresh = false) =>
+    request<ProjectBranchesResponse>(
+      `/api/v1/projects/${encodeURIComponent(id)}/branches${refresh ? '?refresh=true' : ''}`,
+    ),
   createProject: (p: Omit<Project, 'id'>) =>
     request<Project>('/api/v1/projects', { method: 'POST', body: JSON.stringify(p) }),
   updateProject: (id: string, p: Omit<Project, 'id'>) =>

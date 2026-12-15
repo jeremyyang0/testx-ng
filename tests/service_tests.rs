@@ -809,3 +809,302 @@ async fn test_task_and_template_hooks_dispatch_payload() {
         BTreeMap::from([("CLEAN_MODE".to_string(), "strict".to_string())])
     );
 }
+
+#[tokio::test]
+async fn test_worker_failure_does_not_loop_same_machine_and_converges_to_error() {
+    let dispatched: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let mock_router = Router::new()
+        .route(
+            "/api/v1/agent/executions",
+            post(
+                |State(log): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                    log.lock().unwrap().push(body);
+                    (StatusCode::ACCEPTED, Json(json!({"accepted": true})))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&dispatched));
+    let mock_agent = common::TestServer::spawn(mock_router).await;
+
+    let repo = Arc::new(MemoryStore::new());
+    let fw_svc = FrameworkService::new(repo.clone());
+    let tokens = Arc::new(TokenService::new(repo.clone()));
+    let bridge_svc = BridgeService::new(repo.clone(), tokens.clone());
+    let disp = Dispatcher::new(
+        repo.clone(),
+        tokens.clone(),
+        "http://testx.local/api/v1/open",
+        Duration::from_secs(30),
+    );
+
+    fw_svc
+        .register(domain::Framework {
+            name: "pytest-loop-guard".to_string(),
+            display_name: "Pytest".to_string(),
+            is_active: true,
+            capabilities: domain::FrameworkCapabilities {
+                case_results: true,
+                case_queue_distributed: true,
+                ..Default::default()
+            },
+            execution_spec: domain::ExecutionSpec {
+                commands: domain::StageCommands {
+                    collect: domain::OSCommandSet {
+                        default: "pytest --collect-only".to_string(),
+                        ..Default::default()
+                    },
+                    run: domain::OSCommandSet {
+                        default: "pytest".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let proj = bridge_svc
+        .create_project(domain::Project {
+            name: "single-node-proj".to_string(),
+            framework_name: "pytest-loop-guard".to_string(),
+            support_distributed: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    bridge_svc
+        .register_machine(domain::Machine {
+            machine_code: "m-broken-1".to_string(),
+            hostname: "host-broken".to_string(),
+            os_type: "windows".to_string(),
+            arch: "amd64".to_string(),
+            advertise_host: mock_agent.host.clone(),
+            api_port: mock_agent.port as i32,
+            execution_status: "idle".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let task = bridge_svc
+        .create_task(CreateTaskInput {
+            name: "git-fail-no-loop".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    disp.reconcile_once().await;
+    let first_alloc_id = {
+        let log = dispatched.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0]["collect_command"], json!("pytest --collect-only"));
+        log[0]["execution_id"].as_str().unwrap().to_string()
+    };
+
+    // 模拟该机器在 git 同步阶段失败退出
+    bridge_svc
+        .handle_execution_lifecycle(LifecycleInput {
+            execution_id: first_alloc_id,
+            task_id: task.id.clone(),
+            machine_code: "m-broken-1".to_string(),
+            phase: "exited".to_string(),
+            stage: "git".to_string(),
+            exit_code: None,
+            error_message: "代码同步失败: git fetch 失败 (exit_code=Some(128))".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 连续对账多次：不得重复派发给同一台失败机器，应直接收敛为 error
+    for _ in 0..3 {
+        disp.reconcile_once().await;
+    }
+
+    assert_eq!(
+        dispatched.lock().unwrap().len(),
+        1,
+        "must NOT re-dispatch the same task to an already-failed machine"
+    );
+    let allocs = bridge_svc.list_allocations_by_task(&task.id).await.unwrap();
+    assert_eq!(allocs.len(), 1);
+    assert_eq!(allocs[0].status, "failed");
+
+    let final_task = bridge_svc.get_task(&task.id).await.unwrap();
+    assert_eq!(final_task.status, "error");
+    assert_eq!(final_task.result, "error");
+    assert!(
+        final_task.error_message.contains("代码同步失败"),
+        "error_message={}",
+        final_task.error_message
+    );
+}
+
+#[tokio::test]
+async fn test_worker_failure_fails_over_collector_to_healthy_machine() {
+    let dispatched: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let mock_router = Router::new()
+        .route(
+            "/api/v1/agent/executions",
+            post(
+                |State(log): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                    log.lock().unwrap().push(body);
+                    (StatusCode::ACCEPTED, Json(json!({"accepted": true})))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&dispatched));
+    let mock_agent = common::TestServer::spawn(mock_router).await;
+
+    let repo = Arc::new(MemoryStore::new());
+    let fw_svc = FrameworkService::new(repo.clone());
+    let tokens = Arc::new(TokenService::new(repo.clone()));
+    let bridge_svc = BridgeService::new(repo.clone(), tokens.clone());
+    let disp = Dispatcher::new(
+        repo.clone(),
+        tokens.clone(),
+        "http://testx.local/api/v1/open",
+        Duration::from_secs(30),
+    );
+
+    fw_svc
+        .register(domain::Framework {
+            name: "pytest-failover".to_string(),
+            display_name: "Pytest".to_string(),
+            is_active: true,
+            capabilities: domain::FrameworkCapabilities {
+                case_results: true,
+                case_queue_distributed: true,
+                ..Default::default()
+            },
+            execution_spec: domain::ExecutionSpec {
+                commands: domain::StageCommands {
+                    collect: domain::OSCommandSet {
+                        default: "pytest --collect-only".to_string(),
+                        ..Default::default()
+                    },
+                    run: domain::OSCommandSet {
+                        default: "pytest".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let proj = bridge_svc
+        .create_project(domain::Project {
+            name: "failover-proj".to_string(),
+            framework_name: "pytest-failover".to_string(),
+            support_distributed: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    for code in ["m-a", "m-b"] {
+        bridge_svc
+            .register_machine(domain::Machine {
+                machine_code: code.to_string(),
+                hostname: code.to_string(),
+                os_type: "windows".to_string(),
+                arch: "amd64".to_string(),
+                advertise_host: mock_agent.host.clone(),
+                api_port: mock_agent.port as i32,
+                execution_status: "idle".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    let task = bridge_svc
+        .create_task(CreateTaskInput {
+            name: "collector-failover".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. 首轮派发给 m-a（携带 collect_command）
+    disp.reconcile_once().await;
+    let alloc_a = {
+        let log = dispatched.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0]["collect_command"], json!("pytest --collect-only"));
+        log[0]["execution_id"].as_str().unwrap().to_string()
+    };
+    let allocs_after_1 = bridge_svc.list_allocations_by_task(&task.id).await.unwrap();
+    let first_machine = allocs_after_1[0].machine_code.clone();
+
+    // 2. 第一台机器 git 同步失败
+    bridge_svc
+        .handle_execution_lifecycle(LifecycleInput {
+            execution_id: alloc_a,
+            task_id: task.id.clone(),
+            machine_code: first_machine.clone(),
+            phase: "exited".to_string(),
+            stage: "git".to_string(),
+            exit_code: None,
+            error_message: "代码同步失败".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 3. 第二轮对账：必须故障转移到另一台健康机器，且新机器重新获得 collect_command
+    disp.reconcile_once().await;
+    let alloc_b = {
+        let log = dispatched.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(
+            log[1]["collect_command"],
+            json!("pytest --collect-only"),
+            "failover machine must receive collect_command when previous collector failed"
+        );
+        log[1]["execution_id"].as_str().unwrap().to_string()
+    };
+    let allocs_after_2 = bridge_svc.list_allocations_by_task(&task.id).await.unwrap();
+    assert_eq!(allocs_after_2.len(), 2);
+    let second_machine = allocs_after_2
+        .iter()
+        .find(|a| a.id == alloc_b)
+        .unwrap()
+        .machine_code
+        .clone();
+    assert_ne!(second_machine, first_machine);
+
+    // 4. 若第二台也失败，所有候选机耗尽，任务直接收敛 error
+    bridge_svc
+        .handle_execution_lifecycle(LifecycleInput {
+            execution_id: alloc_b,
+            task_id: task.id.clone(),
+            machine_code: second_machine,
+            phase: "exited".to_string(),
+            stage: "git".to_string(),
+            exit_code: None,
+            error_message: "仓库鉴权失败".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    disp.reconcile_once().await;
+
+    let final_task = bridge_svc.get_task(&task.id).await.unwrap();
+    assert_eq!(final_task.status, "error");
+    assert!(final_task.error_message.contains("仓库鉴权失败"));
+    assert_eq!(dispatched.lock().unwrap().len(), 2);
+}

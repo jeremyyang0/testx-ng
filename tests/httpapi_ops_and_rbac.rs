@@ -843,3 +843,126 @@ async fn test_offline_docs_and_bundled_scalar_assets() {
     std::io::Read::read_to_end(&mut decoder, &mut decoded).unwrap();
     assert_eq!(decoded, plain_bytes.as_ref());
 }
+
+#[tokio::test]
+async fn test_project_branches_endpoint_and_guest_read() {
+    let dir = tempdir().unwrap();
+    let repo_dir = dir.path().join("demo-branches-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git must be available");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "qa@example.com"]);
+    run_git(&["config", "user.name", "QA"]);
+    std::fs::write(repo_dir.join("README.md"), "demo").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "initial"]);
+    run_git(&["checkout", "-b", "release/2.0"]);
+    run_git(&["checkout", "-b", "dev"]);
+    run_git(&["checkout", "main"]);
+
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let bridge = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    let open_runs = Arc::new(OpenRunService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    let rbac = Arc::new(RBACService::new(Arc::clone(&repo)).await.unwrap());
+    let auth = Arc::new(AuthService::new(
+        true,
+        "admin",
+        "Admin@123456",
+        "branch-endpoint-secret",
+    ));
+    auth.set_rbac(Arc::clone(&rbac));
+    auth.set_guest_read_enabled(true);
+    let cred_svc = Arc::new(CredentialService::new(Arc::clone(&repo), "branch-cred-key"));
+
+    let _ = fw_svc.ensure_default_frameworks().await.unwrap();
+
+    let router = build_router(Dependencies {
+        frameworks: Some(Arc::clone(&fw_svc)),
+        bridge: Some(Arc::clone(&bridge)),
+        open_runs: Some(open_runs),
+        tokens: Some(tokens),
+        auth: Some(auth),
+        rbac: Some(Arc::clone(&rbac)),
+        credentials: Some(cred_svc),
+        ..Default::default()
+    })
+    .await;
+    let ts = common::TestServer::spawn(router).await;
+
+    let proj_with_repo = bridge
+        .create_project(domain::Project {
+            name: "with-repo".to_string(),
+            framework_name: "pytest".to_string(),
+            repository: repo_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let proj_no_repo = bridge
+        .create_project(domain::Project {
+            name: "no-repo".to_string(),
+            framework_name: "pytest".to_string(),
+            repository: String::new(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. 未配置仓库的项目：游客只读可直接访问并返回 configured=false
+    let resp_empty = ts
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{}/branches", proj_no_repo.id),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(resp_empty.status().as_u16(), 200);
+    let body_empty: Value = resp_empty.json().await.unwrap();
+    assert_eq!(body_empty["configured"], json!(false));
+    assert_eq!(body_empty["branches"], json!([]));
+
+    // 2. 已配置仓库的项目：返回远端分支列表（默认分支排在首位）
+    let resp_ok = ts
+        .req(
+            Method::GET,
+            &format!("/api/v1/projects/{}/branches", proj_with_repo.id),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(resp_ok.status().as_u16(), 200);
+    let body_ok: Value = resp_ok.json().await.unwrap();
+    assert_eq!(body_ok["configured"], json!(true));
+    assert_eq!(body_ok["default_branch"], json!("main"));
+    assert_eq!(body_ok["branches"], json!(["main", "dev", "release/2.0"]));
+
+    // 3. 新增分支后带 refresh=true 可实时刷新
+    run_git(&["branch", "feat/new-branch"]);
+    let resp_refresh = ts
+        .req(
+            Method::GET,
+            &format!(
+                "/api/v1/projects/{}/branches?refresh=true",
+                proj_with_repo.id
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(resp_refresh.status().as_u16(), 200);
+    let body_refresh: Value = resp_refresh.json().await.unwrap();
+    assert_eq!(body_refresh["cached"], json!(false));
+    let branches: Vec<String> = serde_json::from_value(body_refresh["branches"].clone()).unwrap();
+    assert!(branches.contains(&"feat/new-branch".to_string()));
+}

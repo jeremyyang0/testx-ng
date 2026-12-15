@@ -139,6 +139,7 @@ async fn main() {
         analytics: Some(Arc::clone(&analytics_svc)),
         rbac: Some(Arc::clone(&rbac_svc)),
         hci: Some(Arc::clone(&hci_svc)),
+        credentials: Some(Arc::clone(&cred_svc)),
         http_client: None,
     }) {
         Ok(b) => Arc::new(b),
