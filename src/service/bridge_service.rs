@@ -149,6 +149,67 @@ impl BridgeService {
         false
     }
 
+    async fn detect_hci_clone_conflict(
+        &self,
+        existing: &domain::Machine,
+        incoming_macs: &[String],
+    ) -> Option<String> {
+        let cs = self.hci_clone.read().unwrap().clone();
+        if let Some(svc) = cs {
+            return svc
+                .detect_cloned_machine_code_conflict(existing, incoming_macs)
+                .await;
+        }
+        None
+    }
+
+    async fn validate_incoming_machine_identity(
+        &self,
+        existing: &domain::Machine,
+        incoming: &domain::Machine,
+        now: DateTime<Utc>,
+    ) -> ServiceResult<()> {
+        if incoming.mac_addresses.is_empty() {
+            return Ok(());
+        }
+        let (_, existing_macs) =
+            domain::normalize_mac_list(&existing.mac_address, &existing.mac_addresses);
+        let mac_diverged = !existing_macs.is_empty()
+            && !domain::has_mac_intersection(&existing_macs, &incoming.mac_addresses);
+
+        if existing.is_hci_managed()
+            && (mac_diverged
+                || existing_macs.is_empty()
+                || existing.hci_power_state == domain::HCI_POWER_STOPPED)
+        {
+            if let Some(reason) = self
+                .detect_hci_clone_conflict(existing, &incoming.mac_addresses)
+                .await
+            {
+                return Err(ServiceError::Conflict(reason));
+            }
+        }
+
+        if mac_diverged
+            && existing.agent_status == "online"
+            && !existing.agent_instance_id.is_empty()
+            && !incoming.agent_instance_id.is_empty()
+            && existing.agent_instance_id != incoming.agent_instance_id
+            && (now - existing.last_heartbeat_at).num_seconds() < 60
+        {
+            return Err(ServiceError::Conflict(format!(
+                "检测到重复 machine_code 冲突：在线机器 {} ({}) 当前 MAC {:?} 与新实例 {} 上报 MAC {:?} 完全不匹配，已拒绝覆盖；请检查是否为克隆机沿用了旧 data/machine_code",
+                existing.display_name(),
+                existing.machine_code,
+                existing_macs,
+                incoming.agent_instance_id,
+                incoming.mac_addresses,
+            )));
+        }
+
+        Ok(())
+    }
+
     fn notify_hci(&self) {
         if let Some(fn_wake) = self.hci_wake.read().unwrap().as_ref() {
             fn_wake();
@@ -530,6 +591,8 @@ impl BridgeService {
         m.mac_addresses = macs;
 
         if let Ok(existing) = self.repo.get_machine(&m.machine_code).await {
+            self.validate_incoming_machine_identity(&existing, &m, now)
+                .await?;
             merge_existing_machine_fields(&mut m, &existing, false);
         }
         if m.name.trim().is_empty() {
@@ -599,6 +662,8 @@ impl BridgeService {
         m.mac_addresses = macs;
 
         if let Ok(existing) = self.repo.get_machine(&m.machine_code).await {
+            self.validate_incoming_machine_identity(&existing, &m, now)
+                .await?;
             merge_existing_machine_fields(&mut m, &existing, true);
         }
         if m.name.trim().is_empty() {

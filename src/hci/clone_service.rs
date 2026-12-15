@@ -197,6 +197,150 @@ impl CloneService {
         }
     }
 
+    async fn resolve_alert(&self, fp: &str) {
+        if let Some(alerts) = &self.alerts {
+            let _ = alerts.resolve_by_fingerprint(fp, "hci_clone").await;
+        }
+    }
+
+    /// 检测已纳管机器收到的注册/心跳 MAC 是否实际属于另一台动态克隆机（克隆机沿用了模板机 `machine_code`）。
+    /// 命中时拒绝污染原模板机记录，触发明确告警；若克隆流水仍处于待认领阶段，将排障提示写入 `op.error_message`（不提前置失败）。
+    pub async fn detect_cloned_machine_code_conflict(
+        &self,
+        existing: &domain::Machine,
+        incoming_macs: &[String],
+    ) -> Option<String> {
+        if !existing.is_hci_managed() || incoming_macs.is_empty() {
+            return None;
+        }
+        let (_, mut norm_incoming) = domain::normalize_mac_list("", incoming_macs);
+        if norm_incoming.is_empty() {
+            return None;
+        }
+        norm_incoming.sort();
+
+        let active_ops = self
+            .repo
+            .list_active_hci_clone_operations()
+            .await
+            .unwrap_or_default();
+
+        let matched_active = active_ops.into_iter().find(|op| {
+            op.action == "clone"
+                && !op.new_vm_id.is_empty()
+                && !op.new_mac_addresses.is_empty()
+                && !(op.cluster_id == existing.hci_cluster_id && op.new_vm_id == existing.hci_vm_id)
+                && domain::has_mac_intersection(&op.new_mac_addresses, &norm_incoming)
+        });
+
+        if let Some(mut op) = matched_active {
+            let reason = format!(
+                "检测到动态克隆机 {} ({}) 上报 MAC {:?} 沿用了已有机器 {} ({}) 的 machine_code，已拒绝覆盖模板机状态；请升级模板机 pzagent 或清理模板机 data/machine_code 后重试",
+                op.target_vm_name,
+                op.new_vm_id,
+                norm_incoming,
+                existing.display_name(),
+                existing.machine_code,
+            );
+            // 仅在尚未写入冲突提示时回填 error_message，避免周期心跳重复刷新 op.updated_at 干扰认领超时计时
+            if op.error_message.trim().is_empty()
+                || !op.error_message.contains(&existing.machine_code)
+            {
+                op.error_message = reason.clone();
+                let _ = self.repo.update_hci_clone_operation(op.clone()).await;
+            }
+            let mut payload = BTreeMap::new();
+            payload.insert("cluster_id".into(), json!(op.cluster_id));
+            payload.insert("operation_id".into(), json!(op.id));
+            payload.insert("template_id".into(), json!(op.template_id));
+            payload.insert("clone_vm_id".into(), json!(op.new_vm_id));
+            payload.insert("clone_vm_name".into(), json!(op.target_vm_name));
+            payload.insert("clone_macs".into(), json!(op.new_mac_addresses));
+            payload.insert("conflict_machine_code".into(), json!(existing.machine_code));
+            payload.insert("conflict_vm_id".into(), json!(existing.hci_vm_id));
+            self.raise_alert(
+                domain::ALERT_LEVEL_WARNING,
+                &format!("hci:clone_machine_code_conflict:{}", op.id),
+                &format!("动态克隆机沿用了模板机 machine_code（{}）", op.target_vm_name),
+                &reason,
+                payload,
+            )
+            .await;
+            warn!(
+                clone_vm_name = %op.target_vm_name,
+                clone_vm_id = %op.new_vm_id,
+                conflict_machine_code = %existing.machine_code,
+                incoming_macs = ?norm_incoming,
+                "拒绝动态克隆机冒用模板机 machine_code 注册/心跳"
+            );
+            return Some(reason);
+        }
+
+        // 即使克隆流水已超时失败或结束，若克隆机仍开机并用模板机 machine_code 发心跳，同样拦截以防模板机状态闪烁
+        let recent_ops = self
+            .repo
+            .list_hci_clone_operations(&existing.hci_cluster_id, 200)
+            .await
+            .unwrap_or_default();
+        let deleted_vm_ids: HashSet<String> = recent_ops
+            .iter()
+            .filter(|op| op.action == "delete" && op.status == "succeeded")
+            .flat_map(|op| [op.new_vm_id.as_str(), op.source_vm_id.as_str()])
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        for op in recent_ops {
+            if op.action != "clone"
+                || op.new_vm_id.is_empty()
+                || op.new_mac_addresses.is_empty()
+                || deleted_vm_ids.contains(&op.new_vm_id)
+            {
+                continue;
+            }
+            if op.cluster_id == existing.hci_cluster_id && op.new_vm_id == existing.hci_vm_id {
+                continue;
+            }
+            if domain::has_mac_intersection(&op.new_mac_addresses, &norm_incoming) {
+                let reason = format!(
+                    "检测到动态克隆机 {} ({}) 上报 MAC {:?} 沿用了已有机器 {} ({}) 的 machine_code，已拒绝覆盖模板机状态；请清理克隆机 data/machine_code 后重启 pzagent",
+                    op.target_vm_name,
+                    op.new_vm_id,
+                    norm_incoming,
+                    existing.display_name(),
+                    existing.machine_code,
+                );
+                let mut payload = BTreeMap::new();
+                payload.insert("cluster_id".into(), json!(op.cluster_id));
+                payload.insert("operation_id".into(), json!(op.id));
+                payload.insert("template_id".into(), json!(op.template_id));
+                payload.insert("clone_vm_id".into(), json!(op.new_vm_id));
+                payload.insert("clone_vm_name".into(), json!(op.target_vm_name));
+                payload.insert("clone_macs".into(), json!(op.new_mac_addresses));
+                payload.insert("conflict_machine_code".into(), json!(existing.machine_code));
+                payload.insert("conflict_vm_id".into(), json!(existing.hci_vm_id));
+                self.raise_alert(
+                    domain::ALERT_LEVEL_WARNING,
+                    &format!("hci:clone_machine_code_conflict:{}", op.id),
+                    &format!("动态克隆机沿用了模板机 machine_code（{}）", op.target_vm_name),
+                    &reason,
+                    payload,
+                )
+                .await;
+                warn!(
+                    clone_vm_name = %op.target_vm_name,
+                    clone_vm_id = %op.new_vm_id,
+                    conflict_machine_code = %existing.machine_code,
+                    incoming_macs = ?norm_incoming,
+                    "拦截已结束克隆流水的克隆机冒用模板机 machine_code"
+                );
+                return Some(reason);
+            }
+        }
+
+        None
+    }
+
     /// 计算集群的动态克隆与改配核数/内存上限（单宿主机硬件上限 + 集群当前可配余量）。
     pub async fn compute_cluster_clone_limits(
         &self,
@@ -1304,11 +1448,11 @@ impl CloneService {
                 break;
             }
             if machine_macs.is_empty() && !code_lower.is_empty() {
-                let mut md5s = HashSet::new();
+                let mut candidates = HashSet::new();
                 for mac in &op_macs {
-                    md5s.extend(domain::mac_md5_candidates(mac));
+                    candidates.extend(domain::mac_machine_code_candidates(mac));
                 }
-                if md5s.contains(&code_lower) {
+                if candidates.contains(&code_lower) {
                     matched_op = Some(op);
                     break;
                 }
@@ -1395,6 +1539,10 @@ impl CloneService {
         op.completed_at = Some(now);
         op.error_message.clear();
         self.repo.update_hci_clone_operation(op.clone()).await?;
+        self.resolve_alert(&format!("hci:clone_machine_code_conflict:{}", op.id))
+            .await;
+        self.resolve_alert(&format!("hci:clone_timeout:{}", op.id))
+            .await;
 
         info!(
             target_vm_name = %op.target_vm_name,

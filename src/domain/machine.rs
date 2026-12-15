@@ -245,6 +245,42 @@ pub fn mac_md5_candidates(raw: &str) -> HashSet<String> {
     out
 }
 
+/// 生成 `pzagent-ng` 基于归一化 MAC 派生的机器码（`ng-` + SHA-256 前 16 位小写十六进制）。
+pub fn derive_ng_machine_code(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let norm = normalize_mac_address(raw);
+    if norm.is_empty() {
+        return String::new();
+    }
+    let digest = Sha256::digest(norm.as_bytes());
+    let encoded = hex::encode(digest);
+    format!("ng-{}", &encoded[..16])
+}
+
+/// 生成单张 MAC 对应的全部机器码候选集（兼容旧版 Python Agent 4 种 MD5 格式与 `pzagent-ng` 的 `ng-<sha256[:16]>`）。
+pub fn mac_machine_code_candidates(raw: &str) -> HashSet<String> {
+    let mut out = mac_md5_candidates(raw);
+    let ng = derive_ng_machine_code(raw);
+    if !ng.is_empty() {
+        out.insert(ng);
+    }
+    out
+}
+
+/// 判断两组 MAC 列表经归一化后是否存在非空交集。
+pub fn has_mac_intersection(a: &[String], b: &[String]) -> bool {
+    let set: HashSet<String> = a
+        .iter()
+        .map(|s| normalize_mac_address(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    b.iter()
+        .map(|s| normalize_mac_address(s))
+        .filter(|s| !s.is_empty())
+        .any(|n| set.contains(&n))
+}
+
 /// 对主 MAC 与多网卡 MAC 列表做归一化并保序去重。
 pub fn normalize_mac_list(primary: &str, all: &[String]) -> (String, Vec<String>) {
     let mut seen = HashSet::new();

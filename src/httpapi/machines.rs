@@ -413,7 +413,7 @@ async fn register_machine(
             ..Default::default()
         })
         .await
-        .map_err(|e| ApiError::internal(format!("注册机器失败: {e}")))?;
+        .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
     Ok(Json(MachineRegisterResponse {
         machine_code: m.machine_code,
         config_version: 1,
@@ -455,7 +455,7 @@ async fn machine_heartbeat(
             ..Default::default()
         })
         .await
-        .map_err(|e| ApiError::internal(format!("处理心跳失败: {e}")))?;
+        .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
     Ok(Json(MachineHeartbeatResponse {
         ok: true,
         cancel_execution_ids: cancel_ids,

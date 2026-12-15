@@ -446,7 +446,7 @@ impl Orchestrator {
 
             if !m.mac_addresses.is_empty() && !vm.mac_addresses.is_empty() {
                 let fp = format!("hci:mac_mismatch:{}", m.machine_code);
-                if !has_mac_intersection(&m.mac_addresses, &vm.mac_addresses) {
+                if !domain::has_mac_intersection(&m.mac_addresses, &vm.mac_addresses) {
                     res.mac_mismatches.push(m.machine_code.clone());
                     let mut payload = BTreeMap::new();
                     payload.insert("cluster_id".into(), json!(cluster.id));
@@ -549,7 +549,7 @@ impl Orchestrator {
                         continue;
                     }
                     mac_to_vms.entry(norm.clone()).or_default().push(vm.clone());
-                    for digest in domain::mac_md5_candidates(&norm) {
+                    for digest in domain::mac_machine_code_candidates(&norm) {
                         mac_md5_to_vms.entry(digest).or_default().push(vm.clone());
                     }
                 }
@@ -625,7 +625,7 @@ impl Orchestrator {
                         }
                     }
                 } else {
-                    // 未升级旧版 Agent 尚无明文 MAC：使用 4 种原始 MAC 格式 MD5 反推 machine_code
+                    // 未上报明文 MAC 时：使用旧版 MD5 与 pzagent-ng 的 ng-<sha256[:16]> 反推 machine_code
                     let code_key = m.machine_code.trim().to_ascii_lowercase();
                     if !code_key.is_empty() {
                         if let Some(list) = mac_md5_to_vms.get(&code_key) {
@@ -1603,18 +1603,6 @@ fn matches_task_machine_scope(
         return false;
     }
     true
-}
-
-fn has_mac_intersection(a: &[String], b: &[String]) -> bool {
-    let set: HashSet<String> = a
-        .iter()
-        .map(|s| domain::normalize_mac_address(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    b.iter()
-        .map(|s| domain::normalize_mac_address(s))
-        .filter(|s| !s.is_empty())
-        .any(|n| set.contains(&n))
 }
 
 fn filter_unbound_vms(list: &[VMInfo], bound: &HashMap<String, String>) -> Vec<VMInfo> {

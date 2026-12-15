@@ -778,3 +778,271 @@ async fn test_end_to_end_mac_md5_clone_claim_resize_and_reclaim() {
         "cloned machine should be destroyed and deleted by auto-reclaim"
     );
 }
+
+/// 5. 动态克隆机沿用模板机 machine_code 的身份冲突拦截与恢复测试：
+/// - 克隆机用模板机 machine_code + 克隆机新 MAC 注册/心跳时，必须返回 Conflict，不得污染模板机电源状态与 MAC；
+/// - 克隆流水保持 waiting_claim 并写入可定位排障提示，同时触发明确告警；
+/// - 克隆机改用基于自身新 MAC 派生的 `ng-<sha256[:16]>` machine_code 注册后，立即成功认领并自动消警；
+/// - 已超时失败的克隆流水对应的克隆机残留心跳，以及两台在线机器同 machine_code 不同 MAC 的并发抢占，均会被拒绝。
+#[tokio::test]
+async fn test_cloned_vm_reusing_template_machine_code_is_rejected_without_polluting_template() {
+    reset_mock_clusters();
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let alerts = Arc::new(AlertService::new(Arc::clone(&repo)));
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "clone-conflict-secret",
+        Some(Arc::clone(&alerts)),
+        Duration::from_secs(10),
+    ));
+    let bridge = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    bridge.set_hci_clone(hci_svc.clone_service());
+
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "mock-conflict-cluster".into(),
+            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+            base_url: "mock://clone-conflict".into(),
+            provider_options: Some(common::btree_from_json(json!({
+                "mock_total_vcpu": 32,
+                "mock_total_memory_mb": 65536
+            }))),
+            min_free_vcpu_reserve: Some(0),
+            min_free_memory_mb_reserve: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 预置已绑定超融合模板 VM（vm-kylin-01，处于关机离线状态）的模板机记录
+    let tpl_mac = "52:54:00:10:02:01".to_string();
+    let tpl_code = domain::derive_ng_machine_code(&tpl_mac);
+    assert!(tpl_code.starts_with("ng-"));
+    assert_eq!(tpl_code.len(), 19);
+    assert!(domain::mac_machine_code_candidates(&tpl_mac).contains(&tpl_code));
+
+    repo.upsert_machine(domain::Machine {
+        machine_code: tpl_code.clone(),
+        name: "kylin-template".into(),
+        hostname: "kylin-template".into(),
+        os_type: "麒麟(x86)".into(),
+        agent_instance_id: "inst-template".into(),
+        agent_status: "offline".into(),
+        execution_status: "unknown".into(),
+        mac_address: tpl_mac.clone(),
+        mac_addresses: vec![tpl_mac.clone()],
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-kylin-01".into(),
+        hci_vm_name: "kylin-01".into(),
+        hci_power_policy: domain::HCI_POLICY_MANUAL.into(),
+        hci_power_state: domain::HCI_POWER_STOPPED.into(),
+        last_heartbeat_at: Utc::now() - ChronoDuration::minutes(10),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    set_mock_vm_snapshots(
+        "mock://clone-conflict",
+        "vm-kylin-01",
+        vec![VMSnapshotInfo {
+            snapshot_id: "snap-base".into(),
+            name: "基线快照".into(),
+            is_latest: true,
+            ..Default::default()
+        }],
+    );
+
+    let tpl = hci_svc
+        .create_template(
+            &cluster.id,
+            HCIVmTemplateUpsertInput {
+                name: "麒麟模板".into(),
+                source_vm_id: "vm-kylin-01".into(),
+                source_snapshot_id: Some("snap-base".into()),
+                os_type: "麒麟(x86)".into(),
+                clone_type: "link".into(),
+                name_prefix: "kylin-c".into(),
+                max_cloned_vms: Some(5),
+                max_concurrent_cloning: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 发起手动克隆，等待流水推进到 waiting_claim 并拿到新 VM MAC
+    let ops = hci_svc
+        .manual_clone_from_template(
+            &cluster.id,
+            &tpl.id,
+            ManualCloneInput {
+                count: 1,
+                user_id: "admin".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let op_id = ops[0].id.clone();
+
+    let mut ready_op = ops[0].clone();
+    for _ in 0..40 {
+        ready_op = repo.get_hci_clone_operation(&op_id).await.unwrap();
+        if ready_op.status == "waiting_claim" && !ready_op.new_mac_addresses.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(ready_op.status, "waiting_claim", "op={ready_op:?}");
+    let cloned_mac = ready_op.new_mac_addresses[0].clone();
+
+    // 1. 模拟旧版克隆机携带模板机 machine_code + 克隆机新 MAC 注册与心跳 -> 均应被 Conflict 拦截
+    let reg_err = bridge
+        .register_machine(domain::Machine {
+            machine_code: tpl_code.clone(),
+            agent_instance_id: "inst-clone-1".into(),
+            hostname: "kylin-template".into(),
+            mac_address: cloned_mac.clone(),
+            mac_addresses: vec![cloned_mac.clone()],
+            advertise_host: "10.10.9.101".into(),
+            api_port: 19700,
+            ..Default::default()
+        })
+        .await
+        .expect_err("reusing template machine_code on register must fail");
+    assert!(
+        matches!(reg_err, testx::service::ServiceError::Conflict(_)),
+        "expected Conflict, got {reg_err:?}"
+    );
+
+    let hb_err = bridge
+        .machine_heartbeat(domain::Machine {
+            machine_code: tpl_code.clone(),
+            agent_instance_id: "inst-clone-1".into(),
+            hostname: "kylin-template".into(),
+            execution_status: "idle".into(),
+            mac_address: cloned_mac.clone(),
+            mac_addresses: vec![cloned_mac.clone()],
+            advertise_host: "10.10.9.101".into(),
+            api_port: 19700,
+            ..Default::default()
+        })
+        .await
+        .expect_err("reusing template machine_code on heartbeat must fail");
+    assert!(
+        matches!(hb_err, testx::service::ServiceError::Conflict(_)),
+        "expected Conflict, got {hb_err:?}"
+    );
+
+    // 2. 验证模板机记录丝毫未被污染：仍保持关机、离线与原始模板 MAC
+    let tpl_after = repo.get_machine(&tpl_code).await.unwrap();
+    assert_eq!(tpl_after.agent_status, "offline");
+    assert_eq!(tpl_after.hci_power_state, domain::HCI_POWER_STOPPED);
+    assert_eq!(tpl_after.mac_addresses, vec![tpl_mac.clone()]);
+
+    // 验证克隆流水仍处于 waiting_claim，且已记录排障提示 + 触发告警
+    let op_after_conflict = repo.get_hci_clone_operation(&op_id).await.unwrap();
+    assert_eq!(op_after_conflict.status, "waiting_claim");
+    assert!(
+        op_after_conflict.error_message.contains(&tpl_code),
+        "op.error_message={}",
+        op_after_conflict.error_message
+    );
+    let open_alerts = alerts.list("open", "hci", 50).await.unwrap();
+    let conflict_fp = format!("hci:clone_machine_code_conflict:{op_id}");
+    assert!(
+        open_alerts.iter().any(|a| a.fingerprint == conflict_fp),
+        "expected conflict alert {conflict_fp}, got {open_alerts:?}"
+    );
+
+    // 3. 模拟克隆机使用基于自身新 MAC 派生的 ng-<sha256[:16]> machine_code 重新注册 -> 立即认领成功并消警
+    let clone_code = domain::derive_ng_machine_code(&cloned_mac);
+    assert_ne!(clone_code, tpl_code);
+    let claimed = bridge
+        .register_machine(domain::Machine {
+            machine_code: clone_code.clone(),
+            agent_instance_id: "inst-clone-1".into(),
+            hostname: "kylin-template".into(),
+            mac_address: cloned_mac.clone(),
+            mac_addresses: vec![cloned_mac.clone()],
+            advertise_host: "10.10.9.101".into(),
+            api_port: 19700,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(claimed.is_hci_managed());
+    assert!(claimed.hci_is_cloned);
+    assert_eq!(claimed.hci_vm_id, ready_op.new_vm_id);
+    assert_eq!(claimed.name, ready_op.target_vm_name);
+
+    let op_succeeded = repo.get_hci_clone_operation(&op_id).await.unwrap();
+    assert_eq!(op_succeeded.status, "succeeded");
+    assert_eq!(op_succeeded.claimed_machine_code, clone_code);
+    assert!(op_succeeded.error_message.is_empty());
+
+    let open_after_claim = alerts.list("open", "hci", 50).await.unwrap();
+    assert!(
+        !open_after_claim.iter().any(|a| a.fingerprint == conflict_fp),
+        "conflict alert should be resolved once clone is claimed"
+    );
+
+    // 4. 模拟历史已超时失败克隆流水对应的残留克隆机继续冒用模板机 machine_code（甚至模板机旧记录里已残留过错误 MAC）-> 仍应拦截
+    let stale_clone_mac = "52:54:00:99:88:77".to_string();
+    repo.create_hci_clone_operation(domain::HCICloneOperation {
+        id: "op-failed-stale".into(),
+        cluster_id: cluster.id.clone(),
+        template_id: tpl.id.clone(),
+        action: "clone".into(),
+        status: "failed".into(),
+        source_vm_id: "vm-kylin-01".into(),
+        target_vm_name: "kylin-c-stale".into(),
+        new_vm_id: "vm-stale-clone".into(),
+        new_mac_addresses: vec![stale_clone_mac.clone()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let stale_err = bridge
+        .machine_heartbeat(domain::Machine {
+            machine_code: tpl_code.clone(),
+            agent_instance_id: "inst-stale-clone".into(),
+            execution_status: "idle".into(),
+            mac_address: stale_clone_mac.clone(),
+            mac_addresses: vec![stale_clone_mac],
+            ..Default::default()
+        })
+        .await
+        .expect_err("heartbeat from timed-out cloned VM using template machine_code must be rejected");
+    assert!(matches!(stale_err, testx::service::ServiceError::Conflict(_)));
+
+    // 5. 非超融合克隆场景：两台在线机器同时使用同一 machine_code 且不同实例 ID + 不同 MAC -> 拒绝覆盖在线原机
+    bridge
+        .register_machine(domain::Machine {
+            machine_code: "m-live-01".into(),
+            agent_instance_id: "inst-a".into(),
+            hostname: "host-a".into(),
+            mac_address: "aa:bb:cc:00:00:01".into(),
+            mac_addresses: vec!["aa:bb:cc:00:00:01".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let live_dup_err = bridge
+        .machine_heartbeat(domain::Machine {
+            machine_code: "m-live-01".into(),
+            agent_instance_id: "inst-b".into(),
+            hostname: "host-b".into(),
+            mac_address: "aa:bb:cc:00:00:02".into(),
+            mac_addresses: vec!["aa:bb:cc:00:00:02".into()],
+            ..Default::default()
+        })
+        .await
+        .expect_err("duplicate live machine_code with disjoint MAC must be rejected");
+    assert!(matches!(
+        live_dup_err,
+        testx::service::ServiceError::Conflict(_)
+    ));
+}

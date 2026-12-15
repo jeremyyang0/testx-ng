@@ -314,4 +314,40 @@ async fn test_hci_clusters_machines_console_alerts_and_rbac() {
         )
         .await;
     assert_eq!(resp.status().as_u16(), 200);
+
+    // 8. 验证 Agent 注册/心跳命中 machine_code 冲突时返回 HTTP 409 Conflict（而非 500）
+    let resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/agent/machines/register",
+            None,
+            Some(&json!({
+                "machine_code": "ng-httpconflict01",
+                "agent_instance_id": "inst-orig",
+                "hostname": "host-orig",
+                "mac_address": "aa:bb:cc:11:22:01",
+                "mac_addresses": ["aa:bb:cc:11:22:01"]
+            })),
+        )
+        .await;
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/agent/machines/heartbeat",
+            None,
+            Some(&json!({
+                "machine_code": "ng-httpconflict01",
+                "agent_instance_id": "inst-clone",
+                "hostname": "host-orig",
+                "execution_status": "idle",
+                "mac_address": "aa:bb:cc:11:22:99",
+                "mac_addresses": ["aa:bb:cc:11:22:99"]
+            })),
+        )
+        .await;
+    assert_eq!(resp.status().as_u16(), 409);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("machine_code"), "unexpected 409 body: {body}");
 }
