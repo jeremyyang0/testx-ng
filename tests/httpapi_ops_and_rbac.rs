@@ -762,12 +762,16 @@ async fn test_offline_docs_and_bundled_scalar_assets() {
     let docs_resp = ts.req(Method::GET, "/docs", None, None).await;
     assert_eq!(docs_resp.status().as_u16(), 200);
     let html = docs_resp.text().await.unwrap();
+    let vt_guard_pos = html
+        .find("startViewTransition")
+        .expect("docs HTML must disable document.startViewTransition to avoid Chromium 111-119 dialog close crash");
     let polyfill_pos = html
         .find("URL.canParse")
         .expect("docs HTML must include URL.canParse polyfill for older intranet browsers");
     let scalar_script_pos = html
         .find(r#"<script src="/docs/scalar.js"></script>"#)
         .expect("docs HTML must load local /docs/scalar.js");
+    assert!(vt_guard_pos < scalar_script_pos);
     assert!(polyfill_pos < scalar_script_pos);
     assert!(html.contains("AbortSignal.any"));
     assert!(html.contains("Array.prototype.toSorted"));

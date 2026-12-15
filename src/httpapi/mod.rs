@@ -695,6 +695,19 @@ const SCALAR_OFFLINE_HTML: &str = r#"<!doctype html>
 <body>
 <script>
 (function () {
+    // 禁用 Scalar 弹窗的 ViewTransition morph 动画：
+    // Chromium 111–119 在顶层 <dialog> 关闭瞬间触发 document.startViewTransition() 存在 Blink 渲染进程崩溃缺陷，
+    // 禁用后弹窗打开/关闭走普通 DOM 路径，无闪烁且彻底避免“网页崩溃”。
+    try {
+        if (typeof document === "object" && document !== null) {
+            Object.defineProperty(document, "startViewTransition", {
+                configurable: true,
+                writable: true,
+                value: undefined
+            });
+        }
+    } catch (_) {}
+
     // 兼容纯内网旧版浏览器（如 Chrome 90–119 / Win7 Chrome 109 / 旧版 Edge）缺失的现代 Web/ES API
     if (typeof URL === "function" && typeof URL.canParse !== "function") {
         URL.canParse = function (url, base) {
