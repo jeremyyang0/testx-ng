@@ -1,3 +1,4 @@
+pub mod agent_release;
 pub mod alert;
 pub mod framework;
 pub mod hci;
@@ -9,6 +10,7 @@ pub mod state_machine;
 pub mod task;
 pub mod triage;
 
+pub use agent_release::*;
 pub use alert::*;
 pub use framework::*;
 pub use hci::*;

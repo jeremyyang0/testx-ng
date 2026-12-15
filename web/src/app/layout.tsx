@@ -10,6 +10,7 @@ import {
   LogOut,
   Monitor,
   Moon,
+  Package,
   ServerCog,
   Settings2,
   ShieldCheck,
@@ -77,6 +78,7 @@ const NAV_GROUPS = [
     label: '平台配置',
     items: [
       { path: '/system/hci-clusters', title: '超融合集群', icon: ServerCog },
+      { path: '/system/agent-releases', title: 'Agent 版本', icon: Package },
       { path: '/system/settings', title: '凭据与通知', icon: Settings2 },
       { path: '/system/users', title: '用户管理', icon: Users },
       { path: '/system/roles', title: '角色与权限', icon: ShieldCheck },
@@ -92,6 +94,7 @@ const TITLES: Record<string, string> = {
   '/test/framework': '框架管理',
   '/project/management': '项目管理',
   '/system/hci-clusters': '超融合集群',
+  '/system/agent-releases': 'Agent 版本',
   '/system/settings': '凭据与通知',
   '/system/users': '用户管理',
   '/system/roles': '角色与权限',

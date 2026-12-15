@@ -152,6 +152,16 @@ pub struct Machine {
     pub project_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_favorite: bool,
+
+    // PZAgent 版本托管与更新检测聚合字段（按当前推荐版动态计算）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_os_family: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_arch_norm: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_update_status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub latest_agent_version: String,
 }
 
 impl Machine {

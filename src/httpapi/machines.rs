@@ -129,6 +129,10 @@ pub struct MachineBatchEditRequest {
     pub project_ids: Vec<String>,
     #[serde(default)]
     pub hci_power_policy: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub hci_name_locked: Option<bool>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -297,6 +301,8 @@ async fn batch_edit_machines(
             project_mode: body.project_mode,
             project_ids: body.project_ids,
             hci_power_policy: body.hci_power_policy,
+            description: body.description,
+            hci_name_locked: body.hci_name_locked,
         })
         .await;
     Ok(Json(MachineBatchEditResponse { items }))

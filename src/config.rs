@@ -12,6 +12,7 @@ pub struct Config {
     pub web_dist_dir: String,
     pub shard_dir: String,
     pub report_dir: String,
+    pub agent_release_dir: String,
     pub artifact_ttl_days: i32,
     pub heartbeat_timeout: Duration,
     pub secret_key: String,
@@ -98,6 +99,15 @@ impl Config {
                 .into_owned();
         }
 
+        let mut agent_release_dir = env_trimmed("TESTX_AGENT_RELEASE_STORAGE_DIR");
+        if agent_release_dir.is_empty() {
+            agent_release_dir = PathBuf::from(".")
+                .join("data")
+                .join("agent-releases")
+                .to_string_lossy()
+                .into_owned();
+        }
+
         let mut secret_key = env_trimmed("TESTX_SECRET_KEY");
         if secret_key.is_empty() {
             secret_key = "testx-ng-default-aes-key-change-me-in-production".to_string();
@@ -146,6 +156,7 @@ impl Config {
             web_dist_dir: web_dist,
             shard_dir,
             report_dir,
+            agent_release_dir,
             artifact_ttl_days: ttl_days,
             heartbeat_timeout: Duration::from_secs(hb_timeout_secs),
             secret_key,

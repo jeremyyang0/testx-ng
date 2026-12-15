@@ -162,6 +162,81 @@ export interface Machine {
   hci_name_locked?: boolean
   project_ids?: string[]
   is_favorite?: boolean
+  agent_os_family?: 'windows' | 'linux' | string
+  agent_arch_norm?: 'amd64' | 'arm64' | string
+  agent_update_status?: 'up_to_date' | 'update_available' | 'no_package' | 'unsupported' | string
+  latest_agent_version?: string
+}
+
+export interface AgentReleaseArtifact {
+  id: string
+  version: string
+  os: string
+  arch: string
+  filename: string
+  size_bytes: number
+  sha256: string
+  download_count: number
+  uploaded_by?: string
+  uploaded_at?: string
+}
+
+export interface AgentRelease {
+  version: string
+  notes: string
+  is_active?: boolean
+  published_by?: string
+  created_at?: string
+  updated_at?: string
+  artifacts: AgentReleaseArtifact[]
+}
+
+export interface AgentReleaseCatalog {
+  items: AgentRelease[]
+  active_version: string
+  supported_os: string[]
+  enabled_archs: string[]
+  reserved_archs: string[]
+  public_base_url: string
+}
+
+export interface MachineUpdateCheckItem {
+  machine_code: string
+  machine_name?: string
+  online: boolean
+  current_version: string
+  normalized_os?: string
+  normalized_arch?: string
+  target_version?: string
+  update_state: 'up_to_date' | 'update_available' | 'no_package' | 'unsupported' | string
+  artifact?: AgentReleaseArtifact
+}
+
+export interface CheckUpdatesResult {
+  active_version: string
+  total_machines: number
+  updatable_count: number
+  updatable_online_count: number
+  items: MachineUpdateCheckItem[]
+}
+
+export interface ManagedUpgradeResult {
+  ok: boolean
+  machine_code: string
+  previous_version: string
+  target_version: string
+  download_url: string
+  sha256: string
+  restarted: boolean
+  message: string
+}
+
+export interface BatchEditMachineResult {
+  machine_code: string
+  name?: string
+  advertise_host?: string
+  ok: boolean
+  error?: string
 }
 
 export interface Task {

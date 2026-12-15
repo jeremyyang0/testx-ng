@@ -66,6 +66,18 @@ export function isMachineAttention(m: Machine): boolean {
   )
 }
 
+export function isMachineUpdatable(m: Machine): boolean {
+  return m.agent_update_status === 'update_available'
+}
+
+export function agentOperationReason(m: Machine): string | null {
+  if (isManagedStopped(m)) return '虚拟机已关机'
+  if (isManagedPoweringOn(m)) return '虚拟机正在开机'
+  if (isManagedPoweringOff(m)) return '虚拟机正在关机'
+  if (m.agent_status !== 'online') return 'Agent 离线'
+  return null
+}
+
 export interface MachineSummaryCounts {
   total: number
   favorites: number
@@ -75,6 +87,8 @@ export interface MachineSummaryCounts {
   attention: number
   offline: number
   hciManaged: number
+  updatable: number
+  updatableOnline: number
 }
 
 export function computeMachineSummary(list: Machine[]): MachineSummaryCounts {
@@ -87,6 +101,8 @@ export function computeMachineSummary(list: Machine[]): MachineSummaryCounts {
     attention: 0,
     offline: 0,
     hciManaged: 0,
+    updatable: 0,
+    updatableOnline: 0,
   }
   for (const m of list) {
     if (m.is_favorite) s.favorites++
@@ -96,6 +112,10 @@ export function computeMachineSummary(list: Machine[]): MachineSummaryCounts {
     if (isMachineAvailable(m)) s.available++
     if (isMachineBusy(m)) s.busy++
     if (isMachineAttention(m)) s.attention++
+    if (isMachineUpdatable(m)) {
+      s.updatable++
+      if (m.agent_status === 'online') s.updatableOnline++
+    }
   }
   return s
 }

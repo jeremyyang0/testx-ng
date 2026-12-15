@@ -78,12 +78,14 @@ export function ShellSelect({
   onChange,
   className,
   ariaLabel = '命令行模式',
+  disabled = false,
 }: {
   scope?: ShellScope
   value?: string
   onChange: (next: ShellMode) => void
   className?: string
   ariaLabel?: string
+  disabled?: boolean
 }) {
   const baseOptions = getShellOptions(scope)
   const normalized = (String(value || '').trim().toLowerCase() || defaultShellForScope(scope)) as ShellMode
@@ -98,7 +100,7 @@ export function ShellSelect({
       ]
 
   return (
-    <Select value={normalized} onValueChange={(v) => onChange(v as ShellMode)}>
+    <Select value={normalized} onValueChange={(v) => onChange(v as ShellMode)} disabled={disabled}>
       <SelectTrigger
         size="sm"
         aria-label={ariaLabel}

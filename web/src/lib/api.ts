@@ -1,10 +1,15 @@
 import type {
   AgentFileList,
   AgentFileRoots,
+  AgentRelease,
+  AgentReleaseArtifact,
+  AgentReleaseCatalog,
   Allocation,
   AnalyticsOverview,
   AuthMe,
+  BatchEditMachineResult,
   CaseResult,
+  CheckUpdatesResult,
   FailureAnalysis,
   FailureTriageItem,
   Framework,
@@ -25,6 +30,7 @@ import type {
   LogBatch,
   Machine,
   MachineConsoleSession,
+  ManagedUpgradeResult,
   NotificationWebhook,
   Project,
   RBACAPIRoute,
@@ -202,8 +208,10 @@ export const api = {
     project_mode?: 'keep' | 'append' | 'remove' | 'replace'
     project_ids?: string[]
     hci_power_policy?: string
+    description?: string
+    hci_name_locked?: boolean
   }) =>
-    request<{ items: Array<{ machine_code: string; ok: boolean; error?: string }> }>('/api/v1/machines/batch-edit', {
+    request<{ items: BatchEditMachineResult[] }>('/api/v1/machines/batch-edit', {
       method: 'POST',
       body: JSON.stringify(body),
     }).then((r) => r.items || []),
@@ -445,7 +453,9 @@ export const api = {
     code: string,
     body: { download_url: string; sha256: string; target_version?: string; wait_idle_seconds?: number; auto_exit?: boolean },
   ) =>
-    request<{ ok: boolean; message: string }>(`/api/v1/machines/${encodeURIComponent(code)}/self-update`, {
+    request<{ ok: boolean; message: string; restarted?: boolean }>(
+      `/api/v1/machines/${encodeURIComponent(code)}/self-update`,
+      {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -568,6 +578,58 @@ export const api = {
     if (projectId) qs.set('project_id', projectId)
     return request<AnalyticsOverview>(`/api/v1/analytics/overview?${qs.toString()}`)
   },
+
+  // PZAgent Releases & Managed Self-Upgrade
+  listAgentReleases: () => request<AgentReleaseCatalog>('/api/v1/agent-releases'),
+  uploadAgentReleaseArtifact: (payload: {
+    version: string
+    os: string
+    arch: string
+    notes?: string
+    set_active?: boolean
+    file: File
+  }) => {
+    const fd = new FormData()
+    fd.append('version', payload.version)
+    fd.append('os', payload.os)
+    fd.append('arch', payload.arch)
+    if (payload.notes !== undefined) fd.append('notes', payload.notes)
+    fd.append('set_active', payload.set_active ? 'true' : 'false')
+    fd.append('file', payload.file)
+    return request<{ release: AgentRelease; artifact: AgentReleaseArtifact }>('/api/v1/agent-releases/upload', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  updateAgentReleaseNotes: (version: string, notes: string) =>
+    request<AgentRelease>(`/api/v1/agent-releases/${encodeURIComponent(version)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ notes }),
+    }),
+  activateAgentRelease: (version: string) =>
+    request<AgentRelease>(`/api/v1/agent-releases/${encodeURIComponent(version)}/activate`, {
+      method: 'POST',
+    }),
+  deleteAgentRelease: (version: string) =>
+    request<{ ok: boolean; message?: string }>(`/api/v1/agent-releases/${encodeURIComponent(version)}`, {
+      method: 'DELETE',
+    }),
+  deleteAgentReleaseArtifact: (version: string, os: string, arch: string) =>
+    request<{ ok: boolean; message?: string }>(
+      `/api/v1/agent-releases/${encodeURIComponent(version)}/artifacts/${encodeURIComponent(os)}/${encodeURIComponent(arch)}`,
+      { method: 'DELETE' },
+    ),
+  agentReleaseDownloadUrl: (version: string, os: string, arch = 'amd64') =>
+    `/api/v1/agent-releases/${encodeURIComponent(version)}/download?os=${encodeURIComponent(os)}&arch=${encodeURIComponent(arch)}`,
+  checkAgentUpdates: () => request<CheckUpdatesResult>('/api/v1/agent-releases/check-updates'),
+  upgradeMachineFromHosted: (
+    code: string,
+    body: { version?: string; wait_idle_seconds?: number; auto_exit?: boolean; download_base_url?: string },
+  ) =>
+    request<ManagedUpgradeResult>(`/api/v1/machines/${encodeURIComponent(code)}/upgrade`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 }
 
 export async function streamMachineDebugCommand(

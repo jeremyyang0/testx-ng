@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowUpCircle,
-  BookOpen,
+  Download,
   FolderOpen,
   LayoutGrid,
   LayoutList,
@@ -29,9 +29,8 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -53,6 +52,8 @@ import { MachineDetailDrawer } from './machine-detail-drawer'
 import { MachineFilesPanel } from './machine-files-panel'
 import { BatchEditMachinesDialog } from './batch-edit-dialog'
 import { BatchDebugSheet } from './batch-debug-sheet'
+import { BatchUpgradeSheet } from './batch-upgrade-sheet'
+import { MachineUpgradeDialog } from './machine-upgrade-dialog'
 import { MachineRegistrationDialog } from './registration-dialog'
 import {
   HCI_POWER_POLICY_LABELS,
@@ -61,6 +62,7 @@ import {
   isMachineAttention,
   isMachineAvailable,
   isMachineBusy,
+  isMachineUpdatable,
   isManagedPoweringOn,
   isManagedStopped,
   machineDisplayName,
@@ -69,7 +71,16 @@ import {
 } from './machine-utils'
 
 type ViewMode = CardDensity | 'list'
-type QuickFilter = 'all' | 'favorites' | 'available' | 'busy' | 'powered_off_managed' | 'attention' | 'offline' | 'hci_managed'
+type QuickFilter =
+  | 'all'
+  | 'favorites'
+  | 'available'
+  | 'busy'
+  | 'updatable'
+  | 'powered_off_managed'
+  | 'attention'
+  | 'offline'
+  | 'hci_managed'
 type SortKey = 'default' | 'favorite_first' | 'cpu_desc' | 'mem_desc' | 'disk_desc' | 'name_asc'
 
 const VIEW_STORAGE_KEY = 'testx:machines-view-mode'
@@ -91,7 +102,9 @@ export default function MachinesPage() {
     maint: can('post/api/v1/machines/{machine_code}/maintenance'),
     debug: can('post/api/v1/machines/{machine_code}/debug/commands'),
     files: can('get/api/v1/machines/{machine_code}/files/list'),
-    update: can('post/api/v1/machines/{machine_code}/self-update'),
+    update:
+      can('post/api/v1/machines/{machine_code}/upgrade') ||
+      can('post/api/v1/machines/{machine_code}/self-update'),
     powerOn: can('post/api/v1/machines/{machine_code}/power-on'),
     powerOff: can('post/api/v1/machines/{machine_code}/power-off'),
     console: can('post/api/v1/machines/{machine_code}/console'),
@@ -134,6 +147,8 @@ export default function MachinesPage() {
   const [regOpen, setRegOpen] = useState(false)
   const [batchEditOpen, setBatchEditOpen] = useState(false)
   const [batchDebugOpen, setBatchDebugOpen] = useState(false)
+  const [batchUpgradeOpen, setBatchUpgradeOpen] = useState(false)
+  const [batchUpgradeMode, setBatchUpgradeMode] = useState<'updatable' | 'selected'>('updatable')
   const [powerOffTarget, setPowerOffTarget] = useState<Machine | null>(null)
 
   // 单机远程调试状态
@@ -145,11 +160,8 @@ export default function MachinesPage() {
   const [runningCmdId, setRunningCmdId] = useState('')
   const abortRef = useRef<AbortController | null>(null)
 
-  // 单二进制自升级状态
+  // 单机原子升级目标
   const [updateMachine, setUpdateMachine] = useState<Machine | null>(null)
-  const [updateUrl, setUpdateUrl] = useState('')
-  const [updateSha, setUpdateSha] = useState('')
-  const [updateVer, setUpdateVer] = useState('')
 
   const setAndSaveView = (mode: ViewMode) => {
     setViewMode(mode)
@@ -175,6 +187,7 @@ export default function MachinesPage() {
       if (quickFilter === 'favorites' && !m.is_favorite) return false
       if (quickFilter === 'available' && !isMachineAvailable(m)) return false
       if (quickFilter === 'busy' && !isMachineBusy(m)) return false
+      if (quickFilter === 'updatable' && !isMachineUpdatable(m)) return false
       if (quickFilter === 'powered_off_managed' && !isManagedStopped(m)) return false
       if (quickFilter === 'attention' && !isMachineAttention(m)) return false
       if (quickFilter === 'offline' && (m.agent_status === 'online' || isManagedStopped(m) || isManagedPoweringOn(m))) return false
@@ -283,21 +296,29 @@ export default function MachinesPage() {
     onError: (e: Error) => toast.error(e.message),
   })
 
-  const updateMutation = useMutation({
-    mutationFn: () =>
-      api.selfUpdateMachine(updateMachine!.machine_code, {
-        download_url: updateUrl.trim(),
-        sha256: updateSha.trim(),
-        target_version: updateVer.trim() || undefined,
-        wait_idle_seconds: 15,
-        auto_exit: true,
-      }),
+  const checkUpdatesMutation = useMutation({
+    mutationFn: () => api.checkAgentUpdates(),
     onSuccess: (res) => {
-      toast.success(res.message || '自升级已触发')
-      setUpdateMachine(null)
+      void qc.invalidateQueries({ queryKey: ['machines'] })
+      if (!res.active_version) {
+        toast.info('平台尚未配置推荐 Agent 版本，请先在「平台配置 → Agent 版本」上传')
+        return
+      }
+      if (res.updatable_count === 0) {
+        toast.success(`检测完成：全部兼容机器均为最新推荐版 v${res.active_version}`)
+      } else {
+        setQuickFilter('updatable')
+        setPage(1)
+        toast.warning(
+          `检测完成：共 ${res.updatable_count} 台待更新至 v${res.active_version}（其中 ${res.updatable_online_count} 台在线可立即升级）`,
+        )
+      }
     },
     onError: (e: Error) => toast.error(e.message),
   })
+
+  const updatableMachines = useMemo(() => machines.filter(isMachineUpdatable), [machines])
+  const batchUpgradeTargets = batchUpgradeMode === 'selected' ? selectedMachines : updatableMachines
 
   const runBatchAction = async (kind: 'power_on' | 'power_off' | 'maint_on' | 'maint_off' | 'delete') => {
     if (selectedMachines.length === 0) return
@@ -359,6 +380,12 @@ export default function MachinesPage() {
     { key: 'favorites', label: '我的收藏', count: summary.favorites, accent: 'text-amber-600 dark:text-amber-400' },
     { key: 'available', label: '在线空闲', count: summary.available, accent: 'text-emerald-600 dark:text-emerald-400' },
     { key: 'busy', label: '执行中', count: summary.busy, accent: 'text-blue-600 dark:text-blue-400' },
+    {
+      key: 'updatable',
+      label: 'Agent 待更新',
+      count: summary.updatable,
+      accent: summary.updatable > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-muted-foreground',
+    },
     { key: 'powered_off_managed', label: '已关机待唤醒', count: summary.poweredOffManaged, accent: 'text-sky-600 dark:text-sky-400' },
     { key: 'attention', label: '维护 / 关注', count: summary.attention, accent: 'text-amber-600 dark:text-amber-400' },
     { key: 'offline', label: '真实离线', count: summary.offline, accent: 'text-destructive' },
@@ -370,12 +397,34 @@ export default function MachinesPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <h1 className="text-2xl font-semibold tracking-tight">测试机池</h1>
-          <HelpTip content="三维度状态：Agent 在线态、任务执行态与超融合电源态独立展示；已绑定超融合且处于关机态的机器归类为「已关机待唤醒」，有任务时自动拉起；开启维护模式将同时保护机器不被自动关机。" />
+          <HelpTip content="三维度状态：Agent 在线态、任务执行态与超融合电源态独立展示；支持直接按系统/架构下载托管 PZAgent、自动检测落后版本并执行单机或批量滚动升级。" />
         </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setRegOpen(true)}>
-            <BookOpen className="mr-1.5 size-4" /> 接入引导
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" onClick={() => setRegOpen(true)}>
+            <Download className="mr-1.5 size-4" /> 下载 Agent 与接入
           </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => checkUpdatesMutation.mutate()}
+            disabled={checkUpdatesMutation.isPending}
+          >
+            <RefreshCw className={`mr-1.5 size-4 ${checkUpdatesMutation.isPending ? 'animate-spin' : ''}`} /> 检测更新
+          </Button>
+          {perms.update && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={summary.updatable === 0}
+              onClick={() => {
+                setBatchUpgradeMode('updatable')
+                setBatchUpgradeOpen(true)
+              }}
+            >
+              <ArrowUpCircle className="mr-1.5 size-4" />
+              {summary.updatable > 0 ? `批量升级 (${summary.updatable})` : '批量升级'}
+            </Button>
+          )}
           <Button variant="outline" size="sm" onClick={() => refetch()} disabled={isFetching}>
             <RefreshCw className={`mr-1.5 size-4 ${isFetching ? 'animate-spin' : ''}`} /> 刷新
           </Button>
@@ -383,7 +432,7 @@ export default function MachinesPage() {
       </div>
 
       {/* KPI 状态快捷筛选条 */}
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
         {kpiItems.map((it) => {
           const active = quickFilter === it.key
           return (
@@ -516,6 +565,19 @@ export default function MachinesPage() {
               <Terminal className="mr-1 size-3.5" /> 批量调试
             </Button>
           )}
+          {perms.update && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs"
+              onClick={() => {
+                setBatchUpgradeMode('selected')
+                setBatchUpgradeOpen(true)
+              }}
+            >
+              <ArrowUpCircle className="mr-1 size-3.5" /> 批量升级
+            </Button>
+          )}
           {perms.powerOn && (
             <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void runBatchAction('power_on')}>
               <Power className="mr-1 size-3.5" /> 批量开机
@@ -601,9 +663,19 @@ export default function MachinesPage() {
                             {machineDisplayName(m)}
                           </button>
                         </div>
-                        <div className="font-mono text-[11px] text-muted-foreground">
-                          {m.advertise_host}:{m.api_port} · v{m.agent_version || '0.1.0'}
-                          {m.mac_address ? ` · ${m.mac_address}` : ''}
+                        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                          <span>
+                            {m.advertise_host}:{m.api_port} · v{m.agent_version || '0.1.0'}
+                            {m.mac_address ? ` · ${m.mac_address}` : ''}
+                          </span>
+                          {m.agent_update_status === 'update_available' && m.latest_agent_version && (
+                            <Badge
+                              variant="outline"
+                              className="border-amber-500/50 bg-amber-500/10 px-1.5 py-0 font-mono text-[10px] text-amber-700 dark:text-amber-300"
+                            >
+                              可更新 v{m.latest_agent_version}
+                            </Badge>
+                          )}
                         </div>
                       </TableCell>
                       <TableCell>
@@ -719,15 +791,16 @@ export default function MachinesPage() {
                               variant="ghost"
                               className="size-7"
                               disabled={!online}
-                              title="自升级"
-                              onClick={() => {
-                                setUpdateMachine(m)
-                                setUpdateUrl('')
-                                setUpdateSha('')
-                                setUpdateVer('')
-                              }}
+                              title={
+                                m.agent_update_status === 'update_available' && m.latest_agent_version
+                                  ? `升级到 v${m.latest_agent_version}`
+                                  : 'Agent 原子升级'
+                              }
+                              onClick={() => setUpdateMachine(m)}
                             >
-                              <ArrowUpCircle className="size-4" />
+                              <ArrowUpCircle
+                                className={`size-4 ${m.agent_update_status === 'update_available' ? 'text-amber-600 dark:text-amber-400' : ''}`}
+                              />
                             </Button>
                           )}
                           <Button
@@ -797,12 +870,7 @@ export default function MachinesPage() {
                   setCmdInput('')
                 },
                 onOpenFiles: () => setFilesMachine(m),
-                onOpenUpdate: () => {
-                  setUpdateMachine(m)
-                  setUpdateUrl('')
-                  setUpdateSha('')
-                  setUpdateVer('')
-                },
+                onOpenUpdate: () => setUpdateMachine(m),
                 onPowerOn: () => powerOnMutation.mutate(m.machine_code),
                 onPowerOff: () => setPowerOffTarget(m),
                 onDelete: () => {
@@ -960,41 +1028,10 @@ export default function MachinesPage() {
         </DialogContent>
       </Dialog>
 
-      {/* 单二进制原子自升级 Dialog */}
-      <Dialog open={Boolean(updateMachine)} onOpenChange={(v) => !v && setUpdateMachine(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>单二进制原子自升级 · {updateMachine?.machine_code}</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3 py-2">
-            <div className="space-y-1.5">
-              <Label>新版本二进制下载地址（HTTP/HTTPS）</Label>
-              <Input value={updateUrl} onChange={(e) => setUpdateUrl(e.target.value)} placeholder="https://.../pzagent.exe" />
-            </div>
-            <div className="space-y-1.5">
-              <Label className="inline-flex items-center gap-1">
-                SHA-256 校验值
-                <HelpTip content="必填 64 位十六进制 SHA-256 摘要，校验不匹配或非合法 PE/ELF 二进制时拒绝替换。" />
-              </Label>
-              <Input value={updateSha} onChange={(e) => setUpdateSha(e.target.value)} className="font-mono text-xs" />
-            </div>
-            <div className="space-y-1.5">
-              <Label>目标版本号（可选）</Label>
-              <Input value={updateVer} onChange={(e) => setUpdateVer(e.target.value)} placeholder="0.1.1" />
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setUpdateMachine(null)}>
-              取消
-            </Button>
-            <Button onClick={() => updateMutation.mutate()} disabled={updateMutation.isPending}>
-              {updateMutation.isPending ? '校验并替换中...' : '执行原子升级'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* 单机托管版本原子升级 Dialog */}
+      <MachineUpgradeDialog machine={updateMachine} onClose={() => setUpdateMachine(null)} />
 
-      {/* 批量编辑、批量调试与接入引导 */}
+      {/* 批量编辑、批量调试、批量滚动升级与下载接入 */}
       <BatchEditMachinesDialog
         machines={selectedMachines}
         projects={projects}
@@ -1003,6 +1040,11 @@ export default function MachinesPage() {
         onDone={() => setSelectedCodes([])}
       />
       <BatchDebugSheet machines={selectedMachines} open={batchDebugOpen} onOpenChange={setBatchDebugOpen} />
+      <BatchUpgradeSheet
+        machines={batchUpgradeTargets}
+        open={batchUpgradeOpen}
+        onOpenChange={setBatchUpgradeOpen}
+      />
       <MachineRegistrationDialog open={regOpen} onOpenChange={setRegOpen} />
     </div>
   )

@@ -14,6 +14,7 @@ import MachineConsolePage from '@/features/machines/machine-console-page'
 import FrameworksPage from '@/features/frameworks/page'
 import ProjectsPage from '@/features/projects/page'
 import HciClustersPage from '@/features/system/hci-clusters-page'
+import AgentReleasesPage from '@/features/system/agent-releases-page'
 import SettingsPage from '@/features/system/settings-page'
 import UsersPage from '@/features/system/users-page'
 import RolesPage from '@/features/system/roles-page'
@@ -122,6 +123,14 @@ export default function App() {
           element={
             <RequireMenu path="/system/hci-clusters">
               <HciClustersPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/system/agent-releases"
+          element={
+            <RequireMenu path="/system/agent-releases">
+              <AgentReleasesPage />
             </RequireMenu>
           }
         />

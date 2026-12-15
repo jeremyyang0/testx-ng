@@ -1,4 +1,5 @@
 pub mod agent_bridge;
+pub mod agent_releases;
 pub mod alerts_routes;
 pub mod analytics_routes;
 pub mod commands;
@@ -38,9 +39,9 @@ use crate::command::{Bus, CommandError, Deps as CommandDeps};
 use crate::domain;
 use crate::hci::ensure_rustls_provider;
 use crate::service::{
-    AlertService, AnalyticsService, AuthService, BridgeService, CredentialService,
-    FrameworkService, HCIService, NotifierService, OpenRunService, RBACService, ReportStorage,
-    ServiceError, TemplateService, TokenService,
+    AgentReleaseService, AlertService, AnalyticsService, AuthService, BridgeService,
+    CredentialService, FrameworkService, HCIService, NotifierService, OpenRunService, RBACService,
+    ReportStorage, ServiceError, TemplateService, TokenService,
 };
 
 /// 汇总 HTTP 路由装配所需的业务服务。
@@ -58,6 +59,7 @@ pub struct Dependencies {
     pub analytics: Option<Arc<AnalyticsService>>,
     pub hci: Option<Arc<HCIService>>,
     pub alerts: Option<Arc<AlertService>>,
+    pub agent_releases: Option<Arc<AgentReleaseService>>,
     pub commands: Option<Arc<Bus>>,
     pub reports: Option<Arc<dyn ReportStorage>>,
     pub web_dist_dir: String,
@@ -77,6 +79,7 @@ pub struct AppState {
     pub analytics: Option<Arc<AnalyticsService>>,
     pub hci: Option<Arc<HCIService>>,
     pub alerts: Option<Arc<AlertService>>,
+    pub agent_releases: Option<Arc<AgentReleaseService>>,
     pub commands: Option<Arc<Bus>>,
     pub reports: Option<Arc<dyn ReportStorage>>,
     pub short_client: reqwest::Client,
@@ -138,6 +141,11 @@ impl AppState {
         self.alerts
             .as_ref()
             .ok_or_else(|| ApiError::internal("未初始化告警服务"))
+    }
+    pub fn agent_releases(&self) -> ApiResult<&Arc<AgentReleaseService>> {
+        self.agent_releases
+            .as_ref()
+            .ok_or_else(|| ApiError::internal("未初始化 Agent 版本托管服务"))
     }
     pub fn commands(&self) -> ApiResult<&Arc<Bus>> {
         self.commands
@@ -443,6 +451,7 @@ pub async fn build_router(deps: Dependencies) -> Router {
         analytics: deps.analytics.clone(),
         hci: deps.hci.clone(),
         alerts: deps.alerts.clone(),
+        agent_releases: deps.agent_releases.clone(),
         commands,
         reports: deps.reports.clone(),
         short_client,
@@ -467,6 +476,9 @@ pub async fn build_router(deps: Dependencies) -> Router {
     }
     if state.alerts.is_some() {
         oapi_router = oapi_router.merge(alerts_routes::openapi_routes());
+    }
+    if state.agent_releases.is_some() {
+        oapi_router = oapi_router.merge(agent_releases::openapi_routes());
     }
     if state.open_runs.is_some() && state.tokens.is_some() {
         oapi_router = oapi_router.merge(open_runs::openapi_routes());
@@ -514,6 +526,9 @@ pub async fn build_router(deps: Dependencies) -> Router {
     }
     if state.hci.is_some() {
         router = router.merge(hci_routes::raw_console_proxy_routes());
+    }
+    if state.agent_releases.is_some() {
+        router = router.merge(agent_releases::raw_routes());
     }
     if state.open_runs.is_some() && state.tokens.is_some() {
         router = router.merge(open_runs::raw_routes());

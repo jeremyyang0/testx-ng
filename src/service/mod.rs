@@ -1,3 +1,4 @@
+pub mod agent_release_service;
 pub mod alert_service;
 pub mod analytics_service;
 pub mod auth_service;
@@ -14,6 +15,10 @@ pub mod report_storage;
 pub mod template_cron_service;
 pub mod token_service;
 
+pub use agent_release_service::{
+    evaluate_machine_update, AgentReleaseService, ResolvedDownload, UploadArtifactInput,
+    MAX_AGENT_BINARY_BYTES,
+};
 pub use alert_service::AlertService;
 pub use analytics_service::AnalyticsService;
 pub use auth_service::{AuthClaims, AuthService};

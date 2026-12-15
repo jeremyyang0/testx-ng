@@ -38,11 +38,17 @@ pub struct BatchEditMachinesInput {
     pub project_mode: String, // keep / append / remove / replace
     pub project_ids: Vec<String>,
     pub hci_power_policy: String,
+    pub description: Option<String>,
+    pub hci_name_locked: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct BatchEditResultItem {
     pub machine_code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub advertise_host: String,
     pub ok: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
@@ -298,15 +304,23 @@ impl BridgeService {
             let Ok(mut m) = self.repo.get_machine(code).await else {
                 results.push(BatchEditResultItem {
                     machine_code: code.to_string(),
+                    name: String::new(),
+                    advertise_host: String::new(),
                     ok: false,
                     error: "机器不存在".to_string(),
                 });
                 continue;
             };
+            let display_name = m.display_name().to_string();
+            let host = m.advertise_host.clone();
+            let mut machine_dirty = false;
+
             if !policy.is_empty() {
                 if !domain::valid_hci_power_policy(&policy) {
                     results.push(BatchEditResultItem {
                         machine_code: code.to_string(),
+                        name: display_name,
+                        advertise_host: host,
                         ok: false,
                         error: "无效电源策略".to_string(),
                     });
@@ -315,15 +329,30 @@ impl BridgeService {
                 if policy != domain::HCI_POLICY_UNMANAGED && !m.is_hci_managed() {
                     results.push(BatchEditResultItem {
                         machine_code: code.to_string(),
+                        name: display_name,
+                        advertise_host: host,
                         ok: false,
                         error: "未绑定超融合 VM，仅允许设为 unmanaged".to_string(),
                     });
                     continue;
                 }
                 m.hci_power_policy = policy.clone();
+                machine_dirty = true;
+            }
+            if let Some(ref desc) = input.description {
+                m.description = desc.trim().to_string();
+                machine_dirty = true;
+            }
+            if let Some(locked) = input.hci_name_locked {
+                m.hci_name_locked = locked;
+                machine_dirty = true;
+            }
+            if machine_dirty {
                 if let Err(err) = self.repo.upsert_machine(m).await {
                     results.push(BatchEditResultItem {
                         machine_code: code.to_string(),
+                        name: display_name,
+                        advertise_host: host,
                         ok: false,
                         error: err.to_string(),
                     });
@@ -366,6 +395,8 @@ impl BridgeService {
                 if let Err(err) = self.repo.set_machine_projects(code, &next_ids).await {
                     results.push(BatchEditResultItem {
                         machine_code: code.to_string(),
+                        name: display_name,
+                        advertise_host: host,
                         ok: false,
                         error: err.to_string(),
                     });
@@ -374,6 +405,8 @@ impl BridgeService {
             }
             results.push(BatchEditResultItem {
                 machine_code: code.to_string(),
+                name: display_name,
+                advertise_host: host,
                 ok: true,
                 error: String::new(),
             });
@@ -461,6 +494,13 @@ impl BridgeService {
                 .collect()
         };
 
+        let active_release = self
+            .repo
+            .get_active_agent_release()
+            .await
+            .ok()
+            .flatten();
+
         let out = list
             .into_iter()
             .map(|mut m| {
@@ -472,6 +512,11 @@ impl BridgeService {
                         .unwrap_or_default();
                 }
                 m.is_favorite = fav_set.contains(&m.machine_code);
+                let upd = crate::service::evaluate_machine_update(&m, active_release.as_ref());
+                m.agent_os_family = upd.normalized_os;
+                m.agent_arch_norm = upd.normalized_arch;
+                m.agent_update_status = upd.update_state;
+                m.latest_agent_version = upd.target_version;
                 m
             })
             .collect();

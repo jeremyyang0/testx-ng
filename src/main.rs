@@ -9,9 +9,9 @@ use testx::config::Config;
 use testx::hci::ensure_rustls_provider;
 use testx::httpapi::{build_router, Dependencies};
 use testx::service::{
-    AlertService, AnalyticsService, AuthService, BridgeService, CredentialService, Dispatcher,
-    FrameworkService, HCIService, LocalReportStorage, NotifierService, OpenRunService, RBACService,
-    ReportStorage, TemplateService, TokenService,
+    AgentReleaseService, AlertService, AnalyticsService, AuthService, BridgeService,
+    CredentialService, Dispatcher, FrameworkService, HCIService, LocalReportStorage,
+    NotifierService, OpenRunService, RBACService, ReportStorage, TemplateService, TokenService,
 };
 use testx::store::memory::MemoryStore;
 use testx::store::postgres::PostgresStore;
@@ -77,6 +77,11 @@ async fn main() {
     let cred_svc = Arc::new(CredentialService::new(Arc::clone(&repo), &cfg.secret_key));
     let notifier_svc = Arc::new(NotifierService::new(Arc::clone(&repo), &cfg.public_base_url));
     let alert_svc = Arc::new(AlertService::new(Arc::clone(&repo)));
+    let agent_release_svc = Arc::new(AgentReleaseService::new(
+        Arc::clone(&repo),
+        &cfg.agent_release_dir,
+        &cfg.public_base_url,
+    ));
     let hci_svc = Arc::new(HCIService::new(
         Arc::clone(&repo),
         &cfg.secret_key,
@@ -169,6 +174,7 @@ async fn main() {
         analytics: Some(analytics_svc),
         hci: Some(hci_svc),
         alerts: Some(alert_svc),
+        agent_releases: Some(agent_release_svc),
         commands: Some(cmd_bus),
         reports: Some(report_storage as Arc<dyn ReportStorage>),
         web_dist_dir: cfg.web_dist_dir.clone(),

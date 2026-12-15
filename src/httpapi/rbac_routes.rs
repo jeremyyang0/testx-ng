@@ -28,12 +28,16 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Response<Body> {
     let p = req.uri().path().to_string();
+    let is_public_agent_download = req.method() == Method::GET
+        && p.starts_with("/api/v1/agent-releases/")
+        && p.ends_with("/download");
     if !p.starts_with("/api/v1/")
         || p == "/api/v1/auth/login"
         || p == "/api/v1/auth/me"
         || p.starts_with("/api/v1/open/")
         || p.starts_with("/api/v1/agent/")
         || p.starts_with("/api/v1/machines/console-proxy/")
+        || is_public_agent_download
     {
         return next.run(req).await;
     }
@@ -272,6 +276,12 @@ pub fn collect_managed_apis(openapi: &OpenApi) -> Vec<domain::APIRoute> {
             "/api/v1/machines/{machine_code}/self-update",
             "触发测试机 PZAgent 原子自升级",
             "Machines",
+        ),
+        (
+            "POST",
+            "/api/v1/agent-releases/upload",
+            "上传或替换托管的 PZAgent 二进制安装包",
+            "AgentReleases",
         ),
     ];
     for &(m, p, s, t) in extra {

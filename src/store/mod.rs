@@ -83,6 +83,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0010_hci_templates_and_clones.sql",
         include_str!("../../migrations/0010_hci_templates_and_clones.sql"),
     ),
+    (
+        "0011_agent_releases.sql",
+        include_str!("../../migrations/0011_agent_releases.sql"),
+    ),
 ];
 
 /// 平台核心领域仓储抽象（PostgreSQL 与 Memory 双实现）。
@@ -360,4 +364,32 @@ pub trait Store: Send + Sync + 'static {
         field_index: usize,
         field_values: &[String],
     ) -> StoreResult<()>;
+
+    // PZAgent Releases & Artifacts
+    async fn list_agent_releases(&self) -> StoreResult<Vec<domain::AgentRelease>>;
+    async fn get_agent_release(&self, version: &str) -> StoreResult<domain::AgentRelease>;
+    async fn get_active_agent_release(&self) -> StoreResult<Option<domain::AgentRelease>>;
+    async fn upsert_agent_release(
+        &self,
+        release: domain::AgentRelease,
+    ) -> StoreResult<domain::AgentRelease>;
+    async fn set_active_agent_release(&self, version: &str) -> StoreResult<domain::AgentRelease>;
+    async fn delete_agent_release(&self, version: &str) -> StoreResult<()>;
+    async fn upsert_agent_release_artifact(
+        &self,
+        artifact: domain::AgentReleaseArtifact,
+    ) -> StoreResult<domain::AgentReleaseArtifact>;
+    async fn get_agent_release_artifact(
+        &self,
+        version: &str,
+        os: &str,
+        arch: &str,
+    ) -> StoreResult<domain::AgentReleaseArtifact>;
+    async fn delete_agent_release_artifact(
+        &self,
+        version: &str,
+        os: &str,
+        arch: &str,
+    ) -> StoreResult<()>;
+    async fn increment_agent_release_download(&self, id: &str) -> StoreResult<()>;
 }

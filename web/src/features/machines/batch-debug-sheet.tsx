@@ -1,23 +1,74 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Play, Square } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, streamMachineDebugCommand } from '@/lib/api'
 import type { Machine } from '@/lib/types'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Textarea } from '@/components/ui/textarea'
 import { ShellSelect, type ShellMode } from '@/shared/shell-select'
 import { AnsiLog } from '@/features/execution/ansi-log'
-import { machineDisplayName } from './machine-utils'
+import { agentOperationReason, machineDisplayName } from './machine-utils'
 
-interface RunSlot {
-  status: 'idle' | 'running' | 'done' | 'error'
-  execId?: string
-  exitCode?: number | null
-  output: string
+const MAX_OUTPUT_CHARS = 1_000_000
+const MAX_OUTPUT_LINES = 4000
+
+// 保留跨网络块的原始 ANSI 文本，只裁剪历史窗口，防止多机大输出拖慢浏览器。
+export function appendDebugOutput(previous: string, incoming: string): string {
+  const text = (previous + incoming).slice(-MAX_OUTPUT_CHARS)
+  const lines = text.split('\n')
+  const cap = MAX_OUTPUT_LINES + (text.endsWith('\n') ? 1 : 0)
+  return lines.length > cap ? lines.slice(-cap).join('\n') : text
 }
+
+interface DebugJob {
+  machine: Machine
+  output: string
+  state: string
+  done: boolean
+  failed: boolean
+  controller?: AbortController
+  executionId?: string
+  cancelled: boolean
+  returnCode?: number | null
+}
+
+interface DebugBatchSession {
+  jobs: DebugJob[]
+  stopped: boolean
+}
+
+const DebugOutputPane = memo(function DebugOutputPane({ output }: { output: string }) {
+  const viewportRef = useRef<HTMLDivElement | null>(null)
+  const followRef = useRef(true)
+
+  useLayoutEffect(() => {
+    const node = viewportRef.current
+    if (node && followRef.current) {
+      node.scrollTop = node.scrollHeight
+    }
+  }, [output])
+
+  return (
+    <div
+      ref={viewportRef}
+      role="log"
+      aria-live="off"
+      aria-label="命令输出"
+      onScroll={() => {
+        const node = viewportRef.current
+        if (node) {
+          followRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
+        }
+      }}
+      className="h-60 overflow-auto border-t bg-zinc-950 p-2.5 font-mono text-[11px] leading-relaxed text-zinc-100"
+    >
+      {output ? <AnsiLog content={output} /> : <span className="text-zinc-500">暂无输出</span>}
+    </div>
+  )
+})
 
 export function BatchDebugSheet({
   machines,
@@ -31,171 +82,343 @@ export function BatchDebugSheet({
   const [command, setCommand] = useState('')
   const [cwd, setCwd] = useState('')
   const [shell, setShell] = useState<ShellMode>('auto')
+  const [timeoutSeconds, setTimeoutSeconds] = useState('60')
   const [running, setRunning] = useState(false)
-  const [slots, setSlots] = useState<Record<string, RunSlot>>({})
-  const abortsRef = useRef<Record<string, AbortController>>({})
+  const [jobs, setJobs] = useState<DebugJob[]>([])
+
+  const sessionRef = useRef<DebugBatchSession | null>(null)
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const flush = (batch: DebugBatchSession) => {
+    if (batch.stopped || sessionRef.current !== batch || flushTimerRef.current) return
+    flushTimerRef.current = setTimeout(() => {
+      flushTimerRef.current = null
+      if (!batch.stopped && sessionRef.current === batch) {
+        setJobs(batch.jobs.map((j) => ({ ...j })))
+      }
+    }, 80)
+  }
+
+  const remoteCancel = async (job: DebugJob) => {
+    if (!job.executionId || job.done) return
+    await api.cancelDebugCommand(job.machine.machine_code, job.executionId)
+  }
+
+  const stopSession = () => {
+    const batch = sessionRef.current
+    if (batch) {
+      batch.stopped = true
+      for (const job of batch.jobs) {
+        if (!job.done) {
+          job.cancelled = true
+          void remoteCancel(job).catch(() => {})
+          job.controller?.abort()
+        }
+      }
+    }
+    if (flushTimerRef.current) {
+      clearTimeout(flushTimerRef.current)
+      flushTimerRef.current = null
+    }
+    setRunning(false)
+  }
 
   useEffect(() => {
     if (!open) {
-      for (const ctrl of Object.values(abortsRef.current)) {
-        ctrl.abort()
-      }
-      abortsRef.current = {}
-      setRunning(false)
+      stopSession()
+      setJobs([])
+      sessionRef.current = null
+    }
+    return () => {
+      stopSession()
     }
   }, [open])
 
-  const onlineMachines = machines.filter((m) => m.agent_status === 'online')
-
-  const cancelOne = async (code: string) => {
-    const execId = slots[code]?.execId
-    if (execId) {
-      await api.cancelDebugCommand(code, execId).catch(() => {})
+  const cancelJob = async (job: DebugJob) => {
+    const batch = sessionRef.current
+    if (!batch || job.done || job.cancelled) return
+    job.cancelled = true
+    job.state = job.controller ? '取消中' : '已取消'
+    if (!job.controller) job.done = true
+    flush(batch)
+    try {
+      await remoteCancel(job)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '取消失败'
+      job.state = msg
+      job.cancelled = false
+      toast.error(msg)
+      flush(batch)
     }
-    abortsRef.current[code]?.abort()
   }
 
   const cancelAll = async () => {
-    await Promise.all(onlineMachines.map((m) => cancelOne(m.machine_code)))
-    setRunning(false)
+    const batch = sessionRef.current
+    if (!batch) return
+    await Promise.all(batch.jobs.map((job) => cancelJob(job)))
   }
 
-  const runBatch = async () => {
-    if (!command.trim() || onlineMachines.length === 0) {
-      toast.error('请输入命令并确保至少选中一台在线机器')
+  const runBatch = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (sessionRef.current?.jobs.some((j) => !j.done)) return
+    const cmd = command.trim()
+    if (!cmd) {
+      toast.error('请输入要执行的命令')
       return
     }
-    setRunning(true)
-    const initSlots: Record<string, RunSlot> = {}
-    for (const m of onlineMachines) {
-      initSlots[m.machine_code] = { status: 'idle', output: '' }
+    const timeoutVal = Number(timeoutSeconds)
+    if (!Number.isInteger(timeoutVal) || timeoutVal < 1 || timeoutVal > 1800) {
+      toast.error('超时秒数须为 1 至 1800 之间的整数')
+      return
     }
-    setSlots(initSlots)
 
-    // 最多 4 并发流式执行
-    const queue = [...onlineMachines]
-    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
-      while (queue.length > 0) {
-        const m = queue.shift()!
-        const code = m.machine_code
-        const ctrl = new AbortController()
-        abortsRef.current[code] = ctrl
-        setSlots((prev) => ({ ...prev, [code]: { status: 'running', output: `$ ${command}\n` } }))
+    const batch: DebugBatchSession = {
+      stopped: false,
+      jobs: machines.map((machine) => ({
+        machine,
+        state: '排队中',
+        output: '',
+        done: false,
+        failed: false,
+        cancelled: false,
+      })),
+    }
+    sessionRef.current = batch
+    setJobs(batch.jobs.map((j) => ({ ...j })))
+    setRunning(true)
+
+    let next = 0
+    // 四个消费者共享队列，每台连接独立收敛，单机失败或离线不影响其他机器。
+    const worker = async () => {
+      while (next < batch.jobs.length && !batch.stopped) {
+        const job = batch.jobs[next++]
+        if (job.done) continue
+
+        const skipReason = agentOperationReason(job.machine)
+        if (skipReason) {
+          job.state = `跳过：${skipReason}`
+          job.done = true
+          flush(batch)
+          continue
+        }
+
+        job.controller = new AbortController()
+        job.state = '正在启动'
+        flush(batch)
+
         try {
           await streamMachineDebugCommand(
-            code,
-            { command, cwd: cwd.trim() || undefined, shell, timeout_seconds: 120 },
-            (ev) => {
-              setSlots((prev) => {
-                const cur = prev[code] || { status: 'running', output: '' }
-                if (ev.type === 'started' && typeof ev.execution_id === 'string') {
-                  return { ...prev, [code]: { ...cur, execId: ev.execution_id } }
-                }
-                if (ev.type === 'stdout' || ev.type === 'stderr') {
-                  return { ...prev, [code]: { ...cur, output: cur.output + String(ev.data || '') } }
-                }
-                if (ev.type === 'error') {
-                  return { ...prev, [code]: { ...cur, output: cur.output + `[ERROR] ${String(ev.message || '')}\n` } }
-                }
-                if (ev.type === 'exit') {
-                  const rc = typeof ev.return_code === 'number' ? ev.return_code : null
-                  return {
-                    ...prev,
-                    [code]: { ...cur, exitCode: rc, output: cur.output + `[EXIT code=${String(ev.return_code)}]\n` },
-                  }
-                }
-                return prev
-              })
+            job.machine.machine_code,
+            {
+              command: cmd,
+              cwd: cwd.trim() || undefined,
+              shell,
+              timeout_seconds: timeoutVal,
             },
-            ctrl.signal,
+            (event) => {
+              if (event.type === 'started' && typeof event.execution_id === 'string') {
+                job.executionId = event.execution_id
+                job.state = job.cancelled ? '取消中' : '执行中'
+                if (job.cancelled) {
+                  void remoteCancel(job).catch((err) => {
+                    job.state = err instanceof Error ? err.message : '取消失败'
+                    flush(batch)
+                  })
+                }
+              }
+              if (event.type === 'stdout' || event.type === 'stderr') {
+                job.output = appendDebugOutput(job.output, String(event.data || ''))
+              }
+              if (event.type === 'error') {
+                job.failed = true
+                job.output = appendDebugOutput(job.output, `\n${String(event.message || '执行错误')}\n`)
+              }
+              if (event.type === 'exit') {
+                job.returnCode = typeof event.return_code === 'number' ? event.return_code : Number(event.return_code)
+              }
+              if (event.type === 'done') {
+                job.done = true
+                job.state = event.timed_out
+                  ? '执行超时'
+                  : event.killed || job.cancelled
+                    ? '已取消'
+                    : job.failed || (job.returnCode != null && job.returnCode !== 0)
+                      ? `执行失败${job.returnCode != null ? ` (${job.returnCode})` : ''}`
+                      : '执行完成'
+              }
+              flush(batch)
+            },
+            job.controller.signal,
           )
-          setSlots((prev) => ({
-            ...prev,
-            [code]: { ...(prev[code] || { output: '' }), status: prev[code]?.exitCode === 0 ? 'done' : 'error' },
-          }))
+          if (!job.done) {
+            if (job.returnCode != null) {
+              job.state = job.cancelled
+                ? '已取消'
+                : job.failed || job.returnCode !== 0
+                  ? `执行失败 (${job.returnCode})`
+                  : '执行完成'
+            } else {
+              job.state = '连接中断'
+              await remoteCancel(job).catch(() => {})
+            }
+          }
         } catch (err) {
-          setSlots((prev) => ({
-            ...prev,
-            [code]: {
-              ...(prev[code] || { output: '' }),
-              status: 'error',
-              output: (prev[code]?.output || '') + `\n[ABORT] ${err instanceof Error ? err.message : '中断'}\n`,
-            },
-          }))
+          job.state = job.controller.signal.aborted
+            ? '已取消'
+            : `连接失败：${err instanceof Error ? err.message : '未知错误'}`
+          await remoteCancel(job).catch(() => {})
         } finally {
-          delete abortsRef.current[code]
+          job.done = true
+          flush(batch)
         }
       }
-    })
+    }
 
-    await Promise.all(workers)
-    setRunning(false)
+    await Promise.all(Array.from({ length: Math.min(4, Math.max(1, machines.length)) }, worker))
+    if (!batch.stopped && sessionRef.current === batch) {
+      if (flushTimerRef.current) {
+        clearTimeout(flushTimerRef.current)
+        flushTimerRef.current = null
+      }
+      setJobs(batch.jobs.map((j) => ({ ...j })))
+      setRunning(false)
+    }
   }
+
+  const doneCount = jobs.filter((j) => j.done).length
+  const sheetWidthClass =
+    machines.length > 1
+      ? 'sm:max-w-[1200px] data-[side=right]:sm:max-w-[1200px]'
+      : 'sm:max-w-2xl data-[side=right]:sm:max-w-2xl'
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="flex w-full flex-col sm:max-w-4xl data-[side=right]:sm:max-w-4xl">
+      <SheetContent className={`flex w-full flex-col ${sheetWidthClass}`}>
         <SheetHeader>
-          <SheetTitle>批量远程命令调试（在线 {onlineMachines.length} / 已选 {machines.length} 台，最多 4 并发）</SheetTitle>
+          <SheetTitle>批量命令调试 · {machines.length} 台机器</SheetTitle>
         </SheetHeader>
 
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
-          <div className="flex flex-wrap items-center gap-2">
-            <ShellSelect scope="any" value={shell} onChange={setShell} className="h-8" />
-            <Input
-              value={cwd}
-              onChange={(e) => setCwd(e.target.value)}
-              placeholder="工作目录（默认 Agent workspace）"
-              className="h-8 flex-1 font-mono text-xs"
-            />
-            {running ? (
-              <Button variant="destructive" size="sm" onClick={() => void cancelAll()}>
-                <Square className="mr-1 size-3.5" /> 全部中止
-              </Button>
-            ) : (
-              <Button size="sm" onClick={() => void runBatch()} disabled={onlineMachines.length === 0}>
-                <Play className="mr-1 size-3.5" /> 并发执行
-              </Button>
-            )}
-          </div>
-          <Textarea
-            rows={2}
-            value={command}
-            onChange={(e) => setCommand(e.target.value)}
-            placeholder="输入要在多台机器并发执行的命令..."
-            className="min-h-[54px] font-mono text-xs"
-          />
+        <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-hidden">
+          <form onSubmit={(e) => void runBatch(e)} className="flex flex-col gap-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="batch-debug-command">命令</Label>
+              <Textarea
+                id="batch-debug-command"
+                rows={3}
+                value={command}
+                onChange={(e) => setCommand(e.target.value)}
+                disabled={running}
+                placeholder="输入要在选中机器执行的单行或多行命令..."
+                className="min-h-[68px] font-mono text-xs"
+              />
+            </div>
 
-          <div className="grid flex-1 gap-3 overflow-y-auto md:grid-cols-2">
-            {onlineMachines.map((m) => {
-              const slot = slots[m.machine_code] || { status: 'idle', output: '' }
-              return (
-                <div key={m.machine_code} className="flex h-64 flex-col overflow-hidden rounded-lg border">
-                  <div className="flex items-center justify-between border-b bg-muted/40 px-2.5 py-1.5 text-xs">
-                    <div className="truncate font-medium">
-                      {machineDisplayName(m)} <span className="font-mono text-[11px] text-muted-foreground">({m.advertise_host})</span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <Badge variant={slot.status === 'error' ? 'destructive' : slot.status === 'done' ? 'secondary' : 'outline'}>
-                        {slot.status === 'running'
-                          ? '执行中'
-                          : slot.status === 'done'
-                            ? '完成'
-                            : slot.status === 'error'
-                              ? `失败${slot.exitCode !== undefined && slot.exitCode !== null ? ` (${slot.exitCode})` : ''}`
-                              : '就绪'}
-                      </Badge>
-                      {slot.status === 'running' && (
-                        <Button size="sm" variant="ghost" className="h-6 px-1.5 text-[11px]" onClick={() => void cancelOne(m.machine_code)}>
-                          中止
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex-1 overflow-auto bg-zinc-950 p-2.5 font-mono text-[11px] text-zinc-100">
-                    {slot.output ? <AnsiLog content={slot.output} /> : <span className="text-zinc-500">等待执行...</span>}
-                  </div>
+            <div className="grid gap-3 sm:grid-cols-[auto_1fr_130px]">
+              <div className="space-y-1.5">
+                <Label>命令行模式</Label>
+                <div>
+                  <ShellSelect scope="any" value={shell} onChange={setShell} disabled={running} className="h-9" />
                 </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="batch-debug-cwd">工作目录</Label>
+                <Input
+                  id="batch-debug-cwd"
+                  value={cwd}
+                  onChange={(e) => setCwd(e.target.value)}
+                  disabled={running}
+                  placeholder="默认 Agent workspace"
+                  className="h-9 font-mono text-xs"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="batch-debug-timeout">超时秒数</Label>
+                <Input
+                  id="batch-debug-timeout"
+                  type="number"
+                  min={1}
+                  max={1800}
+                  value={timeoutSeconds}
+                  onChange={(e) => setTimeoutSeconds(e.target.value)}
+                  disabled={running}
+                  className="h-9 font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span role="status" className="text-xs text-muted-foreground tabular-nums">
+                {jobs.length > 0 ? `已结束 ${doneCount} / ${jobs.length} 台（最多 4 并发）` : '就绪（最多 4 并发）'}
+              </span>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="outline" size="sm" disabled={!running} onClick={() => void cancelAll()}>
+                  <Square className="mr-1.5 size-3.5" /> 取消全部
+                </Button>
+                <Button type="submit" size="sm" disabled={running || machines.length === 0}>
+                  <Play className="mr-1.5 size-3.5" /> {running ? '执行中...' : '执行命令'}
+                </Button>
+              </div>
+            </div>
+          </form>
+
+          <div className="machine-debug-grid min-h-0 flex-1 overflow-y-auto pr-0.5">
+            {machines.map((machine, index) => {
+              const job = jobs[index]
+              const display = machineDisplayName(machine)
+              const subtitle = `${machine.advertise_host || '-'} · ${machine.machine_code}`
+              const stateText = job?.state || '就绪'
+              const isErrState =
+                stateText.startsWith('执行失败') ||
+                stateText.startsWith('连接失败') ||
+                stateText === '执行超时' ||
+                stateText === '连接中断'
+              const isSkipState = stateText.startsWith('跳过')
+
+              return (
+                <section
+                  key={machine.machine_code}
+                  aria-label={`${display} 命令执行`}
+                  className="flex min-w-0 flex-col overflow-hidden rounded-lg border"
+                >
+                  <div className="flex items-start justify-between gap-3 p-3">
+                    <div className="min-w-0">
+                      <h3 className="truncate text-sm font-medium" title={display}>
+                        {display}
+                      </h3>
+                      <p className="truncate font-mono text-xs text-muted-foreground" title={subtitle}>
+                        {subtitle}
+                      </p>
+                      <span
+                        role="status"
+                        className={`mt-1.5 block break-words text-xs ${
+                          isErrState
+                            ? 'font-medium text-destructive'
+                            : isSkipState
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : stateText === '执行完成'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-muted-foreground'
+                        }`}
+                      >
+                        {stateText}
+                      </span>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="shrink-0"
+                      disabled={!job || job.done || job.cancelled || !running}
+                      onClick={() => {
+                        const target = sessionRef.current?.jobs[index]
+                        if (target) void cancelJob(target)
+                      }}
+                    >
+                      <Square className="mr-1 size-3" /> 取消此机
+                    </Button>
+                  </div>
+                  <DebugOutputPane output={job?.output || ''} />
+                </section>
               )
             })}
           </div>

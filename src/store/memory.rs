@@ -41,6 +41,8 @@ struct MemState {
     hci_vm_templates: HashMap<String, domain::HCIVmTemplate>,
     hci_clone_ops: HashMap<String, domain::HCICloneOperation>,
     system_alerts: HashMap<String, domain::SystemAlert>,
+    agent_releases: HashMap<String, domain::AgentRelease>,
+    agent_release_artifacts: HashMap<String, domain::AgentReleaseArtifact>,
 }
 
 /// 线程安全内存仓储（用于无 DB 快速启动与离线单测/API 测试）。
@@ -1907,6 +1909,191 @@ impl Store for MemoryStore {
         let mut st = self.state.write().unwrap();
         st.casbin_rules
             .retain(|existing| !casbin_rule_matches_filter(existing, ptype, field_index, field_values));
+        Ok(())
+    }
+
+    // --- PZAgent Releases & Artifacts ---
+
+    async fn list_agent_releases(&self) -> StoreResult<Vec<domain::AgentRelease>> {
+        let st = self.state.read().unwrap();
+        let mut out: Vec<domain::AgentRelease> = st
+            .agent_releases
+            .values()
+            .cloned()
+            .map(|mut rel| {
+                let mut arts: Vec<domain::AgentReleaseArtifact> = st
+                    .agent_release_artifacts
+                    .values()
+                    .filter(|a| a.version == rel.version)
+                    .cloned()
+                    .collect();
+                arts.sort_by(|a, b| a.os.cmp(&b.os).then_with(|| a.arch.cmp(&b.arch)));
+                rel.artifacts = arts;
+                rel
+            })
+            .collect();
+        out.sort_by(|a, b| domain::compare_semver(&b.version, &a.version));
+        Ok(out)
+    }
+
+    async fn get_agent_release(&self, version: &str) -> StoreResult<domain::AgentRelease> {
+        let st = self.state.read().unwrap();
+        let mut rel = st
+            .agent_releases
+            .get(version)
+            .cloned()
+            .ok_or(StoreError::NotFound)?;
+        let mut arts: Vec<domain::AgentReleaseArtifact> = st
+            .agent_release_artifacts
+            .values()
+            .filter(|a| a.version == rel.version)
+            .cloned()
+            .collect();
+        arts.sort_by(|a, b| a.os.cmp(&b.os).then_with(|| a.arch.cmp(&b.arch)));
+        rel.artifacts = arts;
+        Ok(rel)
+    }
+
+    async fn get_active_agent_release(&self) -> StoreResult<Option<domain::AgentRelease>> {
+        let st = self.state.read().unwrap();
+        let Some(mut rel) = st.agent_releases.values().find(|r| r.is_active).cloned() else {
+            return Ok(None);
+        };
+        let mut arts: Vec<domain::AgentReleaseArtifact> = st
+            .agent_release_artifacts
+            .values()
+            .filter(|a| a.version == rel.version)
+            .cloned()
+            .collect();
+        arts.sort_by(|a, b| a.os.cmp(&b.os).then_with(|| a.arch.cmp(&b.arch)));
+        rel.artifacts = arts;
+        Ok(Some(rel))
+    }
+
+    async fn upsert_agent_release(
+        &self,
+        mut release: domain::AgentRelease,
+    ) -> StoreResult<domain::AgentRelease> {
+        let mut st = self.state.write().unwrap();
+        let now = Utc::now();
+        if let Some(existing) = st.agent_releases.get(&release.version) {
+            release.created_at = existing.created_at;
+            if release.published_by.is_empty() {
+                release.published_by = existing.published_by.clone();
+            }
+        } else if release.created_at == DateTime::<Utc>::default() {
+            release.created_at = now;
+        }
+        release.updated_at = now;
+        if release.is_active {
+            for r in st.agent_releases.values_mut() {
+                r.is_active = false;
+            }
+        }
+        let ver = release.version.clone();
+        release.artifacts.clear();
+        st.agent_releases.insert(ver.clone(), release);
+        let mut out = st.agent_releases.get(&ver).cloned().unwrap();
+        let mut arts: Vec<_> = st
+            .agent_release_artifacts
+            .values()
+            .filter(|a| a.version == ver)
+            .cloned()
+            .collect();
+        arts.sort_by(|a, b| a.os.cmp(&b.os).then_with(|| a.arch.cmp(&b.arch)));
+        out.artifacts = arts;
+        Ok(out)
+    }
+
+    async fn set_active_agent_release(&self, version: &str) -> StoreResult<domain::AgentRelease> {
+        let mut st = self.state.write().unwrap();
+        if !st.agent_releases.contains_key(version) {
+            return Err(StoreError::NotFound);
+        }
+        let now = Utc::now();
+        for (v, r) in st.agent_releases.iter_mut() {
+            r.is_active = v == version;
+            if r.is_active {
+                r.updated_at = now;
+            }
+        }
+        let mut out = st.agent_releases.get(version).cloned().unwrap();
+        let mut arts: Vec<_> = st
+            .agent_release_artifacts
+            .values()
+            .filter(|a| a.version == version)
+            .cloned()
+            .collect();
+        arts.sort_by(|a, b| a.os.cmp(&b.os).then_with(|| a.arch.cmp(&b.arch)));
+        out.artifacts = arts;
+        Ok(out)
+    }
+
+    async fn delete_agent_release(&self, version: &str) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        if st.agent_releases.remove(version).is_none() {
+            return Err(StoreError::NotFound);
+        }
+        st.agent_release_artifacts
+            .retain(|_, a| a.version != version);
+        Ok(())
+    }
+
+    async fn upsert_agent_release_artifact(
+        &self,
+        mut artifact: domain::AgentReleaseArtifact,
+    ) -> StoreResult<domain::AgentReleaseArtifact> {
+        let mut st = self.state.write().unwrap();
+        if !st.agent_releases.contains_key(&artifact.version) {
+            return Err(StoreError::NotFound);
+        }
+        let id = format!("{}:{}:{}", artifact.version, artifact.os, artifact.arch);
+        artifact.id = id.clone();
+        if let Some(existing) = st.agent_release_artifacts.get(&id) {
+            if artifact.download_count == 0 {
+                artifact.download_count = existing.download_count;
+            }
+        }
+        if artifact.uploaded_at == DateTime::<Utc>::default() {
+            artifact.uploaded_at = Utc::now();
+        }
+        st.agent_release_artifacts.insert(id, artifact.clone());
+        Ok(artifact)
+    }
+
+    async fn get_agent_release_artifact(
+        &self,
+        version: &str,
+        os: &str,
+        arch: &str,
+    ) -> StoreResult<domain::AgentReleaseArtifact> {
+        let st = self.state.read().unwrap();
+        let id = format!("{version}:{os}:{arch}");
+        st.agent_release_artifacts
+            .get(&id)
+            .cloned()
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn delete_agent_release_artifact(
+        &self,
+        version: &str,
+        os: &str,
+        arch: &str,
+    ) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        let id = format!("{version}:{os}:{arch}");
+        st.agent_release_artifacts
+            .remove(&id)
+            .map(|_| ())
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn increment_agent_release_download(&self, id: &str) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        if let Some(art) = st.agent_release_artifacts.get_mut(id) {
+            art.download_count += 1;
+        }
         Ok(())
     }
 }

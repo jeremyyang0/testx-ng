@@ -1,3 +1,4 @@
+mod agent_releases;
 mod hci_and_alerts;
 mod ops;
 mod rbac;
@@ -2138,5 +2139,61 @@ impl Store for PostgresStore {
     ) -> StoreResult<()> {
         self.pg_remove_filtered_casbin_rules(ptype, field_index, field_values)
             .await
+    }
+
+    async fn list_agent_releases(&self) -> StoreResult<Vec<domain::AgentRelease>> {
+        self.pg_list_agent_releases().await
+    }
+
+    async fn get_agent_release(&self, version: &str) -> StoreResult<domain::AgentRelease> {
+        self.pg_get_agent_release(version).await
+    }
+
+    async fn get_active_agent_release(&self) -> StoreResult<Option<domain::AgentRelease>> {
+        self.pg_get_active_agent_release().await
+    }
+
+    async fn upsert_agent_release(
+        &self,
+        release: domain::AgentRelease,
+    ) -> StoreResult<domain::AgentRelease> {
+        self.pg_upsert_agent_release(release).await
+    }
+
+    async fn set_active_agent_release(&self, version: &str) -> StoreResult<domain::AgentRelease> {
+        self.pg_set_active_agent_release(version).await
+    }
+
+    async fn delete_agent_release(&self, version: &str) -> StoreResult<()> {
+        self.pg_delete_agent_release(version).await
+    }
+
+    async fn upsert_agent_release_artifact(
+        &self,
+        artifact: domain::AgentReleaseArtifact,
+    ) -> StoreResult<domain::AgentReleaseArtifact> {
+        self.pg_upsert_agent_release_artifact(artifact).await
+    }
+
+    async fn get_agent_release_artifact(
+        &self,
+        version: &str,
+        os: &str,
+        arch: &str,
+    ) -> StoreResult<domain::AgentReleaseArtifact> {
+        self.pg_get_agent_release_artifact(version, os, arch).await
+    }
+
+    async fn delete_agent_release_artifact(
+        &self,
+        version: &str,
+        os: &str,
+        arch: &str,
+    ) -> StoreResult<()> {
+        self.pg_delete_agent_release_artifact(version, os, arch).await
+    }
+
+    async fn increment_agent_release_download(&self, id: &str) -> StoreResult<()> {
+        self.pg_increment_agent_release_download(id).await
     }
 }

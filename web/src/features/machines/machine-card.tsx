@@ -87,8 +87,18 @@ export function MachineCard({
               >
                 {machineDisplayName(m)}
               </button>
-              <div className="truncate font-mono text-[11px] text-muted-foreground">
-                {m.advertise_host}:{m.api_port} · v{m.agent_version || '0.1.0'}
+              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                <span className="truncate">
+                  {m.advertise_host}:{m.api_port} · v{m.agent_version || '0.1.0'}
+                </span>
+                {m.agent_update_status === 'update_available' && m.latest_agent_version && (
+                  <Badge
+                    variant="outline"
+                    className="border-amber-500/50 bg-amber-500/10 px-1.5 py-0 font-mono text-[10px] text-amber-700 dark:text-amber-300"
+                  >
+                    可更新 v{m.latest_agent_version}
+                  </Badge>
+                )}
               </div>
             </div>
           </div>
@@ -204,8 +214,21 @@ export function MachineCard({
               </Button>
             )}
             {actions.perms.update && (
-              <Button size="icon" variant="ghost" className="size-7" disabled={!online} title="自升级" onClick={actions.onOpenUpdate}>
-                <ArrowUpCircle className="size-3.5" />
+              <Button
+                size="icon"
+                variant="ghost"
+                className="size-7"
+                disabled={!online}
+                title={
+                  m.agent_update_status === 'update_available' && m.latest_agent_version
+                    ? `升级到 v${m.latest_agent_version}`
+                    : 'Agent 原子升级'
+                }
+                onClick={actions.onOpenUpdate}
+              >
+                <ArrowUpCircle
+                  className={`size-3.5 ${m.agent_update_status === 'update_available' ? 'text-amber-600 dark:text-amber-400' : ''}`}
+                />
               </Button>
             )}
           </div>

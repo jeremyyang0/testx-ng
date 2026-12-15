@@ -54,6 +54,8 @@ const GUEST_READ_PATTERNS: &[(&str, &str)] = &[
     ("GET", "/api/v1/frameworks/{name}"),
     ("GET", "/api/v1/projects"),
     ("GET", "/api/v1/projects/{id}"),
+    ("GET", "/api/v1/agent-releases"),
+    ("GET", "/api/v1/agent-releases/check-updates"),
 ];
 
 /// 将 Casbin Adapter 桥接到平台统一 Store（PostgreSQL / 内存双支持）。
@@ -961,7 +963,9 @@ fn is_tester_default_api(a: &domain::APIRoute) -> bool {
         || a.path.starts_with("/api/v1/system/hci-clusters")
         || a.path.starts_with("/api/v1/git-credentials")
         || a.path.starts_with("/api/v1/webhooks")
+        || (a.path.starts_with("/api/v1/agent-releases") && !a.method.eq_ignore_ascii_case("GET"))
         || a.path.ends_with("/self-update")
+        || a.path.ends_with("/upgrade")
         || a.path.ends_with("/hci-spec")
         || a.path.ends_with("/hci-clone")
         || (a.method.eq_ignore_ascii_case("DELETE") && a.path == "/api/v1/machines/{machine_code}")
