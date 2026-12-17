@@ -1,0 +1,1918 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TestX NG · 午夜微玻璃 Bento 风格初版 (参考风格定制)</title>
+  <style>
+    :root {
+      /* === TestX NG · Midnight Glass Bento Tokens (默认深色主视觉，1:1 提炼自参考图) === */
+      --bg-base: #090d16;
+      --bg-canvas-top: #0f1625;
+      --bg-sidebar: #0b101b;
+      --bg-card: rgba(20, 28, 43, 0.74);
+      --bg-card-solid: #131b2a;
+      --bg-card-nested: rgba(255, 255, 255, 0.026);
+      --bg-input: rgba(15, 22, 36, 0.72);
+      --bg-hover: rgba(255, 255, 255, 0.055);
+      --bg-active-pill: rgba(255, 255, 255, 0.068);
+
+      --border-hairline: rgba(255, 255, 255, 0.07);
+      --border-subtle: rgba(255, 255, 255, 0.095);
+      --border-strong: rgba(255, 255, 255, 0.15);
+      --specular-top: rgba(255, 255, 255, 0.065);
+
+      --text-primary: #f8fafc;
+      --text-secondary: #cbd5e1;
+      --text-muted: #7c8ba3;
+      --text-faint: #55637a;
+
+      /* 高对比度纯白主按钮（参考图核心辨识点） */
+      --cta-bg: #f8fafc;
+      --cta-bg-hover: #ffffff;
+      --cta-fg: #090d16;
+
+      /* 低饱和度护眼语义色 */
+      --pass: #4cc38a;
+      --pass-soft: rgba(76, 195, 138, 0.12);
+      --pass-border: rgba(76, 195, 138, 0.32);
+
+      --fail: #e06d60;
+      --fail-soft: rgba(224, 109, 96, 0.14);
+      --fail-border: rgba(224, 109, 96, 0.34);
+
+      --flaky: #eb9f4e;
+      --flaky-soft: rgba(235, 159, 78, 0.13);
+      --flaky-border: rgba(235, 159, 78, 0.34);
+
+      --running: #7d8cf8;
+      --running-soft: rgba(125, 140, 248, 0.14);
+      --running-border: rgba(125, 140, 248, 0.44);
+
+      --neutral-soft: rgba(148, 163, 184, 0.11);
+      --neutral-border: rgba(148, 163, 184, 0.22);
+
+      --radius-card: 14px;
+      --radius-inner: 10px;
+      --radius-ctrl: 8px;
+      --shadow-card: 0 10px 30px -16px rgba(0, 0, 0, 0.65), inset 0 1px 0 var(--specular-top);
+      --shadow-pop: 0 18px 44px -10px rgba(0, 0, 0, 0.72), 0 0 0 1px var(--border-subtle);
+
+      --font-sans: 'Inter', 'Geist', 'PingFang SC', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
+      --sidebar-w: 228px;
+    }
+
+    /* 配套浅色衍生模式（供验证明暗双色体系） */
+    html.light {
+      --bg-base: #f4f6fa;
+      --bg-canvas-top: #eef2f8;
+      --bg-sidebar: #fbfcfe;
+      --bg-card: rgba(255, 255, 255, 0.92);
+      --bg-card-solid: #ffffff;
+      --bg-card-nested: #f7f9fc;
+      --bg-input: #ffffff;
+      --bg-hover: rgba(15, 23, 42, 0.04);
+      --bg-active-pill: rgba(99, 102, 241, 0.08);
+
+      --border-hairline: rgba(15, 23, 42, 0.08);
+      --border-subtle: rgba(15, 23, 42, 0.11);
+      --border-strong: rgba(15, 23, 42, 0.18);
+      --specular-top: rgba(255, 255, 255, 0.9);
+
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --text-faint: #94a3b8;
+
+      --cta-bg: #0f172a;
+      --cta-bg-hover: #1e293b;
+      --cta-fg: #ffffff;
+
+      --pass: #1b9e66;
+      --pass-soft: rgba(27, 158, 102, 0.1);
+      --pass-border: rgba(27, 158, 102, 0.28);
+
+      --fail: #d14d41;
+      --fail-soft: rgba(209, 77, 65, 0.1);
+      --fail-border: rgba(209, 77, 65, 0.28);
+
+      --flaky: #c9771d;
+      --flaky-soft: rgba(201, 119, 29, 0.11);
+      --flaky-border: rgba(201, 119, 29, 0.3);
+
+      --running: #5664e8;
+      --running-soft: rgba(86, 100, 232, 0.1);
+      --running-border: rgba(86, 100, 232, 0.32);
+
+      --neutral-soft: rgba(100, 116, 139, 0.1);
+      --neutral-border: rgba(100, 116, 139, 0.2);
+
+      --shadow-card: 0 2px 6px rgba(15, 23, 42, 0.04), 0 12px 28px -18px rgba(15, 23, 42, 0.14);
+      --shadow-pop: 0 14px 36px -10px rgba(15, 23, 42, 0.16), 0 0 0 1px var(--border-subtle);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { min-height: 100%; }
+    body {
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--text-primary);
+      background:
+        radial-gradient(960px 460px at 66% -8%, rgba(125, 140, 248, 0.085), transparent 65%),
+        radial-gradient(640px 360px at 18% 12%, rgba(76, 195, 138, 0.045), transparent 62%),
+        linear-gradient(180deg, var(--bg-canvas-top) 0%, var(--bg-base) 100%);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .tabular { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--font-mono); }
+
+    /* === Shell Layout === */
+    .shell { display: flex; min-height: 100vh; }
+
+    /* Sidebar */
+    .sidebar {
+      width: var(--sidebar-w);
+      flex-shrink: 0;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      transition: width 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+      z-index: 30;
+    }
+    .shell.collapsed .sidebar { width: 66px; }
+    .shell.collapsed .hide-col { display: none; }
+    .shell.collapsed .brand-wrap { justify-content: center; padding: 16px 10px; }
+    .shell.collapsed .nav-btn { justify-content: center; padding: 9px; }
+    .shell.collapsed .ws-card { justify-content: center; padding: 8px; }
+    .shell.collapsed .user-row { justify-content: center; padding: 8px; }
+
+    .brand-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 16px 16px 14px;
+      text-decoration: none;
+      color: inherit;
+    }
+    .brand-badge {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, rgba(125, 140, 248, 0.26), rgba(76, 195, 138, 0.16));
+      border: 1px solid rgba(125, 140, 248, 0.42);
+      box-shadow: 0 0 18px -4px rgba(125, 140, 248, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+      color: var(--text-primary);
+      font-weight: 700;
+      font-size: 12px;
+      letter-spacing: 0.02em;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .brand-name { font-size: 13.5px; font-weight: 700; letter-spacing: 0.06em; line-height: 1.2; }
+    .brand-sub { font-size: 10.5px; color: var(--text-muted); margin-top: 1px; }
+
+    /* Workspace Switcher Card (参考图左侧顶部的项目切换框) */
+    .ws-box { padding: 0 12px 12px; }
+    .ws-card {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: var(--bg-card-nested);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      cursor: pointer;
+      text-align: left;
+      transition: all 0.15s;
+    }
+    .ws-card:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+    .ws-icon {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border-hairline);
+      display: grid;
+      place-items: center;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+    .ws-icon svg { width: 14px; height: 14px; }
+    .ws-title { font-size: 12.5px; font-weight: 600; line-height: 1.2; }
+    .ws-sub { font-size: 10.5px; color: var(--text-muted); }
+
+    /* Nav Menu */
+    .nav-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 4px 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .nav-group-title {
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--text-faint);
+      padding: 4px 10px 4px;
+      letter-spacing: 0.04em;
+    }
+    .nav-list { display: flex; flex-direction: column; gap: 3px; }
+    .nav-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 11px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+      transition: all 0.14s ease;
+    }
+    .nav-btn svg { width: 15.5px; height: 15.5px; flex-shrink: 0; stroke-width: 1.75; }
+    .nav-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .nav-btn.active {
+      background: var(--bg-active-pill);
+      border-color: var(--border-subtle);
+      color: var(--text-primary);
+      font-weight: 550;
+      box-shadow: inset 0 1px 0 var(--specular-top);
+    }
+    .nav-btn.active svg { color: var(--text-primary); }
+    .nav-count {
+      margin-left: auto;
+      font-size: 10.5px;
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.05);
+    }
+
+    /* Sidebar Footer (参考图底部的绿色活跃节点 + 用户卡片) */
+    .sidebar-foot {
+      padding: 10px 12px 12px;
+      border-top: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .runner-live {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 2px 6px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--pass);
+      box-shadow: 0 0 8px rgba(76, 195, 138, 0.75);
+      flex-shrink: 0;
+    }
+    .user-row {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 7px 8px;
+      border-radius: 9px;
+      background: transparent;
+      border: 1px solid transparent;
+      cursor: pointer;
+      color: var(--text-primary);
+      transition: all 0.14s;
+    }
+    .user-row:hover { background: var(--bg-hover); border-color: var(--border-hairline); }
+    .avatar {
+      width: 30px;
+      height: 30px;
+      border-radius: 99px;
+      background: linear-gradient(135deg, #334155, #1e293b);
+      border: 1px solid var(--border-strong);
+      color: #f8fafc;
+      font-size: 11px;
+      font-weight: 600;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .user-meta { min-width: 0; text-align: left; }
+    .user-name { font-size: 12.5px; font-weight: 600; line-height: 1.25; }
+    .user-role { font-size: 11px; color: var(--text-muted); }
+
+    /* === Main Viewport === */
+    .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+
+    /* Top Utility Header (参考图顶栏：左侧搜索框 + 右侧状态/筛选/白按钮) */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      height: 60px;
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: rgba(11, 16, 27, 0.72);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border-hairline);
+    }
+    html.light .topbar { background: rgba(244, 246, 250, 0.82); }
+
+    .search-box {
+      position: relative;
+      width: 290px;
+      max-width: 100%;
+    }
+    .search-box svg {
+      position: absolute;
+      left: 11px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 14px;
+      height: 14px;
+      color: var(--text-muted);
+      pointer-events: none;
+    }
+    .search-input {
+      width: 100%;
+      height: 34px;
+      padding: 0 42px 0 32px;
+      border-radius: var(--radius-ctrl);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-input);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 12.5px;
+      outline: none;
+      transition: all 0.15s;
+    }
+    .search-input::placeholder { color: var(--text-muted); }
+    .search-input:focus { border-color: var(--running-border); box-shadow: 0 0 0 3px rgba(125, 140, 248, 0.16); }
+    .kbd {
+      position: absolute;
+      right: 8px;
+      top: 50%;
+      transform: translateY(-50%);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--border-hairline);
+      background: rgba(255, 255, 255, 0.03);
+    }
+
+    /* 顶部视图切换（工作台 / 控件规范） */
+    .mode-seg {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 9px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-hairline);
+      gap: 2px;
+      margin-left: 6px;
+    }
+    .mode-seg button {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.14s;
+    }
+    .mode-seg button.active {
+      background: var(--bg-active-pill);
+      color: var(--text-primary);
+      font-weight: 600;
+      box-shadow: inset 0 1px 0 var(--specular-top);
+    }
+
+    .top-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 32px;
+      padding: 0 11px;
+      border-radius: var(--radius-ctrl);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-card-nested);
+      color: var(--text-secondary);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .ctrl-select {
+      height: 32px;
+      padding: 0 10px;
+      border-radius: var(--radius-ctrl);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-input);
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      outline: none;
+    }
+    .ctrl-select:hover { border-color: var(--border-strong); color: var(--text-primary); }
+
+    .sq-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-ctrl);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-input);
+      color: var(--text-secondary);
+      display: inline-grid;
+      place-items: center;
+      cursor: pointer;
+      position: relative;
+      transition: all 0.14s;
+    }
+    .sq-btn:hover { background: var(--bg-hover); border-color: var(--border-strong); color: var(--text-primary); }
+    .sq-btn svg { width: 15px; height: 15px; }
+    .bell-dot {
+      position: absolute;
+      top: 5px;
+      right: 5px;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--fail);
+      box-shadow: 0 0 0 2px var(--bg-base);
+    }
+
+    /* 核心纯白 CTA 按钮 */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 13px;
+      border-radius: var(--radius-ctrl);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+    .btn svg { width: 14px; height: 14px; }
+    .btn-cta {
+      background: var(--cta-bg);
+      color: var(--cta-fg);
+      box-shadow: 0 2px 10px -2px rgba(255, 255, 255, 0.25);
+    }
+    .btn-cta:hover { background: var(--cta-bg-hover); transform: translateY(-0.5px); }
+    .btn-outline {
+      background: var(--bg-card-nested);
+      color: var(--text-secondary);
+      border-color: var(--border-subtle);
+    }
+    .btn-outline:hover { background: var(--bg-hover); border-color: var(--border-strong); color: var(--text-primary); }
+    .btn-soft {
+      background: var(--running-soft);
+      color: var(--running);
+      border-color: var(--running-border);
+    }
+    .btn-ghost { background: transparent; color: var(--text-muted); }
+    .btn-ghost:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .btn-danger { background: var(--fail-soft); color: var(--fail); border-color: var(--fail-border); }
+    .btn-sm { height: 27px; padding: 0 9px; font-size: 11.5px; border-radius: 7px; }
+
+    /* === Content Bento Grid === */
+    .content {
+      padding: 18px 24px 36px;
+      max-width: 1480px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .bento-card {
+      background: var(--bg-card);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-card);
+      box-shadow: var(--shadow-card);
+      position: relative;
+      overflow: hidden;
+      transition: border-color 0.16s ease;
+    }
+    .bento-card:hover { border-color: var(--border-subtle); }
+
+    /* Row 1: 5 Equal KPI Cards (1:1 参考图布局) */
+    .kpi-row {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .kpi-card {
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 112px;
+      gap: 8px;
+    }
+    .kpi-card.amber-glow {
+      background:
+        radial-gradient(140px 100px at 94% 8%, rgba(235, 159, 78, 0.22), transparent 72%),
+        var(--bg-card);
+      border-color: rgba(235, 159, 78, 0.22);
+    }
+    .kpi-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .kpi-title { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+    .kpi-body { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; }
+    .kpi-num { font-size: 26px; font-weight: 700; letter-spacing: -0.03em; line-height: 1.08; }
+    .kpi-num small { font-size: 15px; font-weight: 600; opacity: 0.78; margin-left: 2px; }
+    .kpi-sub { font-size: 11.5px; color: var(--text-muted); margin-top: 5px; display: flex; align-items: center; gap: 4px; }
+    .kpi-sub.good { color: var(--pass); }
+
+    .cap-track {
+      width: 100%;
+      height: 7px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+      margin-top: 4px;
+    }
+    html.light .cap-track { background: rgba(15, 23, 42, 0.08); }
+    .cap-fill {
+      height: 100%;
+      border-radius: 99px;
+      background: linear-gradient(90deg, var(--running) 0%, var(--pass) 100%);
+    }
+
+    /* Row 2: Two Equal Hero Cards (50/50) */
+    .hero-row {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .card-hd {
+      padding: 15px 18px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .card-title { font-size: 14px; font-weight: 600; color: var(--text-primary); letter-spacing: -0.01em; }
+    .card-bd { padding: 4px 18px 18px; }
+
+    .pill-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 7px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-card-nested);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+    }
+    .seg-pills {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 8px;
+      background: rgba(0, 0, 0, 0.24);
+      border: 1px solid var(--border-hairline);
+      gap: 2px;
+    }
+    html.light .seg-pills { background: rgba(15, 23, 42, 0.05); }
+    .seg-pills button {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.14s;
+    }
+    .seg-pills button.active {
+      background: var(--bg-active-pill);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    /* Pipeline DAG Visualization (参考图左侧 Hero 卡片的精准 TestX NG 映射) */
+    .dag-stage {
+      display: grid;
+      grid-template-columns: 168px 28px 1fr 28px 168px;
+      align-items: center;
+      min-height: 268px;
+      padding: 8px 0 4px;
+    }
+    .dag-node {
+      border-radius: var(--radius-inner);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-card-nested);
+      padding: 10px 12px;
+      position: relative;
+      transition: all 0.16s;
+    }
+    .dag-node.pass {
+      background: linear-gradient(90deg, rgba(76, 195, 138, 0.12) 0%, rgba(20, 28, 43, 0.45) 100%);
+      border-color: var(--pass-border);
+    }
+    .dag-node.running {
+      background: linear-gradient(90deg, rgba(125, 140, 248, 0.18) 0%, rgba(125, 140, 248, 0.06) 100%);
+      border-color: var(--running-border);
+      box-shadow: 0 0 22px -6px rgba(125, 140, 248, 0.48);
+    }
+    .dag-node.pending {
+      border-style: dashed;
+      opacity: 0.72;
+    }
+    .dag-mid-col { display: flex; flex-direction: column; gap: 9px; }
+    .dag-row-head { display: flex; align-items: center; gap: 9px; }
+    .dag-ico {
+      width: 22px;
+      height: 22px;
+      border-radius: 99px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .dag-ico.pass { background: var(--pass-soft); color: var(--pass); }
+    .dag-ico.run { background: var(--running-soft); color: var(--running); }
+    .dag-ico.pend { background: var(--neutral-soft); color: var(--text-muted); }
+    .dag-ico svg { width: 13px; height: 13px; }
+    .dag-name { font-size: 12.5px; font-weight: 600; color: var(--text-primary); line-height: 1.2; }
+    .dag-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+    .dag-sub.pass { color: var(--pass); }
+    .dag-sub.run { color: #a5b4fc; }
+    html.light .dag-sub.run { color: var(--running); }
+
+    .alloc-grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 4px;
+      margin-top: 8px;
+    }
+    .alloc-cell {
+      height: 8px;
+      border-radius: 3px;
+      background: rgba(255, 255, 255, 0.08);
+    }
+    html.light .alloc-cell { background: rgba(15, 23, 42, 0.09); }
+    .alloc-cell.busy { background: var(--running); opacity: 0.85; }
+    .alloc-cell.done { background: var(--pass); opacity: 0.72; }
+
+    /* Hybrid Chart (参考图右侧 Hero：堆叠柱 + 平滑趋势线 + 悬浮毛玻璃卡片) */
+    .chart-meta-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+    .legend { display: flex; align-items: center; gap: 14px; }
+    .legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .legend i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+    .chart-box { position: relative; height: 242px; width: 100%; }
+    .chart-tip {
+      position: absolute;
+      pointer-events: none;
+      background: rgba(11, 16, 27, 0.92);
+      backdrop-filter: blur(10px);
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      padding: 8px 12px;
+      color: #f8fafc;
+      font-size: 11.5px;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.48);
+      transform: translate(-50%, -108%);
+      transition: left 0.14s ease, top 0.14s ease, opacity 0.14s ease;
+      white-space: nowrap;
+      z-index: 10;
+    }
+
+    /* Row 3: 3 Equal Bottom Cards (1/3 + 1/3 + 1/3) */
+    .bottom-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    /* Bottom Left: Machine / OS Matrix */
+    .matrix-head {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr 64px;
+      gap: 10px;
+      padding: 0 0 9px;
+      font-size: 11px;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border-hairline);
+    }
+    .matrix-list { display: flex; flex-direction: column; }
+    .matrix-row {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr 64px;
+      gap: 10px;
+      align-items: center;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+    .matrix-row:last-child { border-bottom: 0; padding-bottom: 2px; }
+    .m-name-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .os-badge {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      background: var(--bg-card-nested);
+      border: 1px solid var(--border-hairline);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .os-badge svg { width: 13px; height: 13px; }
+    .m-name { font-size: 12.5px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .m-bar-wrap { display: flex; align-items: center; gap: 8px; }
+    .m-pct { width: 34px; font-size: 11.5px; color: var(--text-secondary); }
+    .m-track { flex: 1; height: 6px; border-radius: 99px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+    html.light .m-track { background: rgba(15, 23, 42, 0.08); }
+    .m-fill { height: 100%; border-radius: 99px; }
+    .dur-pill {
+      justify-self: end;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      color: var(--text-secondary);
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--bg-card-nested);
+      border: 1px solid var(--border-hairline);
+      white-space: nowrap;
+    }
+
+    /* Bottom Middle: Flaky Table */
+    table.mini-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table.mini-table th {
+      text-align: left;
+      padding: 0 6px 9px 0;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border-hairline);
+    }
+    table.mini-table th:last-child, table.mini-table td:last-child { text-align: right; padding-right: 0; }
+    table.mini-table td {
+      padding: 10px 6px 10px 0;
+      border-bottom: 1px solid var(--border-hairline);
+      vertical-align: middle;
+    }
+    table.mini-table tr:last-child td { border-bottom: 0; }
+    .file-cell { display: flex; align-items: center; gap: 7px; min-width: 0; max-width: 175px; }
+    .file-cell svg { width: 13.5px; height: 13.5px; color: var(--text-muted); flex-shrink: 0; }
+    .file-cell span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); }
+
+    /* Badges (参考图特有的柔和半透明圆角状态标签) */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 550;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .badge-pill { border-radius: 99px; }
+    .b-pass { background: var(--pass-soft); color: var(--pass); border-color: var(--pass-border); }
+    .b-fail { background: var(--fail-soft); color: var(--fail); border-color: var(--fail-border); }
+    .b-flaky { background: var(--flaky-soft); color: var(--flaky); border-color: var(--flaky-border); }
+    .b-run { background: var(--running-soft); color: var(--running); border-color: var(--running-border); }
+    .b-neutral { background: var(--neutral-soft); color: var(--text-secondary); border-color: var(--neutral-border); }
+    .b-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+    /* Bottom Right: Recent Task Run Feed (嵌套圆角卡片行) */
+    .feed-list { display: flex; flex-direction: column; gap: 8px; }
+    .feed-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 11px;
+      border-radius: 10px;
+      background: var(--bg-card-nested);
+      border: 1px solid var(--border-hairline);
+      cursor: pointer;
+      transition: all 0.14s;
+    }
+    .feed-row:hover { background: var(--bg-hover); border-color: var(--border-subtle); }
+    .feed-id { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 120px; }
+    .branch-chip {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border-hairline);
+      white-space: nowrap;
+    }
+    html.light .branch-chip { background: rgba(15, 23, 42, 0.04); }
+    .feed-right { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .feed-time { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+    .mini-av {
+      width: 22px;
+      height: 22px;
+      border-radius: 99px;
+      background: linear-gradient(135deg, #475569, #1e293b);
+      border: 1px solid var(--border-subtle);
+      color: #f8fafc;
+      font-size: 10px;
+      font-weight: 600;
+      display: grid;
+      place-items: center;
+    }
+
+    /* Alerts Popover */
+    .popover {
+      position: fixed;
+      top: 58px;
+      right: 24px;
+      width: 380px;
+      background: var(--bg-card-solid);
+      border-radius: 14px;
+      box-shadow: var(--shadow-pop);
+      display: none;
+      z-index: 60;
+      overflow: hidden;
+    }
+    .popover.open { display: block; animation: fadePop 0.14s ease-out; }
+    @keyframes fadePop { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+    .pop-hd { padding: 12px 15px; border-bottom: 1px solid var(--border-hairline); display: flex; align-items: center; justify-content: space-between; }
+    .pop-item { padding: 12px 15px; border-bottom: 1px solid var(--border-hairline); display: flex; gap: 10px; }
+    .pop-item:last-child { border-bottom: 0; }
+
+    /* === Component Kit Spec View === */
+    .view-hidden { display: none !important; }
+    .kit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .token-wrap { display: flex; flex-wrap: wrap; gap: 8px; }
+    .token-chip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 9px;
+      background: var(--bg-card-nested);
+      border: 1px solid var(--border-hairline);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .token-dot { width: 18px; height: 18px; border-radius: 5px; border: 1px solid var(--border-strong); }
+
+    .form-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+    .field label { display: block; font-size: 11.5px; font-weight: 500; color: var(--text-muted); margin-bottom: 5px; }
+    .f-input, .f-select {
+      width: 100%;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: var(--radius-ctrl);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-input);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 12.5px;
+      outline: none;
+    }
+    .f-input:focus, .f-select:focus { border-color: var(--running-border); box-shadow: 0 0 0 3px rgba(125, 140, 248, 0.16); }
+
+    .switch-pill {
+      width: 34px; height: 19px; border-radius: 99px; background: var(--pass); position: relative; display: inline-block; cursor: pointer;
+    }
+    .switch-pill::after {
+      content: ''; position: absolute; top: 2px; right: 2px; width: 15px; height: 15px; border-radius: 50%; background: #090d16;
+    }
+    .check-box {
+      width: 16px; height: 16px; border-radius: 4px; background: var(--cta-bg); color: var(--cta-fg);
+      display: inline-grid; place-items: center; font-size: 11px; font-weight: 700;
+    }
+
+    table.full-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    table.full-table th {
+      text-align: left; padding: 10px 12px; font-size: 11px; font-weight: 550; color: var(--text-muted);
+      background: var(--bg-card-nested); border-bottom: 1px solid var(--border-hairline);
+    }
+    table.full-table td { padding: 11px 12px; border-bottom: 1px solid var(--border-hairline); }
+    table.full-table tr:last-child td { border-bottom: 0; }
+    table.full-table tbody tr:hover { background: var(--bg-hover); }
+
+    .case-sum { width: 148px; display: flex; flex-direction: column; gap: 4px; }
+    .case-sum-top { display: flex; justify-content: space-between; font-size: 11px; font-family: var(--font-mono); }
+    .case-bar { height: 5px; border-radius: 99px; background: rgba(255, 255, 255, 0.08); overflow: hidden; display: flex; }
+    .case-bar span { height: 100%; }
+
+    .ansi-box {
+      background: #070b12;
+      border: 1px solid var(--border-hairline);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.75;
+      color: #cbd5e1;
+    }
+
+    @media (max-width: 1260px) {
+      .kpi-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .hero-row, .bottom-row, .kit-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 820px) {
+      .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .dag-stage { grid-template-columns: 1fr; gap: 10px; }
+      .dag-svg-conn { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell" id="shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <a class="brand-wrap" href="#top">
+        <div class="brand-badge">TX</div>
+        <div class="hide-col">
+          <div class="brand-name">TESTX NG</div>
+          <div class="brand-sub">Automated QA Ops</div>
+        </div>
+      </a>
+
+      <!-- Workspace / Project Switcher -->
+      <div class="ws-box">
+        <button class="ws-card" title="切换工作空间">
+          <div class="ws-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 21h18M5 21V7l8-4v18M19 21V11l-6-4"/><path d="M9 9v.01M9 12v.01M9 15v.01M9 18v.01"/></svg>
+          </div>
+          <div class="hide-col" style="min-width:0;flex:1;">
+            <div class="ws-title">TestX Core</div>
+            <div class="ws-sub">全量研发测试空间</div>
+          </div>
+          <svg class="hide-col" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color:var(--text-muted);"><path d="m7 15 5 5 5-5M7 9l5-5 5 5"/></svg>
+        </button>
+      </div>
+
+      <nav class="nav-scroll">
+        <div>
+          <div class="nav-group-title hide-col">执行中心</div>
+          <div class="nav-list">
+            <button class="nav-btn active" onclick="switchView('dash')">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+              <span class="hide-col">工作台</span>
+            </button>
+            <button class="nav-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+              <span class="hide-col">任务执行</span>
+              <span class="nav-count hide-col">3</span>
+            </button>
+            <button class="nav-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              <span class="hide-col">任务模板</span>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <div class="nav-group-title hide-col">资产与调度</div>
+          <div class="nav-list">
+            <button class="nav-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+              <span class="hide-col">测试机池</span>
+              <span class="nav-count hide-col">18/24</span>
+            </button>
+            <button class="nav-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg>
+              <span class="hide-col">框架管理</span>
+            </button>
+            <button class="nav-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+              <span class="hide-col">项目管理</span>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <div class="nav-group-title hide-col">平台配置</div>
+          <div class="nav-list">
+            <button class="nav-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><circle cx="6" cy="6.5" r="1"/><circle cx="6" cy="17.5" r="1"/></svg>
+              <span class="hide-col">超融合集群</span>
+            </button>
+            <button class="nav-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+              <span class="hide-col">Agent 版本</span>
+            </button>
+            <button class="nav-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></svg>
+              <span class="hide-col">凭据与权限</span>
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="runner-live">
+          <span class="live-dot"></span>
+          <span class="hide-col tabular">18 台测试机在线</span>
+        </div>
+        <button class="user-row">
+          <div class="avatar">AD</div>
+          <div class="user-meta hide-col" style="flex:1;">
+            <div class="user-name">admin</div>
+            <div class="user-role">超级管理员 · QA Ops</div>
+          </div>
+          <svg class="hide-col" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color:var(--text-muted);"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <div class="main">
+      <!-- Top Utility Header -->
+      <header class="topbar">
+        <button class="sq-btn" title="折叠侧边栏" onclick="document.getElementById('shell').classList.toggle('collapsed')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+        </button>
+
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/></svg>
+          <input class="search-input" placeholder="搜索任务、失败用例、测试机..." />
+          <span class="kbd">⌘K</span>
+        </div>
+
+        <div class="mode-seg">
+          <button class="active" id="tab-dash" onclick="switchView('dash')">工作台视图</button>
+          <button id="tab-kit" onclick="switchView('kit')">全站控件配色规范</button>
+        </div>
+
+        <div class="top-right">
+          <div class="status-pill">
+            <span class="live-dot"></span>
+            <span>集群调度正常</span>
+          </div>
+          <select class="ctrl-select" onchange="onPeriodChange(this.value)">
+            <option value="14">近 14 天</option>
+            <option value="7">近 7 天</option>
+          </select>
+          <button class="sq-btn" title="系统告警" onclick="document.getElementById('alerts-pop').classList.toggle('open')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+            <span class="bell-dot" id="bell-dot"></span>
+          </button>
+          <button class="sq-btn" title="切换明暗预览（默认深色）" onclick="toggleTheme()" id="theme-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          </button>
+          <button class="btn btn-cta">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14M5 12h14"/></svg>
+            新建执行
+          </button>
+        </div>
+      </header>
+
+      <!-- Alerts Popover -->
+      <div class="popover" id="alerts-pop">
+        <div class="pop-hd">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <strong style="font-size:13px;">系统告警</strong>
+            <span class="badge b-fail" id="pop-cnt">2 待处理</span>
+          </div>
+          <button class="btn btn-ghost btn-sm" onclick="clearAlerts()">全部已读</button>
+        </div>
+        <div id="pop-items">
+          <div class="pop-item">
+            <span class="badge b-fail">告警</span>
+            <div>
+              <div style="font-weight:600;font-size:12.5px;">kylin-v10-arm-03 磁盘使用率 92%</div>
+              <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">Allure 分片目录占满，建议触发清理 · 4 分钟前</div>
+            </div>
+          </div>
+          <div class="pop-item">
+            <span class="badge b-flaky">更新</span>
+            <div>
+              <div style="font-weight:600;font-size:12.5px;">3 台测试机 Agent 可升级至 v1.3.4</div>
+              <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">支持测试机池一键原子滚动升级 · 26 分钟前</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- === VIEW 1: DASHBOARD === -->
+      <main class="content" id="view-dash">
+        <!-- Row 1: 5 Equal Bento KPI Cards -->
+        <section class="kpi-row">
+          <!-- KPI 1: Pass Rate + Circular Ring -->
+          <div class="bento-card kpi-card">
+            <div class="kpi-head"><span class="kpi-title">近 14 天通过率</span></div>
+            <div class="kpi-body">
+              <div class="tabular">
+                <div class="kpi-num" style="color:var(--pass);">94.6%</div>
+                <div class="kpi-sub good">+2.4% 较上周期</div>
+              </div>
+              <svg width="50" height="50" viewBox="0 0 50 50" style="flex-shrink:0;">
+                <circle cx="25" cy="25" r="19" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="5.2"/>
+                <circle cx="25" cy="25" r="19" fill="none" stroke="var(--pass)" stroke-width="5.2" stroke-linecap="round"
+                        stroke-dasharray="119.4" stroke-dashoffset="6.5" transform="rotate(-90 25 25)"/>
+              </svg>
+            </div>
+          </div>
+
+          <!-- KPI 2: Total Tasks + Mini Bar Chart -->
+          <div class="bento-card kpi-card">
+            <div class="kpi-head"><span class="kpi-title">累计执行任务</span></div>
+            <div class="kpi-body">
+              <div class="tabular">
+                <div class="kpi-num">1,284</div>
+                <div class="kpi-sub">3 运行中 · 今日 19</div>
+              </div>
+              <svg width="68" height="36" viewBox="0 0 68 36" style="flex-shrink:0;">
+                <defs>
+                  <linearGradient id="kpiBarG" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#4cc38a"/>
+                    <stop offset="100%" stop-color="#7d8cf8" stop-opacity="0.55"/>
+                  </linearGradient>
+                </defs>
+                <rect x="2" y="18" width="5.5" height="18" rx="2" fill="url(#kpiBarG)" opacity="0.6"/>
+                <rect x="11" y="12" width="5.5" height="24" rx="2" fill="url(#kpiBarG)" opacity="0.7"/>
+                <rect x="20" y="20" width="5.5" height="16" rx="2" fill="url(#kpiBarG)" opacity="0.65"/>
+                <rect x="29" y="10" width="5.5" height="26" rx="2" fill="url(#kpiBarG)" opacity="0.82"/>
+                <rect x="38" y="15" width="5.5" height="21" rx="2" fill="url(#kpiBarG)" opacity="0.78"/>
+                <rect x="47" y="7" width="5.5" height="29" rx="2" fill="url(#kpiBarG)" opacity="0.92"/>
+                <rect x="56" y="3" width="5.5" height="33" rx="2" fill="url(#kpiBarG)"/>
+              </svg>
+            </div>
+          </div>
+
+          <!-- KPI 3: Avg Duration + Smooth Sparkline -->
+          <div class="bento-card kpi-card">
+            <div class="kpi-head"><span class="kpi-title">平均执行耗时</span></div>
+            <div class="kpi-body">
+              <div class="tabular">
+                <div class="kpi-num">4m 18s</div>
+                <div class="kpi-sub good">↘ -24s 耗时下降</div>
+              </div>
+              <svg width="74" height="36" viewBox="0 0 74 36" style="flex-shrink:0;overflow:visible;">
+                <defs>
+                  <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#4cc38a" stop-opacity="0.28"/>
+                    <stop offset="100%" stop-color="#4cc38a" stop-opacity="0"/>
+                  </linearGradient>
+                </defs>
+                <path d="M2 10 Q14 7 24 14 T46 19 T68 27 L68 36 L2 36 Z" fill="url(#sparkFill)"/>
+                <path d="M2 10 Q14 7 24 14 T46 19 T68 27" fill="none" stroke="#94a3b8" stroke-width="1.9" stroke-linecap="round"/>
+                <circle cx="68" cy="27" r="3.2" fill="#4cc38a" stroke="#090d16" stroke-width="1.5"/>
+              </svg>
+            </div>
+          </div>
+
+          <!-- KPI 4: Pending Failures / Flaky + Warm Amber Corner Glow -->
+          <div class="bento-card kpi-card amber-glow">
+            <div class="kpi-head">
+              <span class="kpi-title">待处理失败 / 抖动</span>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--flaky)" stroke-width="2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+            </div>
+            <div class="kpi-body">
+              <div class="tabular">
+                <div class="kpi-num" style="color:var(--flaky);">5 <small>/ 6 抖动</small></div>
+                <div class="kpi-sub">近 14 天待排查 · 点击处理</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- KPI 5: Machine Pool Availability + Capsule Bar -->
+          <div class="bento-card kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-title">测试机池在线率</span>
+              <span class="kpi-sub good" style="margin:0;">空闲 11 · 待唤醒 4</span>
+            </div>
+            <div class="tabular">
+              <div style="display:flex;align-items:baseline;justify-content:space-between;">
+                <div class="kpi-num">75.0%</div>
+                <span class="mono" style="font-size:11.5px;color:var(--text-muted);">18 / 24 节点</span>
+              </div>
+              <div class="cap-track"><div class="cap-fill" style="width:75%;"></div></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Row 2: Two Equal Hero Bento Cards -->
+        <section class="hero-row">
+          <!-- Left Hero: Live Distributed Pipeline & Execution (TestX NG 分布式调度流程) -->
+          <div class="bento-card">
+            <div class="card-hd">
+              <h2 class="card-title">实时任务调度与分布式执行流水</h2>
+              <span class="pill-tag">
+                <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="var(--running)" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+                实时流 · #T-1842
+              </span>
+            </div>
+            <div class="card-bd">
+              <div class="dag-stage">
+                <!-- Left Trigger Node -->
+                <div class="dag-node">
+                  <div style="display:flex;align-items:center;gap:6px;margin-bottom:5px;">
+                    <span class="b-dot" style="background:var(--running);"></span>
+                    <span class="mono" style="font-size:11.5px;font-weight:600;">release/v3.8</span>
+                  </div>
+                  <div style="font-size:12px;font-weight:600;line-height:1.35;">桌面端 UI 冒烟回归</div>
+                  <div style="font-size:11px;color:var(--text-muted);margin-top:4px;">MarkRunner · 4 节点并行</div>
+                </div>
+
+                <!-- Left SVG Connectors -->
+                <svg class="dag-svg-conn" width="28" height="220" viewBox="0 0 28 220" fill="none">
+                  <path d="M0 110 C14 110, 14 26, 28 26" stroke="var(--pass)" stroke-opacity="0.55" stroke-width="1.5"/>
+                  <path d="M0 110 C14 110, 14 82, 28 82" stroke="var(--pass)" stroke-opacity="0.55" stroke-width="1.5"/>
+                  <path d="M0 110 C14 110, 14 138, 28 138" stroke="var(--running)" stroke-opacity="0.8" stroke-width="1.7"/>
+                  <path d="M0 110 C14 110, 14 194, 28 194" stroke="var(--text-faint)" stroke-dasharray="3 3" stroke-width="1.3"/>
+                </svg>
+
+                <!-- Center Parallel Stages -->
+                <div class="dag-mid-col">
+                  <div class="dag-node pass">
+                    <div class="dag-row-head">
+                      <span class="dag-ico pass"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="m5 12 5 5L20 7"/></svg></span>
+                      <div>
+                        <div class="dag-name">用例收集 · Collect</div>
+                        <div class="dag-sub pass">已完成 · 收集 148 条用例</div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="dag-node pass">
+                    <div class="dag-row-head">
+                      <span class="dag-ico pass"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="m5 12 5 5L20 7"/></svg></span>
+                      <div>
+                        <div class="dag-name">环境与前置准备 · Setup</div>
+                        <div class="dag-sub pass">已完成 · 4 台测试机全部就绪</div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="dag-node running">
+                    <div class="dag-row-head" style="justify-content:space-between;">
+                      <div style="display:flex;align-items:center;gap:9px;">
+                        <span class="dag-ico run"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg></span>
+                        <div>
+                          <div class="dag-name">分布式分片执行 · Worker Run</div>
+                          <div class="dag-sub run tabular">112 通过 · 2 失败 · 执行中 76%</div>
+                        </div>
+                      </div>
+                      <svg width="42" height="18" viewBox="0 0 42 18" style="flex-shrink:0;">
+                        <path d="M1 12 Q6 4 11 11 T21 9 T31 12 T41 6" fill="none" stroke="#818cf8" stroke-width="1.8" stroke-linecap="round"/>
+                      </svg>
+                    </div>
+                  </div>
+                  <div class="dag-node pending">
+                    <div class="dag-row-head">
+                      <span class="dag-ico pend"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.5 1.5"/></svg></span>
+                      <div>
+                        <div class="dag-name">Allure 报告聚合 · Aggregate</div>
+                        <div class="dag-sub">等待分片归档完成</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Right SVG Connectors -->
+                <svg class="dag-svg-conn" width="28" height="220" viewBox="0 0 28 220" fill="none">
+                  <path d="M0 26 C14 26, 14 110, 28 110" stroke="var(--pass)" stroke-opacity="0.45" stroke-width="1.4"/>
+                  <path d="M0 82 C14 82, 14 110, 28 110" stroke="var(--pass)" stroke-opacity="0.45" stroke-width="1.4"/>
+                  <path d="M0 138 C14 138, 14 110, 28 110" stroke="var(--running)" stroke-opacity="0.75" stroke-width="1.6"/>
+                  <path d="M0 194 C14 194, 14 110, 28 110" stroke="var(--text-faint)" stroke-dasharray="3 3" stroke-width="1.2"/>
+                </svg>
+
+                <!-- Right Live Telemetry & Worker Allocation -->
+                <div class="dag-node">
+                  <div style="display:flex;justify-content:space-between;align-items:baseline;">
+                    <span style="font-size:11px;color:var(--text-muted);">实时耗时</span>
+                    <span class="mono tabular" style="font-size:13px;font-weight:700;">3m 12s</span>
+                  </div>
+                  <div class="cap-track" style="height:5px;margin:7px 0 12px;">
+                    <div class="cap-fill" style="width:76%;background:linear-gradient(90deg,#7d8cf8,#60a5fa);"></div>
+                  </div>
+                  <div style="font-size:11px;color:var(--text-muted);">Worker 节点槽位分配</div>
+                  <div class="alloc-grid" title="已分配节点与执行槽位">
+                    <div class="alloc-cell done"></div><div class="alloc-cell done"></div><div class="alloc-cell done"></div><div class="alloc-cell busy"></div><div class="alloc-cell busy"></div>
+                    <div class="alloc-cell busy"></div><div class="alloc-cell busy"></div><div class="alloc-cell done"></div><div class="alloc-cell"></div><div class="alloc-cell"></div>
+                    <div class="alloc-cell done"></div><div class="alloc-cell busy"></div><div class="alloc-cell"></div><div class="alloc-cell"></div><div class="alloc-cell"></div>
+                  </div>
+                  <div style="font-size:10.5px;color:var(--text-muted);margin-top:8px;" class="tabular">4 节点运行 · 11 节点空闲</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Hero: Hybrid Stacked Bar + Smooth Area Trend Chart -->
+          <div class="bento-card">
+            <div class="card-hd">
+              <h2 class="card-title">近 14 天任务执行趋势与失败波动</h2>
+              <div class="seg-pills" id="chart-mode-seg">
+                <button class="active" onclick="setChartMode('rate', this)">通过率</button>
+                <button onclick="setChartMode('volume', this)">执行量</button>
+                <button onclick="setChartMode('flaky', this)">失败趋势</button>
+              </div>
+            </div>
+            <div class="card-bd">
+              <div class="chart-meta-bar">
+                <span id="chart-sub-label">每日终态任务分布 + 趋势曲线</span>
+                <div class="legend">
+                  <span><i style="background:var(--pass);"></i>通过</span>
+                  <span><i style="background:var(--fail);"></i>失败</span>
+                  <span><i style="background:var(--flaky);"></i>异常</span>
+                </div>
+              </div>
+              <div class="chart-box">
+                <svg id="hero-chart" width="100%" height="242" viewBox="0 0 640 242" preserveAspectRatio="none"></svg>
+                <div class="chart-tip tabular" id="hero-tip"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Row 3: 3 Equal Operational Bento Cards -->
+        <section class="bottom-row">
+          <!-- Card 1: Machine Pool & OS Matrix -->
+          <div class="bento-card">
+            <div class="card-hd">
+              <h2 class="card-title">测试机状态与资源矩阵</h2>
+              <button class="btn btn-ghost btn-sm">管理 →</button>
+            </div>
+            <div class="card-bd">
+              <div class="matrix-head">
+                <span>测试节点</span>
+                <span>负载 / 健康度</span>
+                <span style="text-align:right;">状态</span>
+              </div>
+              <div class="matrix-list">
+                <div class="matrix-row">
+                  <div class="m-name-wrap">
+                    <span class="os-badge" style="color:#60a5fa;" title="Windows 11">
+                      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M2 4.5 10.5 3.3v8H2zm10-1.4L22 1.7v9.6H12zM2 12.8h8.5v8L2 19.6zm10 0h10v9.5L12 21z"/></svg>
+                    </span>
+                    <span class="m-name">win11-ui-node-01</span>
+                  </div>
+                  <div class="m-bar-wrap tabular">
+                    <span class="m-pct">24%</span>
+                    <div class="m-track"><div class="m-fill" style="width:24%;background:var(--pass);"></div></div>
+                  </div>
+                  <span class="dur-pill" style="color:var(--pass);">空闲</span>
+                </div>
+
+                <div class="matrix-row">
+                  <div class="m-name-wrap">
+                    <span class="os-badge" style="color:var(--fail);" title="麒麟 Linux">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2.5 20 7v10l-8 4.5L4 17V7l8-4.5Z"/><path d="M9 8v8M9 12l5.5-3.5M11 11l3.8 5"/></svg>
+                    </span>
+                    <span class="m-name">kylin-v10-arm-03</span>
+                  </div>
+                  <div class="m-bar-wrap tabular">
+                    <span class="m-pct">86%</span>
+                    <div class="m-track"><div class="m-fill" style="width:86%;background:var(--running);"></div></div>
+                  </div>
+                  <span class="dur-pill" style="color:var(--running);">运行中</span>
+                </div>
+
+                <div class="matrix-row">
+                  <div class="m-name-wrap">
+                    <span class="os-badge" style="color:var(--flaky);" title="Ubuntu 22.04">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5"/></svg>
+                    </span>
+                    <span class="m-name">ubuntu22-api-07</span>
+                  </div>
+                  <div class="m-bar-wrap tabular">
+                    <span class="m-pct">16%</span>
+                    <div class="m-track"><div class="m-fill" style="width:16%;background:var(--pass);"></div></div>
+                  </div>
+                  <span class="dur-pill" style="color:var(--pass);">空闲</span>
+                </div>
+
+                <div class="matrix-row">
+                  <div class="m-name-wrap">
+                    <span class="os-badge" style="color:#60a5fa;" title="Windows 10">
+                      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M2 4.5 10.5 3.3v8H2zm10-1.4L22 1.7v9.6H12zM2 12.8h8.5v8L2 19.6zm10 0h10v9.5L12 21z"/></svg>
+                    </span>
+                    <span class="m-name">win10-hci-vm-12</span>
+                  </div>
+                  <div class="m-bar-wrap tabular">
+                    <span class="m-pct">92%</span>
+                    <div class="m-track"><div class="m-fill" style="width:92%;background:var(--flaky);"></div></div>
+                  </div>
+                  <span class="dur-pill" style="color:var(--flaky);">维护中</span>
+                </div>
+
+                <div class="matrix-row">
+                  <div class="m-name-wrap">
+                    <span class="os-badge" style="color:var(--text-muted);" title="CentOS Linux">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8"/></svg>
+                    </span>
+                    <span class="m-name">centos7-perf-04</span>
+                  </div>
+                  <div class="m-bar-wrap tabular">
+                    <span class="m-pct" style="color:var(--text-muted);">HCI</span>
+                    <div class="m-track"><div class="m-fill" style="width:0%;"></div></div>
+                  </div>
+                  <span class="dur-pill">待唤醒</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 2: Flaky Case Intelligence -->
+          <div class="bento-card">
+            <div class="card-hd">
+              <h2 class="card-title">不稳定用例 Top 榜</h2>
+              <span style="font-size:11px;color:var(--text-muted);">近 14 天抖动</span>
+            </div>
+            <div class="card-bd">
+              <table class="mini-table tabular">
+                <thead>
+                  <tr>
+                    <th>用例路径</th>
+                    <th>失败率</th>
+                    <th>频次</th>
+                    <th>状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>
+                      <div class="file-cell mono" title="tests/ha/test_failover.py::test_sync_lag">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>
+                        <span>test_failover::sync_lag</span>
+                      </div>
+                    </td>
+                    <td style="color:var(--fail);font-weight:600;">43%</td>
+                    <td style="color:var(--text-muted);">6败/8过</td>
+                    <td><span class="badge b-flaky">排查中</span></td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <div class="file-cell mono" title="tests/ui/test_auth.py::test_captcha_load">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>
+                        <span>test_auth::captcha_load</span>
+                      </div>
+                    </td>
+                    <td style="color:var(--fail);font-weight:600;">36%</td>
+                    <td style="color:var(--text-muted);">5败/9过</td>
+                    <td><span class="badge b-flaky">已隔离</span></td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <div class="file-cell mono" title="tests/hci/test_snapshot.py::test_nic_up">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>
+                        <span>test_snapshot::nic_up</span>
+                      </div>
+                    </td>
+                    <td style="color:var(--flaky);font-weight:600;">29%</td>
+                    <td style="color:var(--text-muted);">4败/10过</td>
+                    <td><span class="badge b-flaky">待处理</span></td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <div class="file-cell mono" title="tests/agent/test_ws.py::test_log_resume">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>
+                        <span>test_ws::log_resume</span>
+                      </div>
+                    </td>
+                    <td style="color:var(--text-secondary);font-weight:600;">18%</td>
+                    <td style="color:var(--text-muted);">2败/9过</td>
+                    <td><span class="badge b-pass">已修复</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Card 3: Recent Task Run Feed -->
+          <div class="bento-card">
+            <div class="card-hd">
+              <h2 class="card-title">最近执行任务动态</h2>
+              <button class="btn btn-ghost btn-sm">全部 →</button>
+            </div>
+            <div class="card-bd">
+              <div class="feed-list">
+                <div class="feed-row">
+                  <span class="feed-id">桌面端 UI 回归</span>
+                  <span class="branch-chip">MarkRunner</span>
+                  <span class="badge badge-pill b-run"><i class="b-dot"></i>运行中</span>
+                  <div class="feed-right">
+                    <span class="feed-time">2m前</span>
+                    <span class="mini-av">ZL</span>
+                  </div>
+                </div>
+
+                <div class="feed-row">
+                  <span class="feed-id">超融合 API 集成</span>
+                  <span class="branch-chip">Pytest</span>
+                  <span class="badge badge-pill b-pass"><i class="b-dot"></i>通过</span>
+                  <div class="feed-right">
+                    <span class="feed-time">18m前</span>
+                    <span class="mini-av">AD</span>
+                  </div>
+                </div>
+
+                <div class="feed-row">
+                  <span class="feed-id">麒麟 V10 离线包</span>
+                  <span class="branch-chip">MarkRunner</span>
+                  <span class="badge badge-pill b-fail"><i class="b-dot"></i>失败</span>
+                  <div class="feed-right">
+                    <span class="feed-time">42m前</span>
+                    <span class="mini-av">WY</span>
+                  </div>
+                </div>
+
+                <div class="feed-row">
+                  <span class="feed-id">禅道结果回填测试</span>
+                  <span class="branch-chip">MarkRunner</span>
+                  <span class="badge badge-pill b-flaky"><i class="b-dot"></i>超时</span>
+                  <div class="feed-right">
+                    <span class="feed-time">2h前</span>
+                    <span class="mini-av">CH</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- === VIEW 2: FULL COMPONENT KIT SPEC === -->
+      <main class="content view-hidden" id="view-kit">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
+          <div>
+            <h1 style="font-size:20px;font-weight:700;letter-spacing:-0.02em;">午夜微玻璃 Bento · 全站公共控件配色规范</h1>
+            <p style="font-size:12.5px;color:var(--text-muted);margin-top:3px;">所有按钮、输入框、表格、StatusBadge、进度条、日志终端均遵循低饱和微玻璃视觉语言</p>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-outline" onclick="toggleTheme()">切换明/暗色检验</button>
+            <button class="btn btn-cta" onclick="switchView('dash')">← 返回工作台</button>
+          </div>
+        </div>
+
+        <div class="kit-grid">
+          <!-- Color Tokens -->
+          <div class="bento-card">
+            <div class="card-hd"><h2 class="card-title">核心 Design Tokens（可直接映射到 index.css）</h2></div>
+            <div class="card-bd">
+              <div class="token-wrap">
+                <div class="token-chip"><span class="token-dot" style="background:#090d16;"></span>--background #090D16</div>
+                <div class="token-chip"><span class="token-dot" style="background:#0b101b;"></span>--sidebar #0B101B</div>
+                <div class="token-chip"><span class="token-dot" style="background:#141c2b;"></span>--card #141C2B</div>
+                <div class="token-chip"><span class="token-dot" style="background:#f8fafc;"></span>--primary #F8FAFC</div>
+                <div class="token-chip"><span class="token-dot" style="background:#4cc38a;"></span>--success #4CC38A</div>
+                <div class="token-chip"><span class="token-dot" style="background:#7d8cf8;"></span>--info #7D8CF8</div>
+                <div class="token-chip"><span class="token-dot" style="background:#eb9f4e;"></span>--warning #EB9F4E</div>
+                <div class="token-chip"><span class="token-dot" style="background:#e06d60;"></span>--destructive #E06D60</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Buttons & StatusBadges -->
+          <div class="bento-card">
+            <div class="card-hd"><h2 class="card-title">Button 变体 & StatusBadge 5 语义态</h2></div>
+            <div class="card-bd" style="display:flex;flex-direction:column;gap:14px;">
+              <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                <button class="btn btn-cta">+ 新建执行</button>
+                <button class="btn btn-soft">分布式调度</button>
+                <button class="btn btn-outline">导出报告</button>
+                <button class="btn btn-ghost">重置筛选</button>
+                <button class="btn btn-danger">中止任务</button>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:7px;">
+                <span class="badge badge-pill b-pass"><i class="b-dot"></i>通过 / 空闲</span>
+                <span class="badge badge-pill b-run"><i class="b-dot"></i>运行中 / 聚合中</span>
+                <span class="badge badge-pill b-flaky"><i class="b-dot"></i>待处理 / 维护中</span>
+                <span class="badge badge-pill b-fail"><i class="b-dot"></i>失败 / 超时</span>
+                <span class="badge badge-pill b-neutral">已取消 / 待唤醒</span>
+                <span class="branch-chip">MarkRunner</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Form Controls -->
+          <div class="bento-card">
+            <div class="card-hd"><h2 class="card-title">表单控件 Input / Select / Switch / Checkbox</h2></div>
+            <div class="card-bd">
+              <div class="form-grid">
+                <div class="field">
+                  <label>任务名称</label>
+                  <input class="f-input" value="v3.8 主干版本每日冒烟回归" />
+                </div>
+                <div class="field">
+                  <label>执行框架</label>
+                  <select class="f-select"><option>MarkRunner (分布式队列)</option><option>Pytest</option></select>
+                </div>
+                <div class="field">
+                  <label>失败自动重跑</label>
+                  <div style="display:flex;align-items:center;gap:9px;height:34px;">
+                    <span class="switch-pill"></span>
+                    <span style="font-size:12px;color:var(--text-secondary);">最多重试 2 次</span>
+                  </div>
+                </div>
+                <div class="field">
+                  <label>目标选项</label>
+                  <div style="display:flex;align-items:center;gap:9px;height:34px;">
+                    <span class="check-box">✓</span>
+                    <span style="font-size:12px;color:var(--text-secondary);">自动拉起 HCI 节能测试机</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ANSI Terminal -->
+          <div class="bento-card">
+            <div class="card-hd"><h2 class="card-title">ANSI 日志控制台 (.log-console)</h2></div>
+            <div class="card-bd">
+              <div class="ansi-box">
+                <div><span style="color:#55637a;">[20:42:01]</span> <span style="color:#7d8cf8;">[kylin-v10-arm-03][stdout]</span> Collecting 148 cases via pytest-testx...</div>
+                <div><span style="color:#55637a;">[20:42:08]</span> <span style="color:#4cc38a;">PASSED</span> tests/api/test_cluster_sync.py::test_quorum (1.42s)</div>
+                <div><span style="color:#55637a;">[20:42:11]</span> <span style="color:#e06d60;">FAILED</span> tests/ha/test_failover.py::test_sync_lag · <span style="background:rgba(235,159,78,0.22);color:#fbbf24;padding:0 4px;border-radius:3px;">TimeoutError</span></div>
+                <div><span style="color:#55637a;">[20:42:13]</span> <span style="color:#eb9f4e;">WARN</span> Uploading Allure shard #03 (4.2 MB)...</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Full Data Table Preview -->
+        <div class="bento-card">
+          <div class="card-hd">
+            <h2 class="card-title">数据表格 Table + CaseSummary 多段通过条</h2>
+            <span class="pill-tag">共 6 条示例</span>
+          </div>
+          <div class="card-bd" style="padding-top:0;">
+            <table class="full-table">
+              <thead>
+                <tr><th>任务名称</th><th>框架</th><th>状态</th><th>用例分布 (CaseSummary)</th><th>创建时间</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td style="font-weight:600;">v3.8 桌面端 UI 冒烟回归</td>
+                  <td><span class="branch-chip">MarkRunner</span></td>
+                  <td><span class="badge badge-pill b-run"><i class="b-dot"></i>运行中</span></td>
+                  <td>
+                    <div class="case-sum tabular">
+                      <div class="case-sum-top"><span style="color:var(--pass);">112 <span style="color:var(--text-muted)">/ 148</span></span><span style="color:var(--text-muted)">77.8%</span></div>
+                      <div class="case-bar"><span style="width:75.6%;background:var(--pass);"></span><span style="width:2.7%;background:var(--fail);"></span><span style="width:2.7%;background:var(--flaky);"></span></div>
+                    </div>
+                  </td>
+                  <td class="mono tabular" style="color:var(--text-muted);font-size:11.5px;">2026-12-16 20:38</td>
+                </tr>
+                <tr>
+                  <td style="font-weight:600;">超融合调度引擎 API 集成测试</td>
+                  <td><span class="branch-chip">Pytest</span></td>
+                  <td><span class="badge badge-pill b-pass"><i class="b-dot"></i>通过</span></td>
+                  <td>
+                    <div class="case-sum tabular">
+                      <div class="case-sum-top"><span style="color:var(--pass);">264 <span style="color:var(--text-muted)">/ 266</span></span><span style="color:var(--text-muted)">100%</span></div>
+                      <div class="case-bar"><span style="width:99.2%;background:var(--pass);"></span><span style="width:0.8%;background:var(--flaky);"></span></div>
+                    </div>
+                  </td>
+                  <td class="mono tabular" style="color:var(--text-muted);font-size:11.5px;">2026-12-16 19:52</td>
+                </tr>
+                <tr>
+                  <td style="font-weight:600;">麒麟 V10 离线包兼容性验证</td>
+                  <td><span class="branch-chip">MarkRunner</span></td>
+                  <td><span class="badge badge-pill b-fail"><i class="b-dot"></i>失败</span></td>
+                  <td>
+                    <div class="case-sum tabular">
+                      <div class="case-sum-top"><span style="color:var(--pass);">81 <span style="color:var(--text-muted)">/ 89</span></span><span style="color:var(--text-muted)">92.0%</span></div>
+                      <div class="case-bar"><span style="width:91%;background:var(--pass);"></span><span style="width:7.9%;background:var(--fail);"></span><span style="width:1.1%;background:var(--flaky);"></span></div>
+                    </div>
+                  </td>
+                  <td class="mono tabular" style="color:var(--text-muted);font-size:11.5px;">2026-12-16 18:15</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <script>
+    const series14 = [
+      { d: '12-03', p: 11, f: 1, e: 0, dur: 4.9 }, { d: '12-04', p: 14, f: 2, e: 1, dur: 4.7 },
+      { d: '12-05', p: 16, f: 1, e: 0, dur: 4.5 }, { d: '12-06', p: 12, f: 1, e: 1, dur: 4.8 },
+      { d: '12-07', p: 10, f: 0, e: 1, dur: 4.3 }, { d: '12-08', p: 15, f: 2, e: 1, dur: 4.6 },
+      { d: '12-09', p: 18, f: 1, e: 0, dur: 4.2 }, { d: '12-10', p: 14, f: 1, e: 1, dur: 4.4 },
+      { d: '12-11', p: 17, f: 1, e: 0, dur: 4.1 }, { d: '12-12', p: 15, f: 2, e: 1, dur: 4.5 },
+      { d: '12-13', p: 13, f: 1, e: 0, dur: 4.2 }, { d: '12-14', p: 15, f: 1, e: 1, dur: 4.0 },
+      { d: '12-15', p: 19, f: 1, e: 1, dur: 4.3 }, { d: '12-16', p: 17, f: 1, e: 0, dur: 4.1 },
+    ];
+
+    let currentDays = 14;
+    let currentChartMode = 'rate';
+
+    function smoothPath(pts) {
+      if (pts.length < 2) return '';
+      let d = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const p0 = pts[i], p1 = pts[i + 1];
+        const mx = (p0[0] + p1[0]) / 2;
+        d += ` C ${mx.toFixed(1)} ${p0[1].toFixed(1)}, ${mx.toFixed(1)} ${p1[1].toFixed(1)}, ${p1[0].toFixed(1)} ${p1[1].toFixed(1)}`;
+      }
+      return d;
+    }
+
+    function renderHeroChart() {
+      const data = series14.slice(-currentDays);
+      const svg = document.getElementById('hero-chart');
+      const tip = document.getElementById('hero-tip');
+      const W = 640, H = 242, padL = 34, padR = 14, padT = 18, padB = 28;
+      const cW = W - padL - padR, cH = H - padT - padB;
+      const maxBar = Math.max(...data.map(x => x.p + x.f + x.e), 22);
+      const step = cW / data.length;
+      const barW = Math.min(26, step * 0.44);
+
+      let html = `<defs>
+        <linearGradient id="gBarPass" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#4cc38a" stop-opacity="0.95"/>
+          <stop offset="100%" stop-color="#3ca474" stop-opacity="0.55"/>
+        </linearGradient>
+        <linearGradient id="gAreaGreen" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#4cc38a" stop-opacity="0.22"/>
+          <stop offset="100%" stop-color="#4cc38a" stop-opacity="0"/>
+        </linearGradient>
+        <linearGradient id="gAreaBlue" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#7d8cf8" stop-opacity="0.22"/>
+          <stop offset="100%" stop-color="#7d8cf8" stop-opacity="0"/>
+        </linearGradient>
+      </defs>`;
+
+      for (let i = 0; i <= 4; i++) {
+        const y = padT + (cH / 4) * i;
+        const val = Math.round(maxBar * (1 - i / 4));
+        html += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="rgba(148,163,184,0.12)" stroke-dasharray="3 4"/>`;
+        html += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="#64748b" font-size="10.5">${val}</text>`;
+      }
+
+      const greenLinePts = [];
+      const blueLinePts = [];
+
+      data.forEach((pt, idx) => {
+        const cx = padL + step * idx + step / 2;
+        const tot = pt.p + pt.f + pt.e;
+        const rate = tot ? (pt.p / tot) * 100 : 100;
+        const yRate = padT + cH - ((rate - 60) / 42) * cH * 0.92;
+        const yMetric = currentChartMode === 'flaky'
+          ? padT + cH - ((pt.f + pt.e) / 6) * cH * 0.78
+          : padT + cH - (tot / (maxBar * 1.12)) * cH;
+        greenLinePts.push([cx, Math.max(padT + 8, Math.min(padT + cH - 8, yRate))]);
+        blueLinePts.push([cx, Math.max(padT + 10, Math.min(padT + cH - 10, yMetric - 18))]);
+      });
+
+      const gPath = smoothPath(greenLinePts);
+      const bPath = smoothPath(blueLinePts);
+      const lastX = greenLinePts[greenLinePts.length - 1][0];
+      const firstX = greenLinePts[0][0];
+
+      // Translucent area under curves
+      html += `<path d="${bPath} L ${lastX} ${padT + cH} L ${firstX} ${padT + cH} Z" fill="url(#gAreaBlue)"/>`;
+      html += `<path d="${gPath} L ${lastX} ${padT + cH} L ${firstX} ${padT + cH} Z" fill="url(#gAreaGreen)"/>`;
+
+      // Highlight column placeholder
+      html += `<rect id="hover-col" x="0" y="${padT}" width="${step}" height="${cH}" fill="rgba(255,255,255,0.045)" opacity="0"/>`;
+      html += `<line id="hover-vline" x1="0" y1="${padT}" x2="0" y2="${padT + cH}" stroke="rgba(255,255,255,0.22)" stroke-dasharray="3 3" opacity="0"/>`;
+
+      // Stacked vertical bars
+      data.forEach((pt, idx) => {
+        const cx = padL + step * idx + step / 2;
+        const x = cx - barW / 2;
+        const scale = currentChartMode === 'flaky' ? 0.52 : 0.72;
+        const hP = (pt.p / maxBar) * cH * scale;
+        const hF = (pt.f / maxBar) * cH * (currentChartMode === 'flaky' ? 1.8 : scale);
+        const hE = (pt.e / maxBar) * cH * (currentChartMode === 'flaky' ? 1.8 : scale);
+        const yP = padT + cH - hP;
+        const yF = yP - hF;
+        const yE = yF - hE;
+        if (hP > 0) html += `<rect x="${x}" y="${yP}" width="${barW}" height="${hP}" rx="3" fill="url(#gBarPass)"/>`;
+        if (hF > 0) html += `<rect x="${x}" y="${yF}" width="${barW}" height="${hF}" rx="2" fill="#e06d60"/>`;
+        if (hE > 0) html += `<rect x="${x}" y="${yE}" width="${barW}" height="${hE}" rx="2" fill="#eb9f4e"/>`;
+        if (currentDays <= 7 || idx % 2 === 0 || idx === data.length - 1) {
+          html += `<text x="${cx}" y="${H - 7}" text-anchor="middle" fill="#64748b" font-size="10.5">${pt.d}</text>`;
+        }
+      });
+
+      // Overlay smooth bezier trend curves
+      html += `<path d="${bPath}" fill="none" stroke="#7d8cf8" stroke-width="1.9" stroke-opacity="0.88"/>`;
+      html += `<path d="${gPath}" fill="none" stroke="#4cc38a" stroke-width="2.1"/>`;
+
+      // Active focus dots
+      html += `<circle id="dot-g" cx="0" cy="0" r="4.5" fill="#4cc38a" stroke="#f8fafc" stroke-width="1.8" opacity="0"/>`;
+      html += `<circle id="dot-b" cx="0" cy="0" r="4" fill="#7d8cf8" stroke="#f8fafc" stroke-width="1.6" opacity="0"/>`;
+
+      // Invisible interactive hit columns
+      data.forEach((pt, idx) => {
+        const cx = padL + step * idx + step / 2;
+        html += `<rect class="hit-col" data-idx="${idx}" x="${cx - step / 2}" y="${padT}" width="${step}" height="${cH}" fill="transparent" style="cursor:pointer;"/>`;
+      });
+
+      svg.innerHTML = html;
+
+      function focusPoint(idx) {
+        const pt = data[idx];
+        const [gx, gy] = greenLinePts[idx];
+        const [bx, by] = blueLinePts[idx];
+        const tot = pt.p + pt.f + pt.e;
+        const rate = ((pt.p / Math.max(1, tot)) * 100).toFixed(1);
+
+        const col = document.getElementById('hover-col');
+        const vline = document.getElementById('hover-vline');
+        const dg = document.getElementById('dot-g');
+        const db = document.getElementById('dot-b');
+
+        col.setAttribute('x', gx - step / 2); col.setAttribute('opacity', '1');
+        vline.setAttribute('x1', gx); vline.setAttribute('x2', gx); vline.setAttribute('opacity', '1');
+        dg.setAttribute('cx', gx); dg.setAttribute('cy', gy); dg.setAttribute('opacity', '1');
+        db.setAttribute('cx', bx); db.setAttribute('cy', by); db.setAttribute('opacity', '1');
+
+        const rect = svg.getBoundingClientRect();
+        const px = Math.min(rect.width - 78, Math.max(78, (gx / W) * rect.width));
+        const py = Math.max(54, (Math.min(gy, by) / H) * rect.height - 6);
+        tip.style.left = px + 'px';
+        tip.style.top = py + 'px';
+        tip.innerHTML = `<div style="font-weight:650;margin-bottom:3px;">${pt.d} · <span style="color:#4cc38a;">${rate}% 通过</span></div>` +
+          `<div style="color:#94a3b8;">通过 ${pt.p} · 失败 ${pt.f} · 异常 ${pt.e}</div>`;
+        tip.style.opacity = '1';
+      }
+
+      svg.querySelectorAll('.hit-col').forEach(el => {
+        el.addEventListener('mouseenter', () => focusPoint(Number(el.dataset.idx)));
+      });
+      // Default highlight on recent peak day (like reference image!)
+      setTimeout(() => focusPoint(Math.max(0, data.length - 3)), 30);
+    }
+
+    function setChartMode(mode, btn) {
+      currentChartMode = mode;
+      btn.parentElement.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const labels = {
+        rate: '每日终态任务分布 + 通过率曲线',
+        volume: '每日执行任务总量与通过/失败分布',
+        flaky: '失败与异常任务波动聚焦视图',
+      };
+      document.getElementById('chart-sub-label').textContent = labels[mode];
+      renderHeroChart();
+    }
+
+    function onPeriodChange(days) {
+      currentDays = Number(days);
+      renderHeroChart();
+    }
+
+    function switchView(v) {
+      const isDash = v === 'dash';
+      document.getElementById('view-dash').classList.toggle('view-hidden', !isDash);
+      document.getElementById('view-kit').classList.toggle('view-hidden', isDash);
+      document.getElementById('tab-dash').classList.toggle('active', isDash);
+      document.getElementById('tab-kit').classList.toggle('active', !isDash);
+    }
+
+    function toggleTheme() {
+      document.documentElement.classList.toggle('light');
+    }
+
+    function clearAlerts() {
+      document.getElementById('bell-dot').style.display = 'none';
+      document.getElementById('pop-cnt').textContent = '0 待处理';
+      document.getElementById('pop-cnt').className = 'badge b-pass';
+      document.getElementById('pop-items').innerHTML = '<div style="padding:32px;text-align:center;color:var(--text-muted);font-size:12px;">暂无未处理告警</div>';
+    }
+
+    renderHeroChart();
+    window.addEventListener('resize', () => renderHeroChart());
+  </script>
+</body>
+</html>

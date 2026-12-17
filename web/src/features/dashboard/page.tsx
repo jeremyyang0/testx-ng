@@ -14,19 +14,25 @@ import { MachineSystem } from '@/features/machines/system-icon'
 import { isManagedStopped, machineDisplayName, machinePrimaryStatusKey } from '@/features/machines/machine-utils'
 
 export default function DashboardPage() {
-  const { data: tasks = [] } = useQuery({ queryKey: ['tasks'], queryFn: api.listTasks, refetchInterval: 5000 })
-  const { data: machines = [] } = useQuery({ queryKey: ['machines'], queryFn: api.listMachines, refetchInterval: 5000 })
+  const { data: tasksPage } = useQuery({
+    queryKey: ['tasks-page', 'dashboard', 6],
+    queryFn: () => api.listTasksPage({ page: 1, page_size: 6, compact: true }),
+    refetchInterval: (q) => ((q.state.data?.active_count ?? 0) > 0 ? 5000 : 15000),
+  })
+  const { data: machines = [] } = useQuery({ queryKey: ['machines'], queryFn: api.listMachines, refetchInterval: 8000 })
   const { data: overview } = useQuery({
     queryKey: ['analytics-overview', 14],
     queryFn: () => api.getAnalyticsOverview(14),
-    refetchInterval: 10000,
+    refetchInterval: 15000,
   })
 
+  const tasks = tasksPage?.items || []
+  const totalTaskCount = tasksPage?.total ?? tasks.length
+  const activeTaskCount = tasksPage?.active_count ?? 0
   const onlineMachines = machines.filter((m) => m.agent_status === 'online')
   const idleMachines = onlineMachines.filter((m) => m.execution_status === 'idle')
   const maintenanceMachines = onlineMachines.filter((m) => m.execution_status === 'maintenance')
   const standbyWakeMachines = machines.filter(isManagedStopped)
-  const activeTasks = tasks.filter((t) => !['completed', 'failed', 'error', 'cancelled', 'timeout'].includes(t.status))
 
   const trendData = (overview?.daily_trends || []).map((pt) => ({
     ...pt,
@@ -103,8 +109,8 @@ export default function DashboardPage() {
             <ClipboardList className="size-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-semibold tabular-nums">{tasks.length}</div>
-            <p className="mt-1 text-xs text-muted-foreground">进行中 {activeTasks.length} 个</p>
+            <div className="text-2xl font-semibold tabular-nums">{totalTaskCount}</div>
+            <p className="mt-1 text-xs text-muted-foreground">进行中 {activeTaskCount} 个</p>
           </CardContent>
         </Card>
       </div>

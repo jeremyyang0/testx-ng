@@ -6,7 +6,7 @@ use std::time::Duration;
 use utoipa::ToSchema;
 
 use crate::domain::FrameworkSnapshot;
-use crate::serde_helpers::{deserialize_null_default, is_zero_i32};
+use crate::serde_helpers::{deserialize_null_default, is_zero_i32, is_zero_i64};
 
 /// 选中重跑的目标用例。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -328,6 +328,8 @@ pub struct LogItem {
 /// PZAgent 批量直传的执行日志。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct LogBatch {
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub id: i64,
     #[serde(default)]
     pub task_id: String,
     #[serde(default)]
@@ -338,4 +340,68 @@ pub struct LogBatch {
     pub session_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub items: Vec<LogItem>,
+}
+
+/// 任务列表真分页查询参数。
+#[derive(Debug, Clone, Default)]
+pub struct TaskPageQuery {
+    pub page: usize,
+    pub page_size: usize,
+    pub project_id: String,
+    pub status: String,
+    pub failure_status: String,
+    pub keyword: String,
+    pub compact: bool,
+}
+
+/// 任务列表真分页响应结果。
+#[derive(Debug, Clone, Default)]
+pub struct TaskPageResult {
+    pub items: Vec<Task>,
+    pub total: usize,
+    pub page: usize,
+    pub page_size: usize,
+    pub active_count: usize,
+    pub failure_analyses: std::collections::HashMap<String, crate::domain::FailureAnalysis>,
+}
+
+/// 任务用例结果真分页查询参数。
+#[derive(Debug, Clone, Default)]
+pub struct CasePageQuery {
+    pub page: usize,
+    pub page_size: usize,
+    pub machine_code: String,
+    pub status: String,
+    pub keyword: String,
+}
+
+/// 任务用例结果真分页响应结果。
+#[derive(Debug, Clone, Default)]
+pub struct CasePageResult {
+    pub items: Vec<CaseResult>,
+    pub total: usize,
+    pub page: usize,
+    pub page_size: usize,
+    pub machine_codes: Vec<String>,
+}
+
+/// 任务执行日志增量/尾读/前翻查询参数。
+#[derive(Debug, Clone, Default)]
+pub struct LogQuery {
+    pub after_id: Option<i64>,
+    pub before_id: Option<i64>,
+    pub tail: Option<usize>,
+    pub limit: Option<usize>,
+    pub machine_code: String,
+}
+
+/// 任务执行日志分段查询结果。
+#[derive(Debug, Clone, Default)]
+pub struct LogPageResult {
+    pub items: Vec<LogBatch>,
+    pub total_batches: usize,
+    pub first_id: Option<i64>,
+    pub last_id: Option<i64>,
+    pub has_more_before: bool,
+    pub machine_codes: Vec<String>,
 }

@@ -2,11 +2,25 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 use crate::domain;
-use crate::service::{FrameworkService, ServiceResult};
+use crate::service::{is_safe_http_url, FrameworkService, ServiceResult};
 use crate::store::StoreError;
+
+fn default_allure_server_url_from_env() -> String {
+    let raw = std::env::var("TESTX_DEFAULT_ALLURE_SERVER_URL")
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    if is_safe_http_url(&raw) {
+        raw
+    } else {
+        String::new()
+    }
+}
 
 /// 返回系统启动时按名称幂等初始化的标准测试框架清单（MarkRunner 与 Pytest）。
 pub fn default_framework_seeds() -> Vec<domain::Framework> {
+    let default_allure_url = default_allure_server_url_from_env();
     vec![
         domain::Framework {
             name: "markrunner".to_string(),
@@ -25,6 +39,11 @@ pub fn default_framework_seeds() -> Vec<domain::Framework> {
                 shell: "auto".to_string(),
                 workdir: ".".to_string(),
                 env: BTreeMap::from([("PYTHONUNBUFFERED".to_string(), "1".to_string())]),
+                aggregate_config: domain::ReportAggregationConfig {
+                    mode: "allure_server".to_string(),
+                    allure_server_url: default_allure_url.clone(),
+                    ..Default::default()
+                },
                 commands: domain::StageCommands {
                     collect: domain::OSCommandSet {
                         default:
@@ -37,16 +56,6 @@ pub fn default_framework_seeds() -> Vec<domain::Framework> {
                             "markrunner run --no-report --no-clean-alluredir --testx-allure-shard {{cli_args}}"
                                 .to_string(),
                         env: BTreeMap::from([("TESTX_ENABLE_SHARDS".to_string(), "1".to_string())]),
-                        ..Default::default()
-                    },
-                    aggregate: domain::OSCommandSet {
-                        default: "pytest-testx-aggregate-allure".to_string(),
-                        env: BTreeMap::from([
-                            ("TESTX_REPORT_BACKEND".to_string(), "hosted".to_string()),
-                            ("TESTX_REPORT_TYPE".to_string(), "allure".to_string()),
-                            ("TESTX_ALLURE_SERVER_URL".to_string(), String::new()),
-                            ("TESTX_ALLURE_SERVER_VERSION".to_string(), "3".to_string()),
-                        ]),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -209,6 +218,11 @@ pub fn default_framework_seeds() -> Vec<domain::Framework> {
                 shell: "auto".to_string(),
                 workdir: ".".to_string(),
                 env: BTreeMap::from([("PYTHONUNBUFFERED".to_string(), "1".to_string())]),
+                aggregate_config: domain::ReportAggregationConfig {
+                    mode: "allure_server".to_string(),
+                    allure_server_url: default_allure_url.clone(),
+                    ..Default::default()
+                },
                 commands: domain::StageCommands {
                     collect: domain::OSCommandSet {
                         default: "pytest --collect-only --testx-collect {{cli_args}}".to_string(),
@@ -218,14 +232,6 @@ pub fn default_framework_seeds() -> Vec<domain::Framework> {
                         default: "pytest --alluredir=.testx-allure-shard --testx-allure-shard {{cli_args}}"
                             .to_string(),
                         env: BTreeMap::from([("TESTX_ENABLE_SHARDS".to_string(), "1".to_string())]),
-                        ..Default::default()
-                    },
-                    aggregate: domain::OSCommandSet {
-                        default: "pytest-testx-aggregate-allure".to_string(),
-                        env: BTreeMap::from([
-                            ("TESTX_REPORT_BACKEND".to_string(), "hosted".to_string()),
-                            ("TESTX_REPORT_TYPE".to_string(), "allure".to_string()),
-                        ]),
                         ..Default::default()
                     },
                     ..Default::default()

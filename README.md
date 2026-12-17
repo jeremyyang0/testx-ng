@@ -15,12 +15,13 @@
 > 关联项目：[jeremyyang0/pzproc](https://github.com/jeremyyang0/pzproc)（Rust 进程树底座 & Python SDK） · [jeremyyang0/pzagent-ng](https://github.com/jeremyyang0/pzagent-ng)（Rust 单机桥接端）
 > 生产切流与旧架构下线指南：[`docs/MIGRATION_CUTOVER.md`](./docs/MIGRATION_CUTOVER.md)
 
-## Docker Compose 一键启动（Rust 内核 + React 控制台 + PostgreSQL 16）
+## Docker Compose 一键启动（Rust 内核 + React 控制台 + PostgreSQL 16 + Allure 3 Sidecar）
 
 ```bash
 docker compose up -d --build
 # Web 控制台:       http://127.0.0.1:18090/
 # OpenAPI 3.1 文档: http://127.0.0.1:18090/docs
+# Allure 3 Sidecar: http://127.0.0.1:18091/healthz（容器内地址 http://allure-server:8000）
 ```
 
 ## 本地开发

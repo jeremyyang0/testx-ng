@@ -21,11 +21,13 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -596,8 +598,160 @@ pub async fn build_router(deps: Dependencies) -> Router {
             state.clone(),
             rbac_routes::auth_middleware,
         ))
+        .layer(middleware::from_fn(compression_and_etag_middleware))
         .layer(middleware::from_fn(cors_middleware))
         .with_state(state)
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn is_compressible_content_type(ct: &str) -> bool {
+    let lower = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    lower.starts_with("application/json")
+        || lower.starts_with("text/")
+        || lower.starts_with("application/javascript")
+        || lower.starts_with("application/x-javascript")
+        || lower.starts_with("application/yaml")
+        || lower.starts_with("application/xml")
+        || lower == "image/svg+xml"
+}
+
+fn is_streaming_or_passthrough_path(path: &str) -> bool {
+    path.ends_with("/stream")
+        || path.ends_with("/download")
+        || path.contains("/console-proxy/")
+        || path.contains("/debug/commands")
+        || path.ends_with("/self-update")
+        || path.ends_with("/upgrade")
+}
+
+fn append_vary_header(headers: &mut HeaderMap, token: &'static str) {
+    if let Some(existing) = headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
+        if existing
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case(token))
+        {
+            return;
+        }
+        if let Ok(hv) = HeaderValue::from_str(&format!("{existing}, {token}")) {
+            headers.insert(header::VARY, hv);
+        }
+    } else {
+        headers.insert(header::VARY, HeaderValue::from_static(token));
+    }
+}
+
+fn if_none_match_hit(req_inm: Option<&str>, etag: &str) -> bool {
+    let Some(raw) = req_inm else {
+        return false;
+    };
+    raw.split(',').any(|cand| {
+        let c = cand.trim();
+        c == "*" || c == etag || c.strip_prefix("W/") == etag.strip_prefix("W/")
+    })
+}
+
+/// 零新增外部依赖的 HTTP Gzip 压缩 + Weak ETag / 304 Not Modified 中间件：
+/// - 跳过流式接口（SSE / NDJSON / 文件下载 / WebSocket / 控制台代理）与已编码响应；
+/// - 为 `/api/v1/*` GET 响应自动生成 Weak ETag，命中 `If-None-Match` 直接返回 304 空体；
+/// - 对 >= 1KB 的 JSON/JS/CSS/文本响应执行快速 Gzip 压缩，带宽直降 70%~90%。
+async fn compression_and_etag_middleware(req: Request, next: Next) -> Response<Body> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let wants_gzip = accepts_gzip(req.headers());
+    let req_inm = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let is_upgrade = req.headers().contains_key(header::UPGRADE);
+
+    let resp = next.run(req).await;
+
+    if is_upgrade
+        || resp.status() != StatusCode::OK
+        || is_streaming_or_passthrough_path(&path)
+        || resp.headers().contains_key(header::CONTENT_ENCODING)
+    {
+        return resp;
+    }
+
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if content_type.to_ascii_lowercase().starts_with("text/event-stream")
+        || content_type
+            .to_ascii_lowercase()
+            .starts_with("application/x-ndjson")
+    {
+        return resp;
+    }
+
+    let compressible = is_compressible_content_type(&content_type);
+    let enable_etag = method == Method::GET && path.starts_with("/api/v1/");
+    if !enable_etag && !(wants_gzip && compressible) {
+        return resp;
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    let Ok(raw_bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+
+    if enable_etag {
+        let etag = format!("W/\"{:x}-{:016x}\"", raw_bytes.len(), fnv1a64(&raw_bytes));
+        if let Ok(hv) = HeaderValue::from_str(&etag) {
+            parts.headers.insert(header::ETAG, hv);
+        }
+        if !parts.headers.contains_key(header::CACHE_CONTROL) {
+            parts.headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache"),
+            );
+        }
+        if if_none_match_hit(req_inm.as_deref(), &etag) {
+            parts.status = StatusCode::NOT_MODIFIED;
+            parts.headers.remove(header::CONTENT_LENGTH);
+            parts.headers.remove(header::CONTENT_TYPE);
+            append_vary_header(&mut parts.headers, "Accept-Encoding");
+            return Response::from_parts(parts, Body::empty());
+        }
+    }
+
+    if wants_gzip && compressible && raw_bytes.len() >= 1024 {
+        let mut encoder = GzEncoder::new(Vec::with_capacity(raw_bytes.len() / 3), Compression::fast());
+        if encoder.write_all(&raw_bytes).is_ok() {
+            if let Ok(compressed) = encoder.finish() {
+                if compressed.len() < raw_bytes.len() {
+                    parts.headers.insert(
+                        header::CONTENT_ENCODING,
+                        HeaderValue::from_static("gzip"),
+                    );
+                    parts.headers.insert(
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from(compressed.len()),
+                    );
+                    append_vary_header(&mut parts.headers, "Accept-Encoding");
+                    return Response::from_parts(parts, Body::from(compressed));
+                }
+            }
+        }
+    }
+
+    parts
+        .headers
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(raw_bytes.len()));
+    Response::from_parts(parts, Body::from(raw_bytes))
 }
 
 async fn cors_middleware(req: Request, next: Next) -> Response<Body> {
@@ -622,7 +776,7 @@ fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&str>)
     if let Some(orig) = origin {
         if let Ok(hv) = HeaderValue::from_str(orig) {
             headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
-            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+            append_vary_header(headers, "Origin");
         }
     } else {
         headers.insert(
@@ -636,7 +790,11 @@ fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&str>)
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type, Accept"),
+        HeaderValue::from_static("Authorization, Content-Type, Accept, If-None-Match"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("ETag"),
     );
 }
 
@@ -652,16 +810,12 @@ fn mount_web_spa(router: Router<AppState>, dist_dir: &str) -> Router<AppState> {
     }
     let abs_dist = std::fs::canonicalize(&dist_path).unwrap_or(dist_path);
     let abs_index = abs_dist.join("index.html");
-    let dist_arc = Arc::new(abs_dist);
-    let index_arc = Arc::new(abs_index);
+    let static_svc = ServeDir::new(&abs_dist).fallback(ServeFile::new(&abs_index));
 
-    let d1 = Arc::clone(&dist_arc);
-    let i1 = Arc::clone(&index_arc);
     let serve_spa = move |req: Request| {
-        let dist = Arc::clone(&d1);
-        let index = Arc::clone(&i1);
+        let svc = static_svc.clone();
         async move {
-            let p = req.uri().path();
+            let p = req.uri().path().to_string();
             if p.starts_with("/api/")
                 || p == "/api"
                 || p.starts_with("/reports/")
@@ -673,9 +827,22 @@ fn mount_web_spa(router: Router<AppState>, dist_dir: &str) -> Router<AppState> {
             {
                 return StatusCode::NOT_FOUND.into_response();
             }
-            let svc = ServeDir::new(&*dist).fallback(ServeFile::new(&*index));
             match svc.oneshot(req).await {
-                Ok(resp) => resp.into_response(),
+                Ok(resp) => {
+                    let mut out = resp.into_response();
+                    if p.starts_with("/assets/") {
+                        out.headers_mut().insert(
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("public, max-age=31536000, immutable"),
+                        );
+                    } else {
+                        out.headers_mut().insert(
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("no-cache"),
+                        );
+                    }
+                    out
+                }
                 Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             }
         }

@@ -140,13 +140,13 @@ async fn project_base_fields(deps: &Deps, ex: Option<&domain::Project>) -> CmdRe
         ),
         f_choice(
             "machine_codes",
-            "绑定测试机池（可选）",
+            "绑定测试机池",
             WIDGET_MULTISELECT,
             "运行设置",
             false,
             mach_def,
             mach_opts,
-            "留空表示可使用资源池中的任意在线机器",
+            "仅已关联该项目的测试机才会承接任务；未配置项目的测试机不会被分配任务",
         ),
         f_switch("support_distributed", "支持分布式运行", "运行设置", dist_def, ""),
         f_switch(

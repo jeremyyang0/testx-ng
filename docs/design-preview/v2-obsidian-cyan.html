@@ -1,0 +1,864 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TestX NG · 方案 B：深空曜石 (Obsidian Cyan)</title>
+  <style>
+    :root {
+      /* === 方案 B：深空曜石 · 运维监控指挥台 Design Tokens === */
+      --bg-canvas: #0b111e;
+      --bg-sidebar: #070b14;
+      --bg-surface: #121a2b;
+      --bg-surface-2: #172136;
+      --bg-hover: #1b2842;
+      --border: rgba(148, 163, 184, 0.12);
+      --border-strong: rgba(148, 163, 184, 0.24);
+      --glass-top: rgba(255, 255, 255, 0.07);
+
+      --text-primary: #eef4ff;
+      --text-secondary: #9eb0cb;
+      --text-muted: #647692;
+
+      --brand: #22d3ee;
+      --brand-hover: #38e2fa;
+      --brand-soft: rgba(34, 211, 238, 0.12);
+      --brand-border: rgba(34, 211, 238, 0.34);
+      --brand-fg: #06131c;
+
+      --success: #34d399;
+      --success-bg: rgba(52, 211, 153, 0.12);
+      --success-border: rgba(52, 211, 153, 0.28);
+
+      --danger: #fb7185;
+      --danger-bg: rgba(251, 113, 133, 0.12);
+      --danger-border: rgba(251, 113, 133, 0.32);
+
+      --warning: #fbbf24;
+      --warning-bg: rgba(251, 191, 36, 0.12);
+      --warning-border: rgba(251, 191, 36, 0.3);
+
+      --info: #60a5fa;
+      --info-bg: rgba(96, 165, 250, 0.13);
+      --info-border: rgba(96, 165, 250, 0.3);
+
+      --radius-card: 12px;
+      --radius-ctrl: 8px;
+      --font-sans: 'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif;
+      --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
+      --sidebar-w: 244px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--text-primary);
+      background-color: var(--bg-canvas);
+      background-image:
+        radial-gradient(760px 360px at 72% -10%, rgba(34, 211, 238, 0.09), transparent 65%),
+        radial-gradient(500px 320px at 14% 10%, rgba(96, 165, 250, 0.06), transparent 60%),
+        radial-gradient(rgba(148, 163, 184, 0.09) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 24px 24px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .tabular { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--font-mono); }
+
+    .shell { display: flex; min-height: 100vh; }
+
+    /* Sidebar */
+    .sidebar {
+      width: var(--sidebar-w);
+      flex-shrink: 0;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      transition: width 0.22s ease;
+    }
+    .shell.collapsed .sidebar { width: 68px; }
+    .shell.collapsed .hide-collapsed { display: none; }
+    .shell.collapsed .nav-item { justify-content: center; padding: 9px; }
+    .shell.collapsed .sidebar-brand { justify-content: center; padding: 14px 10px; }
+
+    .sidebar-brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 16px 16px 14px;
+      border-bottom: 1px solid var(--border);
+      text-decoration: none;
+      color: inherit;
+    }
+    .brand-logo {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #22d3ee 0%, #3b82f6 100%);
+      color: #041019;
+      font-weight: 800;
+      font-size: 13px;
+      display: grid;
+      place-items: center;
+      box-shadow: 0 0 18px rgba(34, 211, 238, 0.32);
+      flex-shrink: 0;
+    }
+    .brand-title { font-size: 14.5px; font-weight: 700; letter-spacing: 0.01em; }
+    .brand-sub { font-size: 10.5px; color: var(--brand); font-family: var(--font-mono); opacity: 0.85; }
+
+    .sidebar-nav { flex: 1; overflow-y: auto; padding: 12px 10px; display: flex; flex-direction: column; gap: 18px; }
+    .nav-group-label {
+      font-size: 10.5px;
+      font-family: var(--font-mono);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-muted);
+      padding: 0 10px 6px;
+    }
+    .nav-list { display: flex; flex-direction: column; gap: 3px; }
+    .nav-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      color: var(--text-secondary);
+      border: 1px solid transparent;
+      background: transparent;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      width: 100%;
+      text-align: left;
+      transition: all 0.14s;
+      position: relative;
+    }
+    .nav-item svg { width: 16px; height: 16px; flex-shrink: 0; }
+    .nav-item:hover { background: rgba(255,255,255,0.04); color: var(--text-primary); }
+    .nav-item.active {
+      background: var(--brand-soft);
+      border-color: var(--brand-border);
+      color: var(--brand);
+      font-weight: 600;
+      box-shadow: inset 2px 0 0 var(--brand);
+    }
+    .nav-pill {
+      margin-left: auto;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: rgba(148,163,184,0.12);
+      color: var(--text-secondary);
+    }
+    .nav-item.active .nav-pill { background: rgba(34,211,238,0.2); color: var(--brand); }
+
+    .sidebar-footer { padding: 10px; border-top: 1px solid var(--border); }
+    .user-btn {
+      width: 100%; display: flex; align-items: center; gap: 9px; padding: 8px 10px;
+      border-radius: 9px; border: 1px solid var(--border); background: rgba(255,255,255,0.02);
+      color: var(--text-primary); cursor: pointer;
+    }
+    .user-avatar {
+      width: 28px; height: 28px; border-radius: 7px; background: var(--brand-soft);
+      border: 1px solid var(--brand-border); color: var(--brand); font-family: var(--font-mono);
+      font-size: 11px; font-weight: 700; display: grid; place-items: center; flex-shrink: 0;
+    }
+    .user-role {
+      margin-left: auto; font-size: 10px; padding: 2px 6px; border-radius: 5px;
+      background: rgba(52, 211, 153, 0.12); color: var(--success); border: 1px solid var(--success-border);
+    }
+
+    /* Main */
+    .main-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    .topbar {
+      position: sticky; top: 0; z-index: 20; height: 56px; padding: 0 26px;
+      display: flex; align-items: center; gap: 12px;
+      background: rgba(11, 17, 30, 0.8);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+    .icon-btn {
+      width: 34px; height: 34px; border-radius: 8px; border: 1px solid var(--border);
+      background: rgba(255,255,255,0.02); color: var(--text-secondary);
+      display: inline-grid; place-items: center; cursor: pointer; position: relative; transition: all 0.14s;
+    }
+    .icon-btn:hover { border-color: var(--brand-border); color: var(--brand); background: var(--brand-soft); }
+    .icon-btn svg { width: 16px; height: 16px; }
+    .v-sep { width: 1px; height: 16px; background: var(--border-strong); }
+
+    .live-pill {
+      display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11px;
+      padding: 3px 9px; border-radius: 99px; background: var(--success-bg); color: var(--success); border: 1px solid var(--success-border);
+    }
+    .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--success); box-shadow: 0 0 8px var(--success); animation: blink 1.6s infinite; }
+    @keyframes blink { 0%,100%{opacity:1;} 50%{opacity:0.35;} }
+
+    .view-switcher {
+      margin-left: 12px; display: inline-flex; padding: 3px; border-radius: 9px;
+      background: var(--bg-sidebar); border: 1px solid var(--border); gap: 2px;
+    }
+    .view-tab {
+      border: 0; background: transparent; color: var(--text-secondary); font-size: 12px; font-weight: 500;
+      padding: 5px 12px; border-radius: 6px; cursor: pointer; transition: all 0.14s;
+    }
+    .view-tab.active { background: var(--bg-surface-2); color: var(--brand); font-weight: 600; box-shadow: inset 0 1px 0 var(--glass-top); }
+    .topbar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+    .theme-chip {
+      font-size: 11.5px; font-weight: 600; color: var(--brand); background: var(--brand-soft);
+      border: 1px solid var(--brand-border); padding: 4px 10px; border-radius: 99px;
+    }
+    .alert-count {
+      position: absolute; top: -4px; right: -4px; min-width: 16px; height: 16px; padding: 0 4px;
+      border-radius: 99px; background: var(--danger); color: #fff; font-size: 10px; font-weight: 700; display: grid; place-items: center;
+    }
+
+    .content { padding: 22px 26px 40px; max-width: 1400px; width: 100%; margin: 0 auto; }
+    .page-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 14px; margin-bottom: 20px; }
+    .page-title { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
+    .page-sub { font-size: 12.5px; color: var(--text-muted); margin-top: 3px; }
+    .head-actions { display: flex; align-items: center; gap: 8px; }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      height: 34px; padding: 0 14px; border-radius: var(--radius-ctrl); font-family: inherit;
+      font-size: 13px; font-weight: 600; cursor: pointer; border: 1px solid transparent; transition: all 0.14s;
+    }
+    .btn svg { width: 15px; height: 15px; }
+    .btn-primary {
+      background: linear-gradient(135deg, #22d3ee 0%, #06b6d4 100%);
+      color: var(--brand-fg);
+      box-shadow: 0 0 20px -4px rgba(34, 211, 238, 0.55);
+    }
+    .btn-primary:hover { filter: brightness(1.08); transform: translateY(-0.5px); }
+    .btn-outline { background: var(--bg-surface); color: var(--text-primary); border-color: var(--border-strong); }
+    .btn-outline:hover { background: var(--bg-surface-2); border-color: var(--brand-border); color: var(--brand); }
+    .btn-secondary { background: var(--brand-soft); color: var(--brand); border-color: var(--brand-border); }
+    .btn-ghost { background: transparent; color: var(--text-secondary); }
+    .btn-ghost:hover { background: rgba(255,255,255,0.05); color: var(--text-primary); }
+    .btn-danger { background: var(--danger-bg); color: var(--danger); border-color: var(--danger-border); }
+    .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 6px; }
+
+    /* Cards */
+    .card {
+      background: linear-gradient(180deg, rgba(23, 33, 54, 0.85) 0%, rgba(16, 24, 40, 0.94) 100%);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-card);
+      box-shadow: inset 0 1px 0 var(--glass-top), 0 12px 32px -18px rgba(0, 0, 0, 0.7);
+    }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .kpi-card {
+      padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; position: relative; overflow: hidden;
+      transition: border-color 0.16s ease;
+    }
+    .kpi-card:hover { border-color: var(--brand-border); }
+    .kpi-card.alert-card {
+      border-color: var(--danger-border);
+      background: linear-gradient(180deg, rgba(56, 20, 32, 0.55) 0%, rgba(18, 26, 43, 0.94) 100%);
+    }
+    .kpi-top { display: flex; align-items: center; justify-content: space-between; }
+    .kpi-label { font-size: 12px; font-weight: 500; color: var(--text-secondary); letter-spacing: 0.02em; }
+    .kpi-val-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; }
+    .kpi-val { font-family: var(--font-mono); font-size: 28px; font-weight: 700; line-height: 1.05; letter-spacing: -0.02em; }
+    .kpi-val small { font-size: 15px; color: var(--text-muted); font-weight: 500; }
+    .kpi-foot { font-size: 11.5px; color: var(--text-muted); display: flex; align-items: center; gap: 8px; }
+
+    .grid-3 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; }
+    .card-head {
+      padding: 14px 18px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .card-title { font-size: 14.5px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
+    .card-title::before {
+      content: ''; width: 3px; height: 14px; border-radius: 99px; background: var(--brand);
+      box-shadow: 0 0 8px var(--brand);
+    }
+    .card-body { padding: 16px 18px 18px; }
+
+    .seg { display: inline-flex; background: var(--bg-sidebar); padding: 2px; border-radius: 7px; border: 1px solid var(--border); }
+    .seg button { border: 0; background: transparent; color: var(--text-secondary); font-size: 11.5px; font-weight: 500; padding: 4px 10px; border-radius: 5px; cursor: pointer; }
+    .seg button.active { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+
+    /* Chart */
+    .chart-legend { display: flex; gap: 16px; margin-bottom: 12px; font-size: 12px; color: var(--text-secondary); }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .legend-swatch { width: 10px; height: 10px; border-radius: 2px; }
+    .chart-wrap { position: relative; height: 224px; }
+    .chart-tooltip {
+      position: absolute; pointer-events: none; background: #070b14; border: 1px solid var(--brand-border);
+      color: var(--text-primary); padding: 8px 11px; border-radius: 8px; font-size: 12px;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.6); opacity: 0; transform: translate(-50%, -100%); transition: opacity 0.12s; white-space: nowrap; z-index: 10;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px;
+      border-radius: 6px; font-size: 11px; font-weight: 600; border: 1px solid transparent; white-space: nowrap;
+    }
+    .badge-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    .st-success { background: var(--success-bg); color: var(--success); border-color: var(--success-border); }
+    .st-danger { background: var(--danger-bg); color: var(--danger); border-color: var(--danger-border); }
+    .st-warning { background: var(--warning-bg); color: var(--warning); border-color: var(--warning-border); }
+    .st-info { background: var(--info-bg); color: var(--info); border-color: var(--info-border); }
+    .st-neutral { background: rgba(148,163,184,0.1); color: var(--text-secondary); border-color: var(--border); }
+    .badge-fw { background: var(--brand-soft); color: var(--brand); border-color: var(--brand-border); font-family: var(--font-mono); }
+
+    /* Flaky */
+    .flaky-list { display: flex; flex-direction: column; gap: 8px; }
+    .flaky-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 9px 12px; border-radius: 9px; border: 1px solid var(--border); background: rgba(7, 11, 20, 0.45);
+      transition: all 0.14s;
+    }
+    .flaky-item:hover { border-color: var(--brand-border); background: rgba(34, 211, 238, 0.04); }
+    .flaky-name { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .flaky-key { font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* Table */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    thead th {
+      text-align: left; padding: 10px 12px; font-size: 11px; font-family: var(--font-mono); text-transform: uppercase;
+      letter-spacing: 0.04em; color: var(--text-muted); background: rgba(7, 11, 20, 0.55); border-bottom: 1px solid var(--border);
+    }
+    tbody td { padding: 11px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    tbody tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: rgba(34, 211, 238, 0.04); }
+    .task-link { color: var(--text-primary); font-weight: 600; text-decoration: none; }
+    .task-link:hover { color: var(--brand); }
+
+    .case-sum { width: 152px; display: flex; flex-direction: column; gap: 5px; }
+    .case-sum-top { display: flex; justify-content: space-between; font-size: 11.5px; font-family: var(--font-mono); }
+    .case-bar { height: 5px; border-radius: 99px; background: rgba(148,163,184,0.14); overflow: hidden; display: flex; }
+    .case-bar span { height: 100%; }
+
+    /* Machines */
+    .machine-list { display: flex; flex-direction: column; gap: 9px; }
+    .machine-row {
+      padding: 11px 12px; border-radius: 9px; border: 1px solid var(--border); background: rgba(7, 11, 20, 0.48);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .machine-row:hover { border-color: var(--brand-border); }
+    .machine-name { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 7px; }
+    .machine-meta { font-size: 11px; color: var(--text-muted); margin-top: 3px; }
+    .res-col { width: 108px; flex-shrink: 0; display: flex; flex-direction: column; gap: 5px; font-family: var(--font-mono); }
+    .res-line { display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: var(--text-secondary); }
+    .res-track { flex: 1; height: 4px; border-radius: 99px; background: rgba(148,163,184,0.16); overflow: hidden; }
+    .res-fill { height: 100%; border-radius: 99px; }
+
+    /* Popover */
+    .popover {
+      position: fixed; top: 56px; right: 26px; width: 380px; background: #101828; border: 1px solid var(--border-strong);
+      border-radius: 12px; box-shadow: 0 18px 42px rgba(0,0,0,0.65); display: none; z-index: 60; overflow: hidden;
+    }
+    .popover.open { display: block; }
+    .pop-head { padding: 12px 15px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+    .pop-item { padding: 12px 15px; border-bottom: 1px solid var(--border); display: flex; gap: 10px; }
+    .pop-item:last-child { border-bottom: 0; }
+
+    /* Kit */
+    .kit-section { display: none; }
+    .kit-section.active { display: block; }
+    .dash-section.hidden { display: none; }
+    .kit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .token-row { display: flex; flex-wrap: wrap; gap: 9px; }
+    .swatch { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-sidebar); font-size: 11.5px; font-family: var(--font-mono); }
+    .swatch-box { width: 20px; height: 20px; border-radius: 5px; border: 1px solid rgba(255,255,255,0.15); }
+    .form-demo { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+    .field label { display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px; }
+    .input, .select {
+      width: 100%; height: 35px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--border-strong);
+      background: var(--bg-sidebar); color: var(--text-primary); font-family: inherit; font-size: 13px; outline: none;
+    }
+    .input:focus, .select:focus { border-color: var(--brand); box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.16); }
+    .switch-demo { width: 36px; height: 20px; border-radius: 99px; background: var(--brand); position: relative; display: inline-block; }
+    .switch-demo::after { content: ''; position: absolute; top: 2px; right: 2px; width: 16px; height: 16px; border-radius: 50%; background: #070b14; }
+    .log-box { background: #060a12; border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; font-family: var(--font-mono); font-size: 12px; line-height: 1.75; color: #cbd5e1; }
+
+    @media (max-width: 1120px) {
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+      .grid-3, .kit-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell" id="shell">
+    <aside class="sidebar">
+      <a class="sidebar-brand" href="#top">
+        <div class="brand-logo">TX</div>
+        <div class="hide-collapsed">
+          <div class="brand-title">TestX NG</div>
+          <div class="brand-sub">TELEMETRY v1.3</div>
+        </div>
+      </a>
+      <nav class="sidebar-nav">
+        <div>
+          <div class="nav-group-label hide-collapsed">Execution</div>
+          <div class="nav-list">
+            <button class="nav-item active" onclick="switchView('dash')">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+              <span class="hide-collapsed">工作台</span>
+            </button>
+            <button class="nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/></svg>
+              <span class="hide-collapsed">任务执行</span>
+              <span class="nav-pill hide-collapsed">3</span>
+            </button>
+            <button class="nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              <span class="hide-collapsed">任务模板</span>
+            </button>
+          </div>
+        </div>
+        <div>
+          <div class="nav-group-label hide-collapsed">Fleet & Assets</div>
+          <div class="nav-list">
+            <button class="nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+              <span class="hide-collapsed">测试机池</span>
+              <span class="nav-pill hide-collapsed">18/24</span>
+            </button>
+            <button class="nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><path d="M17 13v8M13 17h8"/></svg>
+              <span class="hide-collapsed">框架管理</span>
+            </button>
+            <button class="nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+              <span class="hide-collapsed">项目管理</span>
+            </button>
+          </div>
+        </div>
+        <div>
+          <div class="nav-group-label hide-collapsed">Platform</div>
+          <div class="nav-list">
+            <button class="nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/></svg>
+              <span class="hide-collapsed">超融合集群</span>
+            </button>
+            <button class="nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2 3 7l9 5 9-5-9-5Z"/><path d="m3 12 9 5 9-5"/></svg>
+              <span class="hide-collapsed">Agent 版本</span>
+            </button>
+            <button class="nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83"/></svg>
+              <span class="hide-collapsed">凭据与通知</span>
+            </button>
+          </div>
+        </div>
+      </nav>
+      <div class="sidebar-footer">
+        <button class="user-btn">
+          <div class="user-avatar">AD</div>
+          <span class="hide-collapsed" style="font-size:12.5px;font-weight:600;">admin</span>
+          <span class="user-role hide-collapsed">ADMIN</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <button class="icon-btn" title="折叠侧边栏" onclick="document.getElementById('shell').classList.toggle('collapsed')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+        </button>
+        <div class="v-sep"></div>
+        <span style="font-weight:600;" id="crumb-title">工作台</span>
+        <span class="live-pill"><i class="live-dot"></i>LIVE · 15S</span>
+
+        <div class="view-switcher">
+          <button class="view-tab active" id="tab-dash" onclick="switchView('dash')">工作台视图</button>
+          <button class="view-tab" id="tab-kit" onclick="switchView('kit')">公共控件配色预览</button>
+        </div>
+
+        <div class="topbar-right">
+          <span class="theme-chip">方案 B · 深空曜石</span>
+          <button class="icon-btn" title="系统告警" onclick="document.getElementById('alerts-pop').classList.toggle('open')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+            <span class="alert-count">2</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="popover" id="alerts-pop">
+        <div class="pop-head">
+          <strong style="font-size:13px;">系统告警 · 2 待处理</strong>
+          <button class="btn btn-ghost btn-sm" onclick="document.getElementById('alerts-pop').classList.remove('open')">关闭</button>
+        </div>
+        <div class="pop-item">
+          <span class="badge st-danger">CRIT</span>
+          <div><div style="font-size:12.5px;font-weight:600;">kylin-v10-arm-03 磁盘 92%</div><div style="font-size:11px;color:var(--text-muted);">Allure 临时分片目录占满 · 4m ago</div></div>
+        </div>
+        <div class="pop-item">
+          <span class="badge st-warning">WARN</span>
+          <div><div style="font-size:12.5px;font-weight:600;">3 台节点 Agent 待升级 v1.3.4</div><div style="font-size:11px;color:var(--text-muted);">支持一键原子滚动升级 · 26m ago</div></div>
+        </div>
+      </div>
+
+      <main class="content">
+        <section class="dash-section" id="view-dash">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">测试调度指挥台</h1>
+              <p class="page-sub mono">CLUSTER TELEMETRY · 14D PASS ANALYTICS · AGENT FLEET HEALTH</p>
+            </div>
+            <div class="head-actions">
+              <button class="btn btn-outline">批量巡检</button>
+              <button class="btn btn-primary">前往任务执行 →</button>
+            </div>
+          </div>
+
+          <!-- KPI Cards with mini sparklines -->
+          <div class="kpi-grid">
+            <div class="card kpi-card">
+              <div class="kpi-top">
+                <span class="kpi-label">测试机池 ONLINE</span>
+                <span class="badge st-info">75%</span>
+              </div>
+              <div class="kpi-val-row tabular">
+                <span class="kpi-val" style="color:var(--brand);">18<small>/24</small></span>
+                <svg width="78" height="26" viewBox="0 0 78 26"><polyline fill="none" stroke="#22d3ee" stroke-width="2" stroke-linecap="round" points="2,18 14,15 26,17 38,11 50,13 62,8 76,9"/></svg>
+              </div>
+              <div class="kpi-foot">空闲 11 · 维护 2 · 待唤醒 4</div>
+            </div>
+
+            <div class="card kpi-card">
+              <div class="kpi-top">
+                <span class="kpi-label">近 14 天通过率</span>
+                <span class="badge st-success">+2.4%</span>
+              </div>
+              <div class="kpi-val-row tabular">
+                <span class="kpi-val" style="color:var(--success);">94.6%</span>
+                <svg width="78" height="26" viewBox="0 0 78 26"><polyline fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round" points="2,20 14,17 26,14 38,15 50,10 62,9 76,6"/></svg>
+              </div>
+              <div class="kpi-foot">通过 193 / 完结 204 任务</div>
+            </div>
+
+            <div class="card kpi-card alert-card">
+              <div class="kpi-top">
+                <span class="kpi-label" style="color:var(--danger);">待处理失败 TRIAGE</span>
+                <span class="badge st-danger">ALERT</span>
+              </div>
+              <div class="kpi-val-row tabular">
+                <span class="kpi-val" style="color:var(--danger);">05</span>
+                <svg width="78" height="26" viewBox="0 0 78 26"><polyline fill="none" stroke="#fb7185" stroke-width="2" stroke-linecap="round" points="2,16 14,19 26,12 38,17 50,9 62,13 76,10"/></svg>
+              </div>
+              <div class="kpi-foot">不稳定用例 6 条 · 需及时跟进</div>
+            </div>
+
+            <div class="card kpi-card">
+              <div class="kpi-top">
+                <span class="kpi-label">累计执行任务</span>
+                <span class="badge badge-fw">3 ACTIVE</span>
+              </div>
+              <div class="kpi-val-row tabular">
+                <span class="kpi-val">1,284</span>
+                <svg width="78" height="26" viewBox="0 0 78 26"><polyline fill="none" stroke="#60a5fa" stroke-width="2" stroke-linecap="round" points="2,22 14,18 26,19 38,12 50,14 62,8 76,5"/></svg>
+              </div>
+              <div class="kpi-foot">今日已执行 19 · 队列等待 2</div>
+            </div>
+          </div>
+
+          <!-- Row 2 -->
+          <div class="grid-3">
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">近 14 天任务执行趋势</h2>
+                <div class="seg">
+                  <button onclick="renderChart(7, this)">7D</button>
+                  <button class="active" onclick="renderChart(14, this)">14D</button>
+                </div>
+              </div>
+              <div class="card-body">
+                <div class="chart-legend">
+                  <span class="legend-item"><i class="legend-swatch" style="background:#34d399;"></i>通过 Passed</span>
+                  <span class="legend-item"><i class="legend-swatch" style="background:#fb7185;"></i>失败 Failed</span>
+                  <span class="legend-item"><i class="legend-swatch" style="background:#fbbf24;"></i>异常 Errored</span>
+                </div>
+                <div class="chart-wrap">
+                  <svg id="trend-svg" width="100%" height="224" viewBox="0 0 740 224" preserveAspectRatio="none"></svg>
+                  <div class="chart-tooltip mono tabular" id="chart-tip"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">不稳定用例 Top 榜</h2>
+                <span class="badge st-neutral mono">FLAKY 14D</span>
+              </div>
+              <div class="card-body">
+                <div class="flaky-list">
+                  <div class="flaky-item">
+                    <div style="min-width:0;"><div class="flaky-name">集群主备切换同步超时校验</div><div class="flaky-key mono">tests/ha/test_failover.py::test_sync_lag</div></div>
+                    <div class="tabular" style="text-align:right;flex-shrink:0;"><span class="badge st-danger">43%</span><div style="font-size:11px;color:var(--text-muted);margin-top:2px;">6败 / 8过</div></div>
+                  </div>
+                  <div class="flaky-item">
+                    <div style="min-width:0;"><div class="flaky-name">登录页图形验证码加载等待</div><div class="flaky-key mono">tests/ui/test_auth.py::test_captcha_load</div></div>
+                    <div class="tabular" style="text-align:right;flex-shrink:0;"><span class="badge st-danger">36%</span><div style="font-size:11px;color:var(--text-muted);margin-top:2px;">5败 / 9过</div></div>
+                  </div>
+                  <div class="flaky-item">
+                    <div style="min-width:0;"><div class="flaky-name">超融合快照恢复后网卡重连</div><div class="flaky-key mono">tests/hci/test_snapshot.py::test_nic_up</div></div>
+                    <div class="tabular" style="text-align:right;flex-shrink:0;"><span class="badge st-warning">29%</span><div style="font-size:11px;color:var(--text-muted);margin-top:2px;">4败 / 10过</div></div>
+                  </div>
+                  <div class="flaky-item">
+                    <div style="min-width:0;"><div class="flaky-name">Agent 断网重连日志批次续传</div><div class="flaky-key mono">tests/agent/test_ws.py::test_log_resume</div></div>
+                    <div class="tabular" style="text-align:right;flex-shrink:0;"><span class="badge st-warning">25%</span><div style="font-size:11px;color:var(--text-muted);margin-top:2px;">3败 / 9过</div></div>
+                  </div>
+                  <div class="flaky-item">
+                    <div style="min-width:0;"><div class="flaky-name">Allure 分布式分片归档聚合</div><div class="flaky-key mono">tests/report/test_merge.py::test_shards</div></div>
+                    <div class="tabular" style="text-align:right;flex-shrink:0;"><span class="badge st-warning">18%</span><div style="font-size:11px;color:var(--text-muted);margin-top:2px;">2败 / 9过</div></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Row 3 -->
+          <div class="grid-3">
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">最近执行任务</h2>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <div class="seg">
+                    <button class="active" onclick="filterTasks('all', this)">ALL</button>
+                    <button onclick="filterTasks('running', this)">RUN</button>
+                    <button onclick="filterTasks('failed', this)">FAIL</button>
+                  </div>
+                  <button class="btn btn-ghost btn-sm">查看全部 →</button>
+                </div>
+              </div>
+              <div class="card-body" style="padding:0;">
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr><th>Task Name</th><th>Framework</th><th>Status</th><th>Case Distribution</th><th>Created</th></tr>
+                    </thead>
+                    <tbody id="task-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">测试机遥测</h2>
+                <button class="btn btn-ghost btn-sm">管理 →</button>
+              </div>
+              <div class="card-body">
+                <div class="machine-list">
+                  <div class="machine-row">
+                    <div>
+                      <div class="machine-name"><span>win11-ui-node-01</span><span class="badge st-success"><i class="badge-dot"></i>空闲</span></div>
+                      <div class="machine-meta mono">Windows 11 · 10.20.8.11:9100</div>
+                    </div>
+                    <div class="res-col tabular">
+                      <div class="res-line"><span>CPU</span><div class="res-track"><div class="res-fill" style="width:24%;background:#34d399;"></div></div><span>24%</span></div>
+                      <div class="res-line"><span>MEM</span><div class="res-track"><div class="res-fill" style="width:48%;background:#34d399;"></div></div><span>48%</span></div>
+                    </div>
+                  </div>
+                  <div class="machine-row">
+                    <div>
+                      <div class="machine-name"><span>kylin-v10-arm-03</span><span class="badge st-info"><i class="badge-dot"></i>忙碌</span></div>
+                      <div class="machine-meta mono">麒麟 Linux · 10.20.8.34:9100</div>
+                    </div>
+                    <div class="res-col tabular">
+                      <div class="res-line"><span>CPU</span><div class="res-track"><div class="res-fill" style="width:86%;background:#fbbf24;"></div></div><span>86%</span></div>
+                      <div class="res-line"><span>MEM</span><div class="res-track"><div class="res-fill" style="width:74%;background:#fbbf24;"></div></div><span>74%</span></div>
+                    </div>
+                  </div>
+                  <div class="machine-row">
+                    <div>
+                      <div class="machine-name"><span>ubuntu22-api-07</span><span class="badge st-success"><i class="badge-dot"></i>空闲</span></div>
+                      <div class="machine-meta mono">Ubuntu 22.04 · 10.20.8.47:9100</div>
+                    </div>
+                    <div class="res-col tabular">
+                      <div class="res-line"><span>CPU</span><div class="res-track"><div class="res-fill" style="width:16%;background:#34d399;"></div></div><span>16%</span></div>
+                      <div class="res-line"><span>MEM</span><div class="res-track"><div class="res-fill" style="width:41%;background:#34d399;"></div></div><span>41%</span></div>
+                    </div>
+                  </div>
+                  <div class="machine-row">
+                    <div>
+                      <div class="machine-name"><span>win10-hci-vm-12</span><span class="badge st-warning"><i class="badge-dot"></i>维护中</span></div>
+                      <div class="machine-meta mono">Windows 10 · 10.20.9.12:9100</div>
+                    </div>
+                    <div class="res-col tabular">
+                      <div class="res-line"><span>CPU</span><div class="res-track"><div class="res-fill" style="width:92%;background:#fb7185;"></div></div><span>92%</span></div>
+                      <div class="res-line"><span>MEM</span><div class="res-track"><div class="res-fill" style="width:68%;background:#34d399;"></div></div><span>68%</span></div>
+                    </div>
+                  </div>
+                  <div class="machine-row">
+                    <div>
+                      <div class="machine-name"><span>centos7-perf-04</span><span class="badge st-neutral">待唤醒</span></div>
+                      <div class="machine-meta mono">Linux · HCI Elastic</div>
+                    </div>
+                    <div class="mono" style="font-size:11px;color:var(--text-muted);">STANDBY</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Kit View -->
+        <section class="kit-section" id="view-kit">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">方案 B · 深空曜石公共控件规范预览</h1>
+              <p class="page-sub">深色主视觉搭配电光青高对比度交互，兼具 DevOps 指挥台质感与夜间护眼体验（可同步衍生配套浅色模式）</p>
+            </div>
+            <button class="btn btn-outline" onclick="switchView('dash')">← 返回工作台</button>
+          </div>
+          <div class="kit-grid">
+            <div class="card">
+              <div class="card-head"><h2 class="card-title">核心色板 Tokens</h2></div>
+              <div class="card-body">
+                <div class="token-row">
+                  <div class="swatch"><div class="swatch-box" style="background:#22d3ee;"></div><span>Primary #22D3EE</span></div>
+                  <div class="swatch"><div class="swatch-box" style="background:#0b111e;"></div><span>Canvas #0B111E</span></div>
+                  <div class="swatch"><div class="swatch-box" style="background:#070b14;"></div><span>Sidebar #070B14</span></div>
+                  <div class="swatch"><div class="swatch-box" style="background:#121a2b;"></div><span>Card #121A2B</span></div>
+                  <div class="swatch"><div class="swatch-box" style="background:#34d399;"></div><span>Success #34D399</span></div>
+                  <div class="swatch"><div class="swatch-box" style="background:#fb7185;"></div><span>Danger #FB7185</span></div>
+                  <div class="swatch"><div class="swatch-box" style="background:#fbbf24;"></div><span>Warning #FBBF24</span></div>
+                  <div class="swatch"><div class="swatch-box" style="background:#60a5fa;"></div><span>Info #60A5FA</span></div>
+                </div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2 class="card-title">按钮 Button & 徽章 StatusBadge</h2></div>
+              <div class="card-body" style="display:flex;flex-direction:column;gap:14px;">
+                <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                  <button class="btn btn-primary">新建执行</button>
+                  <button class="btn btn-secondary">批量调度</button>
+                  <button class="btn btn-outline">导出报告</button>
+                  <button class="btn btn-ghost">重置</button>
+                  <button class="btn btn-danger">强制中止</button>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:7px;">
+                  <span class="badge st-success"><i class="badge-dot"></i>通过 / 空闲</span>
+                  <span class="badge st-info"><i class="badge-dot"></i>运行中</span>
+                  <span class="badge st-warning"><i class="badge-dot"></i>维护中</span>
+                  <span class="badge st-danger"><i class="badge-dot"></i>失败 / 超时</span>
+                  <span class="badge st-neutral">待唤醒</span>
+                  <span class="badge badge-fw">MarkRunner</span>
+                </div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2 class="card-title">表单控件 Input / Select / Switch</h2></div>
+              <div class="card-body">
+                <div class="form-demo">
+                  <div class="field"><label>任务名称</label><input class="input" value="夜间全量分布式回归" /></div>
+                  <div class="field"><label>测试框架</label><select class="select"><option>MarkRunner</option><option>Pytest</option></select></div>
+                  <div class="field"><label>关键字筛选 (-k)</label><input class="input" placeholder="smoke and not flaky" /></div>
+                  <div class="field"><label>HCI 自动拉起</label><div style="display:flex;align-items:center;gap:10px;height:35px;"><span class="switch-demo"></span><span style="font-size:12px;color:var(--text-secondary);">任务触发自动唤醒节能节点</span></div></div>
+                </div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2 class="card-title">ANSI 终端日志面板</h2></div>
+              <div class="card-body">
+                <div class="log-box">
+                  <div><span style="color:#64748b;">[20:42:01]</span> <span style="color:#22d3ee;">[kylin-v10-arm-03][stdout]</span> Dispatched shard #03 (48 cases)</div>
+                  <div><span style="color:#64748b;">[20:42:08]</span> <span style="color:#34d399;">PASSED</span> tests/api/test_cluster_sync.py::test_quorum (1.42s)</div>
+                  <div><span style="color:#64748b;">[20:42:11]</span> <span style="color:#fb7185;">FAILED</span> tests/ha/test_failover.py::test_sync_lag - <span style="background:rgba(251,191,36,0.2);color:#fde047;padding:0 3px;">TimeoutError</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script>
+    const trend14 = [
+      { d: '12-03', p: 11, f: 1, e: 0 }, { d: '12-04', p: 14, f: 2, e: 1 },
+      { d: '12-05', p: 16, f: 0, e: 0 }, { d: '12-06', p: 9, f: 1, e: 0 },
+      { d: '12-07', p: 8, f: 0, e: 1 },  { d: '12-08', p: 15, f: 2, e: 0 },
+      { d: '12-09', p: 18, f: 1, e: 0 }, { d: '12-10', p: 13, f: 1, e: 1 },
+      { d: '12-11', p: 17, f: 0, e: 0 }, { d: '12-12', p: 15, f: 2, e: 0 },
+      { d: '12-13', p: 12, f: 1, e: 0 }, { d: '12-14', p: 10, f: 0, e: 0 },
+      { d: '12-15', p: 19, f: 1, e: 1 }, { d: '12-16', p: 16, f: 1, e: 0 },
+    ];
+    function renderChart(days, btn) {
+      if (btn) { btn.parentElement.querySelectorAll('button').forEach(b => b.classList.remove('active')); btn.classList.add('active'); }
+      const data = trend14.slice(-days);
+      const svg = document.getElementById('trend-svg'), tip = document.getElementById('chart-tip');
+      const W = 740, H = 224, padL = 32, padR = 12, padT = 14, padB = 28;
+      const chartW = W - padL - padR, chartH = H - padT - padB;
+      const maxVal = Math.max(...data.map(x => x.p + x.f + x.e), 20);
+      const step = chartW / data.length, barW = Math.min(26, step * 0.52);
+
+      let html = `<defs><linearGradient id="gPass" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#34d399"/><stop offset="100%" stop-color="#059669" stop-opacity="0.72"/></linearGradient></defs>`;
+      for (let i = 0; i <= 4; i++) {
+        const y = padT + (chartH / 4) * i, val = Math.round(maxVal * (1 - i / 4));
+        html += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="rgba(148,163,184,0.12)" stroke-dasharray="2 4"/>`;
+        html += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="#647692" font-size="10.5" font-family="monospace">${val}</text>`;
+      }
+      data.forEach((pt, idx) => {
+        const cx = padL + step * idx + step / 2, x = cx - barW / 2;
+        const hP = (pt.p / maxVal) * chartH, hF = (pt.f / maxVal) * chartH, hE = (pt.e / maxVal) * chartH;
+        const yP = padT + chartH - hP, yF = yP - hF, yE = yF - hE;
+        const rate = ((pt.p / Math.max(1, pt.p + pt.f + pt.e)) * 100).toFixed(1);
+        html += `<g class="bar-g" data-d="${pt.d}" data-p="${pt.p}" data-f="${pt.f}" data-e="${pt.e}" data-r="${rate}" data-cx="${cx}" data-top="${yE}">`;
+        html += `<rect x="${cx - step/2 + 2}" y="${padT}" width="${step - 4}" height="${chartH}" fill="transparent" class="bar-hit" style="cursor:pointer;"/>`;
+        if (hP > 0) html += `<rect x="${x}" y="${yP}" width="${barW}" height="${hP}" rx="2" fill="url(#gPass)"/>`;
+        if (hF > 0) html += `<rect x="${x}" y="${yF}" width="${barW}" height="${hF}" rx="2" fill="#fb7185"/>`;
+        if (hE > 0) html += `<rect x="${x}" y="${yE}" width="${barW}" height="${hE}" rx="2" fill="#fbbf24"/>`;
+        html += `<text x="${cx}" y="${H - 8}" text-anchor="middle" fill="#647692" font-size="10.5" font-family="monospace">${pt.d}</text></g>`;
+      });
+      svg.innerHTML = html;
+      svg.querySelectorAll('.bar-g').forEach(g => {
+        g.addEventListener('mouseenter', () => {
+          g.querySelector('.bar-hit').setAttribute('fill', 'rgba(34,211,238,0.08)');
+          const r = svg.getBoundingClientRect();
+          tip.style.left = ((Number(g.dataset.cx) / W) * r.width) + 'px';
+          tip.style.top = Math.max(46, (Number(g.dataset.top) / H) * r.height - 6) + 'px';
+          tip.innerHTML = `<div style="color:#22d3ee;font-weight:700;margin-bottom:3px;">${g.dataset.d} · PASS ${g.dataset.r}%</div><div>PASS ${g.dataset.p} / FAIL ${g.dataset.f} / ERR ${g.dataset.e}</div>`;
+          tip.style.opacity = '1';
+        });
+        g.addEventListener('mouseleave', () => { g.querySelector('.bar-hit').setAttribute('fill', 'transparent'); tip.style.opacity = '0'; });
+      });
+    }
+
+    const tasks = [
+      { name: 'v3.8 桌面端 UI 冒烟回归', fw: 'MarkRunner', st: 'running', label: '运行中', tone: 'info', pass: 112, fail: 2, skip: 4, total: 148, time: '12-16 20:38' },
+      { name: '超融合调度引擎 API 集成测试', fw: 'Pytest', st: 'passed', label: '通过', tone: 'success', pass: 264, fail: 0, skip: 2, total: 266, time: '12-16 19:52' },
+      { name: '麒麟 V10 离线包兼容性验证', fw: 'MarkRunner', st: 'failed', label: '失败', tone: 'danger', pass: 81, fail: 7, skip: 1, total: 89, time: '12-16 18:15' },
+      { name: '分布式队列并发压测 (4节点)', fw: 'Pytest', st: 'running', label: '聚合报告', tone: 'info', pass: 410, fail: 1, skip: 0, total: 412, time: '12-16 17:40' },
+      { name: 'Agent 自动热升级回滚演练', fw: 'Pytest', st: 'passed', label: '通过', tone: 'success', pass: 46, fail: 0, skip: 0, total: 46, time: '12-16 16:05' },
+      { name: '禅道结果回填边界异常回归', fw: 'MarkRunner', st: 'failed', label: '超时', tone: 'danger', pass: 53, fail: 4, skip: 3, total: 72, time: '12-16 14:22' },
+    ];
+    function filterTasks(type, btn) {
+      if (btn) { btn.parentElement.querySelectorAll('button').forEach(b => b.classList.remove('active')); btn.classList.add('active'); }
+      const list = type === 'all' ? tasks : tasks.filter(t => t.st === type);
+      document.getElementById('task-tbody').innerHTML = list.map(t => {
+        const rate = ((t.pass / Math.max(1, t.total - t.skip)) * 100).toFixed(1);
+        return `<tr>
+          <td><a class="task-link" href="javascript:void(0)">${t.name}</a></td>
+          <td><span class="badge badge-fw">${t.fw}</span></td>
+          <td><span class="badge st-${t.tone}"><i class="badge-dot"></i>${t.label}</span></td>
+          <td><div class="case-sum tabular"><div class="case-sum-top"><span><b style="color:var(--success);">${t.pass}</b><span style="color:var(--text-muted)">/${t.total}</span></span><span style="color:var(--text-secondary)">${rate}%</span></div><div class="case-bar"><span style="width:${(t.pass/t.total)*100}%;background:#34d399;"></span><span style="width:${(t.fail/t.total)*100}%;background:#fb7185;"></span><span style="width:${(t.skip/t.total)*100}%;background:#fbbf24;"></span></div></div></td>
+          <td class="mono tabular" style="color:var(--text-muted);font-size:11.5px;">${t.time}</td>
+        </tr>`;
+      }).join('');
+    }
+    function switchView(v) {
+      const d = v === 'dash';
+      document.getElementById('view-dash').classList.toggle('hidden', !d);
+      document.getElementById('view-kit').classList.toggle('active', !d);
+      document.getElementById('tab-dash').classList.toggle('active', d);
+      document.getElementById('tab-kit').classList.toggle('active', !d);
+      document.getElementById('crumb-title').textContent = d ? '工作台' : '公共控件配色预览';
+    }
+    renderChart(14);
+    filterTasks('all');
+  </script>
+</body>
+</html>

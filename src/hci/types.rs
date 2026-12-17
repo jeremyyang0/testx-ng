@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock, RwLock};
 use std::time::Duration;
 use utoipa::ToSchema;
 
@@ -573,7 +573,13 @@ pub fn normalize_power_state(raw: &str) -> String {
     }
 }
 
+fn pooled_hci_http_clients() -> &'static RwLock<HashMap<(bool, u64, bool), reqwest::Client>> {
+    static CLIENTS: OnceLock<RwLock<HashMap<(bool, u64, bool), reqwest::Client>>> = OnceLock::new();
+    CLIENTS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 /// 禁用环境代理、支持自签证书开关，并强制 HTTP/1.1 Title-Case 请求头以完全兼容深信服 SCP 网关。
+/// 按 `(verify_ssl, timeout_secs, follow_redirects)` 复用全局长连接池，避免每次请求重建 TLS/TCP 握手。
 pub fn build_http_client(
     verify_ssl: bool,
     timeout: Duration,
@@ -585,16 +591,27 @@ pub fn build_http_client(
     } else {
         timeout
     };
+    let key = (verify_ssl, timeout.as_secs().max(1), follow_redirects);
+    if let Some(existing) = pooled_hci_http_clients().read().unwrap().get(&key).cloned() {
+        return existing;
+    }
+
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .http1_only()
         .http1_title_case_headers()
         .danger_accept_invalid_certs(!verify_ssl)
+        .connect_timeout(Duration::from_secs(8))
+        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
         .timeout(timeout);
     if !follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+    let mut map = pooled_hci_http_clients().write().unwrap();
+    map.entry(key).or_insert_with(|| client.clone()).clone()
 }
 
 #[derive(Debug)]

@@ -249,7 +249,7 @@ export function RunnerForm({
 
   const projectPoolMachines = useMemo(() => {
     const allowedCodes = selectedProject?.machine_codes || []
-    if (allowedCodes.length === 0) return machines
+    if (allowedCodes.length === 0) return []
     const codeSet = new Set(allowedCodes)
     return machines.filter((m) => codeSet.has(m.machine_code))
   }, [machines, selectedProject])
@@ -532,7 +532,11 @@ export function RunnerForm({
                 })}
               </div>
             ) : (
-              <div className="text-xs text-muted-foreground">暂无在线机器，可留空不限或通过右上角添加目标系统</div>
+              <div className="text-xs text-muted-foreground">
+                {selectedProject
+                  ? '该项目暂未关联测试机器，请先在「测试机器」中关联该项目'
+                  : '请先选择项目'}
+              </div>
             )}
             {selectedOS.length > 0 && (
               <div className="flex flex-wrap items-center gap-1 pt-0.5">

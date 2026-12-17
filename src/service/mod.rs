@@ -1,5 +1,6 @@
 pub mod agent_release_service;
 pub mod alert_service;
+pub mod allure_server;
 pub mod analytics_service;
 pub mod auth_service;
 pub mod bridge_service;
@@ -21,6 +22,7 @@ pub use agent_release_service::{
     MAX_AGENT_BINARY_BYTES,
 };
 pub use alert_service::AlertService;
+pub use allure_server::{aggregate_shards_to_allure_server, AllureServerOutcome};
 pub use analytics_service::AnalyticsService;
 pub use auth_service::{AuthClaims, AuthService};
 pub use bridge_service::{

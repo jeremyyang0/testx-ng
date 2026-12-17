@@ -37,6 +37,14 @@ export interface StageCommands {
   worker?: OSCommandSet
 }
 
+export type AggregateMode = 'allure_server' | 'command'
+
+export interface ReportAggregationConfig {
+  mode?: AggregateMode | string
+  allure_server_url?: string
+  allure_server_version?: string
+}
+
 export interface ExecutionSpec {
   shell?: string
   workdir?: string
@@ -46,6 +54,7 @@ export interface ExecutionSpec {
   batch_config?: BatchWorkerConfig
   setup?: OSCommandSet
   teardown?: OSCommandSet
+  aggregate_config?: ReportAggregationConfig
   commands?: StageCommands
 }
 
@@ -329,11 +338,38 @@ export interface LogItem {
 }
 
 export interface LogBatch {
+  id?: number
   task_id: string
   execution_id: string
   machine_code: string
   session_id: string
   items: LogItem[]
+}
+
+export interface TaskPageResponse {
+  items: Task[]
+  total: number
+  page: number
+  page_size: number
+  active_count: number
+  failure_analyses?: Record<string, FailureAnalysis>
+}
+
+export interface CasePageResponse {
+  items: CaseResult[]
+  total: number
+  page: number
+  page_size: number
+  machine_codes: string[]
+}
+
+export interface LogPageResponse {
+  items: LogBatch[]
+  total_batches: number
+  first_id?: number | null
+  last_id?: number | null
+  has_more_before: boolean
+  machine_codes: string[]
 }
 
 export interface ShardMeta {

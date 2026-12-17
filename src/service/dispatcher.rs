@@ -13,8 +13,9 @@ use crate::hci::ensure_rustls_provider;
 use crate::service::bridge_service::clone_clean_string_map;
 use crate::service::framework_service::{render_command_template, render_env_map};
 use crate::service::{
-    inject_credentials_into_repo_url, resolve_execution_commands_with_extra, CredentialService,
-    NotifierService, ResolvedCommands, TokenService,
+    aggregate_shards_to_allure_server, inject_credentials_into_repo_url,
+    resolve_execution_commands_with_extra, AllureServerOutcome, CredentialService, NotifierService,
+    ResolvedCommands, TokenService,
 };
 use crate::store::Store;
 
@@ -33,7 +34,8 @@ pub struct Dispatcher {
     wake: Arc<Notify>,
     hci_wake: RwLock<Option<WakeFn>>,
     reconcile_mu: Mutex<()>,
-    collector_allocs: RwLock<HashMap<String, String>>,
+    collector_allocs: Arc<RwLock<HashMap<String, String>>>,
+    server_aggregating: Arc<RwLock<HashSet<String>>>,
 }
 
 impl Dispatcher {
@@ -65,7 +67,8 @@ impl Dispatcher {
             wake: Arc::new(Notify::new()),
             hci_wake: RwLock::new(None),
             reconcile_mu: Mutex::new(()),
-            collector_allocs: RwLock::new(HashMap::new()),
+            collector_allocs: Arc::new(RwLock::new(HashMap::new())),
+            server_aggregating: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
@@ -248,6 +251,46 @@ impl Dispatcher {
                 continue;
             }
 
+            // 报告合并失败不算任务失败：aggregator 心跳超时仍按用例统计收敛为 completed
+            if role == "aggregator" {
+                if let Ok(mut task) = self.repo.get_task(&task_id).await {
+                    if !domain::is_terminal_task_status(&task.status) {
+                        let (total, passed, failed, errored, skipped) =
+                            self.resolve_case_counts(&task).await;
+                        task.total_cases = total;
+                        task.passed_cases = passed;
+                        task.failed_cases = failed;
+                        task.error_cases = errored;
+                        task.skipped_cases = skipped;
+                        task.status = "completed".to_string();
+                        task.result = if failed > 0 || errored > 0 {
+                            "failed".to_string()
+                        } else {
+                            "passed".to_string()
+                        };
+                        task.progress = 100;
+                        task.summary = format!(
+                            "共 {total} 条用例：通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}；报告合并失败（不影响任务结果）：聚合执行机 {machine_code} 心跳超时"
+                        );
+                        task.completed_at = Some(now);
+                        let tid = task.id.clone();
+                        let _ = self.repo.update_task(task.clone()).await;
+                        let _ = self
+                            .tokens
+                            .revoke_task(&tid, "aggregator_heartbeat_timeout")
+                            .await;
+                        self.collector_allocs.write().unwrap().remove(&tid);
+                        self.notify_terminal(task).await;
+                        warn!(
+                            task_id = %tid,
+                            machine_code = %machine_code,
+                            "Aggregator 心跳超时，报告合并失败但不影响任务完成状态"
+                        );
+                    }
+                }
+                continue;
+            }
+
             if let Ok(mut task) = self.repo.get_task(&task_id).await {
                 if !domain::is_terminal_task_status(&task.status) {
                     task.status = "error".to_string();
@@ -324,6 +367,7 @@ impl Dispatcher {
             let mut has_active_worker = false;
             let mut has_aggregator_alloc = false;
             let mut has_active_aggregator = false;
+            let mut aggregator_failure_reason = String::new();
             for a in &allocs {
                 if a.role == "worker" && is_allocation_active(&a.status) {
                     has_active_worker = true;
@@ -332,6 +376,10 @@ impl Dispatcher {
                     has_aggregator_alloc = true;
                     if is_allocation_active(&a.status) {
                         has_active_aggregator = true;
+                    } else if matches!(a.status.as_str(), "failed" | "cancelled")
+                        && !a.failure_reason.trim().is_empty()
+                    {
+                        aggregator_failure_reason = a.failure_reason.trim().to_string();
                     }
                 }
             }
@@ -341,30 +389,70 @@ impl Dispatcher {
             }
 
             if task.framework_snapshot.capabilities.shard_artifacts {
-                if has_active_aggregator {
+                if has_active_aggregator
+                    || self.server_aggregating.read().unwrap().contains(&task.id)
+                {
                     continue;
                 }
-                if !has_aggregator_alloc && self.has_aggregate_command(&task).await {
-                    let total = cases.len() as i32;
-                    task.total_cases = total;
-                    task.passed_cases = passed;
-                    task.failed_cases = failed;
-                    task.error_cases = errored;
-                    task.skipped_cases = skipped;
-                    if task.progress < 99 {
-                        task.progress = 99;
+                match self.resolve_aggregate_mode(&task).await {
+                    domain::EffectiveAggregateMode::AllureServer { url, version } => {
+                        if task.result_url.is_empty() {
+                            let inserted = self
+                                .server_aggregating
+                                .write()
+                                .unwrap()
+                                .insert(task.id.clone());
+                            if inserted {
+                                let total = cases.len() as i32;
+                                task.total_cases = total;
+                                task.passed_cases = passed;
+                                task.failed_cases = failed;
+                                task.error_cases = errored;
+                                task.skipped_cases = skipped;
+                                if task.progress < 99 {
+                                    task.progress = 99;
+                                }
+                                task.status = "aggregating".to_string();
+                                task.summary = format!(
+                                    "共 {total} 条用例已执行完毕（通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}），正在向 Allure 报告服务器生成报告..."
+                                );
+                                let tid = task.id.clone();
+                                let _ = self.repo.update_task(task).await;
+                                info!(
+                                    task_id = %tid,
+                                    allure_server_url = %url,
+                                    "全部用例已终态，启动平台内置 Allure 报告服务器聚合推送"
+                                );
+                                self.spawn_allure_server_aggregation(tid, url, version);
+                            }
+                            continue;
+                        }
                     }
-                    task.status = "aggregating".to_string();
-                    task.summary = format!(
-                        "共 {total} 条用例已执行完毕（通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}），正在聚合分片报告..."
-                    );
-                    let tid = task.id.clone();
-                    let _ = self.repo.update_task(task).await;
-                    info!(
-                        task_id = %tid,
-                        "全部用例已终态且配置了 aggregate 命令，转入后置聚合阶段"
-                    );
-                    continue;
+                    domain::EffectiveAggregateMode::Command => {
+                        if !has_aggregator_alloc {
+                            let total = cases.len() as i32;
+                            task.total_cases = total;
+                            task.passed_cases = passed;
+                            task.failed_cases = failed;
+                            task.error_cases = errored;
+                            task.skipped_cases = skipped;
+                            if task.progress < 99 {
+                                task.progress = 99;
+                            }
+                            task.status = "aggregating".to_string();
+                            task.summary = format!(
+                                "共 {total} 条用例已执行完毕（通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}），正在聚合分片报告..."
+                            );
+                            let tid = task.id.clone();
+                            let _ = self.repo.update_task(task).await;
+                            info!(
+                                task_id = %tid,
+                                "全部用例已终态且配置了 aggregate 命令，转入后置聚合阶段"
+                            );
+                            continue;
+                        }
+                    }
+                    domain::EffectiveAggregateMode::None => {}
                 }
             }
 
@@ -381,9 +469,19 @@ impl Dispatcher {
             task.error_cases = errored;
             task.skipped_cases = skipped;
             task.progress = 100;
-            task.summary = format!(
+            let base_summary = format!(
                 "共 {total} 条用例：通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}"
             );
+            task.summary = if has_aggregator_alloc
+                && task.result_url.is_empty()
+                && !aggregator_failure_reason.is_empty()
+            {
+                format!(
+                    "{base_summary}；报告合并失败（不影响任务结果）：{aggregator_failure_reason}"
+                )
+            } else {
+                base_summary
+            };
             task.completed_at = Some(now);
             let tid = task.id.clone();
             let result_label = task.result.clone();
@@ -434,8 +532,15 @@ impl Dispatcher {
                 continue;
             };
 
-            // 后置聚合阶段：派发 1 台空闲机以 role=aggregator + dispatch_mode=oneshot 执行 commands.aggregate
+            // 后置聚合阶段：仅 command 聚合模式需要派发 1 台空闲机以 role=aggregator + dispatch_mode=oneshot 执行 commands.aggregate
             if task.status == "aggregating" {
+                let effective_mode = fw
+                    .execution_spec
+                    .merge_with(&proj.execution_spec_override)
+                    .effective_aggregate_mode();
+                if !matches!(effective_mode, domain::EffectiveAggregateMode::Command) {
+                    continue;
+                }
                 let all_task_allocs = self
                     .repo
                     .list_allocations_by_task(&task.id)
@@ -444,10 +549,14 @@ impl Dispatcher {
                 if all_task_allocs.iter().any(|a| a.role == "aggregator") {
                     continue;
                 }
+                let mut eligible_count = 0usize;
+                let mut resolve_failed_count = 0usize;
+                let mut last_resolve_err = String::new();
                 for m in &machines {
                     if !is_machine_eligible(m, &proj, &task, &busy_machines) {
                         continue;
                     }
+                    eligible_count += 1;
                     let mut cmds = match resolve_execution_commands_with_extra(
                         &fw,
                         &proj,
@@ -460,6 +569,8 @@ impl Dispatcher {
                     ) {
                         Ok(c) => c,
                         Err(err) => {
+                            resolve_failed_count += 1;
+                            last_resolve_err = err.to_string();
                             warn!(
                                 task_id = %task.id,
                                 machine = %m.machine_code,
@@ -538,6 +649,32 @@ impl Dispatcher {
                         "已向 PZAgent 派发后置聚合阶段 (aggregator)"
                     );
                     break;
+                }
+                // 所有可用候选执行机都无法解析 aggregate 命令时，不卡死在 aggregating，直接按用例结果收敛
+                if eligible_count > 0 && resolve_failed_count == eligible_count {
+                    let (total, passed, failed, errored, skipped) =
+                        self.resolve_case_counts(&task).await;
+                    task.total_cases = total;
+                    task.passed_cases = passed;
+                    task.failed_cases = failed;
+                    task.error_cases = errored;
+                    task.skipped_cases = skipped;
+                    task.status = "completed".to_string();
+                    task.result = if failed > 0 || errored > 0 {
+                        "failed".to_string()
+                    } else {
+                        "passed".to_string()
+                    };
+                    task.progress = 100;
+                    task.completed_at = Some(Utc::now());
+                    task.summary = format!(
+                        "共 {total} 条用例：通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}；报告合并失败（不影响任务结果）：{last_resolve_err}"
+                    );
+                    let tid = task.id.clone();
+                    let _ = self.repo.update_task(task.clone()).await;
+                    let _ = self.tokens.revoke_task(&tid, "task_completed").await;
+                    self.collector_allocs.write().unwrap().remove(&tid);
+                    self.notify_terminal(task).await;
                 }
                 continue;
             }
@@ -817,15 +954,163 @@ impl Dispatcher {
         }
     }
 
-    async fn has_aggregate_command(&self, task: &domain::Task) -> bool {
+    async fn resolve_aggregate_mode(&self, task: &domain::Task) -> domain::EffectiveAggregateMode {
         let Ok(fw) = self.repo.get_framework(&task.framework_name).await else {
-            return false;
+            return domain::EffectiveAggregateMode::None;
         };
         let mut spec = fw.execution_spec;
         if let Ok(proj) = self.repo.get_project(&task.project_id).await {
             spec = spec.merge_with(&proj.execution_spec_override);
         }
-        !spec.commands.aggregate.is_empty()
+        spec.effective_aggregate_mode()
+    }
+
+    async fn resolve_case_counts(&self, task: &domain::Task) -> (i32, i32, i32, i32, i32) {
+        if let Ok(cases) = self.repo.list_cases_by_task(&task.id).await {
+            if !cases.is_empty() {
+                let (mut passed, mut failed, mut errored, mut skipped) = (0, 0, 0, 0);
+                for c in &cases {
+                    match c.status.as_str() {
+                        "passed" => passed += 1,
+                        "failed" => failed += 1,
+                        "error" => errored += 1,
+                        "skipped" => skipped += 1,
+                        _ => {}
+                    }
+                }
+                return (cases.len() as i32, passed, failed, errored, skipped);
+            }
+        }
+        (
+            task.total_cases,
+            task.passed_cases,
+            task.failed_cases,
+            task.error_cases,
+            task.skipped_cases,
+        )
+    }
+
+    fn spawn_allure_server_aggregation(&self, task_id: String, server_url: String, version: String) {
+        let repo = Arc::clone(&self.repo);
+        let tokens = Arc::clone(&self.tokens);
+        let notifier = self.notifier.read().unwrap().clone();
+        let collector_allocs = Arc::clone(&self.collector_allocs);
+        let server_aggregating = Arc::clone(&self.server_aggregating);
+
+        tokio::spawn(async move {
+            struct Guard {
+                set: Arc<RwLock<HashSet<String>>>,
+                tid: String,
+            }
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.set.write().unwrap().remove(&self.tid);
+                }
+            }
+            let _guard = Guard {
+                set: server_aggregating,
+                tid: task_id.clone(),
+            };
+
+            let outcome =
+                aggregate_shards_to_allure_server(&repo, &task_id, &server_url, &version).await;
+
+            let Ok(mut task) = repo.get_task(&task_id).await else {
+                return;
+            };
+            if domain::is_terminal_task_status(&task.status) {
+                return;
+            }
+
+            let (total, passed, failed, errored, skipped) =
+                match repo.list_cases_by_task(&task_id).await {
+                    Ok(cases) if !cases.is_empty() => {
+                        let (mut p, mut f, mut e, mut s) = (0, 0, 0, 0);
+                        for c in &cases {
+                            match c.status.as_str() {
+                                "passed" => p += 1,
+                                "failed" => f += 1,
+                                "error" => e += 1,
+                                "skipped" => s += 1,
+                                _ => {}
+                            }
+                        }
+                        (cases.len() as i32, p, f, e, s)
+                    }
+                    _ => (
+                        task.total_cases,
+                        task.passed_cases,
+                        task.failed_cases,
+                        task.error_cases,
+                        task.skipped_cases,
+                    ),
+                };
+
+            let base_summary = format!(
+                "共 {total} 条用例：通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}"
+            );
+
+            // 报告合并失败不算任务失败：任务状态与通过/失败始终以用例结果为准
+            task.status = "completed".to_string();
+            task.result = if failed > 0 || errored > 0 {
+                "failed".to_string()
+            } else {
+                "passed".to_string()
+            };
+            task.total_cases = total;
+            task.passed_cases = passed;
+            task.failed_cases = failed;
+            task.error_cases = errored;
+            task.skipped_cases = skipped;
+            task.progress = 100;
+            task.completed_at = Some(Utc::now());
+
+            match outcome {
+                Ok(AllureServerOutcome::Published {
+                    url,
+                    shard_count,
+                    file_count,
+                }) => {
+                    if task.framework_snapshot.capabilities.report_link {
+                        task.result_url = url.clone();
+                    }
+                    task.summary = format!(
+                        "{base_summary}（已聚合 {shard_count} 份分片 / {file_count} 个文件并生成 Allure 报告）"
+                    );
+                    info!(
+                        task_id = %task_id,
+                        result_url = %url,
+                        shard_count,
+                        file_count,
+                        "Allure 报告服务器聚合完成"
+                    );
+                }
+                Ok(AllureServerOutcome::NoShards) => {
+                    task.summary = format!("{base_summary}（未收到 Allure 分片，未生成报告）");
+                    info!(
+                        task_id = %task_id,
+                        "任务未上传 allure_results 分片，跳过 Allure 报告服务器推送"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        task_id = %task_id,
+                        error = %err,
+                        "Allure 报告服务器聚合失败（不影响任务状态与结果）"
+                    );
+                    task.summary = format!(
+                        "{base_summary}；报告合并失败（不影响任务结果）：{err}"
+                    );
+                }
+            }
+
+            let _ = repo.update_task(task.clone()).await;
+            let _ = tokens.revoke_task(&task_id, "task_completed").await;
+            collector_allocs.write().unwrap().remove(&task_id);
+            if let Some(n) = notifier {
+                n.notify_task_terminal(task).await;
+            }
+        });
     }
 
     async fn post_execution_to_agent(&self, agent_url: &str, payload: &Value) -> Result<(), String> {
@@ -1039,9 +1324,7 @@ fn is_machine_eligible(
     {
         return false;
     }
-    if !proj.machine_codes.is_empty()
-        && !proj.machine_codes.iter().any(|code| code == &m.machine_code)
-    {
+    if !proj.machine_codes.iter().any(|code| code == &m.machine_code) {
         return false;
     }
     if !task.target_os_types.is_empty()
@@ -1072,9 +1355,7 @@ fn is_machine_potential_candidate(
     if !pref.is_empty() && desired == 1 && !m.machine_code.eq_ignore_ascii_case(pref) {
         return false;
     }
-    if !proj.machine_codes.is_empty()
-        && !proj.machine_codes.iter().any(|code| code == &m.machine_code)
-    {
+    if !proj.machine_codes.iter().any(|code| code == &m.machine_code) {
         return false;
     }
     if !task.target_os_types.is_empty()

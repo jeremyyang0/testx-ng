@@ -442,6 +442,7 @@ impl HCIService {
         let mut c = self.repo.get_hci_cluster(id).await?;
         self.apply_cluster_input(&mut c, input)?;
         reset_sangfor_scp_caches();
+        self.clone_service().invalidate_capacity_cache(id);
         let saved = self.repo.update_hci_cluster(c).await?;
         let mut list = self.attach_managed_summaries(vec![saved]).await;
         Ok(list.pop().unwrap_or_default())
@@ -480,6 +481,7 @@ impl HCIService {
             }
         }
         reset_sangfor_scp_caches();
+        self.clone_service().invalidate_capacity_cache(id);
         Ok(self.repo.delete_hci_cluster(id).await?)
     }
 

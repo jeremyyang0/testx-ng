@@ -263,7 +263,7 @@ export function MachineDetailDrawer({
                 <div className="space-y-1.5">
                   <Label className="inline-flex items-center gap-1">
                     关联项目（双向同步）
-                    <HelpTip content="勾选后将自动同步至对应项目的限定机器池；未勾任何项目时，所有未限定机器池的项目均可调度该机。" />
+                    <HelpTip content="勾选后将自动同步至对应项目的绑定机器池；未关联任何项目时，平台不会向该机分配测试任务。" />
                   </Label>
                   <div className="grid max-h-40 grid-cols-2 gap-1.5 overflow-y-auto rounded-lg border p-2.5">
                     {projects.map((p) => (

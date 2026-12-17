@@ -1,25 +1,30 @@
 mod common;
 
-use axum::extract::{Query, State};
+use axum::extract::ws::{Message as AxumWsMsg, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, TimeZone, Utc};
+use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Encrypt, RsaPrivateKey};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as TungMsg;
 
 use testx::domain;
 use testx::hci::{
-    build_ec2_auth_headers, delete_mock_vm, reset_mock_clusters, reset_sangfor_scp_caches,
-    rewrite_html_for_proxy, rsa_pkcs1v15_encrypt_hex, ClusterConfig, EC2SignProfile, Provider,
-    SangforSCPProvider,
+    build_ec2_auth_headers, build_rfb_fbur, build_rfb_key_event, delete_mock_vm,
+    extract_rfb_fbur_size, reset_mock_clusters, reset_sangfor_scp_caches, rewrite_html_for_proxy,
+    rsa_pkcs1v15_encrypt_hex, ClusterConfig, ConsoleProxyManager, ConsoleSession, EC2SignProfile,
+    Provider, SangforSCPProvider,
 };
 use testx::service::{AlertService, HCIClusterUpsertInput, HCIService};
 use testx::store::memory::MemoryStore;
@@ -193,6 +198,25 @@ async fn test_hci_auto_bind_mac_guard_external_delete_and_elastic_orchestration(
     m_idle.hci_idle_since = Some(old_idle);
     repo.upsert_machine(m_idle).await.unwrap();
 
+    // 未给 m-kylin-off 关联任何项目时，HCI 编排器不得唤醒该机，也不得为此腾挪关闭其他机
+    let preview_unbound = hci_svc
+        .preview_reconcile(&cluster.id)
+        .await
+        .expect("preview_reconcile unbound");
+    assert!(
+        preview_unbound.planned_boots.is_empty(),
+        "unbound machine must NOT be booted for a project"
+    );
+    assert!(
+        preview_unbound.planned_evictions.is_empty(),
+        "unbound machine must NOT trigger eviction"
+    );
+
+    // 将 m-kylin-off 关联到项目 p-1 后，编排器应规划腾挪 m-win-idle 并在次轮拉起 m-kylin-off
+    repo.set_machine_projects("m-kylin-off", &[proj.id.clone()])
+        .await
+        .unwrap();
+
     let preview = hci_svc
         .preview_reconcile(&cluster.id)
         .await
@@ -330,6 +354,179 @@ async fn test_console_proxy_html_rewrite_and_readonly_guard() {
     assert!(rewritten.contains(r#"<base href="/api/v1/machines/console-proxy/sid1/vnc/">"#));
     assert!(rewritten.contains(r#"src="/api/v1/machines/console-proxy/sid1/app.js""#));
     assert!(rewritten.contains("var RO=true;"));
+    assert!(rewritten.contains("__TESTX_CONSOLE_RO_MAP__"));
+    assert!(rewritten.contains("removeEventListener"));
+    assert!(rewritten.contains("window.frames"));
+    assert!(rewritten.contains("testx_console_blank_detected"));
+}
+
+#[test]
+fn test_rfb_fbur_parser_and_packet_builders() {
+    // 1. 单独 10 字节 FramebufferUpdateRequest
+    let single = build_rfb_fbur(true, 1920, 1080);
+    assert_eq!(single.len(), 10);
+    assert_eq!(extract_rfb_fbur_size(&single), Some((1920, 1080)));
+
+    // 2. 合并发送 SetPixelFormat(20B) + SetEncodings(4+8=12B) + FramebufferUpdateRequest(10B)
+    let mut batched = Vec::new();
+    batched.push(0u8);
+    batched.extend_from_slice(&[0u8; 19]);
+    batched.extend_from_slice(&[2, 0, 0, 2]);
+    batched.extend_from_slice(&[0u8; 8]);
+    batched.extend_from_slice(&build_rfb_fbur(false, 1280, 720));
+    assert_eq!(extract_rfb_fbur_size(&batched), Some((1280, 720)));
+
+    // 3. 截断帧或非 RFB 帧应返回 None（避免误注入破坏非 RFB 协议）
+    assert_eq!(extract_rfb_fbur_size(&single[..9]), None);
+    assert_eq!(extract_rfb_fbur_size(b"{\"hello\":\"world\"}"), None);
+
+    // 4. Shift_L KeyEvent 格式校验
+    let down = build_rfb_key_event(true, 0xFFE1);
+    assert_eq!(down, vec![4, 1, 0, 0, 0, 0, 0xFF, 0xE1]);
+}
+
+#[tokio::test]
+async fn test_console_ws_proxy_auto_refresh_and_wake_display_respects_readonly() {
+    // 模拟上游 VNC WebSocket 服务端：先发 RFB 握手头，随后记录客户端发来的所有二进制消息
+    let upstream_received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let upstream_router = Router::new()
+        .route(
+            "/websockify",
+            get(
+                |ws: WebSocketUpgrade, State(rec): State<Arc<Mutex<Vec<Vec<u8>>>>>| async move {
+                    ws.on_upgrade(move |mut sock| async move {
+                        let _ = sock
+                            .send(AxumWsMsg::Binary(b"RFB 003.008\n".to_vec().into()))
+                            .await;
+                        while let Some(Ok(msg)) = sock.next().await {
+                            if let AxumWsMsg::Binary(b) = msg {
+                                rec.lock().unwrap().push(b.to_vec());
+                            }
+                        }
+                    })
+                },
+            ),
+        )
+        .with_state(Arc::clone(&upstream_received));
+    let upstream_srv = common::TestServer::spawn(upstream_router).await;
+
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mgr = Arc::new(ConsoleProxyManager::new(Arc::clone(&repo)));
+    let sess = mgr
+        .create_session(
+            &domain::Machine {
+                machine_code: "m-rfb-1".to_string(),
+                hostname: "win-rfb".to_string(),
+                ..Default::default()
+            },
+            &domain::HCICluster {
+                base_url: upstream_srv.base_url.clone(),
+                verify_ssl: false,
+                ..Default::default()
+            },
+            &ConsoleSession {
+                url: format!("{}/vnc.html", upstream_srv.base_url),
+                protocol: "vnc".to_string(),
+                console_type: "novnc".to_string(),
+                expires_in: 600,
+                headers: BTreeMap::new(),
+            },
+            "u-1",
+            true, // 初始为观摩只读模式
+        )
+        .await
+        .expect("create_session");
+
+    // 挂载同源 WS 代理路由
+    let proxy_router = Router::new()
+        .route(
+            "/proxy/{sid}/{sub}",
+            get(
+                |ws: WebSocketUpgrade,
+                 Path((sid, sub)): Path<(String, String)>,
+                 headers: HeaderMap,
+                 State(m): State<Arc<ConsoleProxyManager>>| async move {
+                    m.serve_websocket(ws, sid, sub, None, headers).await
+                },
+            ),
+        )
+        .with_state(Arc::clone(&mgr));
+    let proxy_srv = common::TestServer::spawn(proxy_router).await;
+
+    let ws_url = format!(
+        "ws://{}:{}/proxy/{}/websockify",
+        proxy_srv.host, proxy_srv.port, sess.session_id
+    );
+    let (mut client_ws, _) = connect_async(&ws_url).await.expect("connect proxy ws");
+
+    // 1. 收到上游 RFB 握手头
+    let first = client_ws.next().await.unwrap().unwrap();
+    assert_eq!(first.into_data().as_ref(), b"RFB 003.008\n");
+
+    // 2. 模拟 noVNC 发送一次增量 FramebufferUpdateRequest (1280x720, incremental=1)
+    let inc_fbur = build_rfb_fbur(true, 1280, 720);
+    client_ws
+        .send(TungMsg::Binary(inc_fbur.clone().into()))
+        .await
+        .unwrap();
+
+    // 等待自动全帧刷新（+500ms）触发：上游应收到 incremental=0 的完整帧请求
+    let full_fbur = build_rfb_fbur(false, 1280, 720);
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    {
+        let rec = upstream_received.lock().unwrap();
+        assert!(
+            rec.iter().any(|m| m == &full_fbur),
+            "expected automatic non-incremental FramebufferUpdateRequest(0), got: {:?}",
+            *rec
+        );
+    }
+
+    // 3. 观摩只读模式下调用 wake_display=true -> 必须降级为纯只读刷新，绝不发送 Shift_L 按键
+    let delivered = mgr
+        .trigger_console_action(&sess.session_id, true)
+        .await
+        .unwrap();
+    assert!(delivered);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    {
+        let rec = upstream_received.lock().unwrap();
+        let shift_down = build_rfb_key_event(true, 0xFFE1);
+        assert!(
+            !rec.iter().any(|m| m == &shift_down),
+            "read-only mode must NEVER inject KeyEvent, got: {:?}",
+            *rec
+        );
+    }
+
+    // 4. 切换为交互控制模式后再触发 wake_display=true -> 必须发送 Shift_L down + up + 全帧刷新
+    mgr.heartbeat_session(&sess.session_id, Some(false))
+        .await
+        .expect("unlock read_only");
+    let delivered2 = mgr
+        .trigger_console_action(&sess.session_id, true)
+        .await
+        .unwrap();
+    assert!(delivered2);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    {
+        let rec = upstream_received.lock().unwrap();
+        let shift_down = build_rfb_key_event(true, 0xFFE1);
+        let shift_up = build_rfb_key_event(false, 0xFFE1);
+        assert!(
+            rec.iter().any(|m| m == &shift_down),
+            "interactive wake must send Shift_L down"
+        );
+        assert!(
+            rec.iter().any(|m| m == &shift_up),
+            "interactive wake must send Shift_L up"
+        );
+        assert!(
+            rec.last() == Some(&full_fbur),
+            "wake sequence must end with full-frame refresh, got last={:?}",
+            rec.last()
+        );
+    }
 }
 
 #[test]

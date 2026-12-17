@@ -87,6 +87,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0011_agent_releases.sql",
         include_str!("../../migrations/0011_agent_releases.sql"),
     ),
+    (
+        "0012_performance_indexes.sql",
+        include_str!("../../migrations/0012_performance_indexes.sql"),
+    ),
 ];
 
 /// 平台核心领域仓储抽象（PostgreSQL 与 Memory 双实现）。
@@ -217,6 +221,10 @@ pub trait Store: Send + Sync + 'static {
     async fn update_task(&self, task: domain::Task) -> StoreResult<()>;
     async fn delete_task(&self, id: &str) -> StoreResult<()>;
     async fn list_tasks(&self) -> StoreResult<Vec<domain::Task>>;
+    async fn list_tasks_page(
+        &self,
+        query: &domain::TaskPageQuery,
+    ) -> StoreResult<domain::TaskPageResult>;
     async fn list_tasks_by_template(&self, template_id: &str) -> StoreResult<Vec<domain::Task>>;
 
     async fn register_cases(
@@ -265,6 +273,11 @@ pub trait Store: Send + Sync + 'static {
         items: &[domain::CaseResult],
     ) -> StoreResult<(usize, usize, Vec<domain::CaseResult>)>;
     async fn list_cases_by_task(&self, task_id: &str) -> StoreResult<Vec<domain::CaseResult>>;
+    async fn list_cases_by_task_page(
+        &self,
+        task_id: &str,
+        query: &domain::CasePageQuery,
+    ) -> StoreResult<domain::CasePageResult>;
 
     // Shards
     async fn save_shard(
@@ -291,7 +304,16 @@ pub trait Store: Send + Sync + 'static {
 
     // Logs
     async fn append_log_batch(&self, batch: domain::LogBatch) -> StoreResult<i64>;
+    async fn append_log_batch_returning(
+        &self,
+        batch: domain::LogBatch,
+    ) -> StoreResult<(i64, Option<domain::LogBatch>)>;
     async fn list_logs_by_task(&self, task_id: &str) -> StoreResult<Vec<domain::LogBatch>>;
+    async fn query_logs_by_task(
+        &self,
+        task_id: &str,
+        query: &domain::LogQuery,
+    ) -> StoreResult<domain::LogPageResult>;
 
     // Git Credentials
     async fn create_git_credential(
@@ -335,6 +357,11 @@ pub trait Store: Send + Sync + 'static {
     ) -> StoreResult<domain::FailureAnalysis>;
     async fn get_failure_analysis(&self, task_id: &str) -> StoreResult<domain::FailureAnalysis>;
     async fn list_failure_analyses(&self) -> StoreResult<Vec<domain::FailureAnalysis>>;
+    async fn compute_analytics_overview(
+        &self,
+        days: i32,
+        project_id: &str,
+    ) -> StoreResult<domain::AnalyticsOverview>;
 
     // RBAC Users, Roles, API Catalog & Casbin Rules
     async fn create_user(&self, user: domain::User) -> StoreResult<domain::User>;

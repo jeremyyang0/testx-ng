@@ -1,6 +1,7 @@
 mod agent_releases;
 mod hci_and_alerts;
 mod ops;
+mod queries;
 mod rbac;
 
 use async_trait::async_trait;
@@ -29,7 +30,9 @@ pub struct PostgresStore {
 impl PostgresStore {
     pub async fn connect(database_url: &str, shard_dir: &str) -> StoreResult<Self> {
         let pool = PgPoolOptions::new()
-            .max_connections(20)
+            .max_connections(32)
+            .min_connections(2)
+            .idle_timeout(Duration::from_secs(300))
             .acquire_timeout(Duration::from_secs(10))
             .connect(database_url)
             .await
@@ -107,7 +110,7 @@ const MACHINE_SELECT_COLUMNS: &str = r#"
 	hci_last_error, hci_console_active_until, hci_template_id, hci_is_cloned, hci_name_locked
 "#;
 
-const TASK_SELECT_COLUMNS: &str = r#"
+pub(crate) const TASK_SELECT_COLUMNS: &str = r#"
 	id, name, description, template_id, project_id, framework_name, framework_snapshot, status, queue_state,
 	result, progress, summary, error_message, result_url, framework_finalized,
 	execution_mode, parallelism, preferred_machine_code, target_os_types, branch, params, extra_cli_args,
@@ -1095,6 +1098,13 @@ impl Store for PostgresStore {
         rows.iter().map(scan_task_row).collect()
     }
 
+    async fn list_tasks_page(
+        &self,
+        query: &domain::TaskPageQuery,
+    ) -> StoreResult<domain::TaskPageResult> {
+        self.pg_list_tasks_page(query).await
+    }
+
     async fn list_tasks_by_template(&self, template_id: &str) -> StoreResult<Vec<domain::Task>> {
         let sql = format!(
             "SELECT {TASK_SELECT_COLUMNS} FROM tasks WHERE template_id = $1 ORDER BY created_at DESC"
@@ -1115,19 +1125,25 @@ impl Store for PostgresStore {
     ) -> StoreResult<(usize, usize, String)> {
         let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
         let mut registered: usize = 0;
-        for item in items {
+        for chunk in items.chunks(500) {
+            let case_ids: Vec<&str> = chunk.iter().map(|i| i.case_id.as_str()).collect();
+            let case_keys: Vec<&str> = chunk.iter().map(|i| i.case_key.as_str()).collect();
+            let display_names: Vec<&str> = chunk.iter().map(|i| i.display_name.as_str()).collect();
+            let est_secs: Vec<Option<f64>> = chunk.iter().map(|i| i.estimated_duration_secs).collect();
             let res = sqlx::query(
                 r#"
                 INSERT INTO task_cases (task_id, case_id, case_key, display_name, status, estimated_duration_secs)
-                VALUES ($1, $2, $3, $4, 'pending', $5)
+                SELECT $1, u.case_id, u.case_key, u.display_name, 'pending', u.estimated_duration_secs
+                FROM UNNEST($2::text[], $3::text[], $4::text[], $5::float8[])
+                    AS u(case_id, case_key, display_name, estimated_duration_secs)
                 ON CONFLICT (task_id, case_id) DO NOTHING
                 "#,
             )
             .bind(task_id)
-            .bind(&item.case_id)
-            .bind(&item.case_key)
-            .bind(&item.display_name)
-            .bind(item.estimated_duration_secs)
+            .bind(&case_ids)
+            .bind(&case_keys)
+            .bind(&display_names)
+            .bind(&est_secs)
             .execute(&mut *tx)
             .await
             .map_err(map_pg_err)?;
@@ -1704,6 +1720,14 @@ impl Store for PostgresStore {
         Ok(out)
     }
 
+    async fn list_cases_by_task_page(
+        &self,
+        task_id: &str,
+        query: &domain::CasePageQuery,
+    ) -> StoreResult<domain::CasePageResult> {
+        self.pg_list_cases_by_task_page(task_id, query).await
+    }
+
     // --- Shards ---
 
     async fn save_shard(
@@ -1914,16 +1938,25 @@ impl Store for PostgresStore {
     // --- Logs ---
 
     async fn append_log_batch(&self, batch: domain::LogBatch) -> StoreResult<i64> {
+        let (ack, _) = self.append_log_batch_returning(batch).await?;
+        Ok(ack)
+    }
+
+    async fn append_log_batch_returning(
+        &self,
+        mut batch: domain::LogBatch,
+    ) -> StoreResult<(i64, Option<domain::LogBatch>)> {
         if batch.items.is_empty() {
-            return Ok(0);
+            return Ok((0, None));
         }
         let start_seq = batch.items.first().map(|i| i.sequence).unwrap_or(0);
         let end_seq = batch.items.last().map(|i| i.sequence).unwrap_or(0);
-        sqlx::query(
+        let inserted_id: Option<i64> = sqlx::query_scalar(
             r#"
             INSERT INTO execution_log_batches (task_id, execution_id, machine_code, session_id, start_sequence, end_sequence, items)
             VALUES ($1,$2,$3,$4,$5,$6,$7)
             ON CONFLICT (session_id, start_sequence, end_sequence) DO NOTHING
+            RETURNING id
             "#,
         )
         .bind(&batch.task_id)
@@ -1933,16 +1966,22 @@ impl Store for PostgresStore {
         .bind(start_seq)
         .bind(end_seq)
         .bind(Json(to_json_value(&batch.items)))
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_pg_err)?;
-        Ok(end_seq)
+
+        if let Some(id) = inserted_id {
+            batch.id = id;
+            Ok((end_seq, Some(batch)))
+        } else {
+            Ok((end_seq, None))
+        }
     }
 
     async fn list_logs_by_task(&self, task_id: &str) -> StoreResult<Vec<domain::LogBatch>> {
         let rows = sqlx::query(
             r#"
-            SELECT task_id, execution_id, machine_code, session_id, items
+            SELECT id, task_id, execution_id, machine_code, session_id, items
             FROM execution_log_batches WHERE task_id = $1 ORDER BY id ASC
             "#,
         )
@@ -1953,6 +1992,7 @@ impl Store for PostgresStore {
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             out.push(domain::LogBatch {
+                id: r.try_get("id").map_err(map_pg_err)?,
                 task_id: r.try_get("task_id").map_err(map_pg_err)?,
                 execution_id: r.try_get("execution_id").map_err(map_pg_err)?,
                 machine_code: r.try_get("machine_code").map_err(map_pg_err)?,
@@ -1961,6 +2001,14 @@ impl Store for PostgresStore {
             });
         }
         Ok(out)
+    }
+
+    async fn query_logs_by_task(
+        &self,
+        task_id: &str,
+        query: &domain::LogQuery,
+    ) -> StoreResult<domain::LogPageResult> {
+        self.pg_query_logs_by_task(task_id, query).await
     }
 
     // --- Git Credentials ---
@@ -2055,6 +2103,14 @@ impl Store for PostgresStore {
 
     async fn list_failure_analyses(&self) -> StoreResult<Vec<domain::FailureAnalysis>> {
         self.pg_list_failure_analyses().await
+    }
+
+    async fn compute_analytics_overview(
+        &self,
+        days: i32,
+        project_id: &str,
+    ) -> StoreResult<domain::AnalyticsOverview> {
+        self.pg_compute_analytics_overview(days, project_id).await
     }
 
     // --- RBAC ---

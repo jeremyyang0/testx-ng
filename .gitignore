@@ -6,6 +6,8 @@
 .env
 web/node_modules/
 web/dist/
+docker/*/node_modules/
+docker/*/data/
 examples/*/node_modules/
 examples/*/test-results/
 examples/*/playwright-report/

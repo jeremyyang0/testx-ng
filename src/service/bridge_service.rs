@@ -3,13 +3,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
+use tokio::sync::broadcast;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::domain;
 use crate::hci::CloneService;
 use crate::service::open_run_service::derive_case_id;
-use crate::service::{Dispatcher, NotifierService, ServiceError, ServiceResult, TokenService};
+use crate::service::{
+    aggregate_shards_to_allure_server, AllureServerOutcome, Dispatcher, NotifierService,
+    ServiceError, ServiceResult, TokenService,
+};
 use crate::store::Store;
 
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
@@ -22,6 +26,7 @@ pub struct BridgeService {
     notifier: RwLock<Option<Arc<NotifierService>>>,
     hci_wake: RwLock<Option<WakeFn>>,
     hci_clone: RwLock<Option<Arc<CloneService>>>,
+    log_streams: RwLock<HashMap<String, broadcast::Sender<domain::LogBatch>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -119,6 +124,43 @@ impl BridgeService {
             notifier: RwLock::new(None),
             hci_wake: RwLock::new(None),
             hci_clone: RwLock::new(None),
+            log_streams: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// 订阅指定任务的实时日志广播通道（用于 SSE 毫秒级直推）。
+    pub fn subscribe_task_logs(&self, task_id: &str) -> broadcast::Receiver<domain::LogBatch> {
+        if let Some(tx) = self.log_streams.read().unwrap().get(task_id) {
+            return tx.subscribe();
+        }
+        let mut map = self.log_streams.write().unwrap();
+        let tx = map
+            .entry(task_id.to_string())
+            .or_insert_with(|| broadcast::channel(256).0);
+        tx.subscribe()
+    }
+
+    fn publish_task_log(&self, batch: domain::LogBatch) {
+        let task_id = batch.task_id.clone();
+        let should_prune = {
+            let map = self.log_streams.read().unwrap();
+            match map.get(&task_id) {
+                Some(tx) => {
+                    if tx.receiver_count() == 0 {
+                        true
+                    } else {
+                        let _ = tx.send(batch);
+                        false
+                    }
+                }
+                None => false,
+            }
+        };
+        if should_prune {
+            let mut map = self.log_streams.write().unwrap();
+            if map.get(&task_id).is_some_and(|tx| tx.receiver_count() == 0) {
+                map.remove(&task_id);
+            }
         }
     }
 
@@ -264,7 +306,10 @@ impl BridgeService {
             ));
         }
         proj.framework_name = fw.name;
-        Ok(self.repo.update_project(proj).await?)
+        let saved = self.repo.update_project(proj).await?;
+        self.notify_dispatcher();
+        self.notify_hci();
+        Ok(saved)
     }
 
     pub async fn delete_project(&self, id: &str) -> ServiceResult<()> {
@@ -325,6 +370,8 @@ impl BridgeService {
         let saved = self.repo.upsert_machine(m).await?;
         if let Some(pids) = input.project_ids {
             self.repo.set_machine_projects(machine_code, &pids).await?;
+            self.notify_dispatcher();
+            self.notify_hci();
         }
         Ok(self.enrich_machine("", saved).await.unwrap_or_default())
     }
@@ -471,6 +518,10 @@ impl BridgeService {
                 ok: true,
                 error: String::new(),
             });
+        }
+        if mode != "keep" && results.iter().any(|r| r.ok) {
+            self.notify_dispatcher();
+            self.notify_hci();
         }
         results
     }
@@ -814,6 +865,14 @@ impl BridgeService {
         Ok(self.repo.list_cases_by_task(task_id).await?)
     }
 
+    pub async fn list_cases_by_task_page(
+        &self,
+        task_id: &str,
+        query: &domain::CasePageQuery,
+    ) -> ServiceResult<domain::CasePageResult> {
+        Ok(self.repo.list_cases_by_task_page(task_id, query).await?)
+    }
+
     pub async fn list_allocations_by_task(
         &self,
         task_id: &str,
@@ -823,6 +882,14 @@ impl BridgeService {
 
     pub async fn list_logs_by_task(&self, task_id: &str) -> ServiceResult<Vec<domain::LogBatch>> {
         Ok(self.repo.list_logs_by_task(task_id).await?)
+    }
+
+    pub async fn query_logs_by_task(
+        &self,
+        task_id: &str,
+        query: &domain::LogQuery,
+    ) -> ServiceResult<domain::LogPageResult> {
+        Ok(self.repo.query_logs_by_task(task_id, query).await?)
     }
 
     pub async fn list_shards_by_task(
@@ -847,6 +914,13 @@ impl BridgeService {
 
     pub async fn list_tasks(&self) -> ServiceResult<Vec<domain::Task>> {
         Ok(self.repo.list_tasks().await?)
+    }
+
+    pub async fn list_tasks_page(
+        &self,
+        query: &domain::TaskPageQuery,
+    ) -> ServiceResult<domain::TaskPageResult> {
+        Ok(self.repo.list_tasks_page(query).await?)
     }
 
     pub async fn delete_task(&self, task_id: &str) -> ServiceResult<()> {
@@ -881,61 +955,112 @@ impl BridgeService {
         source_task_id: &str,
         case_keys: &[String],
     ) -> ServiceResult<domain::Task> {
-        let src = self.repo.get_task(source_task_id).await?;
-        if !src.framework_snapshot.capabilities.case_retry {
-            return Err(ServiceError::CapabilityDisabled);
-        }
-        let fw = self.repo.get_framework(&src.framework_name).await?;
+        let mode = if case_keys.is_empty() {
+            "failed"
+        } else {
+            "selected"
+        };
+        self.retry_task(source_task_id, case_keys, mode).await
+    }
 
-        let mut targets = Vec::new();
-        if case_keys.is_empty() {
-            let cases = self.repo.list_cases_by_task(&src.id).await?;
-            for c in cases {
-                if c.status == "failed" || c.status == "error" {
-                    targets.push(domain::RetryTarget {
-                        case_id: c.case_id,
-                        case_key: c.case_key,
-                    });
-                }
+    pub async fn retry_task(
+        &self,
+        source_task_id: &str,
+        case_keys: &[String],
+        mode: &str,
+    ) -> ServiceResult<domain::Task> {
+        let src = self.repo.get_task(source_task_id).await?;
+        let raw_mode = mode.trim().to_ascii_lowercase();
+        let cleaned_keys: Vec<String> = case_keys
+            .iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let effective_mode = if raw_mode.is_empty() {
+            if cleaned_keys.is_empty() {
+                "full"
+            } else {
+                "selected"
             }
         } else {
-            for key in case_keys {
-                let trimmed = key.trim();
-                if !trimmed.is_empty() {
-                    targets.push(domain::RetryTarget {
-                        case_id: String::new(),
-                        case_key: trimmed.to_string(),
-                    });
-                }
-            }
-        }
-        if targets.is_empty() {
-            return Err(ServiceError::InvalidInput("没有可重跑的目标用例".to_string()));
-        }
+            raw_mode.as_str()
+        };
 
-        let mut next_params = src.params.clone();
-        for clear_key in &fw.retry_config.clear_params {
-            next_params.remove(clear_key);
-        }
-        for p in &fw.params {
-            if p.clear_on_retry {
-                next_params.remove(&p.key);
+        let (next_params, targets) = match effective_mode {
+            "full" => (src.params.clone(), src.retry_targets.clone()),
+            "failed" | "selected" => {
+                if !src.framework_snapshot.capabilities.case_retry {
+                    return Err(ServiceError::CapabilityDisabled);
+                }
+                let fw = self.repo.get_framework(&src.framework_name).await?;
+                let mut targets = Vec::new();
+                if effective_mode == "failed" {
+                    let cases = self.repo.list_cases_by_task(&src.id).await?;
+                    for c in cases {
+                        if c.status == "failed" || c.status == "error" {
+                            targets.push(domain::RetryTarget {
+                                case_id: c.case_id,
+                                case_key: c.case_key,
+                            });
+                        }
+                    }
+                    if targets.is_empty() {
+                        return Err(ServiceError::InvalidInput(
+                            "没有可重跑的失败或错误用例".to_string(),
+                        ));
+                    }
+                } else {
+                    for key in cleaned_keys {
+                        targets.push(domain::RetryTarget {
+                            case_id: String::new(),
+                            case_key: key,
+                        });
+                    }
+                    if targets.is_empty() {
+                        return Err(ServiceError::InvalidInput(
+                            "请选择至少一个要重跑的用例".to_string(),
+                        ));
+                    }
+                }
+
+                let mut next_params = src.params.clone();
+                for clear_key in &fw.retry_config.clear_params {
+                    next_params.remove(clear_key);
+                }
+                for p in &fw.params {
+                    if p.clear_on_retry {
+                        next_params.remove(&p.key);
+                    }
+                }
+                for (k, v) in &fw.retry_config.override_params {
+                    next_params.insert(k.clone(), v.clone());
+                }
+                let tp = fw.retry_config.target_param.trim();
+                if !tp.is_empty() {
+                    let keys: Vec<Value> = targets
+                        .iter()
+                        .map(|t| Value::String(t.case_key.clone()))
+                        .collect();
+                    next_params.insert(tp.to_string(), Value::Array(keys));
+                }
+                (next_params, targets)
             }
-        }
-        for (k, v) in &fw.retry_config.override_params {
-            next_params.insert(k.clone(), v.clone());
-        }
-        let tp = fw.retry_config.target_param.trim();
-        if !tp.is_empty() {
-            let keys: Vec<Value> = targets
-                .iter()
-                .map(|t| Value::String(t.case_key.clone()))
-                .collect();
-            next_params.insert(tp.to_string(), Value::Array(keys));
-        }
+            other => {
+                return Err(ServiceError::InvalidInput(format!(
+                    "不支持的重跑模式: {other}"
+                )));
+            }
+        };
+
+        let base_name = src.name.trim_end();
+        let next_name = if base_name.ends_with("(重跑)") {
+            base_name.to_string()
+        } else {
+            format!("{base_name} (重跑)")
+        };
 
         self.create_task(CreateTaskInput {
-            name: format!("{} (重跑)", src.name),
+            name: next_name,
             description: src.description,
             template_id: src.template_id,
             project_id: src.project_id,
@@ -1057,29 +1182,205 @@ impl BridgeService {
                 }
 
                 // standalone / master / aggregator 退出：按退出码兜底收敛
-                if !task.framework_finalized && !domain::is_terminal_task_status(&task.status) {
-                    let (status, result, msg) = domain::settle_from_process_exit(
-                        &task,
-                        &input.stage,
-                        input.exit_code,
-                        input.cancelled,
-                        input.timed_out,
-                        &input.error_message,
-                    );
-                    task.status = status.clone();
-                    task.result = result;
+                let is_aggregator = alloc_opt
+                    .as_ref()
+                    .is_some_and(|a| a.role == "aggregator")
+                    || task.status == "aggregating"
+                    || input.stage.eq_ignore_ascii_case("aggregate");
+
+                let agg_ok = input.exit_code == Some(0) && !input.cancelled && !input.timed_out;
+                let agg_fail_reason = if is_aggregator && !agg_ok && !input.cancelled {
+                    let msg = input.error_message.trim();
                     if !msg.is_empty() {
-                        task.error_message = msg;
+                        msg.to_string()
+                    } else if input.timed_out {
+                        "聚合命令执行超时".to_string()
+                    } else {
+                        format!("聚合命令执行失败 (exit_code={:?})", input.exit_code)
                     }
-                    task.completed_at = Some(now);
-                    if status == "completed" && task.progress < 100 {
-                        task.progress = 100;
+                } else {
+                    String::new()
+                };
+
+                let mut spawned_standalone_allure_agg = false;
+                if !task.framework_finalized && !domain::is_terminal_task_status(&task.status) {
+                    if is_aggregator {
+                        if input.cancelled {
+                            task.status = "cancelled".to_string();
+                            task.result = "failed".to_string();
+                            if !input.error_message.trim().is_empty() {
+                                task.error_message = input.error_message.trim().to_string();
+                            }
+                            task.completed_at = Some(now);
+                        } else {
+                            // 报告合并失败不算任务失败：始终按用例统计收敛为 completed + passed/failed
+                            let (total, passed, failed, errored, skipped) =
+                                match self.repo.list_cases_by_task(&task.id).await {
+                                    Ok(cases) if !cases.is_empty() => {
+                                        let (mut p, mut f, mut e, mut s) = (0, 0, 0, 0);
+                                        for c in &cases {
+                                            match c.status.as_str() {
+                                                "passed" => p += 1,
+                                                "failed" => f += 1,
+                                                "error" => e += 1,
+                                                "skipped" => s += 1,
+                                                _ => {}
+                                            }
+                                        }
+                                        (cases.len() as i32, p, f, e, s)
+                                    }
+                                    _ => (
+                                        task.total_cases,
+                                        task.passed_cases,
+                                        task.failed_cases,
+                                        task.error_cases,
+                                        task.skipped_cases,
+                                    ),
+                                };
+                            task.total_cases = total;
+                            task.passed_cases = passed;
+                            task.failed_cases = failed;
+                            task.error_cases = errored;
+                            task.skipped_cases = skipped;
+                            task.status = "completed".to_string();
+                            task.result = if failed > 0 || errored > 0 {
+                                "failed".to_string()
+                            } else {
+                                "passed".to_string()
+                            };
+                            task.progress = 100;
+                            task.completed_at = Some(now);
+                            let base_summary = format!(
+                                "共 {total} 条用例：通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}"
+                            );
+                            task.summary = if !agg_fail_reason.is_empty() {
+                                format!(
+                                    "{base_summary}；报告合并失败（不影响任务结果）：{agg_fail_reason}"
+                                )
+                            } else {
+                                base_summary
+                            };
+                        }
+                        let _ = self.repo.update_task(task.clone()).await;
+                        self.notify_terminal(task.clone()).await;
+                    } else {
+                        let (status, result, msg) = domain::settle_from_process_exit(
+                            &task,
+                            &input.stage,
+                            input.exit_code,
+                            input.cancelled,
+                            input.timed_out,
+                            &input.error_message,
+                        );
+
+                        // 单机模式启用了 shard_artifacts 且配置为 Allure Server 时，异步由平台推送报告且不阻断执行机释放
+                        let allure_srv_cfg = if !input.cancelled
+                            && task.framework_snapshot.capabilities.shard_artifacts
+                            && task.result_url.is_empty()
+                        {
+                            if let Ok(fw) = self.repo.get_framework(&task.framework_name).await {
+                                let mut spec = fw.execution_spec;
+                                if let Ok(proj) = self.repo.get_project(&task.project_id).await {
+                                    spec = spec.merge_with(&proj.execution_spec_override);
+                                }
+                                match spec.effective_aggregate_mode() {
+                                    domain::EffectiveAggregateMode::AllureServer { url, version } => {
+                                        Some((url, version))
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        if let Some((server_url, version)) = allure_srv_cfg {
+                            spawned_standalone_allure_agg = true;
+                            task.status = "aggregating".to_string();
+                            if task.progress < 99 {
+                                task.progress = 99;
+                            }
+                            let _ = self.repo.update_task(task.clone()).await;
+
+                            let repo = Arc::clone(&self.repo);
+                            let notifier = self.notifier.read().unwrap().clone();
+                            let tid = task.id.clone();
+                            tokio::spawn(async move {
+                                let outcome = aggregate_shards_to_allure_server(
+                                    &repo,
+                                    &tid,
+                                    &server_url,
+                                    &version,
+                                )
+                                .await;
+                                let Ok(mut t) = repo.get_task(&tid).await else {
+                                    return;
+                                };
+                                if domain::is_terminal_task_status(&t.status) {
+                                    return;
+                                }
+                                t.status = status.clone();
+                                t.result = result;
+                                if !msg.is_empty() {
+                                    t.error_message = msg;
+                                }
+                                t.completed_at = Some(Utc::now());
+                                if status == "completed" && t.progress < 100 {
+                                    t.progress = 100;
+                                }
+                                match outcome {
+                                    Ok(AllureServerOutcome::Published { url, .. }) => {
+                                        if t.framework_snapshot.capabilities.report_link {
+                                            t.result_url = url;
+                                        }
+                                    }
+                                    Ok(AllureServerOutcome::NoShards) => {}
+                                    Err(err) => {
+                                        let note = format!(
+                                            "报告合并失败（不影响任务结果）：{err}"
+                                        );
+                                        t.summary = if t.summary.trim().is_empty() {
+                                            note
+                                        } else {
+                                            format!("{}；{note}", t.summary.trim())
+                                        };
+                                    }
+                                }
+                                let _ = repo.update_task(t.clone()).await;
+                                if let Some(n) = notifier {
+                                    n.notify_task_terminal(t).await;
+                                }
+                            });
+                        } else {
+                            task.status = status.clone();
+                            task.result = result;
+                            if !msg.is_empty() {
+                                task.error_message = msg;
+                            }
+                            task.completed_at = Some(now);
+                            if status == "completed" && task.progress < 100 {
+                                task.progress = 100;
+                            }
+                            let _ = self.repo.update_task(task.clone()).await;
+                            self.notify_terminal(task.clone()).await;
+                        }
                     }
-                    let _ = self.repo.update_task(task.clone()).await;
-                    self.notify_terminal(task.clone()).await;
                 }
                 if let Some(mut alloc) = alloc_opt {
-                    alloc.status = "released".to_string();
+                    if is_aggregator && !agg_ok {
+                        alloc.status = if input.cancelled {
+                            "cancelled".to_string()
+                        } else {
+                            "failed".to_string()
+                        };
+                        if !agg_fail_reason.is_empty() {
+                            alloc.failure_reason = agg_fail_reason;
+                        }
+                    } else {
+                        alloc.status = "released".to_string();
+                    }
                     alloc.released_at = Some(now);
                     let _ = self.repo.update_allocation(alloc).await;
                 }
@@ -1090,7 +1391,11 @@ impl BridgeService {
                     m.hci_idle_since = Some(now);
                     let _ = self.repo.upsert_machine(m).await;
                 }
-                let _ = self.tokens.revoke_task(&task.id, "owner_exited").await;
+                if !spawned_standalone_allure_agg {
+                    let _ = self.tokens.revoke_task(&task.id, "owner_exited").await;
+                } else {
+                    let _ = self.tokens.revoke_task(&task.id, "standalone_exited").await;
+                }
                 self.notify_dispatcher();
                 self.notify_hci();
             }
@@ -1100,7 +1405,11 @@ impl BridgeService {
     }
 
     pub async fn append_log_batch(&self, batch: domain::LogBatch) -> ServiceResult<i64> {
-        Ok(self.repo.append_log_batch(batch).await?)
+        let (ack, saved) = self.repo.append_log_batch_returning(batch).await?;
+        if let Some(b) = saved {
+            self.publish_task_log(b);
+        }
+        Ok(ack)
     }
 }
 

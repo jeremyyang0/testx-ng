@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TestX NG · Dashboard 视觉风格方案对比器</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; overflow: hidden; font-family: 'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, sans-serif; background: #0f172a; color: #f8fafc; }
+
+    .bar {
+      height: 54px;
+      padding: 0 18px;
+      background: #0b1120;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      user-select: none;
+    }
+    .bar-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      white-space: nowrap;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: #f8fafc;
+    }
+    .bar-badge {
+      font-size: 10.5px;
+      padding: 2px 7px;
+      border-radius: 99px;
+      background: rgba(99, 102, 241, 0.22);
+      color: #a5b4fc;
+      font-weight: 600;
+    }
+    .tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow-x: auto;
+      padding: 2px 0;
+    }
+    .tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      background: rgba(255, 255, 255, 0.03);
+      color: #cbd5e1;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.14s ease;
+    }
+    .tab:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
+    .tab.active {
+      background: #1e293b;
+      border-color: #38bdf8;
+      color: #fff;
+      font-weight: 650;
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.3);
+    }
+    .dots { display: inline-flex; gap: 3px; }
+    .dots i { width: 9px; height: 9px; border-radius: 50%; display: block; border: 1px solid rgba(255,255,255,0.22); }
+
+    .bar-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+    .act-btn {
+      height: 32px;
+      padding: 0 11px;
+      border-radius: 7px;
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      background: rgba(255, 255, 255, 0.05);
+      color: #e2e8f0;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .act-btn:hover { background: rgba(255, 255, 255, 0.12); }
+
+    .frame-wrap {
+      height: calc(100vh - 54px);
+      width: 100%;
+      position: relative;
+      background: #0f172a;
+    }
+    iframe { width: 100%; height: 100%; border: 0; display: block; }
+
+    /* Compare overlay */
+    .compare-modal {
+      position: fixed;
+      inset: 54px 0 0 0;
+      background: rgba(11, 17, 32, 0.96);
+      backdrop-filter: blur(10px);
+      display: none;
+      overflow-y: auto;
+      padding: 28px 32px;
+      z-index: 40;
+    }
+    .compare-modal.open { display: block; }
+    .compare-head { max-width: 1240px; margin: 0 auto 20px; display: flex; justify-content: space-between; align-items: center; }
+    .compare-grid { max-width: 1240px; margin: 0 auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .c-card {
+      background: #131d31;
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 14px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .c-top { display: flex; justify-content: space-between; align-items: center; }
+    .c-title { font-size: 16px; font-weight: 700; }
+    .c-tag { font-size: 11px; padding: 3px 8px; border-radius: 99px; background: rgba(255,255,255,0.08); color: #cbd5e1; }
+    .c-desc { font-size: 13px; color: #94a3b8; line-height: 1.6; }
+    .c-swatches { display: flex; gap: 8px; flex-wrap: wrap; }
+    .c-sw { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: #cbd5e1; background: rgba(0,0,0,0.22); padding: 4px 8px; border-radius: 6px; font-family: Consolas, monospace; }
+    .c-sw b { width: 13px; height: 13px; border-radius: 3px; display: inline-block; border: 1px solid rgba(255,255,255,0.2); }
+    .c-meta { font-size: 12px; color: #cbd5e1; display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding-top: 8px; border-top: 1px solid rgba(148,163,184,0.12); }
+    .c-actions { display: flex; gap: 8px; margin-top: 4px; }
+    @media (max-width: 900px) { .compare-grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <div class="bar-title">
+      TestX NG 视觉方案挑选
+      <span class="bar-badge">5 套初版</span>
+    </div>
+
+    <div class="tabs" id="tabs">
+      <button class="tab active" data-src="v5-midnight-bento.html" onclick="selectPlan(this)">
+        <span class="dots"><i style="background:#090d16"></i><i style="background:#4cc38a"></i><i style="background:#7d8cf8"></i></span>
+        ★ 定制版 · 午夜微玻璃 Bento
+      </button>
+      <button class="tab" data-src="v1-indigo-porcelain.html" onclick="selectPlan(this)">
+        <span class="dots"><i style="background:#f7f9fc"></i><i style="background:#4353ff"></i><i style="background:#10b981"></i></span>
+        方案 A · 瓷白靛蓝
+      </button>
+      <button class="tab" data-src="v2-obsidian-cyan.html" onclick="selectPlan(this)">
+        <span class="dots"><i style="background:#0b111e"></i><i style="background:#22d3ee"></i><i style="background:#34d399"></i></span>
+        方案 B · 深空曜石
+      </button>
+      <button class="tab" data-src="v3-warm-terracotta.html" onclick="selectPlan(this)">
+        <span class="dots"><i style="background:#faf8f4"></i><i style="background:#c85a32"></i><i style="background:#2a7b5f"></i></span>
+        方案 C · 暖陶宣纸
+      </button>
+      <button class="tab" data-src="v4-midnight-slate.html" onclick="selectPlan(this)">
+        <span class="dots"><i style="background:#0f172a"></i><i style="background:#0d9488"></i><i style="background:#f1f5f9"></i></span>
+        方案 D · 深栏明境
+      </button>
+    </div>
+
+    <div class="bar-right">
+      <button class="act-btn" onclick="toggleCompare()">方案对比说明</button>
+      <a class="act-btn" id="open-new" href="v5-midnight-bento.html" target="_blank">新标签打开 ↗</a>
+    </div>
+  </div>
+
+  <div class="frame-wrap">
+    <iframe id="preview-frame" src="v5-midnight-bento.html" title="Dashboard Preview"></iframe>
+  </div>
+
+  <div class="compare-modal" id="compare-modal">
+    <div class="compare-head">
+      <div>
+        <h2 style="font-size:20px;font-weight:700;">4 套 Dashboard 视觉风格维度对比</h2>
+        <p style="font-size:13px;color:#94a3b8;margin-top:4px;">每一版内部顶部均带有「公共控件配色预览」切换按钮，可提前查看按钮、输入框、徽章、日志面板的联动效果。</p>
+      </div>
+      <button class="act-btn" onclick="toggleCompare()">关闭说明 ✕</button>
+    </div>
+
+    <div class="compare-grid">
+      <div class="c-card" style="grid-column:1 / -1;border-color:rgba(125,140,248,0.45);background:linear-gradient(135deg,#131b2e,#0f1625);">
+        <div class="c-top"><div class="c-title">★ 定制版 · 午夜微玻璃 Bento (Midnight Glass Bento)</div><span class="c-tag" style="background:rgba(76,195,138,0.16);color:#4cc38a;">按你分享的参考风格 1:1 定制</span></div>
+        <p class="c-desc">深邃午夜蓝炭画布 `#090D16` + 极细 1px 微玻璃卡片 + 克制的低饱和度护眼语义色（薄荷绿 `#4CC38A` / 长春花蓝 `#7D8CF8` / 暖琥珀 `#EB9F4E` / 陶土珊瑚红 `#E06D60`）+ 右上角唯一高对比度纯白主按钮。完美映射 TestX NG 5 项 KPI 微图表、分布式流水拓扑、柱线混合趋势图、测试机矩阵与动态流，并附带配套浅色切换验证。</p>
+        <div class="c-swatches">
+          <span class="c-sw"><b style="background:#090d16"></b>#090D16 画布</span>
+          <span class="c-sw"><b style="background:#141c2b"></b>#141C2B 玻璃卡</span>
+          <span class="c-sw"><b style="background:#f8fafc"></b>#F8FAFC 纯白主按钮</span>
+          <span class="c-sw"><b style="background:#4cc38a"></b>#4CC38A 通过</span>
+          <span class="c-sw"><b style="background:#7d8cf8"></b>#7D8CF8 运行中</span>
+          <span class="c-sw"><b style="background:#eb9f4e"></b>#EB9F4E 抖动/警告</span>
+          <span class="c-sw"><b style="background:#e06d60"></b>#E06D60 失败</span>
+        </div>
+        <div class="c-actions"><button class="act-btn" onclick="jumpPlan('v5-midnight-bento.html')">切换预览定制版</button></div>
+      </div>
+
+      <div class="c-card">
+        <div class="c-top"><div class="c-title">方案 A · 瓷白靛蓝 (Indigo Porcelain)</div><span class="c-tag">现代云端精密风</span></div>
+        <p class="c-desc">清透冷瓷白画布搭配理性深靛蓝主色，卡片带微弥散投影与细腻冷灰描边，气质接近 Stripe / Linear 浅色模式。视觉通透、信息层级分明，高频办公最耐看。</p>
+        <div class="c-swatches">
+          <span class="c-sw"><b style="background:#4353ff"></b>#4353FF 主色</span>
+          <span class="c-sw"><b style="background:#f7f9fc"></b>#F7F9FC 画布</span>
+          <span class="c-sw"><b style="background:#0d9f6e"></b>#0D9F6E 成功</span>
+          <span class="c-sw"><b style="background:#e53955"></b>#E53955 失败</span>
+        </div>
+        <div class="c-meta">
+          <span>圆角：卡片 14px / 控件 9px</span>
+          <span>侧边栏：浅灰白 #F1F4F9</span>
+          <span>按钮风格：靛蓝微光立体</span>
+          <span>适合：日常全天候工程研发</span>
+        </div>
+        <div class="c-actions"><button class="act-btn" onclick="jumpPlan('v1-indigo-porcelain.html')">切换预览方案 A</button></div>
+      </div>
+
+      <div class="c-card">
+        <div class="c-top"><div class="c-title">方案 B · 深空曜石 (Obsidian Cyan)</div><span class="c-tag">运维监控指挥台</span></div>
+        <p class="c-desc">暗黑石板炭底 + 极细工程点阵纹理 + 电光青遥测高亮，玻璃顶边反光卡片搭配迷你 KPI 折线。科技感与大屏投屏辨识度极强，贴合 DevOps / Grafana 氛围。</p>
+        <div class="c-swatches">
+          <span class="c-sw"><b style="background:#22d3ee"></b>#22D3EE 主色</span>
+          <span class="c-sw"><b style="background:#0b111e"></b>#0B111E 画布</span>
+          <span class="c-sw"><b style="background:#34d399"></b>#34D399 成功</span>
+          <span class="c-sw"><b style="background:#fb7185"></b>#FB7185 失败</span>
+        </div>
+        <div class="c-meta">
+          <span>圆角：卡片 12px / 控件 8px</span>
+          <span>侧边栏：极深炭蓝 #070B14</span>
+          <span>按钮风格：电光青渐变高对比</span>
+          <span>适合：大屏监控 / 偏爱暗色 IDE</span>
+        </div>
+        <div class="c-actions"><button class="act-btn" onclick="jumpPlan('v2-obsidian-cyan.html')">切换预览方案 B</button></div>
+      </div>
+
+      <div class="c-card">
+        <div class="c-top"><div class="c-title">方案 C · 暖陶宣纸 (Warm Terracotta)</div><span class="c-tag">温润极简工作室</span></div>
+        <p class="c-desc">承接 TestX 现有暖纸基因并重构升级：以温润象牙白、暖亚麻侧栏为底，用深墨炭主按钮 + 陶土红重点强调 + 松针绿成功色打破原本纯黑白单调感，极富高级品位且护眼。</p>
+        <div class="c-swatches">
+          <span class="c-sw"><b style="background:#c85a32"></b>#C85A32 陶土红</span>
+          <span class="c-sw"><b style="background:#1f1c18"></b>#1F1C18 深墨炭</span>
+          <span class="c-sw"><b style="background:#faf8f4"></b>#FAF8F4 暖纸</span>
+          <span class="c-sw"><b style="background:#2a7b5f"></b>#2A7B5F 松针绿</span>
+        </div>
+        <div class="c-meta">
+          <span>圆角：卡片 16px / 控件 10px</span>
+          <span>侧边栏：暖亚麻 #F2EDE5</span>
+          <span>按钮风格：深墨炭 / 陶红强调</span>
+          <span>适合：偏好温润设计感与独特性</span>
+        </div>
+        <div class="c-actions"><button class="act-btn" onclick="jumpPlan('v3-warm-terracotta.html')">切换预览方案 C</button></div>
+      </div>
+
+      <div class="c-card">
+        <div class="c-top"><div class="c-title">方案 D · 深栏明境 (Midnight Slate)</div><span class="c-tag">企业级双色控制台</span></div>
+        <p class="c-desc">深邃海军蓝侧边栏 + 亮白顶栏 + 雾灰主画布的经典企业级双色架构；KPI 卡片顶部色条清晰区分维度，孔雀青绿 + 钴蓝配色稳重利落，兼顾汇报观感与密集表格效率。</p>
+        <div class="c-swatches">
+          <span class="c-sw"><b style="background:#0f172a"></b>#0F172A 海军侧栏</span>
+          <span class="c-sw"><b style="background:#0d9488"></b>#0D9488 孔雀青</span>
+          <span class="c-sw"><b style="background:#2563eb"></b>#2563EB 钴蓝链接</span>
+          <span class="c-sw"><b style="background:#f1f5f9"></b>#F1F5F9 雾灰底</span>
+        </div>
+        <div class="c-meta">
+          <span>圆角：卡片 10px / 控件 7px</span>
+          <span>侧边栏：深海军蓝 #0F172A</span>
+          <span>按钮风格：稳重青绿扁平</span>
+          <span>适合：政企团队 / 高信息密度</span>
+        </div>
+        <div class="c-actions"><button class="act-btn" onclick="jumpPlan('v4-midnight-slate.html')">切换预览方案 D</button></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function selectPlan(btn) {
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      btn.classList.add('active');
+      const src = btn.dataset.src;
+      document.getElementById('preview-frame').src = src;
+      document.getElementById('open-new').href = src;
+      document.getElementById('compare-modal').classList.remove('open');
+    }
+    function jumpPlan(src) {
+      const btn = document.querySelector(`.tab[data-src="${src}"]`);
+      if (btn) selectPlan(btn);
+    }
+    function toggleCompare() {
+      document.getElementById('compare-modal').classList.toggle('open');
+    }
+  </script>
+</body>
+</html>

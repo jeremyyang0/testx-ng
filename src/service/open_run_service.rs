@@ -228,35 +228,69 @@ impl OpenRunService {
         }
 
         let now = Utc::now();
-        task.status = input.status.clone();
-        task.framework_finalized = true;
-        task.completed_at = Some(now);
-        if !input.summary.trim().is_empty() {
-            task.summary = input.summary.trim().to_string();
-        }
-        if !input.error_message.trim().is_empty() {
-            task.error_message = input.error_message.trim().to_string();
-        }
+        let is_aggregator = tok.role == "aggregator";
+        let agg_reported_failure = is_aggregator
+            && !input.status.eq_ignore_ascii_case("completed")
+            && !input.status.eq_ignore_ascii_case("cancelled");
 
-        if !input.result.trim().is_empty() {
-            task.result = input.result.trim().to_string();
-        } else if task.framework_snapshot.capabilities.case_results {
-            if task.failed_cases > 0
-                || task.error_cases > 0
-                || input.status == "failed"
-                || input.status == "error"
-            {
-                task.result = "failed".to_string();
+        if agg_reported_failure {
+            // 报告合并失败不算任务失败：强制按用例统计收敛为 completed + passed/failed
+            task.status = "completed".to_string();
+            task.framework_finalized = true;
+            task.completed_at = Some(now);
+            task.result = if task.failed_cases > 0 || task.error_cases > 0 {
+                "failed".to_string()
             } else {
-                task.result = "passed".to_string();
-            }
-        } else if input.status == "completed" {
-            task.result = "passed".to_string();
-        } else {
-            task.result = input.status.clone();
-        }
-        if task.status == "completed" && task.progress < 100 {
+                "passed".to_string()
+            };
             task.progress = 100;
+            let fail_detail = if !input.error_message.trim().is_empty() {
+                input.error_message.trim().to_string()
+            } else if !input.summary.trim().is_empty() {
+                input.summary.trim().to_string()
+            } else {
+                format!("聚合节点上报状态 {}", input.status)
+            };
+            let base_summary = format!(
+                "共 {} 条用例：通过 {}，失败 {}，错误 {}，跳过 {}",
+                task.total_cases,
+                task.passed_cases,
+                task.failed_cases,
+                task.error_cases,
+                task.skipped_cases
+            );
+            task.summary = format!("{base_summary}；报告合并失败（不影响任务结果）：{fail_detail}");
+        } else {
+            task.status = input.status.clone();
+            task.framework_finalized = true;
+            task.completed_at = Some(now);
+            if !input.summary.trim().is_empty() {
+                task.summary = input.summary.trim().to_string();
+            }
+            if !input.error_message.trim().is_empty() {
+                task.error_message = input.error_message.trim().to_string();
+            }
+
+            if !is_aggregator && !input.result.trim().is_empty() {
+                task.result = input.result.trim().to_string();
+            } else if task.framework_snapshot.capabilities.case_results {
+                if task.failed_cases > 0
+                    || task.error_cases > 0
+                    || (!is_aggregator
+                        && (input.status == "failed" || input.status == "error"))
+                {
+                    task.result = "failed".to_string();
+                } else {
+                    task.result = "passed".to_string();
+                }
+            } else if input.status == "completed" {
+                task.result = "passed".to_string();
+            } else {
+                task.result = input.status.clone();
+            }
+            if task.status == "completed" && task.progress < 100 {
+                task.progress = 100;
+            }
         }
 
         let task_id = task.id.clone();

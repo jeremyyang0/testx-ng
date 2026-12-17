@@ -56,12 +56,11 @@ export function TaskActions({
   const canRetry = can('post/api/v1/tasks/{task_id}/retry')
   const canDelete = can('delete/api/v1/tasks/{task_id}')
   const canSaveFailure = can('put/api/v1/tasks/{id}/failure-analysis')
-  const hasFailedCases = (task.failed_cases || 0) + (task.error_cases || 0) > 0
   const reportHref = caps?.report_link ? safeHref(task.result_url) : undefined
 
   const labels = {
     cancel: '取消任务',
-    retry: '重跑失败/错误用例',
+    retry: '重跑任务',
     delete: '删除任务',
   }
 
@@ -73,8 +72,8 @@ export function TaskActions({
             <CircleStop className="size-4" />
           </IconButton>
         )}
-        {terminal && caps?.case_retry && canRetry && hasFailedCases && (
-          <IconButton label="重跑失败/错误" onClick={() => setAction('retry')}>
+        {terminal && canRetry && (
+          <IconButton label="重跑任务" onClick={() => setAction('retry')}>
             <RotateCcw className="size-4" />
           </IconButton>
         )}
@@ -120,7 +119,7 @@ export function TaskActions({
             return
           }
           if (action === 'retry') {
-            const next = await api.retryTaskCases(task.id, [])
+            const next = await api.retryTaskCases(task.id, [], 'full')
             toast.success('重跑任务已创建')
             refresh()
             if (next?.id) navigate(`/test/execution/${next.id}`)

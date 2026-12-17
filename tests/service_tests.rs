@@ -14,7 +14,8 @@ use testx::domain;
 use testx::service::{
     build_bridge_execution_payload, resolve_execution_commands,
     resolve_execution_commands_with_extra, BridgeService, CreateTaskInput, Dispatcher, FinishInput,
-    FrameworkService, LifecycleInput, OpenRunService, TemplateService, TokenService,
+    FrameworkService, LifecycleInput, OpenRunService, ServiceError, TemplateService, TokenService,
+    UpdateMachineInput,
 };
 use testx::store::memory::MemoryStore;
 use testx::store::Store;
@@ -511,6 +512,7 @@ async fn test_platform_native_xrun_aggregator_auto_orchestration() {
             name: "mr-demo".to_string(),
             framework_name: "markrunner-open".to_string(),
             support_distributed: true,
+            machine_codes: vec!["m-agg-1".to_string()],
             ..Default::default()
         })
         .await
@@ -871,6 +873,7 @@ async fn test_worker_failure_does_not_loop_same_machine_and_converges_to_error()
             name: "single-node-proj".to_string(),
             framework_name: "pytest-loop-guard".to_string(),
             support_distributed: true,
+            machine_codes: vec!["m-broken-1".to_string()],
             ..Default::default()
         })
         .await
@@ -1008,6 +1011,7 @@ async fn test_worker_failure_fails_over_collector_to_healthy_machine() {
             name: "failover-proj".to_string(),
             framework_name: "pytest-failover".to_string(),
             support_distributed: true,
+            machine_codes: vec!["m-a".to_string(), "m-b".to_string()],
             ..Default::default()
         })
         .await
@@ -1107,4 +1111,1115 @@ async fn test_worker_failure_fails_over_collector_to_healthy_machine() {
     assert_eq!(final_task.status, "error");
     assert!(final_task.error_message.contains("仓库鉴权失败"));
     assert_eq!(dispatched.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn test_allure_server_mode_aggregates_shards_and_backfills_url() {
+    use axum::extract::Multipart;
+    use std::io::Read as _;
+
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
+    let bridge_svc = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    let open_svc = Arc::new(OpenRunService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+
+    let uploaded_zip_bytes: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let uploaded_zip_ref = Arc::clone(&uploaded_zip_bytes);
+    let mock_allure_router = Router::new()
+        .route(
+            "/api/result",
+            post(move |mut mp: Multipart| {
+                let store = Arc::clone(&uploaded_zip_ref);
+                async move {
+                    while let Ok(Some(field)) = mp.next_field().await {
+                        if field.name() == Some("allure_results") {
+                            let bytes = field.bytes().await.unwrap();
+                            *store.lock().unwrap() = bytes.to_vec();
+                        }
+                    }
+                    (StatusCode::OK, Json(json!({ "uuid": "uuid-allure-1" })))
+                }
+            }),
+        )
+        .route(
+            "/api/report",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["uuid"], json!("uuid-allure-1"));
+                (
+                    StatusCode::OK,
+                    Json(json!({ "url": "http://10.0.10.121:8000/reports/uuid-allure-1" })),
+                )
+            }),
+        );
+    let mock_allure = common::TestServer::spawn(mock_allure_router).await;
+
+    let dispatched: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let mock_agent_router = Router::new()
+        .route(
+            "/api/v1/agent/executions",
+            post(
+                |State(log): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                    log.lock().unwrap().push(body);
+                    (StatusCode::ACCEPTED, Json(json!({"accepted": true})))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&dispatched));
+    let mock_agent = common::TestServer::spawn(mock_agent_router).await;
+
+    let disp = Arc::new(Dispatcher::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+        "http://127.0.0.1:8080/api/v1/open",
+        Duration::from_secs(30),
+    ));
+    bridge_svc.set_dispatcher(Arc::clone(&disp));
+    open_svc.set_dispatcher(Arc::clone(&disp));
+
+    fw_svc
+        .register(domain::Framework {
+            name: "mr-allure-srv".to_string(),
+            display_name: "MarkRunner Allure Server".to_string(),
+            is_active: true,
+            capabilities: domain::FrameworkCapabilities {
+                case_results: true,
+                case_retry: true,
+                report_link: true,
+                case_queue_distributed: true,
+                shard_artifacts: true,
+                ..Default::default()
+            },
+            execution_spec: domain::ExecutionSpec {
+                aggregate_config: domain::ReportAggregationConfig {
+                    mode: "allure_server".to_string(),
+                    allure_server_url: mock_allure.base_url.clone(),
+                    ..Default::default()
+                },
+                commands: domain::StageCommands {
+                    collect: domain::OSCommandSet {
+                        default: "markrunner run --testx-collect".to_string(),
+                        ..Default::default()
+                    },
+                    run: domain::OSCommandSet {
+                        default: "markrunner run --testx-allure-shard".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let proj = bridge_svc
+        .create_project(domain::Project {
+            name: "srv-demo".to_string(),
+            framework_name: "mr-allure-srv".to_string(),
+            support_distributed: true,
+            machine_codes: vec!["m-srv-1".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    bridge_svc
+        .register_machine(domain::Machine {
+            machine_code: "m-srv-1".to_string(),
+            hostname: "host-srv-1".to_string(),
+            os_type: "windows".to_string(),
+            arch: "amd64".to_string(),
+            advertise_host: mock_agent.host.clone(),
+            api_port: mock_agent.port as i32,
+            execution_status: "idle".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let task = bridge_svc
+        .create_task(CreateTaskInput {
+            name: "allure-srv-e2e".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    disp.reconcile_once().await;
+    let (w_tok_raw, w_alloc_id) = {
+        let log = dispatched.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        (
+            log[0]["run_token"].as_str().unwrap().to_string(),
+            log[0]["execution_id"].as_str().unwrap().to_string(),
+        )
+    };
+    let w_tok = tokens
+        .verify(&format!("Bearer {w_tok_raw}"), &task.id)
+        .await
+        .unwrap();
+
+    open_svc
+        .register_cases(
+            &w_tok,
+            vec![domain::CaseResult {
+                case_key: "tests/test_a.py::test_1".to_string(),
+                ..Default::default()
+            }],
+            true,
+        )
+        .await
+        .unwrap();
+    open_svc
+        .batch_upsert_cases(
+            &w_tok,
+            "",
+            vec![domain::CaseResult {
+                case_key: "tests/test_a.py::test_1".to_string(),
+                status: "passed".to_string(),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+
+    let shard1 = common::build_test_zip(&[
+        ("a-result.json", r#"{"uuid":"a","status":"passed"}"#),
+        ("client-env-10.0.0.1.properties", "10.0.0.1=Win11\n"),
+    ]);
+    let shard2 = common::build_test_zip(&[
+        ("b-result.json", r#"{"uuid":"b","status":"passed"}"#),
+        ("client-env-10.0.0.2.properties", "10.0.0.2=Ubuntu22\n"),
+    ]);
+    open_svc
+        .save_shard(&w_tok, "allure_results", "s1.zip", "b1", &shard1)
+        .await
+        .unwrap();
+    open_svc
+        .save_shard(&w_tok, "allure_results", "s2.zip", "b2", &shard2)
+        .await
+        .unwrap();
+
+    bridge_svc
+        .handle_execution_lifecycle(LifecycleInput {
+            execution_id: w_alloc_id,
+            task_id: task.id.clone(),
+            machine_code: "m-srv-1".to_string(),
+            phase: "exited".to_string(),
+            stage: "run".to_string(),
+            exit_code: Some(0),
+            batches_completed: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 触发对账：由平台异步聚合推送至 Allure Server，不向执行机派发 aggregator
+    disp.reconcile_once().await;
+
+    let mut final_task = bridge_svc.get_task(&task.id).await.unwrap();
+    for _ in 0..50 {
+        if domain::is_terminal_task_status(&final_task.status) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        final_task = bridge_svc.get_task(&task.id).await.unwrap();
+    }
+
+    assert_eq!(dispatched.lock().unwrap().len(), 1, "Allure Server 模式不应派发 aggregator 执行机");
+    assert_eq!(final_task.status, "completed");
+    assert_eq!(final_task.result, "passed");
+    assert_eq!(
+        final_task.result_url,
+        "http://10.0.10.121:8000/reports/uuid-allure-1"
+    );
+
+    let merged_bytes = uploaded_zip_bytes.lock().unwrap().clone();
+    assert!(!merged_bytes.is_empty());
+    let mut za = zip::ZipArchive::new(std::io::Cursor::new(merged_bytes)).unwrap();
+    let mut env_content = String::new();
+    let mut has_a = false;
+    let mut has_b = false;
+    for i in 0..za.len() {
+        let mut f = za.by_index(i).unwrap();
+        match f.name() {
+            "a-result.json" => has_a = true,
+            "b-result.json" => has_b = true,
+            "environment.properties" => {
+                f.read_to_string(&mut env_content).unwrap();
+            }
+            _ => {}
+        }
+    }
+    assert!(has_a && has_b, "merged zip should contain both shard results");
+    assert!(env_content.contains("10.0.0.1=Win11"));
+    assert!(env_content.contains("10.0.0.2=Ubuntu22"));
+}
+
+#[tokio::test]
+async fn test_allure_server_failure_does_not_fail_task() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
+    let bridge_svc = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    let open_svc = Arc::new(OpenRunService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+
+    let broken_allure = common::TestServer::spawn(Router::new().route(
+        "/api/result",
+        post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "allure server boom") }),
+    ))
+    .await;
+
+    let dispatched: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let mock_agent = common::TestServer::spawn(
+        Router::new()
+            .route(
+                "/api/v1/agent/executions",
+                post(
+                    |State(log): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                        log.lock().unwrap().push(body);
+                        (StatusCode::ACCEPTED, Json(json!({"accepted": true})))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&dispatched)),
+    )
+    .await;
+
+    let disp = Arc::new(Dispatcher::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+        "http://127.0.0.1:8080/api/v1/open",
+        Duration::from_secs(30),
+    ));
+    bridge_svc.set_dispatcher(Arc::clone(&disp));
+    open_svc.set_dispatcher(Arc::clone(&disp));
+
+    fw_svc
+        .register(domain::Framework {
+            name: "mr-allure-fail".to_string(),
+            display_name: "MR Allure Fail".to_string(),
+            is_active: true,
+            capabilities: domain::FrameworkCapabilities {
+                case_results: true,
+                report_link: true,
+                case_queue_distributed: true,
+                shard_artifacts: true,
+                ..Default::default()
+            },
+            execution_spec: domain::ExecutionSpec {
+                aggregate_config: domain::ReportAggregationConfig {
+                    mode: "allure_server".to_string(),
+                    allure_server_url: broken_allure.base_url.clone(),
+                    ..Default::default()
+                },
+                commands: domain::StageCommands {
+                    collect: domain::OSCommandSet {
+                        default: "pytest --collect-only".to_string(),
+                        ..Default::default()
+                    },
+                    run: domain::OSCommandSet {
+                        default: "pytest".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let proj = bridge_svc
+        .create_project(domain::Project {
+            name: "fail-agg-proj".to_string(),
+            framework_name: "mr-allure-fail".to_string(),
+            support_distributed: true,
+            machine_codes: vec!["m-fail-1".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    bridge_svc
+        .register_machine(domain::Machine {
+            machine_code: "m-fail-1".to_string(),
+            hostname: "host-f1".to_string(),
+            os_type: "linux".to_string(),
+            arch: "amd64".to_string(),
+            advertise_host: mock_agent.host.clone(),
+            api_port: mock_agent.port as i32,
+            execution_status: "idle".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let task = bridge_svc
+        .create_task(CreateTaskInput {
+            name: "allure-srv-fail".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    disp.reconcile_once().await;
+    let (w_tok_raw, w_alloc_id) = {
+        let log = dispatched.lock().unwrap();
+        (
+            log[0]["run_token"].as_str().unwrap().to_string(),
+            log[0]["execution_id"].as_str().unwrap().to_string(),
+        )
+    };
+    let w_tok = tokens
+        .verify(&format!("Bearer {w_tok_raw}"), &task.id)
+        .await
+        .unwrap();
+    open_svc
+        .register_cases(
+            &w_tok,
+            vec![domain::CaseResult {
+                case_key: "tests/test_ok.py::test_pass".to_string(),
+                ..Default::default()
+            }],
+            true,
+        )
+        .await
+        .unwrap();
+    open_svc
+        .batch_upsert_cases(
+            &w_tok,
+            "",
+            vec![domain::CaseResult {
+                case_key: "tests/test_ok.py::test_pass".to_string(),
+                status: "passed".to_string(),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+    let shard = common::build_test_zip(&[("r-result.json", r#"{"uuid":"r","status":"passed"}"#)]);
+    open_svc
+        .save_shard(&w_tok, "allure_results", "s.zip", "b1", &shard)
+        .await
+        .unwrap();
+
+    bridge_svc
+        .handle_execution_lifecycle(LifecycleInput {
+            execution_id: w_alloc_id,
+            task_id: task.id.clone(),
+            machine_code: "m-fail-1".to_string(),
+            phase: "exited".to_string(),
+            stage: "run".to_string(),
+            exit_code: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    disp.reconcile_once().await;
+
+    let mut final_task = bridge_svc.get_task(&task.id).await.unwrap();
+    for _ in 0..50 {
+        if domain::is_terminal_task_status(&final_task.status) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        final_task = bridge_svc.get_task(&task.id).await.unwrap();
+    }
+
+    assert_eq!(final_task.status, "completed");
+    assert_eq!(final_task.result, "passed");
+    assert!(final_task.result_url.is_empty());
+    assert!(final_task.summary.contains("报告合并失败"));
+}
+
+#[tokio::test]
+async fn test_command_aggregator_failure_does_not_fail_task() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
+    let bridge_svc = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    let open_svc = Arc::new(OpenRunService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+
+    let dispatched: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let mock_agent = common::TestServer::spawn(
+        Router::new()
+            .route(
+                "/api/v1/agent/executions",
+                post(
+                    |State(log): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                        log.lock().unwrap().push(body);
+                        (StatusCode::ACCEPTED, Json(json!({"accepted": true})))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&dispatched)),
+    )
+    .await;
+
+    let disp = Arc::new(Dispatcher::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+        "http://127.0.0.1:8080/api/v1/open",
+        Duration::from_secs(3),
+    ));
+    bridge_svc.set_dispatcher(Arc::clone(&disp));
+    open_svc.set_dispatcher(Arc::clone(&disp));
+
+    fw_svc
+        .register(domain::Framework {
+            name: "cmd-agg-fw".to_string(),
+            display_name: "Cmd Agg".to_string(),
+            is_active: true,
+            capabilities: domain::FrameworkCapabilities {
+                case_results: true,
+                report_link: true,
+                case_queue_distributed: true,
+                shard_artifacts: true,
+                ..Default::default()
+            },
+            execution_spec: domain::ExecutionSpec {
+                aggregate_config: domain::ReportAggregationConfig {
+                    mode: "command".to_string(),
+                    ..Default::default()
+                },
+                commands: domain::StageCommands {
+                    collect: domain::OSCommandSet {
+                        default: "pytest --collect-only".to_string(),
+                        ..Default::default()
+                    },
+                    run: domain::OSCommandSet {
+                        default: "pytest".to_string(),
+                        ..Default::default()
+                    },
+                    aggregate: domain::OSCommandSet {
+                        default: "my-custom-merge-report".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let proj = bridge_svc
+        .create_project(domain::Project {
+            name: "cmd-agg-proj".to_string(),
+            framework_name: "cmd-agg-fw".to_string(),
+            support_distributed: true,
+            machine_codes: vec!["m-cmd-1".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    bridge_svc
+        .register_machine(domain::Machine {
+            machine_code: "m-cmd-1".to_string(),
+            hostname: "host-cmd-1".to_string(),
+            os_type: "linux".to_string(),
+            arch: "amd64".to_string(),
+            advertise_host: mock_agent.host.clone(),
+            api_port: mock_agent.port as i32,
+            execution_status: "idle".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 场景 A：命令聚合进程非零退出 -> 任务仍为 completed + passed
+    let task_a = bridge_svc
+        .create_task(CreateTaskInput {
+            name: "cmd-agg-exit-fail".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    disp.reconcile_once().await;
+    let (w_tok_raw, w_alloc_id) = {
+        let log = dispatched.lock().unwrap();
+        let last = log.last().unwrap();
+        (
+            last["run_token"].as_str().unwrap().to_string(),
+            last["execution_id"].as_str().unwrap().to_string(),
+        )
+    };
+    let w_tok = tokens
+        .verify(&format!("Bearer {w_tok_raw}"), &task_a.id)
+        .await
+        .unwrap();
+    open_svc
+        .register_cases(
+            &w_tok,
+            vec![domain::CaseResult {
+                case_key: "test_a::t1".to_string(),
+                ..Default::default()
+            }],
+            true,
+        )
+        .await
+        .unwrap();
+    open_svc
+        .batch_upsert_cases(
+            &w_tok,
+            "",
+            vec![domain::CaseResult {
+                case_key: "test_a::t1".to_string(),
+                status: "passed".to_string(),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+    bridge_svc
+        .handle_execution_lifecycle(LifecycleInput {
+            execution_id: w_alloc_id,
+            task_id: task_a.id.clone(),
+            machine_code: "m-cmd-1".to_string(),
+            phase: "exited".to_string(),
+            stage: "run".to_string(),
+            exit_code: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    disp.reconcile_once().await;
+    let agg_alloc_id = {
+        let log = dispatched.lock().unwrap();
+        let last = log.last().unwrap();
+        assert_eq!(last["role"], json!("aggregator"));
+        last["execution_id"].as_str().unwrap().to_string()
+    };
+
+    bridge_svc
+        .handle_execution_lifecycle(LifecycleInput {
+            execution_id: agg_alloc_id.clone(),
+            task_id: task_a.id.clone(),
+            machine_code: "m-cmd-1".to_string(),
+            phase: "exited".to_string(),
+            stage: "aggregate".to_string(),
+            exit_code: Some(1),
+            error_message: "allure cli not found".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let final_a = bridge_svc.get_task(&task_a.id).await.unwrap();
+    assert_eq!(final_a.status, "completed");
+    assert_eq!(final_a.result, "passed");
+    assert!(final_a.summary.contains("报告合并失败"));
+    let alloc_a = repo.get_allocation(&agg_alloc_id).await.unwrap();
+    assert_eq!(alloc_a.status, "failed");
+
+    // 场景 B：aggregator 通过 /finish 上报 status=failed -> 任务仍为 completed + passed
+    let task_b = bridge_svc
+        .create_task(CreateTaskInput {
+            name: "cmd-agg-finish-fail".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    disp.reconcile_once().await;
+    let (w_tok_raw, w_alloc_id) = {
+        let log = dispatched.lock().unwrap();
+        let last = log.last().unwrap();
+        (
+            last["run_token"].as_str().unwrap().to_string(),
+            last["execution_id"].as_str().unwrap().to_string(),
+        )
+    };
+    let w_tok = tokens
+        .verify(&format!("Bearer {w_tok_raw}"), &task_b.id)
+        .await
+        .unwrap();
+    open_svc
+        .register_cases(
+            &w_tok,
+            vec![domain::CaseResult {
+                case_key: "test_b::t1".to_string(),
+                ..Default::default()
+            }],
+            true,
+        )
+        .await
+        .unwrap();
+    open_svc
+        .batch_upsert_cases(
+            &w_tok,
+            "",
+            vec![domain::CaseResult {
+                case_key: "test_b::t1".to_string(),
+                status: "passed".to_string(),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+    bridge_svc
+        .handle_execution_lifecycle(LifecycleInput {
+            execution_id: w_alloc_id,
+            task_id: task_b.id.clone(),
+            machine_code: "m-cmd-1".to_string(),
+            phase: "exited".to_string(),
+            stage: "run".to_string(),
+            exit_code: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    disp.reconcile_once().await;
+    let agg_tok_raw = {
+        let log = dispatched.lock().unwrap();
+        let last = log.last().unwrap();
+        assert_eq!(last["role"], json!("aggregator"));
+        last["run_token"].as_str().unwrap().to_string()
+    };
+    let agg_tok = tokens
+        .verify(&format!("Bearer {agg_tok_raw}"), &task_b.id)
+        .await
+        .unwrap();
+    open_svc
+        .finish_run(
+            &agg_tok,
+            FinishInput {
+                status: "failed".to_string(),
+                result: "failed".to_string(),
+                error_message: "upload report timeout".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let final_b = bridge_svc.get_task(&task_b.id).await.unwrap();
+    assert_eq!(final_b.status, "completed");
+    assert_eq!(final_b.result, "passed");
+    assert!(final_b.summary.contains("报告合并失败"));
+}
+
+#[tokio::test]
+async fn test_rerun_modes_full_failed_selected_and_bare_process() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
+    let bridge = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+
+    fw_svc
+        .register(domain::Framework {
+            name: "pytest-rerun".to_string(),
+            display_name: "Pytest Rerun".to_string(),
+            is_active: true,
+            capabilities: domain::FrameworkCapabilities {
+                case_results: true,
+                case_retry: true,
+                ..Default::default()
+            },
+            params: vec![
+                domain::ParamSpec {
+                    key: "-k".to_string(),
+                    label: "表达式".to_string(),
+                    field_type: "string".to_string(),
+                    clear_on_retry: true,
+                    ..Default::default()
+                },
+                domain::ParamSpec {
+                    key: "--reruns".to_string(),
+                    label: "重试次数".to_string(),
+                    field_type: "int".to_string(),
+                    ..Default::default()
+                },
+            ],
+            retry_config: domain::RetryConfig {
+                target_param: "targets".to_string(),
+                ..Default::default()
+            },
+            execution_spec: domain::ExecutionSpec {
+                commands: domain::StageCommands {
+                    run: domain::OSCommandSet {
+                        default: "pytest".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    fw_svc
+        .register(domain::Framework {
+            name: "bare-script".to_string(),
+            display_name: "Bare Script".to_string(),
+            is_active: true,
+            capabilities: domain::FrameworkCapabilities {
+                case_results: false,
+                case_retry: false,
+                ..Default::default()
+            },
+            execution_spec: domain::ExecutionSpec {
+                commands: domain::StageCommands {
+                    run: domain::OSCommandSet {
+                        default: "bash run.sh".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let proj_pytest = bridge
+        .create_project(domain::Project {
+            name: "proj-pytest".to_string(),
+            framework_name: "pytest-rerun".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let proj_bare = bridge
+        .create_project(domain::Project {
+            name: "proj-bare".to_string(),
+            framework_name: "bare-script".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. 100% 通过的任务（0 失败/错误用例）：允许整任务重跑（默认 "" 或 "full"）与选中通过用例重跑
+    let mut t_pass = bridge
+        .create_task(CreateTaskInput {
+            name: "全通过任务".to_string(),
+            project_id: proj_pytest.id.clone(),
+            params: common::btree_from_json(json!({"-k": "smoke", "--reruns": 2})),
+            branch: "release/1.0".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    t_pass.status = "completed".to_string();
+    t_pass.result = "passed".to_string();
+    t_pass.total_cases = 1;
+    t_pass.passed_cases = 1;
+    repo.update_task(t_pass.clone()).await.unwrap();
+    repo.batch_upsert_cases(
+        &t_pass.id,
+        &[domain::CaseResult {
+            case_id: "c-pass".to_string(),
+            case_key: "tests/test_a.py::test_pass".to_string(),
+            status: "passed".to_string(),
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+
+    let rerun_full = bridge
+        .retry_task(&t_pass.id, &[], "")
+        .await
+        .expect("whole-task rerun on 100% passed task");
+    assert_eq!(rerun_full.name, "全通过任务 (重跑)");
+    assert_eq!(rerun_full.params.get("-k"), Some(&json!("smoke")));
+    assert_eq!(rerun_full.params.get("--reruns"), Some(&json!(2)));
+    assert_eq!(rerun_full.branch, "release/1.0");
+    assert!(rerun_full.retry_targets.is_empty());
+
+    // 二次整任务重跑不重复叠加 (重跑) 后缀
+    let rerun_full_again = bridge.retry_task(&rerun_full.id, &[], "full").await.unwrap();
+    assert_eq!(rerun_full_again.name, "全通过任务 (重跑)");
+
+    // 仅重跑失败/错误用例在无失败用例时应返回 InvalidInput
+    let err_no_failed = bridge.retry_task(&t_pass.id, &[], "failed").await.unwrap_err();
+    assert!(matches!(err_no_failed, ServiceError::InvalidInput(_)));
+
+    // 选中已通过的用例仍可重跑，并清理 clear_on_retry 参数
+    let rerun_selected = bridge
+        .retry_task(
+            &t_pass.id,
+            &["tests/test_a.py::test_pass".to_string()],
+            "selected",
+        )
+        .await
+        .expect("selected passed case rerun");
+    assert!(!rerun_selected.params.contains_key("-k"));
+    assert_eq!(rerun_selected.params.get("--reruns"), Some(&json!(2)));
+    assert_eq!(rerun_selected.retry_targets.len(), 1);
+    assert_eq!(
+        rerun_selected.retry_targets[0].case_key,
+        "tests/test_a.py::test_pass"
+    );
+
+    // 对部分重跑任务再执行整任务重跑，应保留其 retry_targets（不意外扩成全量）
+    let rerun_of_partial = bridge
+        .retry_task(&rerun_selected.id, &[], "full")
+        .await
+        .unwrap();
+    assert_eq!(rerun_of_partial.retry_targets.len(), 1);
+    assert_eq!(
+        rerun_of_partial.retry_targets[0].case_key,
+        "tests/test_a.py::test_pass"
+    );
+
+    // 2. 含 failed + error 用例的任务：mode="failed" 仅重跑失败/错误用例
+    let mut t_mixed = bridge
+        .create_task(CreateTaskInput {
+            name: "混合结果任务".to_string(),
+            project_id: proj_pytest.id.clone(),
+            params: common::btree_from_json(json!({"-k": "all"})),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    t_mixed.status = "failed".to_string();
+    t_mixed.result = "failed".to_string();
+    repo.update_task(t_mixed.clone()).await.unwrap();
+    repo.batch_upsert_cases(
+        &t_mixed.id,
+        &[
+            domain::CaseResult {
+                case_id: "c-ok".to_string(),
+                case_key: "tests/t.py::ok".to_string(),
+                status: "passed".to_string(),
+                ..Default::default()
+            },
+            domain::CaseResult {
+                case_id: "c-fail".to_string(),
+                case_key: "tests/t.py::fail".to_string(),
+                status: "failed".to_string(),
+                ..Default::default()
+            },
+            domain::CaseResult {
+                case_id: "c-err".to_string(),
+                case_key: "tests/t.py::err".to_string(),
+                status: "error".to_string(),
+                ..Default::default()
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let rerun_failed = bridge.retry_task(&t_mixed.id, &[], "failed").await.unwrap();
+    assert!(!rerun_failed.params.contains_key("-k"));
+    let mut keys: Vec<String> = rerun_failed
+        .retry_targets
+        .iter()
+        .map(|t| t.case_key.clone())
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec!["tests/t.py::err".to_string(), "tests/t.py::fail".to_string()]
+    );
+
+    // 3. 已取消 / 0 用例错误任务均可整任务重跑
+    let mut t_cancelled = bridge
+        .create_task(CreateTaskInput {
+            name: "已取消任务".to_string(),
+            project_id: proj_pytest.id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    t_cancelled.status = "cancelled".to_string();
+    repo.update_task(t_cancelled.clone()).await.unwrap();
+    let rerun_cancelled = bridge
+        .retry_task(&t_cancelled.id, &[], "full")
+        .await
+        .expect("rerun cancelled task");
+    assert_eq!(rerun_cancelled.status, "queued");
+
+    // 4. 未启用 case_retry 的裸进程框架：允许整任务重跑，仅拦截 failed/selected 用例级重跑
+    let mut t_bare = bridge
+        .create_task(CreateTaskInput {
+            name: "裸进程脚本任务".to_string(),
+            project_id: proj_bare.id.clone(),
+            extra_cli_args: "--flag=1".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    t_bare.status = "completed".to_string();
+    t_bare.result = "passed".to_string();
+    repo.update_task(t_bare.clone()).await.unwrap();
+
+    let rerun_bare = bridge
+        .retry_task(&t_bare.id, &[], "full")
+        .await
+        .expect("whole-task rerun must work even when case_retry=false");
+    assert_eq!(rerun_bare.extra_cli_args, "--flag=1");
+
+    let err_bare_failed = bridge.retry_task(&t_bare.id, &[], "failed").await.unwrap_err();
+    assert!(matches!(err_bare_failed, ServiceError::CapabilityDisabled));
+    let err_bare_sel = bridge
+        .retry_task(&t_bare.id, &["case_1".to_string()], "selected")
+        .await
+        .unwrap_err();
+    assert!(matches!(err_bare_sel, ServiceError::CapabilityDisabled));
+}
+
+#[tokio::test]
+async fn test_strict_machine_project_binding_blocks_unbound_machines() {
+    let dispatched: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let mock_router = Router::new()
+        .route(
+            "/api/v1/agent/executions",
+            post(
+                |State(log): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                    log.lock().unwrap().push(body);
+                    (StatusCode::ACCEPTED, Json(json!({"accepted": true})))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&dispatched));
+    let mock_agent = common::TestServer::spawn(mock_router).await;
+
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let fw_svc = FrameworkService::new(Arc::clone(&repo));
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let bridge_svc = BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens));
+    let disp = Dispatcher::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+        "http://testx.local/api/v1/open",
+        Duration::from_secs(30),
+    );
+
+    fw_svc
+        .register(domain::Framework {
+            name: "pytest-strict".to_string(),
+            display_name: "Pytest".to_string(),
+            is_active: true,
+            execution_spec: domain::ExecutionSpec {
+                commands: domain::StageCommands {
+                    run: domain::OSCommandSet {
+                        default: "pytest".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let proj_a = bridge_svc
+        .create_project(domain::Project {
+            name: "proj-a".to_string(),
+            framework_name: "pytest-strict".to_string(),
+            machine_codes: vec!["m-only-a".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let proj_b = bridge_svc
+        .create_project(domain::Project {
+            name: "proj-b".to_string(),
+            framework_name: "pytest-strict".to_string(),
+            machine_codes: vec![],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 注册 2 台空闲在线机器：m-unbound 未配置任何项目，m-only-a 仅关联 proj-a
+    for code in ["m-unbound", "m-only-a"] {
+        bridge_svc
+            .register_machine(domain::Machine {
+                machine_code: code.to_string(),
+                hostname: code.to_string(),
+                os_type: "linux".to_string(),
+                arch: "amd64".to_string(),
+                advertise_host: mock_agent.host.clone(),
+                api_port: mock_agent.port as i32,
+                execution_status: "idle".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    // 1. 项目 B 未关联任何机器，即使存在空闲的 m-unbound 且显式指定 preferred_machine_code，也绝不得派发
+    let task_b = bridge_svc
+        .create_task(CreateTaskInput {
+            name: "task-proj-b".to_string(),
+            project_id: proj_b.id.clone(),
+            preferred_machine_code: "m-unbound".to_string(),
+            parallelism: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    disp.reconcile_once().await;
+    assert_eq!(
+        dispatched.lock().unwrap().len(),
+        0,
+        "unbound machine must NEVER receive tasks"
+    );
+    assert_eq!(bridge_svc.get_task(&task_b.id).await.unwrap().status, "queued");
+
+    // 2. 项目 A 仅派发给已关联的 m-only-a，绝不派发给 m-unbound
+    let task_a = bridge_svc
+        .create_task(CreateTaskInput {
+            name: "task-proj-a".to_string(),
+            project_id: proj_a.id.clone(),
+            parallelism: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    disp.reconcile_once().await;
+    assert_eq!(dispatched.lock().unwrap().len(), 1);
+    let allocs_a = bridge_svc.list_allocations_by_task(&task_a.id).await.unwrap();
+    assert_eq!(allocs_a.len(), 1);
+    assert_eq!(allocs_a[0].machine_code, "m-only-a");
+    assert!(
+        bridge_svc
+            .list_allocations_by_task(&task_b.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. 在机器管理中将 m-unbound 关联到项目 B 后，对账即可正常派发任务 B 到 m-unbound
+    bridge_svc
+        .update_machine(
+            "m-unbound",
+            UpdateMachineInput {
+                project_ids: Some(vec![proj_b.id.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    disp.reconcile_once().await;
+    let allocs_b = bridge_svc.list_allocations_by_task(&task_b.id).await.unwrap();
+    assert_eq!(allocs_b.len(), 1);
+    assert_eq!(allocs_b[0].machine_code, "m-unbound");
 }

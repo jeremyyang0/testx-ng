@@ -5,6 +5,7 @@ use casbin::{Adapter, CoreApi, DefaultModel, Enforcer, Filter, MgmtApi, Model, R
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock as AsyncRwLock;
 
 use crate::domain;
@@ -41,6 +42,8 @@ const GUEST_READ_PATTERNS: &[(&str, &str)] = &[
     ("GET", "/api/v1/tasks/{task_id}/cases"),
     ("GET", "/api/v1/tasks/{task_id}/allocations"),
     ("GET", "/api/v1/tasks/{task_id}/logs"),
+    ("GET", "/api/v1/tasks/{task_id}/logs/stream"),
+    ("GET", "/api/v1/tasks/{task_id}/logs/download"),
     ("GET", "/api/v1/tasks/{task_id}/shards"),
     ("GET", "/api/v1/tasks/{task_id}/shards/{shard_id}/download"),
     ("GET", "/api/v1/tasks/{id}/failure-analysis"),
@@ -244,11 +247,16 @@ pub struct UpdateUserInput {
 
 type ApiScannerFn = Arc<dyn Fn() -> Vec<domain::APIRoute> + Send + Sync>;
 
+const RBAC_USER_CACHE_TTL: Duration = Duration::from_secs(30);
+const RBAC_ROLE_CACHE_TTL: Duration = Duration::from_secs(60);
+
 /// RBACService 基于 Casbin 提供完整的用户、多角色、菜单与接口级权限管理与策略校验。
 pub struct RBACService {
     repo: Arc<dyn Store>,
     enforcer: AsyncRwLock<Enforcer>,
     api_scanner: StdRwLock<Option<ApiScannerFn>>,
+    user_cache: StdRwLock<HashMap<String, (Instant, domain::User)>>,
+    role_map_cache: StdRwLock<Option<(Instant, HashMap<String, domain::Role>)>>,
 }
 
 impl RBACService {
@@ -267,7 +275,18 @@ impl RBACService {
             repo,
             enforcer: AsyncRwLock::new(enforcer),
             api_scanner: StdRwLock::new(None),
+            user_cache: StdRwLock::new(HashMap::new()),
+            role_map_cache: StdRwLock::new(None),
         })
+    }
+
+    fn invalidate_user_cache(&self, user_id: &str) {
+        self.user_cache.write().unwrap().remove(user_id);
+    }
+
+    fn invalidate_all_rbac_caches(&self) {
+        self.user_cache.write().unwrap().clear();
+        *self.role_map_cache.write().unwrap() = None;
     }
 
     /// 注入动态路由扫描器，用于启动初始化和手动「同步接口清单」。
@@ -375,7 +394,7 @@ impl RBACService {
                     ])
                     .await;
             }
-            // 为升级已有数据库的内置角色同步补齐项目分支只读查询接口（仅在其拥有项目只读权限时追加）
+            // 为升级已有数据库的内置角色同步补齐项目分支与实时日志流/下载只读接口
             for builtin_role in [&tester_role, &viewer_role] {
                 let rsub = role_subject(&builtin_role.id);
                 if enf.has_policy(vec![
@@ -385,11 +404,25 @@ impl RBACService {
                 ]) {
                     let _ = enf
                         .add_policy(vec![
-                            rsub,
+                            rsub.clone(),
                             "/api/v1/projects/{id}/branches".to_string(),
                             "GET".to_string(),
                         ])
                         .await;
+                }
+                if enf.has_policy(vec![
+                    rsub.clone(),
+                    "/api/v1/tasks/{task_id}/logs".to_string(),
+                    "GET".to_string(),
+                ]) {
+                    for p in [
+                        "/api/v1/tasks/{task_id}/logs/stream",
+                        "/api/v1/tasks/{task_id}/logs/download",
+                    ] {
+                        let _ = enf
+                            .add_policy(vec![rsub.clone(), p.to_string(), "GET".to_string()])
+                            .await;
+                    }
                 }
             }
         }
@@ -462,15 +495,29 @@ impl RBACService {
     }
 
     pub async fn get_active_user(&self, user_id: &str) -> ServiceResult<domain::User> {
+        if let Some((ts, cached)) = self.user_cache.read().unwrap().get(user_id).cloned() {
+            if ts.elapsed() < RBAC_USER_CACHE_TTL {
+                if !cached.is_active {
+                    return Err(ServiceError::UserDisabled);
+                }
+                return Ok(cached);
+            }
+        }
         let u = self
             .repo
             .get_user(user_id)
             .await
             .map_err(|_| ServiceError::Unauthorized)?;
         if !u.is_active {
+            self.invalidate_user_cache(user_id);
             return Err(ServiceError::UserDisabled);
         }
-        Ok(self.hydrate_user(u).await)
+        let hydrated = self.hydrate_user(u).await;
+        self.user_cache
+            .write()
+            .unwrap()
+            .insert(user_id.to_string(), (Instant::now(), hydrated.clone()));
+        Ok(hydrated)
     }
 
     /// 基于 Casbin keyMatch3 校验用户是否有权访问指定 method + path。
@@ -594,6 +641,7 @@ impl RBACService {
             })
             .await?;
         self.replace_user_roles(&created.id, &valid_role_ids).await?;
+        self.invalidate_user_cache(&created.id);
         Ok(self.hydrate_user(created).await)
     }
 
@@ -618,6 +666,7 @@ impl RBACService {
         existing.is_superuser = input.is_superuser;
         let updated = self.repo.update_user(existing).await?;
         self.replace_user_roles(&updated.id, &valid_role_ids).await?;
+        self.invalidate_user_cache(&updated.id);
         Ok(self.hydrate_user(updated).await)
     }
 
@@ -625,6 +674,7 @@ impl RBACService {
         let mut existing = self.repo.get_user(id).await?;
         existing.password_hash = hash_password(new_password)?;
         let _ = self.repo.update_user(existing).await?;
+        self.invalidate_user_cache(id);
         Ok(())
     }
 
@@ -643,6 +693,7 @@ impl RBACService {
         self.repo.delete_user(id).await?;
         let mut enf = self.enforcer.write().await;
         let _ = enf.delete_user(&user_subject(id)).await;
+        self.invalidate_user_cache(id);
         Ok(())
     }
 
@@ -656,6 +707,7 @@ impl RBACService {
         u.display_name = display_name.trim().to_string();
         u.email = email.trim().to_string();
         let updated = self.repo.update_user(u).await?;
+        self.invalidate_user_cache(user_id);
         Ok(self.hydrate_user(updated).await)
     }
 
@@ -671,6 +723,7 @@ impl RBACService {
         }
         u.password_hash = hash_password(new_password)?;
         let _ = self.repo.update_user(u).await?;
+        self.invalidate_user_cache(user_id);
         Ok(())
     }
 
@@ -714,7 +767,7 @@ impl RBACService {
                 "角色标识与名称不能为空".to_string(),
             ));
         }
-        Ok(self
+        let created = self
             .repo
             .create_role(domain::Role {
                 code,
@@ -723,7 +776,9 @@ impl RBACService {
                 is_builtin: false,
                 ..Default::default()
             })
-            .await?)
+            .await?;
+        self.invalidate_all_rbac_caches();
+        Ok(created)
     }
 
     pub async fn update_role(
@@ -739,7 +794,9 @@ impl RBACService {
         }
         existing.name = name.to_string();
         existing.description = description.trim().to_string();
-        Ok(self.repo.update_role(existing).await?)
+        let updated = self.repo.update_role(existing).await?;
+        self.invalidate_all_rbac_caches();
+        Ok(updated)
     }
 
     pub async fn delete_role(&self, id: &str) -> ServiceResult<()> {
@@ -752,6 +809,7 @@ impl RBACService {
         self.repo.delete_role(id).await?;
         let mut enf = self.enforcer.write().await;
         let _ = enf.delete_role(&role_subject(id)).await;
+        self.invalidate_all_rbac_caches();
         Ok(())
     }
 
@@ -849,6 +907,7 @@ impl RBACService {
                     .map_err(|e| ServiceError::Internal(format!("写入接口策略失败: {e}")))?;
             }
         }
+        self.invalidate_all_rbac_caches();
         self.get_role_permissions(&role.id).await
     }
 
@@ -915,13 +974,21 @@ impl RBACService {
     }
 
     async fn role_lookup_map(&self) -> HashMap<String, domain::Role> {
-        self.repo
+        if let Some((ts, map)) = self.role_map_cache.read().unwrap().as_ref() {
+            if ts.elapsed() < RBAC_ROLE_CACHE_TTL {
+                return map.clone();
+            }
+        }
+        let map: HashMap<String, domain::Role> = self
+            .repo
             .list_roles()
             .await
             .unwrap_or_default()
             .into_iter()
             .map(|r| (r.id.clone(), r))
-            .collect()
+            .collect();
+        *self.role_map_cache.write().unwrap() = Some((Instant::now(), map.clone()));
+        map
     }
 
     async fn hydrate_user(&self, mut u: domain::User) -> domain::User {

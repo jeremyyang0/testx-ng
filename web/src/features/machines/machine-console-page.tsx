@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type SyntheticEvent } from 'react'
 import { useParams } from 'react-router-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   Eye,
   FolderOpen,
   Lock,
+  Monitor,
   PanelLeftClose,
   PanelLeftOpen,
   Power,
@@ -17,6 +18,7 @@ import {
 import { toast } from 'sonner'
 import { api, streamMachineDebugCommand } from '@/lib/api'
 import { useAuth } from '@/app/auth'
+import { cn } from '@/lib/utils'
 import type { MachineConsoleSession } from '@/lib/types'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -28,6 +30,30 @@ import { StatusBadge } from '@/shared/status-badge'
 import { AnsiLog } from '@/features/execution/ansi-log'
 import { MachineFilesPanel } from './machine-files-panel'
 import { machineDisplayName, machinePrimaryStatusKey } from './machine-utils'
+
+type ConsoleRoWindow = Window & {
+  __TESTX_CONSOLE_RO_MAP__?: Record<string, boolean>
+}
+
+function setSharedConsoleReadOnly(sessionId: string, value: boolean | null) {
+  if (!sessionId || typeof window === 'undefined') return
+  const w = window as ConsoleRoWindow
+  if (value === null) {
+    if (w.__TESTX_CONSOLE_RO_MAP__) {
+      delete w.__TESTX_CONSOLE_RO_MAP__[sessionId]
+    }
+    return
+  }
+  if (!w.__TESTX_CONSOLE_RO_MAP__) {
+    w.__TESTX_CONSOLE_RO_MAP__ = {}
+  }
+  w.__TESTX_CONSOLE_RO_MAP__[sessionId] = value
+}
+
+function blockConsoleEvent(event: SyntheticEvent) {
+  event.preventDefault()
+  event.stopPropagation()
+}
 
 export default function MachineConsolePage() {
   const { machineCode = '' } = useParams()
@@ -42,9 +68,46 @@ export default function MachineConsolePage() {
   const [readOnly, setReadOnly] = useState(false)
   const [errorMsg, setErrorMsg] = useState('')
   const [connecting, setConnecting] = useState(true)
+  const [refreshingDisplay, setRefreshingDisplay] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const sessionIdRef = useRef<string>('')
+  const readOnlyRef = useRef<boolean>(false)
+  const blankDetectedRef = useRef<boolean>(false)
+  const autoWakeDoneRef = useRef<boolean>(false)
+  const passiveRefreshDoneRef = useRef<boolean>(false)
+
+  useEffect(() => {
+    readOnlyRef.current = readOnly
+  }, [readOnly])
+
+  const syncIframeReadOnly = useCallback((nextReadOnly: boolean, sid?: string) => {
+    const activeSid = sid || sessionIdRef.current
+    if (activeSid) {
+      setSharedConsoleReadOnly(activeSid, nextReadOnly)
+    }
+    if (nextReadOnly && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur()
+    }
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: 'testx_console_read_only', sessionId: activeSid || undefined, readOnly: nextReadOnly },
+        window.location.origin,
+      )
+    } catch {
+      // ignore
+    }
+    if (!nextReadOnly) {
+      window.requestAnimationFrame(() => {
+        try {
+          iframeRef.current?.focus()
+          iframeRef.current?.contentWindow?.focus()
+        } catch {
+          // ignore
+        }
+      })
+    }
+  }, [])
 
   // 左侧快捷调试状态
   const [cmdInput, setCmdInput] = useState('')
@@ -72,9 +135,19 @@ export default function MachineConsolePage() {
     setErrorMsg('')
     try {
       const res = await api.openMachineConsole(machineCode, { auto_wake: true })
-      setSession(res)
-      setReadOnly(res.read_only)
+      if (sessionIdRef.current && sessionIdRef.current !== res.session_id) {
+        setSharedConsoleReadOnly(sessionIdRef.current, null)
+      }
+      if (res.session_id) {
+        setSharedConsoleReadOnly(res.session_id, res.read_only)
+      }
       sessionIdRef.current = res.session_id || ''
+      readOnlyRef.current = res.read_only
+      blankDetectedRef.current = false
+      autoWakeDoneRef.current = false
+      passiveRefreshDoneRef.current = false
+      setReadOnly(res.read_only)
+      setSession(res)
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '打开控制台失败')
     } finally {
@@ -108,8 +181,37 @@ export default function MachineConsolePage() {
   }, [machineCode, session?.session_id, session?.status, readOnly])
 
   useEffect(() => {
+    if (!session?.session_id) return
+    syncIframeReadOnly(readOnly, session.session_id)
+  }, [session?.session_id, readOnly, syncIframeReadOnly])
+
+  // 监听代理页黑屏检测通知：交互模式自动轻触唤醒休眠显示器，观摩只读模式仅执行被动全帧刷新
+  useEffect(() => {
+    const onMsg = (ev: MessageEvent) => {
+      if (ev.origin !== window.location.origin || !ev.data || ev.data.type !== 'testx_console_blank_detected') {
+        return
+      }
+      const sid = sessionIdRef.current
+      if (!sid || (ev.data.sessionId && ev.data.sessionId !== sid)) return
+      blankDetectedRef.current = true
+      if (!readOnlyRef.current) {
+        if (!autoWakeDoneRef.current) {
+          autoWakeDoneRef.current = true
+          void api.heartbeatMachineConsole(machineCode, sid, false, { wake_display: true }).catch(() => {})
+        }
+      } else if (!passiveRefreshDoneRef.current) {
+        passiveRefreshDoneRef.current = true
+        void api.heartbeatMachineConsole(machineCode, sid, true, { refresh_frame: true }).catch(() => {})
+      }
+    }
+    window.addEventListener('message', onMsg)
+    return () => window.removeEventListener('message', onMsg)
+  }, [machineCode])
+
+  useEffect(() => {
     const cleanup = () => {
       if (sessionIdRef.current && machineCode) {
+        setSharedConsoleReadOnly(sessionIdRef.current, null)
         void api.closeMachineConsole(machineCode, sessionIdRef.current).catch(() => {})
       }
     }
@@ -126,17 +228,38 @@ export default function MachineConsolePage() {
         return
       }
     }
+    readOnlyRef.current = next
     setReadOnly(next)
-    try {
-      iframeRef.current?.contentWindow?.postMessage(
-        { type: 'testx_console_read_only', readOnly: next },
-        window.location.origin,
-      )
-    } catch {
-      // ignore
-    }
+    syncIframeReadOnly(next, session?.session_id)
     if (session?.session_id) {
-      await api.heartbeatMachineConsole(machineCode, session.session_id, next).catch(() => {})
+      const shouldWake = !next && blankDetectedRef.current
+      if (!next) {
+        blankDetectedRef.current = false
+      }
+      await api
+        .heartbeatMachineConsole(
+          machineCode,
+          session.session_id,
+          next,
+          next ? undefined : { refresh_frame: true, wake_display: shouldWake },
+        )
+        .catch(() => {})
+    }
+  }
+
+  const refreshDisplay = async () => {
+    if (!session?.session_id) return
+    setRefreshingDisplay(true)
+    try {
+      await api.heartbeatMachineConsole(machineCode, session.session_id, readOnly, {
+        refresh_frame: true,
+        wake_display: !readOnly,
+      })
+      toast.success(readOnly ? '已请求刷新画面' : '已发送显示器唤醒与画面刷新指令')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '刷新画面失败')
+    } finally {
+      setRefreshingDisplay(false)
     }
   }
 
@@ -268,6 +391,18 @@ export default function MachineConsolePage() {
               </Button>
             </>
           )}
+          {session?.session_id && session.status === 'ready' && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs text-zinc-200 hover:bg-zinc-800 hover:text-white"
+              title={readOnly ? '强制拉取完整画面（只读安全）' : '唤醒休眠显示器并强制刷新画面'}
+              disabled={refreshingDisplay}
+              onClick={() => void refreshDisplay()}
+            >
+              <Monitor className="mr-1 size-3.5" /> {readOnly ? '刷新画面' : '唤醒画面'}
+            </Button>
+          )}
           <Button
             size="icon"
             variant="ghost"
@@ -373,15 +508,28 @@ export default function MachineConsolePage() {
             <>
               <iframe
                 ref={iframeRef}
+                key={session.session_id}
                 src={session.proxy_url}
                 title={`远程控制台 - ${displayName}`}
-                className="h-full w-full border-0"
+                tabIndex={readOnly ? -1 : 0}
+                aria-readonly={readOnly || undefined}
+                onLoad={() => syncIframeReadOnly(readOnly, session.session_id)}
+                className={cn('h-full w-full border-0', readOnly && 'pointer-events-none')}
+                allow="clipboard-read; clipboard-write; fullscreen"
               />
               {/* 观摩只读双保险遮罩（配合代理页 JS 拦截） */}
               {readOnly && (
                 <div
-                  className="absolute inset-0 z-10 cursor-not-allowed bg-transparent"
+                  className="absolute inset-0 z-10 cursor-not-allowed select-none bg-transparent"
                   title="观摩只读模式：点击顶部「解锁接管」恢复交互控制"
+                  onMouseDown={blockConsoleEvent}
+                  onMouseUp={blockConsoleEvent}
+                  onClick={blockConsoleEvent}
+                  onDoubleClick={blockConsoleEvent}
+                  onContextMenu={blockConsoleEvent}
+                  onWheel={blockConsoleEvent}
+                  onPointerDown={blockConsoleEvent}
+                  onTouchStart={blockConsoleEvent}
                 />
               )}
             </>

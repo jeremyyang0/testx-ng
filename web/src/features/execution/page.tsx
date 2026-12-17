@@ -1,10 +1,10 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus, RefreshCw, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatTime } from '@/lib/api'
-import type { FailureAnalysis, Project, Task } from '@/lib/types'
+import type { Project, Task } from '@/lib/types'
 import { useAuth } from '@/app/auth'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -16,13 +16,7 @@ import { Editor, EmptyTableRow, IconButton, Page, TablePagination } from '@/shar
 import { StatusBadge, statusLabels } from '@/shared/status-badge'
 import { CaseSummary } from '@/features/execution/case-summary'
 import { RunnerForm, type RunnerFormSubmitPayload } from '@/features/execution/runner-form'
-import {
-  TaskActions,
-  isFailureHandled,
-  isTerminalTask,
-  taskHasFailure,
-  unhandledFailure,
-} from '@/features/execution/actions'
+import { TaskActions, isTerminalTask, unhandledFailure } from '@/features/execution/actions'
 
 const FILTER_STATUSES = [
   'queued',
@@ -68,6 +62,11 @@ export default function ExecutionListPage() {
   const canCreate = can('post/api/v1/tasks')
 
   const [filterKeyword, setFilterKeyword] = useState('')
+  const [debouncedKeyword, setDebouncedKeyword] = useState('')
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedKeyword(filterKeyword), 200)
+    return () => clearTimeout(timer)
+  }, [filterKeyword])
   const [filterProject, setFilterProject] = useState(() => searchParams.get('project_id') || '__all__')
   const [filterStatus, setFilterStatus] = useState(() => searchParams.get('status') || '__all__')
   const [filterFailureStatus, setFilterFailureStatus] = useState(
@@ -96,19 +95,37 @@ export default function ExecutionListPage() {
       { replace: true },
     )
 
-  const { data: tasks = [], isFetching, refetch } = useQuery({
-    queryKey: ['tasks'],
-    queryFn: api.listTasks,
-    refetchInterval: 5000,
+  const { data: tasksPage, isFetching, refetch } = useQuery({
+    queryKey: ['tasks-page', page, pageSize, filterProject, filterStatus, filterFailureStatus, debouncedKeyword],
+    queryFn: () =>
+      api.listTasksPage({
+        page,
+        page_size: pageSize,
+        project_id: filterProject,
+        status: filterStatus,
+        failure_status: filterFailureStatus,
+        keyword: debouncedKeyword,
+        compact: true,
+      }),
+    placeholderData: keepPreviousData,
+    refetchInterval: (q) => ((q.state.data?.active_count ?? 0) > 0 ? 5000 : 15000),
   })
   const { data: projects = [] } = useQuery({ queryKey: ['projects'], queryFn: api.listProjects })
-  const { data: frameworks = [] } = useQuery({ queryKey: ['frameworks'], queryFn: api.listFrameworks })
-  const { data: machines = [] } = useQuery({ queryKey: ['machines'], queryFn: api.listMachines })
-  const { data: templates = [] } = useQuery({ queryKey: ['templates'], queryFn: api.listTemplates })
-  const { data: triageItems = [] } = useQuery({
-    queryKey: ['failure-analyses', 'all'],
-    queryFn: () => api.listFailureAnalyses('all'),
-    refetchInterval: 8000,
+  // 框架、机器池与任务模板仅在打开「新建执行」抽屉时按需加载，避免列表页额外发 3 个全量请求
+  const { data: frameworks = [] } = useQuery({
+    queryKey: ['frameworks'],
+    queryFn: api.listFrameworks,
+    enabled: createOpen,
+  })
+  const { data: machines = [] } = useQuery({
+    queryKey: ['machines'],
+    queryFn: api.listMachines,
+    enabled: createOpen,
+  })
+  const { data: templates = [] } = useQuery({
+    queryKey: ['templates'],
+    queryFn: api.listTemplates,
+    enabled: createOpen,
   })
 
   const projectMap = useMemo(() => {
@@ -117,15 +134,10 @@ export default function ExecutionListPage() {
     return map
   }, [projects])
 
-  const analysisMap = useMemo(() => {
-    const map = new Map<string, FailureAnalysis>()
-    for (const item of triageItems) {
-      if (item.analysis) map.set(item.task.id, item.analysis)
-    }
-    return map
-  }, [triageItems])
+  const analysisByTask = tasksPage?.failure_analyses || {}
 
   const refreshAll = () => {
+    void qc.invalidateQueries({ queryKey: ['tasks-page'] })
     void qc.invalidateQueries({ queryKey: ['tasks'] })
     void qc.invalidateQueries({ queryKey: ['failure-analyses'] })
   }
@@ -160,23 +172,6 @@ export default function ExecutionListPage() {
     onError: (err: Error) => toast.error(err.message),
   })
 
-  const filtered = useMemo(() => {
-    const q = filterKeyword.trim().toLowerCase()
-    return tasks.filter((t) => {
-      if (q && !t.name.toLowerCase().includes(q) && !t.framework_name.toLowerCase().includes(q)) {
-        return false
-      }
-      if (filterProject !== '__all__' && t.project_id !== filterProject) return false
-      if (filterStatus !== '__all__' && t.status !== filterStatus) return false
-      if (filterFailureStatus === 'pending_handle') {
-        if (!unhandledFailure(t, projectMap.get(t.project_id), analysisMap.get(t.id))) return false
-      } else if (filterFailureStatus === 'handled') {
-        if (!taskHasFailure(t) || !isFailureHandled(analysisMap.get(t.id))) return false
-      }
-      return true
-    })
-  }, [tasks, filterKeyword, filterProject, filterStatus, filterFailureStatus, projectMap, analysisMap])
-
   const hasFilters = Boolean(
     filterKeyword.trim() ||
       filterProject !== '__all__' ||
@@ -184,9 +179,10 @@ export default function ExecutionListPage() {
       filterFailureStatus !== '__all__',
   )
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
+  const pagedRows = tasksPage?.items || []
+  const totalTasks = tasksPage?.total ?? 0
+  const totalPages = Math.max(1, Math.ceil(totalTasks / pageSize))
   const currentPage = Math.min(page, totalPages)
-  const pagedRows = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)
 
   const syncQueryFilter = (key: string, val: string) => {
     setSearchParams(
@@ -331,7 +327,7 @@ export default function ExecutionListPage() {
             <TableBody>
               {pagedRows.map((row) => {
                 const project = projectMap.get(row.project_id)
-                const analysis = analysisMap.get(row.id)
+                const analysis = analysisByTask[row.id]
                 const caps = row.framework_snapshot?.capabilities
                 const pendingFailure = unhandledFailure(row, project, analysis)
                 return (
@@ -390,9 +386,9 @@ export default function ExecutionListPage() {
             </TableBody>
           </Table>
         </div>
-        {filtered.length > 0 && (
+        {totalTasks > 0 && (
           <TablePagination
-            total={filtered.length}
+            total={totalTasks}
             page={currentPage}
             pageSize={pageSize}
             onPageChange={setPage}

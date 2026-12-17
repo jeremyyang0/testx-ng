@@ -477,13 +477,13 @@ export default function ProjectsPage() {
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5">
               <Label className="inline-flex items-center gap-1">
-                限定机器池
-                <HelpTip content="填写允许运行本项目的机器码（英文逗号分隔），留空则允许调度到全资源池任意空闲机。" />
+                绑定机器池
+                <HelpTip content="填写允许运行本项目的机器码（英文逗号分隔）；未关联任何项目的测试机不会承接测试任务，也可在「测试机器」页面双向勾选关联。" />
               </Label>
               <Input
                 value={machineCodes}
                 onChange={(e) => setMachineCodes(e.target.value)}
-                placeholder="留空不限"
+                placeholder="输入机器码，英文逗号分隔"
               />
             </div>
 

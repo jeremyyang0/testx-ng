@@ -1,12 +1,18 @@
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, Response, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Extension, Json, Router};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
+use tokio_stream::wrappers::ReceiverStream;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -67,16 +73,69 @@ pub struct CancelTaskRequest {
 pub struct RetryTaskRequest {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub case_keys: Vec<String>,
+    /// 重跑模式："" / "full"（整任务重跑，未传 case_keys 时默认）、"failed"（仅重跑失败/错误用例）、"selected"（重跑选中用例）
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub mode: String,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct TaskListQuery {
+    #[serde(default)]
+    pub page: Option<usize>,
+    #[serde(default)]
+    pub page_size: Option<usize>,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub failure_status: String,
+    #[serde(default)]
+    pub keyword: String,
+    #[serde(default)]
+    pub compact: bool,
+}
+
+#[derive(Debug, Default, Serialize, ToSchema)]
 pub struct TaskListResponse {
     pub items: Vec<domain::Task>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub failure_analyses: HashMap<String, domain::FailureAnalysis>,
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct TaskCasesQuery {
+    #[serde(default)]
+    pub page: Option<usize>,
+    #[serde(default)]
+    pub page_size: Option<usize>,
+    #[serde(default)]
+    pub machine_code: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub keyword: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TaskCasesResponse {
     pub items: Vec<domain::CaseResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_codes: Vec<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -84,9 +143,47 @@ pub struct TaskAllocationsResponse {
     pub items: Vec<domain::Allocation>,
 }
 
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct TaskLogsQuery {
+    #[serde(default)]
+    pub after_id: Option<i64>,
+    #[serde(default)]
+    pub before_id: Option<i64>,
+    #[serde(default)]
+    pub tail: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub machine_code: String,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TaskLogsResponse {
     pub items: Vec<domain::LogBatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_batches: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_more_before: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_codes: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TaskLogsStreamQuery {
+    #[serde(default)]
+    after_id: i64,
+    #[serde(default)]
+    machine_code: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TaskLogsDownloadQuery {
+    #[serde(default)]
+    machine_code: String,
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -132,17 +229,59 @@ async fn create_task(
     get,
     path = "/api/v1/tasks",
     operation_id = "list-tasks",
-    summary = "查询测试执行任务列表",
+    summary = "查询测试执行任务列表（支持真 SQL 分页、多维筛选与 compact 轻量投影）",
     tag = "Tasks",
+    params(TaskListQuery),
     responses((status = 200, body = TaskListResponse))
 )]
-async fn list_tasks(State(state): State<AppState>) -> ApiResult<Json<TaskListResponse>> {
+async fn list_tasks(
+    State(state): State<AppState>,
+    Query(q): Query<TaskListQuery>,
+) -> ApiResult<Json<TaskListResponse>> {
+    let use_paged = q.page.is_some()
+        || q.page_size.is_some()
+        || !q.project_id.trim().is_empty()
+        || !q.status.trim().is_empty()
+        || !q.failure_status.trim().is_empty()
+        || !q.keyword.trim().is_empty()
+        || q.compact;
+    if use_paged {
+        let res = state
+            .bridge()?
+            .list_tasks_page(&domain::TaskPageQuery {
+                page: q.page.unwrap_or(1).max(1),
+                page_size: q.page_size.unwrap_or(20).clamp(1, 200),
+                project_id: q.project_id,
+                status: q.status,
+                failure_status: q.failure_status,
+                keyword: q.keyword,
+                compact: q.compact,
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("分页查询任务列表失败: {e}")))?;
+        return Ok(Json(TaskListResponse {
+            items: res.items,
+            total: Some(res.total),
+            page: Some(res.page),
+            page_size: Some(res.page_size),
+            active_count: Some(res.active_count),
+            failure_analyses: res.failure_analyses,
+        }));
+    }
+
     let items = state
         .bridge()?
         .list_tasks()
         .await
         .map_err(|e| ApiError::internal(format!("查询任务列表失败: {e}")))?;
-    Ok(Json(TaskListResponse { items }))
+    Ok(Json(TaskListResponse {
+        items,
+        total: None,
+        page: None,
+        page_size: None,
+        active_count: None,
+        failure_analyses: HashMap::new(),
+    }))
 }
 
 #[utoipa::path(
@@ -231,7 +370,7 @@ async fn cancel_task(
     post,
     path = "/api/v1/tasks/{task_id}/retry",
     operation_id = "retry-task-cases",
-    summary = "通用选中用例/失败用例重跑（需框架启用 case_retry 能力）",
+    summary = "重跑任务（支持整任务重跑、失败/错误用例重跑与选中用例重跑）",
     tag = "Tasks",
     params(("task_id" = String, Path, description = "任务 ID")),
     request_body = RetryTaskRequest,
@@ -246,6 +385,9 @@ async fn retry_task_cases(
     let mut payload = JsonMap::new();
     payload.insert("task_id".into(), json!(task_id));
     payload.insert("case_keys".into(), json!(body.case_keys));
+    if !body.mode.trim().is_empty() {
+        payload.insert("mode".into(), json!(body.mode.trim()));
+    }
     let res = state
         .commands()?
         .run(
@@ -264,21 +406,60 @@ async fn retry_task_cases(
     get,
     path = "/api/v1/tasks/{task_id}/cases",
     operation_id = "list-task-cases",
-    summary = "查询任务的用例执行明细列表",
+    summary = "查询任务的用例执行明细列表（支持真 SQL 分页与多维筛选）",
     tag = "Tasks",
-    params(("task_id" = String, Path, description = "任务 ID")),
+    params(
+        ("task_id" = String, Path, description = "任务 ID"),
+        TaskCasesQuery
+    ),
     responses((status = 200, body = TaskCasesResponse))
 )]
 async fn list_task_cases(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
+    Query(q): Query<TaskCasesQuery>,
 ) -> ApiResult<Json<TaskCasesResponse>> {
+    let use_paged = q.page.is_some()
+        || q.page_size.is_some()
+        || !q.machine_code.trim().is_empty()
+        || !q.status.trim().is_empty()
+        || !q.keyword.trim().is_empty();
+    if use_paged {
+        let res = state
+            .bridge()?
+            .list_cases_by_task_page(
+                &task_id,
+                &domain::CasePageQuery {
+                    page: q.page.unwrap_or(1).max(1),
+                    page_size: q.page_size.unwrap_or(20).clamp(1, 200),
+                    machine_code: q.machine_code,
+                    status: q.status,
+                    keyword: q.keyword,
+                },
+            )
+            .await
+            .map_err(|e| ApiError::internal(format!("分页查询用例列表失败: {e}")))?;
+        return Ok(Json(TaskCasesResponse {
+            items: res.items,
+            total: Some(res.total),
+            page: Some(res.page),
+            page_size: Some(res.page_size),
+            machine_codes: res.machine_codes,
+        }));
+    }
+
     let items = state
         .bridge()?
         .list_cases_by_task(&task_id)
         .await
         .map_err(|e| ApiError::internal(format!("查询用例列表失败: {e}")))?;
-    Ok(Json(TaskCasesResponse { items }))
+    Ok(Json(TaskCasesResponse {
+        items,
+        total: None,
+        page: None,
+        page_size: None,
+        machine_codes: Vec::new(),
+    }))
 }
 
 #[utoipa::path(
@@ -306,21 +487,308 @@ async fn list_task_allocations(
     get,
     path = "/api/v1/tasks/{task_id}/logs",
     operation_id = "list-task-logs",
-    summary = "查询任务按机器上报的执行日志批次",
+    summary = "查询任务按机器上报的执行日志批次（支持 after_id/before_id/tail 游标分页与机器过滤）",
     tag = "Tasks",
-    params(("task_id" = String, Path, description = "任务 ID")),
+    params(
+        ("task_id" = String, Path, description = "任务 ID"),
+        TaskLogsQuery
+    ),
     responses((status = 200, body = TaskLogsResponse))
 )]
 async fn list_task_logs(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
+    Query(q): Query<TaskLogsQuery>,
 ) -> ApiResult<Json<TaskLogsResponse>> {
-    let items = state
+    let res = state
         .bridge()?
-        .list_logs_by_task(&task_id)
+        .query_logs_by_task(
+            &task_id,
+            &domain::LogQuery {
+                after_id: q.after_id,
+                before_id: q.before_id,
+                tail: q.tail,
+                limit: q.limit,
+                machine_code: q.machine_code,
+            },
+        )
         .await
         .map_err(|e| ApiError::internal(format!("查询任务日志失败: {e}")))?;
-    Ok(Json(TaskLogsResponse { items }))
+    Ok(Json(TaskLogsResponse {
+        items: res.items,
+        total_batches: Some(res.total_batches),
+        first_id: res.first_id,
+        last_id: res.last_id,
+        has_more_before: Some(res.has_more_before),
+        machine_codes: res.machine_codes,
+    }))
+}
+
+async fn stream_task_logs(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Query(q): Query<TaskLogsStreamQuery>,
+) -> Response<Body> {
+    let Ok(bridge) = state.bridge().cloned() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "BridgeService 未初始化").into_response();
+    };
+    let machine_filter = q.machine_code.trim().to_string();
+    let has_mc = !machine_filter.is_empty() && machine_filter != "__all__";
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
+
+    tokio::spawn(async move {
+        // 先订阅内存广播再查库补齐，确保订阅窗口零丢批
+        let mut live_rx = bridge.subscribe_task_logs(&task_id);
+        let mut last_id = q.after_id;
+
+        // 1. 增量追平 after_id 之后的存量批次
+        loop {
+            let Ok(page) = bridge
+                .query_logs_by_task(
+                    &task_id,
+                    &domain::LogQuery {
+                        after_id: Some(last_id),
+                        limit: Some(200),
+                        machine_code: if has_mc {
+                            machine_filter.clone()
+                        } else {
+                            String::new()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+            else {
+                break;
+            };
+            if page.items.is_empty() {
+                break;
+            }
+            let count = page.items.len();
+            for batch in page.items {
+                if batch.id > last_id {
+                    last_id = batch.id;
+                }
+                if let Ok(payload) = serde_json::to_string(&batch) {
+                    if tx
+                        .send(Ok(Event::default().event("batch").data(payload)))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            if count < 200 {
+                break;
+            }
+        }
+
+        if let Ok(t) = bridge.get_task(&task_id).await {
+            if domain::is_terminal_task_status(&t.status) {
+                let _ = tx
+                    .send(Ok(Event::default()
+                        .event("done")
+                        .data(json!({ "status": t.status, "last_id": last_id }).to_string())))
+                    .await;
+                return;
+            }
+        }
+
+        // 2. 实时广播推送 + 3s 终态检测（滞后时自动从 DB 无缝追平）
+        let mut status_tick = tokio::time::interval(Duration::from_secs(3));
+        status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        status_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                recv = live_rx.recv() => {
+                    match recv {
+                        Ok(batch) => {
+                            if batch.id <= last_id {
+                                continue;
+                            }
+                            if has_mc && batch.machine_code != machine_filter {
+                                last_id = batch.id;
+                                continue;
+                            }
+                            last_id = batch.id;
+                            if let Ok(payload) = serde_json::to_string(&batch) {
+                                if tx.send(Ok(Event::default().event("batch").data(payload))).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {
+                            if let Ok(page) = bridge.query_logs_by_task(
+                                &task_id,
+                                &domain::LogQuery {
+                                    after_id: Some(last_id),
+                                    limit: Some(500),
+                                    machine_code: if has_mc { machine_filter.clone() } else { String::new() },
+                                    ..Default::default()
+                                },
+                            ).await {
+                                for batch in page.items {
+                                    if batch.id > last_id {
+                                        last_id = batch.id;
+                                    }
+                                    if let Ok(payload) = serde_json::to_string(&batch) {
+                                        if tx.send(Ok(Event::default().event("batch").data(payload))).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+                _ = status_tick.tick() => {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    if let Ok(t) = bridge.get_task(&task_id).await {
+                        if domain::is_terminal_task_status(&t.status) {
+                            // 终态前做最后一次追平，防止尾批日志竞态漏推
+                            if let Ok(page) = bridge.query_logs_by_task(
+                                &task_id,
+                                &domain::LogQuery {
+                                    after_id: Some(last_id),
+                                    limit: Some(500),
+                                    machine_code: if has_mc { machine_filter.clone() } else { String::new() },
+                                    ..Default::default()
+                                },
+                            ).await {
+                                for batch in page.items {
+                                    if batch.id > last_id {
+                                        last_id = batch.id;
+                                    }
+                                    if let Ok(payload) = serde_json::to_string(&batch) {
+                                        let _ = tx.send(Ok(Event::default().event("batch").data(payload))).await;
+                                    }
+                                }
+                            }
+                            let _ = tx
+                                .send(Ok(Event::default()
+                                    .event("done")
+                                    .data(json!({ "status": t.status, "last_id": last_id }).to_string())))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let sse = Sse::new(ReceiverStream::new(rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"));
+    let mut resp = sse.into_response();
+    resp.headers_mut()
+        .insert("x-accel-buffering", header::HeaderValue::from_static("no"));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache"));
+    resp
+}
+
+async fn download_task_logs(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Query(q): Query<TaskLogsDownloadQuery>,
+) -> Response<Body> {
+    let Ok(bridge) = state.bridge().cloned() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "BridgeService 未初始化").into_response();
+    };
+    let mc = q.machine_code.trim().to_string();
+    let has_mc = !mc.is_empty() && mc != "__all__";
+    let scope_label = if has_mc {
+        mc.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    } else {
+        "all".to_string()
+    };
+    let safe_task_id: String = task_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(32);
+    let task_id_bg = task_id.clone();
+    tokio::spawn(async move {
+        let mut cursor: i64 = 0;
+        let mut at_line_start = true;
+        loop {
+            let Ok(page) = bridge
+                .query_logs_by_task(
+                    &task_id_bg,
+                    &domain::LogQuery {
+                        after_id: Some(cursor),
+                        limit: Some(200),
+                        machine_code: if has_mc { mc.clone() } else { String::new() },
+                        ..Default::default()
+                    },
+                )
+                .await
+            else {
+                break;
+            };
+            if page.items.is_empty() {
+                break;
+            }
+            let count = page.items.len();
+            let mut buf = String::with_capacity(64 * 1024);
+            for batch in page.items {
+                if batch.id > cursor {
+                    cursor = batch.id;
+                }
+                for item in batch.items {
+                    if item.content.is_empty() {
+                        continue;
+                    }
+                    if at_line_start {
+                        buf.push('[');
+                        buf.push_str(&batch.machine_code);
+                        buf.push_str("][");
+                        buf.push_str(&item.stream);
+                        buf.push_str("] ");
+                    }
+                    at_line_start = item.content.ends_with('\n');
+                    buf.push_str(&item.content);
+                }
+            }
+            if !buf.is_empty() && tx.send(Ok(Bytes::from(buf))).await.is_err() {
+                return;
+            }
+            if count < 200 {
+                break;
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!(r#"attachment; filename="{safe_task_id}-{scope_label}.log""#),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(ReceiverStream::new(rx)))
+        .unwrap()
 }
 
 #[utoipa::path(
@@ -383,8 +851,14 @@ pub fn openapi_routes() -> OpenApiRouter<AppState> {
 }
 
 pub fn raw_routes() -> Router<AppState> {
-    Router::new().route(
-        "/api/v1/tasks/{task_id}/shards/{shard_id}/download",
-        get(download_task_shard),
-    )
+    Router::new()
+        .route(
+            "/api/v1/tasks/{task_id}/shards/{shard_id}/download",
+            get(download_task_shard),
+        )
+        .route("/api/v1/tasks/{task_id}/logs/stream", get(stream_task_logs))
+        .route(
+            "/api/v1/tasks/{task_id}/logs/download",
+            get(download_task_logs),
+        )
 }

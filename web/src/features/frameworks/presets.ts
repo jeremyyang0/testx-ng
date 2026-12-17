@@ -17,6 +17,10 @@ export const MARKRUNNER_PRESET: Framework = {
     shell: 'auto',
     workdir: '.',
     env: { PYTHONUNBUFFERED: '1' },
+    aggregate_config: {
+      mode: 'allure_server',
+      allure_server_url: '',
+    },
     commands: {
       collect: {
         default: 'markrunner run --no-report --ignore-job-start --testx-collect {{cli_args}}',
@@ -24,15 +28,6 @@ export const MARKRUNNER_PRESET: Framework = {
       run: {
         default: 'markrunner run --no-report --no-clean-alluredir --testx-allure-shard {{cli_args}}',
         env: { TESTX_ENABLE_SHARDS: '1' },
-      },
-      aggregate: {
-        default: 'pytest-testx-aggregate-allure',
-        env: {
-          TESTX_REPORT_BACKEND: 'hosted',
-          TESTX_REPORT_TYPE: 'allure',
-          TESTX_ALLURE_SERVER_URL: '',
-          TESTX_ALLURE_SERVER_VERSION: '3',
-        },
       },
     },
   },
@@ -71,6 +66,10 @@ export const PYTEST_PRESET: Framework = {
     shell: 'auto',
     workdir: '.',
     env: { PYTHONUNBUFFERED: '1' },
+    aggregate_config: {
+      mode: 'allure_server',
+      allure_server_url: '',
+    },
     commands: {
       collect: {
         default: 'pytest --collect-only --testx-collect {{cli_args}}',
@@ -78,13 +77,6 @@ export const PYTEST_PRESET: Framework = {
       run: {
         default: 'pytest --alluredir=.testx-allure-shard --testx-allure-shard {{cli_args}}',
         env: { TESTX_ENABLE_SHARDS: '1' },
-      },
-      aggregate: {
-        default: 'pytest-testx-aggregate-allure',
-        env: {
-          TESTX_REPORT_BACKEND: 'hosted',
-          TESTX_REPORT_TYPE: 'allure',
-        },
       },
     },
   },

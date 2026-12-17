@@ -516,7 +516,10 @@ async fn list_template_tasks(
         .list_tasks(&id)
         .await
         .map_err(|e| ApiError::from_service_error(e, "模板不存在"))?;
-    Ok(Json(TaskListResponse { items }))
+    Ok(Json(TaskListResponse {
+        items,
+        ..Default::default()
+    }))
 }
 
 pub fn template_openapi_routes() -> OpenApiRouter<AppState> {

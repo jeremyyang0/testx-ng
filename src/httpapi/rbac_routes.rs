@@ -207,6 +207,18 @@ pub fn collect_managed_apis(openapi: &OpenApi) -> Vec<domain::APIRoute> {
     let extra: &[(&str, &str, &str, &str)] = &[
         (
             "GET",
+            "/api/v1/tasks/{task_id}/logs/stream",
+            "实时推送任务执行日志（SSE）",
+            "Tasks",
+        ),
+        (
+            "GET",
+            "/api/v1/tasks/{task_id}/logs/download",
+            "流式下载任务全量执行日志",
+            "Tasks",
+        ),
+        (
+            "GET",
             "/api/v1/tasks/{task_id}/shards/{shard_id}/download",
             "下载任务分片归档",
             "Tasks",

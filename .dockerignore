@@ -3,6 +3,7 @@
 bin/
 target/
 tests/
+docker/
 examples/
 web/node_modules/
 web/dist/

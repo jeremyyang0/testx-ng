@@ -385,3 +385,177 @@ async fn test_command_bus_rbac_inheritance_and_live_revocation() {
         .await;
     assert_eq!(resp.status().as_u16(), 403);
 }
+
+#[tokio::test]
+async fn test_http_retry_modes_and_strict_machine_options() {
+    let (ts, _, fw_svc) = setup_command_bus_server(true, true).await;
+    let admin_token = ts.login("admin", "admin123").await;
+
+    fw_svc
+        .register(domain::Framework {
+            name: "bare-http".to_string(),
+            display_name: "Bare HTTP".to_string(),
+            is_active: true,
+            capabilities: domain::FrameworkCapabilities {
+                case_results: false,
+                case_retry: false,
+                ..Default::default()
+            },
+            execution_spec: domain::ExecutionSpec {
+                commands: domain::StageCommands {
+                    run: domain::OSCommandSet {
+                        default: "echo run-bare".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 注册两台测试机：m-unbound 不绑定项目，m-bound 绑定到新建项目
+    for code in ["m-unbound", "m-bound"] {
+        let resp = ts
+            .req(
+                Method::POST,
+                "/api/v1/agent/machines/register",
+                None,
+                Some(&json!({
+                    "machine_code": code,
+                    "agent_instance_id": format!("inst-{code}"),
+                    "hostname": code,
+                    "os_type": "linux",
+                    "arch": "amd64",
+                    "advertise_host": "127.0.0.1",
+                    "api_port": 18888
+                })),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    // 创建未绑定任何机器的项目
+    let proj_resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(&admin_token),
+            Some(&json!({
+                "name": "strict-http-proj",
+                "framework_name": "bare-http",
+                "machine_codes": []
+            })),
+        )
+        .await;
+    assert_eq!(proj_resp.status().as_u16(), 201);
+    let proj: Value = proj_resp.json().await.unwrap();
+    let proj_id = proj["id"].as_str().unwrap().to_string();
+
+    // 1. execution.create 动态表单对未绑定机器的项目不暴露未配置项目的 m-unbound
+    let draft_resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/execution.create/draft",
+            Some(&admin_token),
+            Some(&json!({"values": {"project_id": proj_id}})),
+        )
+        .await;
+    assert_eq!(draft_resp.status().as_u16(), 200);
+    let draft: Value = draft_resp.json().await.unwrap();
+    let pref_field = draft["spec"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "preferred_machine_code")
+        .unwrap();
+    let pref_opts = pref_field
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    assert!(
+        pref_opts
+            .iter()
+            .all(|o| o["value"].as_str().unwrap_or("") != "m-unbound"),
+        "unbound machine must not appear in project machine options: {:?}",
+        pref_opts
+    );
+
+    // 绑定 m-bound 后，动态表单仅暴露 m-bound（依然不暴露 m-unbound）
+    let bind_resp = ts
+        .req(
+            Method::PUT,
+            "/api/v1/machines/m-bound",
+            Some(&admin_token),
+            Some(&json!({"project_ids": [proj_id]})),
+        )
+        .await;
+    assert_eq!(bind_resp.status().as_u16(), 200);
+
+    let draft_resp2 = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/execution.create/draft",
+            Some(&admin_token),
+            Some(&json!({"values": {"project_id": proj_id}})),
+        )
+        .await;
+    assert_eq!(draft_resp2.status().as_u16(), 200);
+    let draft2: Value = draft_resp2.json().await.unwrap();
+    let pref_opts2 = draft2["spec"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "preferred_machine_code")
+        .unwrap()
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    assert!(pref_opts2.iter().any(|o| o["value"] == "m-bound"));
+    assert!(pref_opts2.iter().all(|o| o["value"] != "m-unbound"));
+
+    // 2. 创建裸进程（case_retry=false）任务并通过 HTTP API 执行整任务重跑（{} 与 mode="full"）
+    let create_resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/tasks",
+            Some(&admin_token),
+            Some(&json!({
+                "name": "bare-http-task",
+                "project_id": proj_id,
+                "extra_cli_args": "--smoke"
+            })),
+        )
+        .await;
+    assert_eq!(create_resp.status().as_u16(), 201);
+    let created: Value = create_resp.json().await.unwrap();
+    let task_id = created["id"].as_str().unwrap();
+
+    let retry_full_resp = ts
+        .req(
+            Method::POST,
+            &format!("/api/v1/tasks/{task_id}/retry"),
+            Some(&admin_token),
+            Some(&json!({})),
+        )
+        .await;
+    assert_eq!(retry_full_resp.status().as_u16(), 201);
+    let retried: Value = retry_full_resp.json().await.unwrap();
+    assert_eq!(retried["name"], "bare-http-task (重跑)");
+    assert_eq!(retried["extra_cli_args"], "--smoke");
+
+    // 裸进程框架调用 mode="failed" 仍返回 403
+    let retry_failed_resp = ts
+        .req(
+            Method::POST,
+            &format!("/api/v1/tasks/{task_id}/retry"),
+            Some(&admin_token),
+            Some(&json!({"mode": "failed"})),
+        )
+        .await;
+    assert_eq!(retry_failed_resp.status().as_u16(), 403);
+}

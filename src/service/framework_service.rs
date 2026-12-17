@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use crate::domain;
-use crate::service::{ServiceError, ServiceResult};
+use crate::service::{is_safe_http_url, ServiceError, ServiceResult};
 use crate::store::Store;
 
 fn template_placeholder_re() -> &'static Regex {
@@ -24,12 +24,14 @@ impl FrameworkService {
 
     pub async fn register(&self, mut fw: domain::Framework) -> ServiceResult<domain::Framework> {
         fw.params = normalize_framework_params(&fw.params);
+        normalize_aggregate_config(&mut fw.execution_spec.aggregate_config);
         validate_framework(&fw)?;
         Ok(self.repo.create_framework(fw).await?)
     }
 
     pub async fn update(&self, mut fw: domain::Framework) -> ServiceResult<domain::Framework> {
         fw.params = normalize_framework_params(&fw.params);
+        normalize_aggregate_config(&mut fw.execution_spec.aggregate_config);
         validate_framework(&fw)?;
         Ok(self.repo.update_framework(fw).await?)
     }
@@ -124,6 +126,20 @@ pub fn normalize_framework_params(params: &[domain::ParamSpec]) -> Vec<domain::P
     out
 }
 
+fn normalize_aggregate_config(cfg: &mut domain::ReportAggregationConfig) {
+    let raw_mode = cfg.mode.trim();
+    if !raw_mode.is_empty() {
+        let norm = cfg.normalized_mode();
+        if !norm.is_empty() {
+            cfg.mode = norm.to_string();
+        }
+    } else {
+        cfg.mode.clear();
+    }
+    cfg.allure_server_url = cfg.allure_server_url.trim().trim_end_matches('/').to_string();
+    cfg.allure_server_version = cfg.allure_server_version.trim().to_string();
+}
+
 fn validate_framework(fw: &domain::Framework) -> ServiceResult<()> {
     if fw.name.trim().is_empty() {
         return Err(ServiceError::InvalidInput("框架标识 name 不能为空".to_string()));
@@ -153,6 +169,20 @@ fn validate_framework(fw: &domain::Framework) -> ServiceResult<()> {
         return Err(ServiceError::InvalidInput(
             "开启 custom_coordinator 能力必须同时配置 commands.master 与 commands.worker 命令"
                 .to_string(),
+        ));
+    }
+    let agg_cfg = &fw.execution_spec.aggregate_config;
+    if !agg_cfg.mode.trim().is_empty() && agg_cfg.normalized_mode().is_empty() {
+        return Err(ServiceError::InvalidInput(format!(
+            "不支持的报告聚合方式: {}（仅支持 allure_server / command）",
+            agg_cfg.mode
+        )));
+    }
+    if !agg_cfg.allure_server_url.trim().is_empty()
+        && !is_safe_http_url(&agg_cfg.allure_server_url)
+    {
+        return Err(ServiceError::InvalidInput(
+            "Allure 报告服务器地址必须以 http:// 或 https:// 开头".to_string(),
         ));
     }
     let mut seen = HashSet::with_capacity(fw.params.len());

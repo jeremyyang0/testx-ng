@@ -1,28 +1,33 @@
-import type { ReactNode } from 'react'
+import { Suspense, lazy, type ReactNode } from 'react'
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { ShieldOff } from 'lucide-react'
 import { useAuth } from '@/app/auth'
 import { AppLayout } from '@/app/layout'
 import { Button } from '@/components/ui/button'
-import LoginPage from '@/features/account/login-page'
-import DashboardPage from '@/features/dashboard/page'
-import ExecutionListPage from '@/features/execution/page'
-import ExecutionDetailPage from '@/features/execution/detail'
-import TemplatesPage from '@/features/templates/page'
-import MachinesPage from '@/features/machines/page'
-import MachineConsolePage from '@/features/machines/machine-console-page'
-import FrameworksPage from '@/features/frameworks/page'
-import ProjectsPage from '@/features/projects/page'
-import HciClustersPage from '@/features/system/hci-clusters-page'
-import AgentReleasesPage from '@/features/system/agent-releases-page'
-import SettingsPage from '@/features/system/settings-page'
-import UsersPage from '@/features/system/users-page'
-import RolesPage from '@/features/system/roles-page'
+
+const LoginPage = lazy(() => import('@/features/account/login-page'))
+const DashboardPage = lazy(() => import('@/features/dashboard/page'))
+const ExecutionListPage = lazy(() => import('@/features/execution/page'))
+const ExecutionDetailPage = lazy(() => import('@/features/execution/detail'))
+const TemplatesPage = lazy(() => import('@/features/templates/page'))
+const MachinesPage = lazy(() => import('@/features/machines/page'))
+const MachineConsolePage = lazy(() => import('@/features/machines/machine-console-page'))
+const FrameworksPage = lazy(() => import('@/features/frameworks/page'))
+const ProjectsPage = lazy(() => import('@/features/projects/page'))
+const HciClustersPage = lazy(() => import('@/features/system/hci-clusters-page'))
+const AgentReleasesPage = lazy(() => import('@/features/system/agent-releases-page'))
+const SettingsPage = lazy(() => import('@/features/system/settings-page'))
+const UsersPage = lazy(() => import('@/features/system/users-page'))
+const RolesPage = lazy(() => import('@/features/system/roles-page'))
+
+function RouteFallback() {
+  return <div className="py-12 text-center text-sm text-muted-foreground">正在加载页面...</div>
+}
 
 function RequireMenu({ path, children }: { path: string; children: ReactNode }) {
   const { canMenu, me } = useAuth()
   const navigate = useNavigate()
-  if (canMenu(path)) return <>{children}</>
+  if (canMenu(path)) return <Suspense fallback={<RouteFallback />}>{children}</Suspense>
   return (
     <div className="mx-auto flex max-w-md flex-col items-center justify-center gap-3 py-24 text-center">
       <ShieldOff className="size-10 text-muted-foreground" />
@@ -42,7 +47,11 @@ export default function App() {
   const location = useLocation()
 
   if (location.pathname === '/login') {
-    return <LoginPage />
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <LoginPage />
+      </Suspense>
+    )
   }
   if (loading) {
     return (
@@ -58,7 +67,14 @@ export default function App() {
   return (
     <Routes>
       {/* 独立全屏超融合远程控制台路由（不套侧边导航栏） */}
-      <Route path="/test/machines/:machineCode/console" element={<MachineConsolePage />} />
+      <Route
+        path="/test/machines/:machineCode/console"
+        element={
+          <Suspense fallback={<RouteFallback />}>
+            <MachineConsolePage />
+          </Suspense>
+        }
+      />
       <Route element={<AppLayout />}>
         <Route path="/" element={<Navigate to="/workbench" replace />} />
         <Route

@@ -8,6 +8,7 @@ import type {
   AnalyticsOverview,
   AuthMe,
   BatchEditMachineResult,
+  CasePageResponse,
   CaseResult,
   CheckUpdatesResult,
   FailureAnalysis,
@@ -28,6 +29,7 @@ import type {
   HCIVMSnapshot,
   HCIVmTemplate,
   LogBatch,
+  LogPageResponse,
   Machine,
   MachineConsoleSession,
   ManagedUpgradeResult,
@@ -42,6 +44,7 @@ import type {
   ShardMeta,
   SystemAlert,
   Task,
+  TaskPageResponse,
   TaskTemplate,
 } from './types'
 
@@ -412,10 +415,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ auto_wake: body?.auto_wake ?? true, read_only: body?.read_only }),
     }),
-  heartbeatMachineConsole: (code: string, sessionId: string, read_only?: boolean) =>
+  heartbeatMachineConsole: (
+    code: string,
+    sessionId: string,
+    read_only?: boolean,
+    opts?: { refresh_frame?: boolean; wake_display?: boolean },
+  ) =>
     request<{ ok: boolean }>(
       `/api/v1/machines/${encodeURIComponent(code)}/console/${encodeURIComponent(sessionId)}/heartbeat`,
-      { method: 'POST', body: JSON.stringify(read_only === undefined ? {} : { read_only }) },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(read_only === undefined ? {} : { read_only }),
+          ...(opts?.refresh_frame ? { refresh_frame: true } : {}),
+          ...(opts?.wake_display ? { wake_display: true } : {}),
+        }),
+      },
     ),
   closeMachineConsole: (code: string, sessionId: string) =>
     request<{ ok: boolean }>(
@@ -467,6 +482,32 @@ export const api = {
 
   // Tasks
   listTasks: () => request<{ items: Task[] }>('/api/v1/tasks').then((r) => r.items || []),
+  listTasksPage: (params: {
+    page?: number
+    page_size?: number
+    project_id?: string
+    status?: string
+    failure_status?: string
+    keyword?: string
+    compact?: boolean
+  }) => {
+    const qs = new URLSearchParams()
+    if (params.page) qs.set('page', String(params.page))
+    if (params.page_size) qs.set('page_size', String(params.page_size))
+    if (params.project_id && params.project_id !== '__all__') qs.set('project_id', params.project_id)
+    if (params.status && params.status !== '__all__') qs.set('status', params.status)
+    if (params.failure_status && params.failure_status !== '__all__') qs.set('failure_status', params.failure_status)
+    if (params.keyword?.trim()) qs.set('keyword', params.keyword.trim())
+    if (params.compact !== false) qs.set('compact', 'true')
+    return request<TaskPageResponse>(`/api/v1/tasks?${qs.toString()}`).then((r) => ({
+      items: r.items || [],
+      total: r.total ?? (r.items?.length || 0),
+      page: r.page ?? params.page ?? 1,
+      page_size: r.page_size ?? params.page_size ?? 20,
+      active_count: r.active_count ?? 0,
+      failure_analyses: r.failure_analyses || {},
+    }))
+  },
   getTask: (id: string) => request<Task>(`/api/v1/tasks/${encodeURIComponent(id)}`),
   createTask: (body: {
     name: string
@@ -493,17 +534,72 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ reason }),
     }),
-  retryTaskCases: (id: string, case_keys: string[]) =>
+  retryTaskCases: (id: string, case_keys: string[], mode?: 'full' | 'failed' | 'selected') =>
     request<Task>(`/api/v1/tasks/${encodeURIComponent(id)}/retry`, {
       method: 'POST',
-      body: JSON.stringify({ case_keys }),
+      body: JSON.stringify(mode ? { case_keys, mode } : { case_keys }),
     }),
   listTaskCases: (id: string) =>
     request<{ items: CaseResult[] }>(`/api/v1/tasks/${encodeURIComponent(id)}/cases`).then((r) => r.items || []),
+  listTaskCasesPage: (
+    id: string,
+    params: { page?: number; page_size?: number; machine_code?: string; status?: string; keyword?: string },
+  ) => {
+    const qs = new URLSearchParams()
+    if (params.page) qs.set('page', String(params.page))
+    if (params.page_size) qs.set('page_size', String(params.page_size))
+    if (params.machine_code && params.machine_code !== '__all__') qs.set('machine_code', params.machine_code)
+    if (params.status && params.status !== '__all__') qs.set('status', params.status)
+    if (params.keyword?.trim()) qs.set('keyword', params.keyword.trim())
+    return request<CasePageResponse>(`/api/v1/tasks/${encodeURIComponent(id)}/cases?${qs.toString()}`).then((r) => ({
+      items: r.items || [],
+      total: r.total ?? (r.items?.length || 0),
+      page: r.page ?? params.page ?? 1,
+      page_size: r.page_size ?? params.page_size ?? 10,
+      machine_codes: r.machine_codes || [],
+    }))
+  },
   listTaskAllocations: (id: string) =>
     request<{ items: Allocation[] }>(`/api/v1/tasks/${encodeURIComponent(id)}/allocations`).then((r) => r.items || []),
   listTaskLogs: (id: string) =>
     request<{ items: LogBatch[] }>(`/api/v1/tasks/${encodeURIComponent(id)}/logs`).then((r) => r.items || []),
+  queryTaskLogs: (
+    id: string,
+    params?: { after_id?: number; before_id?: number; tail?: number; limit?: number; machine_code?: string },
+  ) => {
+    const qs = new URLSearchParams()
+    if (params?.after_id != null) qs.set('after_id', String(params.after_id))
+    if (params?.before_id != null) qs.set('before_id', String(params.before_id))
+    if (params?.tail != null) qs.set('tail', String(params.tail))
+    if (params?.limit != null) qs.set('limit', String(params.limit))
+    if (params?.machine_code && params.machine_code !== '__all__') qs.set('machine_code', params.machine_code)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<LogPageResponse>(`/api/v1/tasks/${encodeURIComponent(id)}/logs${suffix}`).then((r) => ({
+      items: r.items || [],
+      total_batches: r.total_batches ?? (r.items?.length || 0),
+      first_id: r.first_id ?? null,
+      last_id: r.last_id ?? null,
+      has_more_before: Boolean(r.has_more_before),
+      machine_codes: r.machine_codes || [],
+    }))
+  },
+  taskLogsStreamUrl: (id: string, params?: { after_id?: number; machine_code?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.after_id != null && params.after_id > 0) qs.set('after_id', String(params.after_id))
+    if (params?.machine_code && params.machine_code !== '__all__') qs.set('machine_code', params.machine_code)
+    const tok = getAuthToken()
+    if (tok) qs.set('token', tok)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return `/api/v1/tasks/${encodeURIComponent(id)}/logs/stream${suffix}`
+  },
+  taskLogsDownloadUrl: (id: string, machineCode?: string) => {
+    const qs = new URLSearchParams()
+    if (machineCode && machineCode !== '__all__') qs.set('machine_code', machineCode)
+    const tok = getAuthToken()
+    if (tok) qs.set('token', tok)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return `/api/v1/tasks/${encodeURIComponent(id)}/logs/download${suffix}`
+  },
   listTaskShards: (id: string) =>
     request<{ items: ShardMeta[] }>(`/api/v1/tasks/${encodeURIComponent(id)}/shards`).then((r) => r.items || []),
   shardDownloadUrl: (taskId: string, shardId: string) => {

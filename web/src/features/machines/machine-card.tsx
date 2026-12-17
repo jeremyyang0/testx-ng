@@ -150,16 +150,24 @@ export function MachineCard({
         )}
 
         {/* 项目标签与异常提示 */}
-        {density === 'standard' && projectNames.length > 0 && (
+        {density === 'standard' && (
           <div className="flex flex-wrap gap-1">
-            {projectNames.slice(0, 3).map((pn) => (
-              <Badge key={pn} variant="outline" className="max-w-[120px] truncate text-[10px]">
-                {pn}
-              </Badge>
-            ))}
-            {projectNames.length > 3 && (
-              <Badge variant="outline" className="text-[10px]">
-                +{projectNames.length - 3}
+            {projectNames.length > 0 ? (
+              <>
+                {projectNames.slice(0, 3).map((pn) => (
+                  <Badge key={pn} variant="outline" className="max-w-[120px] truncate text-[10px]">
+                    {pn}
+                  </Badge>
+                ))}
+                {projectNames.length > 3 && (
+                  <Badge variant="outline" className="text-[10px]">
+                    +{projectNames.length - 3}
+                  </Badge>
+                )}
+              </>
+            ) : (
+              <Badge variant="outline" className="text-[10px] text-muted-foreground">
+                未配置项目
               </Badge>
             )}
           </div>

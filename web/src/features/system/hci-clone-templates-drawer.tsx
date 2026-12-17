@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -186,32 +186,52 @@ export function HCICloneTemplatesDrawer({
     enabled: open,
     refetchInterval: (q) => {
       const rows = q.state.data || []
-      return rows.some((o) => ACTIVE_CLONE_STATUSES.has(o.status)) ? 5000 : false
+      return rows.some((o) => ACTIVE_CLONE_STATUSES.has(o.status)) ? 2000 : false
     },
   })
 
+  // 打开动态克隆抽屉时先用缓存快照秒开，同时静默后台预热一次实盘算力上限（不阻塞用户点击）
+  useEffect(() => {
+    if (!open || !clusterId) return
+    let cancelled = false
+    void api
+      .getHCICloneLimits(clusterId, true)
+      .then((fresh) => {
+        if (!cancelled) {
+          qc.setQueryData(['hci-clone-limits', clusterId], fresh)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [open, clusterId, qc])
+
+  // VM 清单、资源分组与机器池仅在打开「新建/编辑模板」或「手动克隆」弹窗时按需加载，避免打开抽屉时无意义直连 SCP
   const { data: vms = [] } = useQuery({
     queryKey: ['hci-cluster-vms', clusterId],
     queryFn: () => api.listHCIClusterVMs(clusterId),
-    enabled: open,
+    enabled: open && tplDialogOpen,
+    staleTime: 30_000,
   })
 
   const { data: groups = [] } = useQuery({
     queryKey: ['hci-cluster-groups', clusterId],
     queryFn: () => api.listHCIClusterGroups(clusterId),
-    enabled: open && cluster?.provider_type !== 'generic_http',
+    enabled: open && tplDialogOpen && cluster?.provider_type !== 'generic_http',
+    staleTime: 60_000,
   })
 
   const { data: projects = [] } = useQuery({
     queryKey: ['projects'],
     queryFn: api.listProjects,
-    enabled: open,
+    enabled: open && (tplDialogOpen || Boolean(cloneTarget)),
   })
 
   const { data: machines = [] } = useQuery({
     queryKey: ['machines'],
     queryFn: api.listMachines,
-    enabled: open,
+    enabled: open && tplDialogOpen,
   })
 
   const { data: snapshots = [], isFetching: loadingSnaps } = useQuery({

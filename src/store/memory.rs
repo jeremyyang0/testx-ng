@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use std::collections::{HashMap, HashSet};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Utc};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::RwLock;
 use std::time::Duration;
 use uuid::Uuid;
@@ -26,6 +26,8 @@ struct MemState {
     shards: HashMap<String, HashMap<String, StoredShard>>,
     tokens: HashMap<String, domain::RunToken>,
     log_max_seq: HashMap<String, i64>,
+    log_next_id: i64,
+    log_dedup: HashSet<(String, i64, i64)>,
     logs_by_task: HashMap<String, Vec<domain::LogBatch>>,
     git_credentials: HashMap<String, domain::GitCredential>,
     webhooks: HashMap<String, domain::NotificationWebhook>,
@@ -859,6 +861,110 @@ impl Store for MemoryStore {
         Ok(out)
     }
 
+    async fn list_tasks_page(
+        &self,
+        query: &domain::TaskPageQuery,
+    ) -> StoreResult<domain::TaskPageResult> {
+        let st = self.state.read().unwrap();
+        let page = query.page.max(1);
+        let page_size = query.page_size.clamp(1, 200);
+        let pid = query.project_id.trim();
+        let status_f = query.status.trim();
+        let fs = query.failure_status.trim();
+        let kw = query.keyword.trim().to_ascii_lowercase();
+
+        let active_count = st
+            .tasks
+            .values()
+            .filter(|t| !domain::is_terminal_task_status(&t.status))
+            .count();
+
+        let mut filtered: Vec<domain::Task> = st
+            .tasks
+            .values()
+            .filter(|t| {
+                if !pid.is_empty() && pid != "__all__" && t.project_id != pid {
+                    return false;
+                }
+                if !status_f.is_empty() && status_f != "__all__" && t.status != status_f {
+                    return false;
+                }
+                if !kw.is_empty()
+                    && !t.name.to_ascii_lowercase().contains(&kw)
+                    && !t.framework_name.to_ascii_lowercase().contains(&kw)
+                {
+                    return false;
+                }
+                if fs == "pending_handle" {
+                    let req = st
+                        .projects
+                        .get(&t.project_id)
+                        .map(|p| p.require_failure_handling)
+                        .unwrap_or(true);
+                    if !req || !domain::task_needs_failure_triage(t) {
+                        return false;
+                    }
+                    if let Some(fa) = st.failure_analyses.get(&t.id) {
+                        if matches!(fa.status.as_str(), "resolved" | "ignored") {
+                            return false;
+                        }
+                    }
+                } else if fs == "handled" {
+                    if !domain::task_needs_failure_triage(t) {
+                        return false;
+                    }
+                    let handled = st
+                        .failure_analyses
+                        .get(&t.id)
+                        .is_some_and(|fa| matches!(fa.status.as_str(), "resolved" | "ignored"));
+                    if !handled {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        filtered.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let total = filtered.len();
+        let start = (page - 1).saturating_mul(page_size);
+        let mut items: Vec<domain::Task> = if start >= total {
+            Vec::new()
+        } else {
+            filtered[start..(start + page_size).min(total)].to_vec()
+        };
+        if query.compact {
+            for t in &mut items {
+                t.description.clear();
+                t.params.clear();
+                t.extra_cli_args.clear();
+                t.setup_script.clear();
+                t.setup_shell.clear();
+                t.setup_env.clear();
+                t.teardown_script.clear();
+                t.teardown_shell.clear();
+                t.teardown_env.clear();
+                t.retry_targets.clear();
+                t.coordinator_info = Default::default();
+            }
+        }
+        let mut failure_analyses = HashMap::new();
+        for t in &items {
+            if let Some(fa) = st.failure_analyses.get(&t.id) {
+                failure_analyses.insert(t.id.clone(), fa.clone());
+            }
+        }
+        Ok(domain::TaskPageResult {
+            items,
+            total,
+            page,
+            page_size,
+            active_count,
+            failure_analyses,
+        })
+    }
+
     async fn list_tasks_by_template(&self, template_id: &str) -> StoreResult<Vec<domain::Task>> {
         let st = self.state.read().unwrap();
         let mut out: Vec<_> = st
@@ -1365,6 +1471,69 @@ impl Store for MemoryStore {
         Ok(out)
     }
 
+    async fn list_cases_by_task_page(
+        &self,
+        task_id: &str,
+        query: &domain::CasePageQuery,
+    ) -> StoreResult<domain::CasePageResult> {
+        let st = self.state.read().unwrap();
+        let page = query.page.max(1);
+        let page_size = query.page_size.clamp(1, 200);
+        let mc = query.machine_code.trim();
+        let status_f = query.status.trim();
+        let kw = query.keyword.trim().to_ascii_lowercase();
+
+        let order = st.case_order.get(task_id);
+        let bucket = st.cases.get(task_id);
+        let mut all: Vec<domain::CaseResult> = match (order, bucket) {
+            (Some(ord), Some(b)) => ord.iter().filter_map(|cid| b.get(cid).cloned()).collect(),
+            (None, Some(b)) => {
+                let mut v: Vec<_> = b.values().cloned().collect();
+                v.sort_by(|a, b| a.case_key.cmp(&b.case_key));
+                v
+            }
+            _ => Vec::new(),
+        };
+
+        let mut machine_set = BTreeSet::new();
+        for c in &all {
+            if !c.machine_code.is_empty() {
+                machine_set.insert(c.machine_code.clone());
+            }
+        }
+        all.retain(|c| {
+            if !mc.is_empty() && mc != "__all__" && c.machine_code != mc {
+                return false;
+            }
+            if !status_f.is_empty() && status_f != "__all__" && c.status != status_f {
+                return false;
+            }
+            if !kw.is_empty() {
+                let hay = format!("{} {} {}", c.case_key, c.display_name, c.case_id)
+                    .to_ascii_lowercase();
+                if !hay.contains(&kw) {
+                    return false;
+                }
+            }
+            true
+        });
+
+        let total = all.len();
+        let start = (page - 1).saturating_mul(page_size);
+        let items = if start >= total {
+            Vec::new()
+        } else {
+            all[start..(start + page_size).min(total)].to_vec()
+        };
+        Ok(domain::CasePageResult {
+            items,
+            total,
+            page,
+            page_size,
+            machine_codes: machine_set.into_iter().collect(),
+        })
+    }
+
     // --- Shards ---
 
     async fn save_shard(
@@ -1466,7 +1635,20 @@ impl Store for MemoryStore {
     // --- Logs ---
 
     async fn append_log_batch(&self, batch: domain::LogBatch) -> StoreResult<i64> {
+        let (ack, _) = self.append_log_batch_returning(batch).await?;
+        Ok(ack)
+    }
+
+    async fn append_log_batch_returning(
+        &self,
+        mut batch: domain::LogBatch,
+    ) -> StoreResult<(i64, Option<domain::LogBatch>)> {
+        if batch.items.is_empty() {
+            return Ok((0, None));
+        }
         let mut st = self.state.write().unwrap();
+        let start_seq = batch.items.first().map(|i| i.sequence).unwrap_or(0);
+        let end_seq = batch.items.last().map(|i| i.sequence).unwrap_or(0);
         let max_seq = st.log_max_seq.entry(batch.session_id.clone()).or_insert(0);
         for item in &batch.items {
             if item.sequence > *max_seq {
@@ -1474,16 +1656,87 @@ impl Store for MemoryStore {
             }
         }
         let ack = *max_seq;
+        if !batch.session_id.is_empty()
+            && !st
+                .log_dedup
+                .insert((batch.session_id.clone(), start_seq, end_seq))
+        {
+            return Ok((ack, None));
+        }
+        st.log_next_id += 1;
+        batch.id = st.log_next_id;
         st.logs_by_task
             .entry(batch.task_id.clone())
             .or_default()
-            .push(batch);
-        Ok(ack)
+            .push(batch.clone());
+        Ok((ack, Some(batch)))
     }
 
     async fn list_logs_by_task(&self, task_id: &str) -> StoreResult<Vec<domain::LogBatch>> {
         let st = self.state.read().unwrap();
         Ok(st.logs_by_task.get(task_id).cloned().unwrap_or_default())
+    }
+
+    async fn query_logs_by_task(
+        &self,
+        task_id: &str,
+        query: &domain::LogQuery,
+    ) -> StoreResult<domain::LogPageResult> {
+        let st = self.state.read().unwrap();
+        let all = st.logs_by_task.get(task_id).cloned().unwrap_or_default();
+        let mut machine_set = BTreeSet::new();
+        for b in &all {
+            if !b.machine_code.is_empty() {
+                machine_set.insert(b.machine_code.clone());
+            }
+        }
+        let mc = query.machine_code.trim();
+        let filtered: Vec<domain::LogBatch> = if !mc.is_empty() && mc != "__all__" {
+            all.into_iter().filter(|b| b.machine_code == mc).collect()
+        } else {
+            all
+        };
+        let total_batches = filtered.len();
+        let mut has_more_before = false;
+        let items: Vec<domain::LogBatch> = if let Some(after_id) = query.after_id {
+            let lim = query.limit.unwrap_or(500).clamp(1, 2000);
+            filtered
+                .into_iter()
+                .filter(|b| b.id > after_id)
+                .take(lim)
+                .collect()
+        } else if let Some(before_id) = query.before_id {
+            let lim = query.limit.unwrap_or(200).clamp(1, 2000);
+            let earlier: Vec<_> = filtered.into_iter().filter(|b| b.id < before_id).collect();
+            if earlier.len() > lim {
+                has_more_before = true;
+                earlier[earlier.len() - lim..].to_vec()
+            } else {
+                earlier
+            }
+        } else if let Some(tail) = query.tail {
+            let lim = tail.clamp(1, 2000);
+            if filtered.len() > lim {
+                has_more_before = true;
+                filtered[filtered.len() - lim..].to_vec()
+            } else {
+                filtered
+            }
+        } else if let Some(lim) = query.limit {
+            filtered.into_iter().take(lim.clamp(1, 5000)).collect()
+        } else {
+            filtered
+        };
+        let first_id = items.first().map(|b| b.id);
+        let last_id = items.last().map(|b| b.id);
+        Ok(domain::LogPageResult {
+            items,
+            total_batches,
+            first_id,
+            last_id,
+            has_more_before,
+            machine_codes: machine_set.into_iter().collect(),
+        })
     }
 
     // --- Git Credentials ---
@@ -1676,6 +1929,216 @@ impl Store for MemoryStore {
         let mut out: Vec<_> = st.failure_analyses.values().cloned().collect();
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Ok(out)
+    }
+
+    async fn compute_analytics_overview(
+        &self,
+        days: i32,
+        project_id: &str,
+    ) -> StoreResult<domain::AnalyticsOverview> {
+        let st = self.state.read().unwrap();
+        let days = if days <= 0 {
+            14
+        } else if days > 90 {
+            90
+        } else {
+            days
+        };
+        let now = Utc::now();
+        let today_start = Utc
+            .with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0)
+            .single()
+            .unwrap_or(now);
+        let start_day = today_start - ChronoDuration::days((days - 1) as i64);
+
+        let mut trend_map: HashMap<String, domain::DailyTrendPoint> = HashMap::new();
+        let mut ordered_dates = Vec::with_capacity(days as usize);
+        for i in 0..days {
+            let d = (start_day + ChronoDuration::days(i as i64))
+                .format("%Y-%m-%d")
+                .to_string();
+            trend_map.insert(
+                d.clone(),
+                domain::DailyTrendPoint {
+                    date: d.clone(),
+                    ..Default::default()
+                },
+            );
+            ordered_dates.push(d);
+        }
+
+        let mut fw_map: HashMap<String, domain::FrameworkUsageStat> = HashMap::new();
+        let project_id = project_id.trim();
+        let mut overview = domain::AnalyticsOverview {
+            window_days: days,
+            ..Default::default()
+        };
+        let mut window_tasks: Vec<&domain::Task> = Vec::new();
+
+        for task in st.tasks.values() {
+            if !project_id.is_empty() && task.project_id != project_id {
+                continue;
+            }
+            if task.created_at < start_day {
+                continue;
+            }
+            overview.total_tasks += 1;
+            let date_key = task.created_at.format("%Y-%m-%d").to_string();
+            let fw = fw_map
+                .entry(task.framework_name.clone())
+                .or_insert_with(|| domain::FrameworkUsageStat {
+                    framework_name: task.framework_name.clone(),
+                    ..Default::default()
+                });
+            fw.total_tasks += 1;
+
+            if domain::is_terminal_task_status(&task.status) && task.status != "cancelled" {
+                overview.completed_tasks += 1;
+                if let Some(day_pt) = trend_map.get_mut(&date_key) {
+                    day_pt.total += 1;
+                    day_pt.case_total += task.total_cases;
+                }
+                let is_passed = task.status == "completed"
+                    && task.result != "failed"
+                    && task.result != "error"
+                    && task.failed_cases == 0
+                    && task.error_cases == 0;
+                if is_passed {
+                    overview.passed_tasks += 1;
+                    fw.passed_tasks += 1;
+                    if let Some(day_pt) = trend_map.get_mut(&date_key) {
+                        day_pt.passed += 1;
+                    }
+                } else if task.status == "error" || task.status == "timeout" || task.result == "error"
+                {
+                    overview.failed_tasks += 1;
+                    if let Some(day_pt) = trend_map.get_mut(&date_key) {
+                        day_pt.errored += 1;
+                    }
+                } else {
+                    overview.failed_tasks += 1;
+                    if let Some(day_pt) = trend_map.get_mut(&date_key) {
+                        day_pt.failed += 1;
+                    }
+                }
+                if domain::task_needs_failure_triage(task) {
+                    match st.failure_analyses.get(&task.id) {
+                        None => overview.pending_failures += 1,
+                        Some(fa) if fa.status == "pending" || fa.status == "in_progress" => {
+                            overview.pending_failures += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            window_tasks.push(task);
+        }
+
+        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+        if overview.completed_tasks > 0 {
+            overview.task_pass_rate =
+                round1(overview.passed_tasks as f64 * 100.0 / overview.completed_tasks as f64);
+        }
+
+        window_tasks.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        window_tasks.truncate(120);
+
+        struct CaseAgg {
+            display_name: String,
+            total: i32,
+            passed: i32,
+            failed: i32,
+            last_failed_at: Option<DateTime<Utc>>,
+            last_task_id: String,
+        }
+        let mut case_stats: HashMap<String, CaseAgg> = HashMap::new();
+        for task in window_tasks {
+            if !task.framework_snapshot.capabilities.case_results {
+                continue;
+            }
+            let Some(bucket) = st.cases.get(&task.id) else {
+                continue;
+            };
+            for c in bucket.values() {
+                if c.status != "passed" && c.status != "failed" && c.status != "error" {
+                    continue;
+                }
+                let agg = case_stats
+                    .entry(c.case_key.clone())
+                    .or_insert_with(|| CaseAgg {
+                        display_name: c.display_name.clone(),
+                        total: 0,
+                        passed: 0,
+                        failed: 0,
+                        last_failed_at: None,
+                        last_task_id: String::new(),
+                    });
+                if agg.display_name.is_empty() && !c.display_name.is_empty() {
+                    agg.display_name = c.display_name.clone();
+                }
+                agg.total += 1;
+                if c.status == "passed" {
+                    agg.passed += 1;
+                } else {
+                    agg.failed += 1;
+                    let ts = c.completed_at.unwrap_or(task.created_at);
+                    if agg.last_failed_at.is_none_or(|prev| ts > prev) {
+                        agg.last_failed_at = Some(ts);
+                        agg.last_task_id = task.id.clone();
+                    }
+                }
+            }
+        }
+
+        overview.daily_trends = ordered_dates
+            .into_iter()
+            .filter_map(|d| trend_map.remove(&d))
+            .map(|mut pt| {
+                if pt.total > 0 {
+                    pt.pass_rate = round1(pt.passed as f64 * 100.0 / pt.total as f64);
+                }
+                pt
+            })
+            .collect();
+
+        let mut fw_list: Vec<domain::FrameworkUsageStat> = fw_map
+            .into_values()
+            .map(|mut item| {
+                if item.total_tasks > 0 {
+                    item.pass_rate =
+                        round1(item.passed_tasks as f64 * 100.0 / item.total_tasks as f64);
+                }
+                item
+            })
+            .collect();
+        fw_list.sort_by(|a, b| b.total_tasks.cmp(&a.total_tasks));
+        overview.framework_breakdown = fw_list;
+
+        let mut flaky: Vec<domain::FlakyCaseStat> = case_stats
+            .into_iter()
+            .filter(|(_, agg)| agg.passed > 0 && agg.failed > 0)
+            .map(|(key, agg)| domain::FlakyCaseStat {
+                case_key: key,
+                display_name: agg.display_name,
+                total_runs: agg.total,
+                passed_runs: agg.passed,
+                failed_runs: agg.failed,
+                failure_rate: round1(agg.failed as f64 * 100.0 / agg.total as f64),
+                last_failed_at: agg.last_failed_at,
+                last_task_id: agg.last_task_id,
+            })
+            .collect();
+        flaky.sort_by(|a, b| {
+            b.failed_runs.cmp(&a.failed_runs).then_with(|| {
+                b.failure_rate
+                    .partial_cmp(&a.failure_rate)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+        flaky.truncate(20);
+        overview.flaky_cases = flaky;
+
+        Ok(overview)
     }
 
     // --- RBAC Users ---

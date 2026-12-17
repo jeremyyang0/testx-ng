@@ -139,6 +139,8 @@ pub struct CloneService {
     alerts: Option<Arc<dyn AlertRaiser>>,
     dispatch_wake: StdRwLock<Option<Arc<Notify>>>,
     source_vm_locks: StdRwLock<HashMap<String, Arc<AsyncMutex<()>>>>,
+    capacity_refresh_locks: StdRwLock<HashMap<String, Arc<AsyncMutex<()>>>>,
+    capacity_cache: StdRwLock<HashMap<String, (Instant, domain::HCICapacitySnapshot)>>,
     claim_mu: AsyncMutex<()>,
 }
 
@@ -154,6 +156,8 @@ impl CloneService {
             alerts,
             dispatch_wake: StdRwLock::new(None),
             source_vm_locks: StdRwLock::new(HashMap::new()),
+            capacity_refresh_locks: StdRwLock::new(HashMap::new()),
+            capacity_cache: StdRwLock::new(HashMap::new()),
             claim_mu: AsyncMutex::new(()),
         }
     }
@@ -182,6 +186,62 @@ impl CloneService {
         map.entry(key)
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone()
+    }
+
+    fn capacity_refresh_lock(&self, cluster_id: &str) -> Arc<AsyncMutex<()>> {
+        if let Some(lock) = self
+            .capacity_refresh_locks
+            .read()
+            .unwrap()
+            .get(cluster_id)
+            .cloned()
+        {
+            return lock;
+        }
+        let mut map = self.capacity_refresh_locks.write().unwrap();
+        map.entry(cluster_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    pub fn invalidate_capacity_cache(&self, cluster_id: &str) {
+        self.capacity_cache.write().unwrap().remove(cluster_id);
+    }
+
+    /// 带单飞合并与短 TTL 缓存的远端容量拉取（`max_age == Duration::ZERO` 强制实盘刷新）。
+    async fn fetch_capacity_with_cache(
+        &self,
+        cluster: &domain::HCICluster,
+        max_age: Duration,
+    ) -> Result<domain::HCICapacitySnapshot> {
+        if !max_age.is_zero() {
+            if let Some((ts, snap)) = self.capacity_cache.read().unwrap().get(&cluster.id).cloned() {
+                if ts.elapsed() <= max_age {
+                    return Ok(snap);
+                }
+            }
+        }
+        let lock = self.capacity_refresh_lock(&cluster.id);
+        let _guard = lock.lock().await;
+        if !max_age.is_zero() {
+            if let Some((ts, snap)) = self.capacity_cache.read().unwrap().get(&cluster.id).cloned() {
+                if ts.elapsed() <= max_age {
+                    return Ok(snap);
+                }
+            }
+        }
+        let prov = self.build_provider(cluster)?;
+        let live = prov.get_capacity().await.map_err(|e| anyhow!("{e}"))?;
+        self.capacity_cache
+            .write()
+            .unwrap()
+            .insert(cluster.id.clone(), (Instant::now(), live.clone()));
+        let mut updated = cluster.clone();
+        updated.last_capacity_snapshot = Some(live.clone());
+        updated.last_synced_at = Some(Utc::now());
+        updated.last_error.clear();
+        let _ = self.repo.update_hci_cluster(updated).await;
+        Ok(live)
     }
 
     async fn raise_alert(
@@ -348,17 +408,39 @@ impl CloneService {
         live_capacity: Option<&domain::HCICapacitySnapshot>,
         sync_remote: bool,
     ) -> Result<CloneLimits> {
+        self.compute_cluster_clone_limits_inner(
+            cluster,
+            live_capacity,
+            sync_remote,
+            Duration::ZERO,
+            None,
+        )
+        .await
+    }
+
+    async fn compute_cluster_clone_limits_inner(
+        &self,
+        cluster: &domain::HCICluster,
+        live_capacity: Option<&domain::HCICapacitySnapshot>,
+        sync_remote: bool,
+        remote_cache_ttl: Duration,
+        exclude_op_ids: Option<&HashSet<String>>,
+    ) -> Result<CloneLimits> {
         let cap = if let Some(c) = live_capacity {
             Some(c.clone())
         } else if sync_remote {
-            let prov = self.build_provider(cluster)?;
-            let live = prov.get_capacity().await.map_err(|e| anyhow!("{e}"))?;
-            let mut updated = cluster.clone();
-            updated.last_capacity_snapshot = Some(live.clone());
-            updated.last_synced_at = Some(Utc::now());
-            updated.last_error.clear();
-            let _ = self.repo.update_hci_cluster(updated).await;
-            Some(live)
+            Some(
+                self.fetch_capacity_with_cache(cluster, remote_cache_ttl)
+                    .await?,
+            )
+        } else if let Some((_, cached)) = self
+            .capacity_cache
+            .read()
+            .unwrap()
+            .get(&cluster.id)
+            .cloned()
+        {
+            Some(cached)
         } else {
             cluster.last_capacity_snapshot.clone()
         };
@@ -422,7 +504,11 @@ impl CloneService {
             .await
             .unwrap_or_default()
             .into_iter()
-            .filter(|op| op.cluster_id == cluster.id && op.action == "clone")
+            .filter(|op| {
+                op.cluster_id == cluster.id
+                    && op.action == "clone"
+                    && !exclude_op_ids.is_some_and(|ex| ex.contains(&op.id))
+            })
             .collect();
         let in_flight_clone_vcpu: i32 = active_ops
             .iter()
@@ -589,7 +675,7 @@ impl CloneService {
         if !cluster.enabled {
             return Err(anyhow!("超融合集群已停用，无法克隆虚拟机"));
         }
-        let mut tpl = self.repo.get_hci_vm_template(template_id).await?;
+        let tpl = self.repo.get_hci_vm_template(template_id).await?;
         if tpl.cluster_id != cluster.id {
             return Err(anyhow!("克隆模板不属于指定超融合集群"));
         }
@@ -626,44 +712,13 @@ impl CloneService {
             return Err(anyhow!("电源策略仅支持 elastic、always_on 或 manual"));
         }
 
-        // 克隆沿用源模板机本身的 CPU 与内存规格
-        let mut target_vcpu = tpl.default_vcpu.max(1);
-        let mut target_mem = tpl.default_memory_mb.max(512);
-        if let Ok(prov) = self.build_provider(&cluster) {
-            match prov.get_vm(&tpl.source_vm_id).await {
-                Ok(src_vm) => {
-                    let v = src_vm.vcpu.max(1);
-                    let m = src_vm.memory_mb.max(512);
-                    target_vcpu = v;
-                    target_mem = m;
-                    if tpl.default_vcpu != v
-                        || tpl.default_memory_mb != m
-                        || (!src_vm.name.is_empty() && tpl.source_vm_name.is_empty())
-                    {
-                        if !src_vm.name.is_empty() {
-                            tpl.source_vm_name = src_vm.name.clone();
-                        }
-                        tpl.default_vcpu = v;
-                        tpl.min_vcpu = tpl.min_vcpu.min(v).max(1);
-                        tpl.max_vcpu = tpl.max_vcpu.max(v);
-                        tpl.default_memory_mb = m;
-                        tpl.min_memory_mb = tpl.min_memory_mb.min(m).max(512);
-                        tpl.max_memory_mb = tpl.max_memory_mb.max(m);
-                        let _ = self.repo.update_hci_vm_template(tpl.clone()).await;
-                    }
-                }
-                Err(err) => {
-                    warn!(
-                        source_vm_id = %tpl.source_vm_id,
-                        error = %err,
-                        "手动克隆前探测源模板虚拟机规格失败，沿用模板记录值"
-                    );
-                }
-            }
-        }
+        // 毫秒级受理：直接沿用模板已记录规格 + 本地缓存容量快照预检（不做阻塞远端 SCP 探测），
+        // 真实源机规格同步与实盘余量复核下沉到后台异步克隆批次启动前执行。
+        let target_vcpu = tpl.default_vcpu.max(1);
+        let target_mem = tpl.default_memory_mb.max(512);
 
         let limits = self
-            .compute_cluster_clone_limits(&cluster, None, true)
+            .compute_cluster_clone_limits_inner(&cluster, None, false, Duration::ZERO, None)
             .await?;
         if limits.has_capacity_snapshot {
             let total_req_vcpu = target_vcpu * target_count as i32;
@@ -895,9 +950,98 @@ impl CloneService {
             }
 
             if !phase1_ops.is_empty() {
-                let leader = phase1_ops[0].clone();
+                let mut leader = phase1_ops[0].clone();
                 let batch_count = phase1_ops.len();
                 let phase1_ids: Vec<String> = phase1_ops.iter().map(|o| o.id.clone()).collect();
+                let phase1_id_set: HashSet<String> = phase1_ids.iter().cloned().collect();
+
+                // 异步后台实盘规格同步与实时容量复核（不阻塞前台点击；超限时将流水精准置 failed 并写明原因）
+                let mut verified_vcpu = leader.target_vcpu.max(1);
+                let mut verified_mem = leader.target_memory_mb.max(512);
+                if let Ok(src_vm) = provider.get_vm(&source_vm_id).await {
+                    let v = src_vm.vcpu.max(1);
+                    let m = src_vm.memory_mb.max(512);
+                    verified_vcpu = v;
+                    verified_mem = m;
+                    if !template_id.is_empty() {
+                        if let Ok(mut tpl) = self.repo.get_hci_vm_template(&template_id).await {
+                            if tpl.default_vcpu != v
+                                || tpl.default_memory_mb != m
+                                || (!src_vm.name.is_empty() && tpl.source_vm_name.is_empty())
+                            {
+                                if !src_vm.name.is_empty() {
+                                    tpl.source_vm_name = src_vm.name.clone();
+                                }
+                                tpl.default_vcpu = v;
+                                tpl.min_vcpu = tpl.min_vcpu.min(v).max(1);
+                                tpl.max_vcpu = tpl.max_vcpu.max(v);
+                                tpl.default_memory_mb = m;
+                                tpl.min_memory_mb = tpl.min_memory_mb.min(m).max(512);
+                                tpl.max_memory_mb = tpl.max_memory_mb.max(m);
+                                let _ = self.repo.update_hci_vm_template(tpl).await;
+                            }
+                        }
+                    }
+                    if leader.target_vcpu != v || leader.target_memory_mb != m {
+                        leader.target_vcpu = v;
+                        leader.target_memory_mb = m;
+                        for oid in &phase1_ids {
+                            if let Ok(mut op) = self.repo.get_hci_clone_operation(oid).await {
+                                op.target_vcpu = v;
+                                op.target_memory_mb = m;
+                                let _ = self.repo.update_hci_clone_operation(op).await;
+                            }
+                        }
+                    }
+                }
+                if leader.trigger_source == "manual" {
+                    match self
+                        .compute_cluster_clone_limits_inner(
+                            &cluster,
+                            None,
+                            true,
+                            Duration::from_secs(15),
+                            Some(&phase1_id_set),
+                        )
+                        .await
+                    {
+                        Ok(live_limits) if live_limits.has_capacity_snapshot => {
+                            let total_req_vcpu = verified_vcpu * batch_count as i32;
+                            let total_req_mem = verified_mem * batch_count as i32;
+                            if total_req_vcpu > live_limits.cluster_free_vcpu {
+                                let msg = format!(
+                                    "后台实盘复核失败：集群当前可配 vCPU 余量不足，本次需 {} 核（{} 台 × {} 核），实盘可配余量仅 {} 核",
+                                    total_req_vcpu,
+                                    batch_count,
+                                    verified_vcpu,
+                                    live_limits.cluster_free_vcpu
+                                );
+                                self.fail_clone_operations(&phase1_ids, &msg).await;
+                                return Err(anyhow!(msg));
+                            }
+                            if total_req_mem > live_limits.cluster_free_memory_mb {
+                                let msg = format!(
+                                    "后台实盘复核失败：集群当前可配内存余量不足，本次需 {} MB（{} 台 × {} MB），实盘可配余量仅 {} MB",
+                                    total_req_mem,
+                                    batch_count,
+                                    verified_mem,
+                                    live_limits.cluster_free_memory_mb
+                                );
+                                self.fail_clone_operations(&phase1_ids, &msg).await;
+                                return Err(anyhow!(msg));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(
+                                cluster_id = %cluster.id,
+                                error = %err,
+                                "后台克隆前实盘容量复核拉取失败，沿用预检结果继续执行"
+                            );
+                        }
+                    }
+                }
+
                 let batch_name = leader.target_vm_name.clone();
                 let busy_deadline = Instant::now() + CLONE_BUSY_RETRY_TIMEOUT;
                 let mut clone_attempt = 0u32;

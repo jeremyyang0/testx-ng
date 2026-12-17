@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::join_all;
 use hmac::{Hmac, Mac};
 use reqwest::Method;
 use rsa::traits::PublicKeyParts;
@@ -68,10 +69,40 @@ fn get_token_lock(key: &str) -> Arc<AsyncMutex<()>> {
         .clone()
 }
 
+type CachedGroupScope = (Instant, (Option<String>, Option<HashSet<String>>, String));
+
+fn scp_group_scope_cache() -> &'static RwLock<HashMap<String, CachedGroupScope>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, CachedGroupScope>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn scp_az_cache() -> &'static RwLock<HashMap<String, (Instant, String)>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, (Instant, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn scp_endpoint_cache() -> &'static RwLock<HashMap<String, &'static str>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, &'static str>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn get_cached_endpoint(base_url: &str, kind: &str) -> Option<&'static str> {
+    let key = format!("{base_url}|{kind}");
+    scp_endpoint_cache().read().unwrap().get(&key).copied()
+}
+
+fn set_cached_endpoint(base_url: &str, kind: &str, ep: &'static str) {
+    let key = format!("{base_url}|{kind}");
+    scp_endpoint_cache().write().unwrap().insert(key, ep);
+}
+
 pub fn reset_sangfor_scp_caches() {
     scp_ec2_profiles_cache().write().unwrap().clear();
     scp_tokens_cache().write().unwrap().clear();
     scp_token_locks().write().unwrap().clear();
+    scp_group_scope_cache().write().unwrap().clear();
+    scp_az_cache().write().unwrap().clear();
+    scp_endpoint_cache().write().unwrap().clear();
 }
 
 /// 使用开源 `rsa` crate 执行标准 RFC 8017 PKCS#1 v1.5 加密（按 SCP 返回的十六进制模数输出十六进制密文）。
@@ -818,11 +849,35 @@ impl SangforSCPProvider {
         Ok(out)
     }
 
+    fn group_scope_cache_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            self.base_url,
+            self.access_key,
+            self.group_id,
+            self.group_name,
+            self.include_child_groups,
+            self.az_id,
+            self.project_id
+        )
+    }
+
     async fn resolve_group_scope(
         &self,
     ) -> ProviderResult<(Option<String>, Option<HashSet<String>>, String)> {
         if self.group_id.is_empty() && self.group_name.is_empty() {
             return Ok((None, None, self.az_id.clone()));
+        }
+        let cache_key = self.group_scope_cache_key();
+        if let Some((ts, cached)) = scp_group_scope_cache()
+            .read()
+            .unwrap()
+            .get(&cache_key)
+            .cloned()
+        {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return Ok(cached);
+            }
         }
         let groups = match self.list_groups().await {
             Ok(g) => g,
@@ -851,7 +906,12 @@ impl SangforSCPProvider {
                     // 兼容直接指定了分组 ID 但当前账号无 /server-groups 完整视图的情况
                     let mut set = HashSet::new();
                     set.insert(self.group_id.clone());
-                    return Ok((Some(self.group_id.clone()), Some(set), self.az_id.clone()));
+                    let res = (Some(self.group_id.clone()), Some(set), self.az_id.clone());
+                    scp_group_scope_cache()
+                        .write()
+                        .unwrap()
+                        .insert(cache_key, (Instant::now(), res.clone()));
+                    return Ok(res);
                 }
             }
         } else {
@@ -896,7 +956,12 @@ impl SangforSCPProvider {
         } else {
             self.az_id.clone()
         };
-        Ok((Some(root.id.clone()), Some(allowed), az))
+        let res = (Some(root.id.clone()), Some(allowed), az);
+        scp_group_scope_cache()
+            .write()
+            .unwrap()
+            .insert(cache_key, (Instant::now(), res.clone()));
+        Ok(res)
     }
 
     async fn resolve_az_id(&self, hinted: &str) -> String {
@@ -906,11 +971,24 @@ impl SangforSCPProvider {
         if !hinted.is_empty() {
             return hinted.to_string();
         }
+        let cache_key = format!("{}|{}|{}", self.base_url, self.access_key, self.project_id);
+        if let Some((ts, cached)) = scp_az_cache().read().unwrap().get(&cache_key).cloned() {
+            if ts.elapsed() < Duration::from_secs(300) {
+                return cached;
+            }
+        }
         let mut params = BTreeMap::new();
         params.insert("type".into(), "hci".into());
         if let Ok(rows) = self.fetch_all_pages("/janus/20180725/azs", &params).await {
             if let Some(first) = rows.first() {
-                return first_non_empty(&[&val_str(first.get("id")), &val_str(first.get("az_id"))]);
+                let id = first_non_empty(&[&val_str(first.get("id")), &val_str(first.get("az_id"))]);
+                if !id.is_empty() {
+                    scp_az_cache()
+                        .write()
+                        .unwrap()
+                        .insert(cache_key, (Instant::now(), id.clone()));
+                }
+                return id;
             }
         }
         String::new()
@@ -920,23 +998,45 @@ impl SangforSCPProvider {
         &self,
         params: &BTreeMap<String, String>,
     ) -> ProviderResult<Vec<Map<String, Value>>> {
-        match self.fetch_all_pages("/janus/20240725/servers", params).await {
-            Ok(rows) => Ok(rows),
-            Err(err)
-                if matches!(err.status_code, 400 | 404 | 405) || err.kind == ErrorKind::NotFound =>
-            {
-                self.fetch_all_pages("/janus/20180725/servers", params).await
-            }
-            Err(err) => Err(err),
+        let mut candidates: Vec<&'static str> =
+            vec!["/janus/20240725/servers", "/janus/20180725/servers"];
+        if let Some(cached) = get_cached_endpoint(&self.base_url, "servers") {
+            candidates.retain(|ep| *ep != cached);
+            candidates.insert(0, cached);
         }
+        let mut last_err: Option<ProviderError> = None;
+        for (idx, ep) in candidates.iter().enumerate() {
+            match self.fetch_all_pages(ep, params).await {
+                Ok(rows) => {
+                    set_cached_endpoint(&self.base_url, "servers", ep);
+                    return Ok(rows);
+                }
+                Err(err)
+                    if idx + 1 < candidates.len()
+                        && (matches!(err.status_code, 400 | 404 | 405)
+                            || err.kind == ErrorKind::NotFound) =>
+                {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            ProviderError::new(ErrorKind::NotFound, "无法查询深信服 SCP 云主机列表")
+        }))
     }
 
     async fn fetch_hosts(&self, az_id: &str) -> ProviderResult<(Vec<Map<String, Value>>, String)> {
-        let endpoints = [
+        let mut endpoints: Vec<&'static str> = vec![
             "/janus/20240725/hosts",
             "/janus/20190725/hosts",
             "/janus/20180725/hosts",
         ];
+        if let Some(cached) = get_cached_endpoint(&self.base_url, "hosts") {
+            endpoints.retain(|ep| *ep != cached);
+            endpoints.insert(0, cached);
+        }
         for ep in endpoints {
             let mut params = BTreeMap::new();
             if !az_id.is_empty() {
@@ -973,6 +1073,7 @@ impl SangforSCPProvider {
                         }
                     }
                     if !hosts.is_empty() {
+                        set_cached_endpoint(&self.base_url, "hosts", ep);
                         return Ok((hosts, ep.to_string()));
                     }
                 }
@@ -983,6 +1084,35 @@ impl SangforSCPProvider {
             }
         }
         Ok((Vec::new(), String::new()))
+    }
+
+    async fn fetch_az_detail(&self, az_id: &str) -> ProviderResult<Option<Value>> {
+        if az_id.is_empty() {
+            return Ok(None);
+        }
+        let enc = path_escape(az_id);
+        let mut prefixes: Vec<&'static str> = vec!["/janus/20200725/azs", "/janus/20180725/azs"];
+        if let Some(cached) = get_cached_endpoint(&self.base_url, "az_detail") {
+            prefixes.retain(|p| *p != cached);
+            prefixes.insert(0, cached);
+        }
+        for prefix in prefixes {
+            let ep = format!("{prefix}/{enc}");
+            match self
+                .request(Method::GET, &ep, &BTreeMap::new(), None, "")
+                .await
+            {
+                Ok(data) if data.is_object() => {
+                    set_cached_endpoint(&self.base_url, "az_detail", prefix);
+                    return Ok(Some(data));
+                }
+                Err(err) if err.kind == ErrorKind::Auth && err.status_code == 401 => {
+                    return Err(err);
+                }
+                _ => continue,
+            }
+        }
+        Ok(None)
     }
 
     async fn fetch_running_cluster_servers(
@@ -1342,8 +1472,15 @@ impl Provider for SangforSCPProvider {
         let mut cpu_usage_pct: Option<f64> = None;
         let mut mem_usage_pct: Option<f64> = None;
 
-        // 1. 首选物理主机列表（20240725 -> 20190725 -> 20180725）
-        let (hosts, _hosts_ep) = self.fetch_hosts(&az_id).await?;
+        // 1. 并发拉取物理主机列表、资源池详情与开机云主机列表（将多段串行 RTT 折叠为 1 轮）
+        let (hosts_res, az_detail_res, running_res) = tokio::join!(
+            self.fetch_hosts(&az_id),
+            self.fetch_az_detail(&az_id),
+            self.fetch_running_cluster_servers(&az_id, None)
+        );
+        let (hosts, _hosts_ep) = hosts_res?;
+        let az_detail = az_detail_res?;
+        let (mut running_servers, mut servers_ok) = running_res?;
         if !hosts.is_empty() {
             let active_hosts: Vec<&Map<String, Value>> = hosts
                 .iter()
@@ -1516,30 +1653,7 @@ impl Provider for SangforSCPProvider {
             }
         }
 
-        // 2. 资源池详情（/azs/{az_id}）与平台概况/资源概览（/overview）协同采集
-        let mut az_detail: Option<Value> = None;
-        if !az_id.is_empty() {
-            let enc = path_escape(&az_id);
-            for ep in [
-                format!("/janus/20200725/azs/{enc}"),
-                format!("/janus/20180725/azs/{enc}"),
-            ] {
-                match self
-                    .request(Method::GET, &ep, &BTreeMap::new(), None, "")
-                    .await
-                {
-                    Ok(data) if data.is_object() => {
-                        az_detail = Some(data);
-                        break;
-                    }
-                    Err(err) if err.kind == ErrorKind::Auth && err.status_code == 401 => {
-                        return Err(err);
-                    }
-                    _ => continue,
-                }
-            }
-        }
-
+        // 2. 资源池详情（已在步骤 1 并发拉取）与平台概况/资源概览（/overview）协同采集
         if let Some(ref detail) = az_detail {
             // 先读 physical_resources（数组或对象），确保物理内存实时口径不被静态配额覆盖
             for item in collect_resource_items(detail.get("physical_resources")) {
@@ -1778,10 +1892,14 @@ impl Provider for SangforSCPProvider {
             logical_cpu_cores = physical_cpu_cores;
         }
 
-        // 2d. 确定当前平台实际开机运行中云主机占用的总 vCPU
-        let (running_servers, servers_ok) = self
-            .fetch_running_cluster_servers(&az_id, cpu_usage_pct)
-            .await?;
+        // 2d. 确定当前平台实际开机运行中云主机占用的总 vCPU（已在步骤 1 并发拉取，仅当负载高但 power_state=on 为空时补查全量）
+        if servers_ok && running_servers.is_empty() && cpu_usage_pct.map(|p| p >= 5.0).unwrap_or(false) {
+            let retry = self
+                .fetch_running_cluster_servers(&az_id, cpu_usage_pct)
+                .await?;
+            running_servers = retry.0;
+            servers_ok = retry.1;
+        }
         let mut running_vm_count: i32 = 0;
         let allocated_vcpu: i32;
         let vcpu_usage_source: String;
@@ -2018,11 +2136,15 @@ impl Provider for SangforSCPProvider {
         if let Some(ref allowed) = allowed_groups {
             let mut sorted_gids: Vec<String> = allowed.iter().cloned().collect();
             sorted_gids.sort();
-            let mut seen_ids = HashSet::new();
-            for gid in sorted_gids {
+            let futs = sorted_gids.into_iter().map(|gid| {
                 let mut q = base_params.clone();
                 q.insert("group_id".into(), gid);
-                for item in self.list_servers_page(&q).await? {
+                async move { self.list_servers_page(&q).await }
+            });
+            let results = join_all(futs).await;
+            let mut seen_ids = HashSet::new();
+            for res in results {
+                for item in res? {
                     let vid =
                         first_non_empty(&[&val_str(item.get("id")), &val_str(item.get("vm_id"))]);
                     if !vid.is_empty() && seen_ids.insert(vid) {

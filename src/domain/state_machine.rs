@@ -35,6 +35,9 @@ pub fn can_transition_case_status(current: &str, incoming: &str) -> bool {
 }
 
 /// 在框架未通过 Open HTTP 主动调用 `/finish` 时，按 PZAgent 退出码自动兜底收敛任务终态。
+///
+/// 报告聚合阶段（`stage == "aggregate"` 或任务处于 `aggregating`）失败/超时不算任务失败，
+/// 仍按用例统计结果收敛为 `completed` + `passed/failed`（仅手动取消时收敛为 `cancelled`）。
 pub fn settle_from_process_exit(
     task: &Task,
     stage: &str,
@@ -45,6 +48,14 @@ pub fn settle_from_process_exit(
 ) -> (String, String, String) {
     if cancelled {
         return ("cancelled".into(), "failed".into(), err_msg.into());
+    }
+    if stage.eq_ignore_ascii_case("aggregate") || task.status.eq_ignore_ascii_case("aggregating") {
+        let result = if task.failed_cases > 0 || task.error_cases > 0 {
+            "failed"
+        } else {
+            "passed"
+        };
+        return ("completed".into(), result.into(), String::new());
     }
     if timed_out {
         return ("timeout".into(), "error".into(), err_msg.into());

@@ -4,7 +4,7 @@ import { MoreHorizontal, Pencil, Plus, SlidersHorizontal, Sparkles, Trash2 } fro
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useAuth } from '@/app/auth'
-import type { Framework, OSCommandSet } from '@/lib/types'
+import type { AggregateMode, ExecutionSpec, Framework, OSCommandSet } from '@/lib/types'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { HelpTip } from '@/shared/help-tip'
 import { ShellSelect, type ShellMode } from '@/shared/shell-select'
@@ -49,7 +49,66 @@ const ENV_TARGET_LABELS: Record<EnvTargetKey, string> = {
   global: '全局公共环境变量',
   collect: 'Collect（用例收集）',
   run: 'Run（核心执行）',
-  aggregate: 'Aggregate（Allure 聚合与报告发布）',
+  aggregate: 'Aggregate（报告聚合命令）',
+}
+
+function hasStageCommand(set?: OSCommandSet): boolean {
+  return Boolean(set?.default?.trim() || set?.windows?.trim() || set?.linux?.trim())
+}
+
+function resolveAggregateDraft(spec?: ExecutionSpec): {
+  mode: AggregateMode
+  serverUrl: string
+  stage: StageDraft
+} {
+  const cfg = spec?.aggregate_config
+  const rawMode = (cfg?.mode || '').trim().toLowerCase()
+  const stage = stageFromSpec(spec?.commands?.aggregate)
+
+  if (rawMode === 'allure_server' || rawMode === 'allure-server' || rawMode === 'server') {
+    return {
+      mode: 'allure_server',
+      serverUrl: (cfg?.allure_server_url || '').trim(),
+      stage,
+    }
+  }
+  if (rawMode === 'command' || rawMode === 'cmd') {
+    return {
+      mode: 'command',
+      serverUrl: (cfg?.allure_server_url || '').trim(),
+      stage,
+    }
+  }
+
+  // 兼容历史未显式设置 aggregate_config.mode 的框架配置
+  const explicitUrl = (cfg?.allure_server_url || '').trim()
+  if (explicitUrl) {
+    return { mode: 'allure_server', serverUrl: explicitUrl, stage }
+  }
+  const legacyEnv = spec?.commands?.aggregate?.env
+  if ((legacyEnv?.TESTX_REPORT_BACKEND || '').trim().toLowerCase() === 'allure-server') {
+    return {
+      mode: 'allure_server',
+      serverUrl: (legacyEnv?.TESTX_ALLURE_SERVER_URL || '').trim(),
+      stage,
+    }
+  }
+  if (hasStageCommand(spec?.commands?.aggregate)) {
+    return { mode: 'command', serverUrl: '', stage }
+  }
+  return { mode: 'allure_server', serverUrl: '', stage }
+}
+
+function getAggregateBadge(spec?: ExecutionSpec): { label: string; title?: string } | null {
+  const draft = resolveAggregateDraft(spec)
+  if (draft.mode === 'allure_server') {
+    if (!draft.serverUrl) return null
+    return { label: 'aggregate · Allure Server', title: draft.serverUrl }
+  }
+  if (hasStageCommand(spec?.commands?.aggregate)) {
+    return { label: 'aggregate · 命令' }
+  }
+  return null
 }
 
 const emptyStage = (): StageDraft => ({
@@ -200,6 +259,176 @@ function StageCommandRow({
   )
 }
 
+function AggregateStageSection({
+  mode,
+  onModeChange,
+  serverUrl,
+  onServerUrlChange,
+  draft,
+  onDraftChange,
+  onOpenEnv,
+}: {
+  mode: AggregateMode
+  onModeChange: (next: AggregateMode) => void
+  serverUrl: string
+  onServerUrlChange: (next: string) => void
+  draft: StageDraft
+  onDraftChange: (next: StageDraft) => void
+  onOpenEnv: () => void
+}) {
+  const [showOS, setShowOS] = useState(Boolean(draft.windowsCmd || draft.linuxCmd))
+  const envCount = countValidEnv(draft.env)
+
+  return (
+    <div className="space-y-2.5 rounded-lg border p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Label className="inline-flex items-center gap-1.5 text-sm font-medium">
+          Aggregate（报告聚合与发布）
+          <HelpTip
+            content={
+              mode === 'allure_server'
+                ? '可选。全部用例结束后，平台将直接合并各执行机上传的 allure_results 分片并推送至该 Allure 3 报告服务器（内置 Sidecar 填 http://allure-server:8000，留空跳过）；报告合并失败不算任务失败。'
+                : '可选。全部用例结束后，由平台派发 1 台空闲执行机运行此命令完成报告聚合（默认工作目录为 workspace/<项目名>），点击右侧 ... 配置本阶段环境变量；报告合并失败不算任务失败。'
+            }
+          />
+        </Label>
+        <div
+          role="radiogroup"
+          aria-label="报告聚合方式"
+          className="inline-flex rounded-md border bg-muted/40 p-0.5 text-xs"
+        >
+          <button
+            type="button"
+            role="radio"
+            aria-checked={mode === 'allure_server'}
+            onClick={() => onModeChange('allure_server')}
+            className={`rounded-sm px-2.5 py-1 font-medium transition-colors ${
+              mode === 'allure_server'
+                ? 'bg-background text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            Allure 报告 Server
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={mode === 'command'}
+            onClick={() => onModeChange('command')}
+            className={`rounded-sm px-2.5 py-1 font-medium transition-colors ${
+              mode === 'command'
+                ? 'bg-background text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            命令执行合并
+          </button>
+        </div>
+      </div>
+
+      {mode === 'allure_server' ? (
+        <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-2.5">
+          <Label htmlFor="agg-allure-server-url" className="shrink-0 text-xs text-muted-foreground">
+            报告服务器地址
+          </Label>
+          <Input
+            id="agg-allure-server-url"
+            value={serverUrl}
+            onChange={(e) => onServerUrlChange(e.target.value)}
+            placeholder="http://allure-server:8000 或 http://10.0.10.121:8000"
+            className="flex-1 font-mono text-xs"
+          />
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <ShellSelect
+              scope="any"
+              value={draft.defaultShell}
+              onChange={(next) => onDraftChange({ ...draft, defaultShell: next })}
+              ariaLabel="Aggregate默认命令行模式"
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs"
+              onClick={() => setShowOS((v) => !v)}
+            >
+              {showOS ? '收起分 OS' : 'Windows / Linux'}
+            </Button>
+          </div>
+          <div className="flex items-start gap-1.5">
+            <Textarea
+              rows={2}
+              value={draft.defaultCmd}
+              onChange={(e) => onDraftChange({ ...draft, defaultCmd: e.target.value })}
+              placeholder="pytest-testx-aggregate-allure"
+              className="min-h-[60px] flex-1 font-mono text-xs leading-relaxed"
+            />
+            <Button
+              type="button"
+              variant={envCount > 0 ? 'secondary' : 'outline'}
+              size="icon"
+              className="relative size-9 shrink-0"
+              title={envCount > 0 ? `配置该阶段环境变量（已配置 ${envCount} 项）` : '配置该阶段环境变量'}
+              aria-label="配置Aggregate环境变量"
+              onClick={onOpenEnv}
+            >
+              <MoreHorizontal className="size-4" />
+              {envCount > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-medium text-primary-foreground">
+                  {envCount}
+                </span>
+              )}
+            </Button>
+          </div>
+          {showOS && (
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">Windows 专属</span>
+                  <ShellSelect
+                    scope="windows"
+                    value={draft.windowsShell}
+                    onChange={(next) => onDraftChange({ ...draft, windowsShell: next })}
+                    ariaLabel="AggregateWindows命令行模式"
+                  />
+                </div>
+                <Textarea
+                  rows={2}
+                  value={draft.windowsCmd}
+                  onChange={(e) => onDraftChange({ ...draft, windowsCmd: e.target.value })}
+                  placeholder="Windows 专属脚本（可选，支持多行）"
+                  className="min-h-[56px] font-mono text-xs leading-relaxed"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">Linux / 麒麟 / 统信专属</span>
+                  <ShellSelect
+                    scope="linux"
+                    value={draft.linuxShell}
+                    onChange={(next) => onDraftChange({ ...draft, linuxShell: next })}
+                    ariaLabel="AggregateLinux命令行模式"
+                  />
+                </div>
+                <Textarea
+                  rows={2}
+                  value={draft.linuxCmd}
+                  onChange={(e) => onDraftChange({ ...draft, linuxCmd: e.target.value })}
+                  placeholder="Linux / 麒麟 / 统信专属脚本（可选，支持多行）"
+                  className="min-h-[56px] font-mono text-xs leading-relaxed"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function FrameworksPage() {
   const qc = useQueryClient()
   const { can } = useAuth()
@@ -225,6 +454,8 @@ export default function FrameworksPage() {
   const [globalEnv, setGlobalEnv] = useState<EnvEntry[]>([])
   const [collectStage, setCollectStage] = useState<StageDraft>(emptyStage())
   const [runStage, setRunStage] = useState<StageDraft>(emptyStage())
+  const [aggMode, setAggMode] = useState<AggregateMode>('allure_server')
+  const [aggServerUrl, setAggServerUrl] = useState('')
   const [aggStage, setAggStage] = useState<StageDraft>(emptyStage())
   const [paramRows, setParamRows] = useState<ParamRowDraft[]>([])
 
@@ -242,7 +473,10 @@ export default function FrameworksPage() {
     setGlobalEnv(recordToEnvEntries(preset.execution_spec.env))
     setCollectStage(stageFromSpec(preset.execution_spec.commands?.collect))
     setRunStage(stageFromSpec(preset.execution_spec.commands?.run))
-    setAggStage(stageFromSpec(preset.execution_spec.commands?.aggregate))
+    const aggDraft = resolveAggregateDraft(preset.execution_spec)
+    setAggMode(aggDraft.mode)
+    setAggServerUrl(aggDraft.serverUrl)
+    setAggStage(aggDraft.stage)
     setParamRows(paramsToDrafts(preset.params))
     toast.success(`已载入 ${label} 预设配方与参数表`)
   }
@@ -261,7 +495,9 @@ export default function FrameworksPage() {
     setGlobalEnv([{ key: 'PYTHONUNBUFFERED', value: '1' }])
     setCollectStage(stageFromSpec(PYTEST_PRESET.execution_spec.commands?.collect))
     setRunStage(stageFromSpec(PYTEST_PRESET.execution_spec.commands?.run))
-    setAggStage(stageFromSpec(PYTEST_PRESET.execution_spec.commands?.aggregate))
+    setAggMode('allure_server')
+    setAggServerUrl('')
+    setAggStage(emptyStage())
     setParamRows([])
     setDialogOpen(true)
   }
@@ -280,7 +516,10 @@ export default function FrameworksPage() {
     setGlobalEnv(recordToEnvEntries(fw.execution_spec?.env))
     setCollectStage(stageFromSpec(fw.execution_spec?.commands?.collect))
     setRunStage(stageFromSpec(fw.execution_spec?.commands?.run))
-    setAggStage(stageFromSpec(fw.execution_spec?.commands?.aggregate))
+    const aggDraft = resolveAggregateDraft(fw.execution_spec)
+    setAggMode(aggDraft.mode)
+    setAggServerUrl(aggDraft.serverUrl)
+    setAggStage(aggDraft.stage)
     setParamRows(paramsToDrafts(fw.params))
     setDialogOpen(true)
   }
@@ -322,6 +561,11 @@ export default function FrameworksPage() {
         setActiveTab('params')
         throw new Error(error)
       }
+      const trimmedAggUrl = aggServerUrl.trim().replace(/\/+$/, '')
+      if (aggMode === 'allure_server' && trimmedAggUrl && !/^https?:\/\//i.test(trimmedAggUrl)) {
+        setActiveTab('stages')
+        throw new Error('Allure 报告服务器地址必须以 http:// 或 https:// 开头')
+      }
       const clearParamKeys = (params || []).filter((p) => p.clear_on_retry).map((p) => p.key)
       const payload: Framework = {
         name: (editing ? editing.name : name).trim(),
@@ -344,10 +588,20 @@ export default function FrameworksPage() {
           batch_config: editing?.execution_spec?.batch_config,
           setup: editing?.execution_spec?.setup,
           teardown: editing?.execution_spec?.teardown,
+          aggregate_config:
+            aggMode === 'allure_server'
+              ? {
+                  mode: 'allure_server',
+                  allure_server_url: trimmedAggUrl || undefined,
+                  allure_server_version: editing?.execution_spec?.aggregate_config?.allure_server_version || undefined,
+                }
+              : {
+                  mode: 'command',
+                },
           commands: {
             collect: stageToSpec(collectStage),
             run: stageToSpec(runStage),
-            aggregate: stageToSpec(aggStage),
+            aggregate: aggMode === 'command' ? stageToSpec(aggStage) : undefined,
             master: editing?.execution_spec?.commands?.master,
             worker: editing?.execution_spec?.commands?.worker,
           },
@@ -435,15 +689,16 @@ export default function FrameworksPage() {
                   </TableCell>
                   <TableCell>
                     <div className="flex flex-wrap gap-1">
-                      {(fw.execution_spec?.commands?.collect?.default ||
-                        fw.execution_spec?.commands?.collect?.windows ||
-                        fw.execution_spec?.commands?.collect?.linux) && <Badge variant="outline">collect</Badge>}
-                      {(fw.execution_spec?.commands?.run?.default ||
-                        fw.execution_spec?.commands?.run?.windows ||
-                        fw.execution_spec?.commands?.run?.linux) && <Badge variant="outline">run</Badge>}
-                      {(fw.execution_spec?.commands?.aggregate?.default ||
-                        fw.execution_spec?.commands?.aggregate?.windows ||
-                        fw.execution_spec?.commands?.aggregate?.linux) && <Badge variant="outline">aggregate</Badge>}
+                      {hasStageCommand(fw.execution_spec?.commands?.collect) && <Badge variant="outline">collect</Badge>}
+                      {hasStageCommand(fw.execution_spec?.commands?.run) && <Badge variant="outline">run</Badge>}
+                      {(() => {
+                        const aggBadge = getAggregateBadge(fw.execution_spec)
+                        return aggBadge ? (
+                          <Badge variant="outline" title={aggBadge.title}>
+                            {aggBadge.label}
+                          </Badge>
+                        ) : null
+                      })()}
                     </div>
                   </TableCell>
                   <TableCell>
@@ -606,13 +861,14 @@ export default function FrameworksPage() {
                 onOpenEnv={() => setEnvTarget('run')}
                 placeholder="markrunner run --no-report --no-clean-alluredir --testx-allure-shard {{cli_args}}"
               />
-              <StageCommandRow
-                title="Aggregate（Allure 聚合与报告发布）"
-                tip="可选，多机完成后由平台自动派发执行 1 次（默认工作目录为 workspace/<项目名>）。点击右侧 ... 可配置 TESTX_REPORT_BACKEND=hosted|allure-server|both、TESTX_ALLURE_SERVER_URL 与 TESTX_REPORT_TYPE。"
+              <AggregateStageSection
+                mode={aggMode}
+                onModeChange={setAggMode}
+                serverUrl={aggServerUrl}
+                onServerUrlChange={setAggServerUrl}
                 draft={aggStage}
-                onChange={setAggStage}
+                onDraftChange={setAggStage}
                 onOpenEnv={() => setEnvTarget('aggregate')}
-                placeholder="pytest-testx-aggregate-allure"
               />
             </TabsContent>
 

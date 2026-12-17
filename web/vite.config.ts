@@ -24,6 +24,29 @@ export default defineConfig(({ mode }) => {
               '/openapi.yaml': { target, changeOrigin: true },
             },
     },
-    build: { outDir: 'dist', chunkSizeWarningLimit: 900 },
+    build: {
+      outDir: 'dist',
+      chunkSizeWarningLimit: 600,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined
+            if (id.includes('recharts') || id.includes('d3-')) return 'vendor-charts'
+            if (id.includes('@tanstack/react-query')) return 'vendor-query'
+            if (
+              id.includes('react-router') ||
+              id.includes('node_modules/react-dom') ||
+              id.includes('node_modules/react/')
+            ) {
+              return 'vendor-react'
+            }
+            if (id.includes('radix-ui') || id.includes('@radix-ui') || id.includes('lucide-react') || id.includes('sonner')) {
+              return 'vendor-ui'
+            }
+            return undefined
+          },
+        },
+      },
+    },
   }
 })

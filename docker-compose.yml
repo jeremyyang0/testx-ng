@@ -16,6 +16,28 @@ services:
       timeout: 3s
       retries: 15
 
+  allure-server:
+    build:
+      context: ./docker/allure-server
+      dockerfile: Dockerfile
+    image: pzauto/testx-allure-server:latest
+    restart: unless-stopped
+    ports:
+      - "${TESTX_ALLURE_PORT:-18091}:8000"
+    environment:
+      ALLURE_SERVER_PORT: "8000"
+      ALLURE_RESULTS_DIR: "/data/results"
+      ALLURE_REPORTS_DIR: "/data/reports"
+      ALLURE_PUBLIC_BASE_URL: "${TESTX_ALLURE_PUBLIC_BASE_URL:-${TESTX_PUBLIC_BASE_URL:-http://127.0.0.1:18090}}"
+      ALLURE_MAX_CONCURRENCY: "${TESTX_ALLURE_MAX_CONCURRENCY:-2}"
+      ALLURE_GENERATE_TIMEOUT_SECS: "${TESTX_ALLURE_GENERATE_TIMEOUT_SECS:-180}"
+      # 与 testx 共享 /data/reports，过期清理由 testx 的 TESTX_ARTIFACT_TTL_DAYS 统一负责；
+      # sidecar 仍会自动清理 /data/results 下的孤儿上传文件。
+      ALLURE_REPORT_TTL_DAYS: "0"
+    volumes:
+      - testx_ng_reports:/data/reports
+      - testx_ng_allure_results:/data/results
+
   testx:
     build:
       context: .
@@ -25,6 +47,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      allure-server:
+        condition: service_started
     ports:
       - "${TESTX_PORT:-18090}:8080"
     extra_hosts:
@@ -39,6 +63,7 @@ services:
       TESTX_DATABASE_URL: "postgres://${TESTX_PG_USER:-testx}:${TESTX_PG_PASSWORD:-testx_ng_dev}@postgres:5432/${TESTX_PG_DB:-testx_ng}?sslmode=disable"
       TESTX_OPEN_API_BASE_URL: "${TESTX_OPEN_API_BASE_URL:-http://127.0.0.1:18090/api/v1/open}"
       TESTX_PUBLIC_BASE_URL: "${TESTX_PUBLIC_BASE_URL:-http://127.0.0.1:18090}"
+      TESTX_DEFAULT_ALLURE_SERVER_URL: "${TESTX_DEFAULT_ALLURE_SERVER_URL:-http://allure-server:8000}"
       TESTX_HEARTBEAT_TIMEOUT_SECS: "${TESTX_HEARTBEAT_TIMEOUT_SECS:-30}"
       TESTX_AUTH_ENABLED: "${TESTX_AUTH_ENABLED:-false}"
       TESTX_GUEST_READ_ENABLED: "${TESTX_GUEST_READ_ENABLED:-true}"
@@ -52,3 +77,4 @@ volumes:
   testx_ng_shards:
   testx_ng_reports:
   testx_ng_agent_releases:
+  testx_ng_allure_results:

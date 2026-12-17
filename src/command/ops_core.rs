@@ -141,9 +141,14 @@ async fn build_run_config_fields(
     }
 
     let mut notices = Vec::new();
-    if let (Some(_), Some(ref fw)) = (&selected_proj, &selected_fw) {
-        if !fw.is_active {
-            notices.push(format!("项目绑定的框架 {} 当前处于停用状态", fw.display_name));
+    if let Some(ref proj) = selected_proj {
+        if let Some(ref fw) = selected_fw {
+            if !fw.is_active {
+                notices.push(format!("项目绑定的框架 {} 当前处于停用状态", fw.display_name));
+            }
+        }
+        if eligible.is_empty() && proj.machine_codes.is_empty() {
+            notices.push("该项目尚未关联测试机，任务将保持排队直到关联可用测试机".to_string());
         }
     }
 
@@ -427,10 +432,10 @@ fn filter_eligible_machines(
     proj: Option<&domain::Project>,
 ) -> Vec<domain::Machine> {
     let Some(p) = proj else {
-        return machines.to_vec();
+        return Vec::new();
     };
     if p.machine_codes.is_empty() {
-        return machines.to_vec();
+        return Vec::new();
     }
     machines
         .iter()
@@ -723,52 +728,74 @@ impl Command for ExecRetryCmd {
         Meta {
             id: "execution.retry".into(),
             domain: "execution".into(),
-            label: "重跑失败或选中用例".into(),
-            summary: "基于框架 case_retry 能力创建重跑任务；未指定 case_keys 时默认重跑全部失败/错误用例".into(),
+            label: "重跑任务".into(),
+            summary: "支持整任务重跑、仅重跑失败/错误用例或重跑选中用例；用例级重跑需框架启用 case_retry 能力".into(),
             keywords: ["重跑", "重试", "失败重跑", "retry", "rerun"]
                 .into_iter()
                 .map(String::from)
                 .collect(),
             mode: MODE_WRITE.into(),
             permission: Permission::new("POST", "/api/v1/tasks/{task_id}/retry"),
-            form_title: "重跑用例".into(),
+            form_title: "重跑任务".into(),
             submit_label: "发起重跑".into(),
             ..Default::default()
         }
     }
 
     async fn fields(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<Vec<FormField>> {
-        let mut opts = Vec::new();
-        if let Ok(cases) = self
-            .0
-            .bridge
-            .as_ref()
-            .unwrap()
-            .list_cases_by_task(&str_val(v, "task_id"))
+        let task_id = str_val(v, "task_id");
+        let bridge = self.0.bridge.as_ref().unwrap();
+        let can_case_retry = bridge
+            .get_task(&task_id)
             .await
-        {
-            for cs in cases.into_iter().take(300) {
-                let lbl = if cs.status.is_empty() {
-                    cs.case_key.clone()
-                } else {
-                    format!("[{}] {}", cs.status, cs.case_key)
-                };
-                opts.push(opt(cs.case_key, &lbl));
-            }
+            .map(|t| t.framework_snapshot.capabilities.case_retry)
+            .unwrap_or(false);
+
+        let mut mode_opts = vec![opt("full", "整任务重跑")];
+        if can_case_retry {
+            mode_opts.push(opt("failed", "仅重跑失败/错误用例"));
+            mode_opts.push(opt("selected", "重跑指定用例"));
         }
-        Ok(vec![
+
+        let mut fields = vec![
             f_readonly("task_id", "任务 ID"),
             f_choice(
+                "mode",
+                "重跑方式",
+                WIDGET_SELECT,
+                "重跑范围",
+                false,
+                Some(json!("full")),
+                mode_opts,
+                "默认按原参数整任务重跑",
+            ),
+        ];
+
+        if can_case_retry {
+            let mut opts = Vec::new();
+            if let Ok(cases) = bridge.list_cases_by_task(&task_id).await {
+                for cs in cases.into_iter().take(300) {
+                    let lbl = if cs.status.is_empty() {
+                        cs.case_key.clone()
+                    } else {
+                        format!("[{}] {}", cs.status, cs.case_key)
+                    };
+                    opts.push(opt(cs.case_key, &lbl));
+                }
+            }
+            fields.push(f_choice(
                 "case_keys",
-                "待重跑用例（留空重跑全部失败/错误用例）",
+                "指定用例（仅重跑指定用例时填写）",
                 WIDGET_MULTISELECT,
                 "重跑范围",
                 false,
                 None,
                 opts,
-                "留空时自动提取源任务全部 failed / error 用例",
-            ),
-        ])
+                "选择具体用例后将以选中用例重跑",
+            ));
+        }
+
+        Ok(fields)
     }
 
     async fn precheck(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<()> {
@@ -781,7 +808,12 @@ impl Command for ExecRetryCmd {
             .get_task(&str_val(v, "task_id"))
             .await
             .map_err(|e| map_service_error(e, "源任务不存在", ""))?;
-        if !t.framework_snapshot.capabilities.case_retry {
+        let keys = str_slice_val(v, "case_keys");
+        let mode = str_val(v, "mode").trim().to_ascii_lowercase();
+        let needs_case_retry = mode == "failed"
+            || mode == "selected"
+            || (mode.is_empty() && keys.iter().any(|k| !k.trim().is_empty()));
+        if needs_case_retry && !t.framework_snapshot.capabilities.case_retry {
             return Err(CommandError::new(
                 403,
                 "当前任务绑定的测试框架未启用 case_retry 能力",
@@ -817,12 +849,13 @@ impl Command for ExecRetryCmd {
 
     async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
         let keys = str_slice_val(p, "case_keys");
+        let mode = str_val(p, "mode");
         let t = self
             .0
             .bridge
             .as_ref()
             .unwrap()
-            .retry_cases(&str_val(p, "task_id"), &keys)
+            .retry_task(&str_val(p, "task_id"), &keys, &mode)
             .await
             .map_err(|e| map_service_error(e, "源任务不存在", ""))?;
         Ok(task_result(&t, "重跑任务已创建"))

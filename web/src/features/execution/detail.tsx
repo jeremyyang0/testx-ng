@@ -1,6 +1,6 @@
-import { useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowDown,
   Download,
@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatBytes, formatTime } from '@/lib/api'
-import type { CaseResult } from '@/lib/types'
+import type { CaseResult, LogBatch } from '@/lib/types'
 import { useAuth } from '@/app/auth'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -26,10 +26,28 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Editor, EmptyTableRow, IconButton, Page, TablePagination, safeHref } from '@/shared/legacy-ui'
 import { shellBadgeLabel } from '@/shared/shell-select'
 import { StatusBadge } from '@/shared/status-badge'
-import { AnsiLog } from '@/features/execution/ansi-log'
+import {
+  VirtualAnsiLog,
+  appendBatchesToLineState,
+  buildLineStateFromBatches,
+  createLogLineStreamState,
+  type LogLineStreamState,
+} from '@/features/execution/ansi-log'
 import { TaskActions, isTerminalTask, unhandledFailure } from '@/features/execution/actions'
 import { FailureAnalysisForm } from '@/features/failures/analysis-form'
 import { isHCIManaged, machineDisplayName } from '@/features/machines/machine-utils'
+
+const INITIAL_LOG_TAIL_BATCHES = 200
+const LOG_HISTORY_PAGE_BATCHES = 200
+
+function useDebouncedValue<T>(value: T, delayMs: number): T {
+  const [debounced, setDebounced] = useState(value)
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), delayMs)
+    return () => clearTimeout(timer)
+  }, [value, delayMs])
+  return debounced
+}
 
 export default function ExecutionDetailPage() {
   const { taskId = '' } = useParams()
@@ -39,20 +57,42 @@ export default function ExecutionDetailPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const { can } = useAuth()
   const canRetry = can('post/api/v1/tasks/{task_id}/retry')
+  const canConsole = can('post/api/v1/machines/{machine_code}/console')
 
-  // 用例筛选与分页（对齐老版 TestX）
+  // 用例筛选与后端真 SQL 分页
   const [selectedCase, setSelectedCase] = useState<CaseResult | null>(null)
   const [selectedKeys, setSelectedKeys] = useState<string[]>([])
   const [caseQuery, setCaseQuery] = useState('')
+  const debouncedCaseQuery = useDebouncedValue(caseQuery, 200)
   const [caseMachine, setCaseMachine] = useState('__all__')
   const [caseStatus, setCaseStatus] = useState('__all__')
   const [casePage, setCasePage] = useState(1)
   const [casePageSize, setCasePageSize] = useState(10)
 
-  // 日志筛选与机器切换
+  // 实时日志（尾读秒开 + SSE 推送 + 降级增量游标 + 上滚翻页 + 虚拟滚动）
   const [logMachine, setLogMachine] = useState('__all__')
   const [logSearch, setLogSearch] = useState('')
+  const debouncedLogSearch = useDebouncedValue(logSearch, 200)
+  const [logReloadSeq, setLogReloadSeq] = useState(0)
+  const [logLineState, setLogLineState] = useState<LogLineStreamState>(createLogLineStreamState)
+  const [logMachineOptions, setLogMachineOptions] = useState<string[]>([])
+  const [logTotalBatches, setLogTotalBatches] = useState(0)
+  const [logLoadedBatches, setLogLoadedBatches] = useState(0)
+  const [hasMoreBefore, setHasMoreBefore] = useState(false)
+  const [loadingInitialLogs, setLoadingInitialLogs] = useState(false)
+  const [loadingBeforeLogs, setLoadingBeforeLogs] = useState(false)
+  const [backfillingForSearch, setBackfillingForSearch] = useState(false)
+  const [streamMode, setStreamMode] = useState<'idle' | 'sse' | 'poll' | 'done'>('idle')
+  const [prependAnchorVersion, setPrependAnchorVersion] = useState(0)
+
   const logViewportRef = useRef<HTMLDivElement>(null)
+  const followTailRef = useRef(true)
+  const loadedBatchesRef = useRef<LogBatch[]>([])
+  const firstBatchIdRef = useRef<number | null>(null)
+  const lastBatchIdRef = useRef<number>(0)
+  const pendingSseBatchesRef = useRef<LogBatch[]>([])
+  const sseFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const loadingBeforeRef = useRef(false)
 
   const { data: task, refetch: refetchTask } = useQuery({
     queryKey: ['task', taskId],
@@ -61,107 +101,338 @@ export default function ExecutionDetailPage() {
     refetchInterval: (q) => (isTerminalTask(q.state.data) ? false : 3000),
   })
   const { data: projects = [] } = useQuery({ queryKey: ['projects'], queryFn: api.listProjects })
-  const { data: machines = [] } = useQuery({ queryKey: ['machines'], queryFn: api.listMachines })
-  const canConsole = can('post/api/v1/machines/{machine_code}/console')
+
+  const isTerminal = isTerminalTask(task)
+  const caps = task?.framework_snapshot?.capabilities
+  const parallelism = Math.max(1, Number(task?.parallelism || 1))
+  const isDistributed = task?.execution_mode === 'distributed' || parallelism > 1
+
+  const allowedTabs = useMemo(
+    () => [
+      ...(caps?.case_results ? ['results'] : []),
+      'details',
+      ...(caps?.shard_artifacts ? ['shards'] : []),
+      'failure',
+      'logs',
+    ],
+    [caps?.case_results, caps?.shard_artifacts],
+  )
+  const defaultTab = caps?.case_results ? 'results' : 'logs'
+  const requestedTab = searchParams.get('tab') || ''
+  const activeTab = allowedTabs.includes(requestedTab) ? requestedTab : defaultTab
+
+  // 仅在「任务信息」Tab 时加载机器池（用于展示机器名称与控制台按钮）
+  const { data: machines = [] } = useQuery({
+    queryKey: ['machines'],
+    queryFn: api.listMachines,
+    enabled: activeTab === 'details',
+  })
   const machineMap = useMemo(() => {
     const map = new Map<string, (typeof machines)[number]>()
     for (const m of machines) map.set(m.machine_code, m)
     return map
   }, [machines])
 
-  const isTerminal = isTerminalTask(task)
-  const caps = task?.framework_snapshot?.capabilities
   const project = useMemo(() => projects.find((p) => p.id === task?.project_id), [projects, task?.project_id])
 
-  const { data: cases = [], refetch: refetchCases } = useQuery({
-    queryKey: ['task-cases', taskId],
-    queryFn: () => api.listTaskCases(taskId),
-    enabled: Boolean(taskId && caps?.case_results),
+  // Tab 1: 用例明细（后端真 SQL 分页 + 条件过滤，仅在「执行结果」Tab 激活）
+  const {
+    data: casesPage,
+    refetch: refetchCases,
+  } = useQuery({
+    queryKey: ['task-cases-page', taskId, casePage, casePageSize, caseMachine, caseStatus, debouncedCaseQuery],
+    queryFn: () =>
+      api.listTaskCasesPage(taskId, {
+        page: casePage,
+        page_size: casePageSize,
+        machine_code: caseMachine,
+        status: caseStatus,
+        keyword: debouncedCaseQuery,
+      }),
+    enabled: Boolean(taskId && caps?.case_results && activeTab === 'results'),
+    placeholderData: keepPreviousData,
     refetchInterval: isTerminal ? false : 3000,
   })
+
+  // 仅在「任务信息」Tab 或分布式任务需展示顶部并行数徽标时加载租约
   const { data: allocations = [], refetch: refetchAllocs } = useQuery({
     queryKey: ['task-allocs', taskId],
     queryFn: () => api.listTaskAllocations(taskId),
-    enabled: Boolean(taskId),
+    enabled: Boolean(taskId && (activeTab === 'details' || isDistributed)),
     refetchInterval: isTerminal ? false : 3000,
   })
-  const { data: logBatches = [], refetch: refetchLogs } = useQuery({
-    queryKey: ['task-logs', taskId],
-    queryFn: () => api.listTaskLogs(taskId),
-    enabled: Boolean(taskId),
-    refetchInterval: isTerminal ? false : 3000,
-  })
+
   const { data: shards = [], refetch: refetchShards } = useQuery({
     queryKey: ['task-shards', taskId],
     queryFn: () => api.listTaskShards(taskId),
     enabled: Boolean(taskId && caps?.shard_artifacts),
     refetchInterval: isTerminal ? false : 5000,
   })
+
   const { data: failureAnalysis, refetch: refetchFailure } = useQuery({
     queryKey: ['failure-analysis', taskId],
     queryFn: () => api.getTaskFailureAnalysis(taskId),
     enabled: Boolean(taskId),
   })
 
+  // 合并增量到达的日志批次（去重并 O(新增行) 增量更新虚拟行缓冲）
+  const appendIncomingBatches = useCallback(
+    (incoming: LogBatch[]) => {
+      if (!incoming.length) return
+      const fresh: LogBatch[] = []
+      let maxId = lastBatchIdRef.current
+      const newMachines = new Set<string>()
+      for (const b of incoming) {
+        const bid = Number(b.id || 0)
+        if (bid > 0 && bid <= maxId) continue
+        if (bid > maxId) maxId = bid
+        fresh.push(b)
+        if (b.machine_code) newMachines.add(b.machine_code)
+      }
+      if (!fresh.length) return
+      lastBatchIdRef.current = maxId
+      if (firstBatchIdRef.current === null && fresh[0]?.id) {
+        firstBatchIdRef.current = fresh[0].id
+      }
+      loadedBatchesRef.current = [...loadedBatchesRef.current, ...fresh]
+      setLogLoadedBatches(loadedBatchesRef.current.length)
+      setLogTotalBatches((prev) => Math.max(prev + fresh.length, loadedBatchesRef.current.length))
+      setLogLineState((prev) => appendBatchesToLineState(prev, fresh, logMachine))
+      if (newMachines.size > 0) {
+        setLogMachineOptions((prev) => {
+          let changed = false
+          const next = new Set(prev)
+          for (const m of newMachines) {
+            if (!next.has(m)) {
+              next.add(m)
+              changed = true
+            }
+          }
+          return changed ? Array.from(next).sort() : prev
+        })
+      }
+    },
+    [logMachine],
+  )
+
+  const flushPendingSse = useCallback(() => {
+    sseFlushTimerRef.current = null
+    if (!pendingSseBatchesRef.current.length) return
+    const queued = pendingSseBatchesRef.current
+    pendingSseBatchesRef.current = []
+    appendIncomingBatches(queued)
+  }, [appendIncomingBatches])
+
+  const enqueueSseBatch = useCallback(
+    (batch: LogBatch) => {
+      pendingSseBatchesRef.current.push(batch)
+      if (!sseFlushTimerRef.current) {
+        sseFlushTimerRef.current = setTimeout(flushPendingSse, 50)
+      }
+    },
+    [flushPendingSse],
+  )
+
+  // 加载更早历史批次（滚动触顶 / 点击加载 / 搜索补齐共用）
+  const loadEarlierLogs = useCallback(
+    async (limit = LOG_HISTORY_PAGE_BATCHES): Promise<boolean> => {
+      const beforeId = firstBatchIdRef.current
+      if (!taskId || !beforeId || loadingBeforeRef.current) return false
+      loadingBeforeRef.current = true
+      setLoadingBeforeLogs(true)
+      try {
+        const res = await api.queryTaskLogs(taskId, {
+          before_id: beforeId,
+          limit,
+          machine_code: logMachine,
+        })
+        if (res.items.length > 0) {
+          const existingFirst = firstBatchIdRef.current
+          const older = res.items.filter((b) => !existingFirst || !b.id || b.id < existingFirst)
+          if (older.length > 0) {
+            const merged = [...older, ...loadedBatchesRef.current]
+            loadedBatchesRef.current = merged
+            firstBatchIdRef.current = older[0].id ?? firstBatchIdRef.current
+            setLogLoadedBatches(merged.length)
+            setLogLineState(buildLineStateFromBatches(merged, logMachine))
+            setPrependAnchorVersion((v) => v + 1)
+          }
+        }
+        setLogTotalBatches((prev) => Math.max(prev, res.total_batches))
+        setHasMoreBefore(res.has_more_before)
+        if (res.machine_codes.length > 0) {
+          setLogMachineOptions(res.machine_codes)
+        }
+        return res.has_more_before
+      } finally {
+        loadingBeforeRef.current = false
+        setLoadingBeforeLogs(false)
+      }
+    },
+    [taskId, logMachine],
+  )
+
+  // Tab 5 主驱动：仅在切入「实时日志」Tab 时执行尾部秒开 + SSE 实时直推（断流自动无缝降级为增量游标轮询）
+  useEffect(() => {
+    if (!taskId || activeTab !== 'logs') return
+    let cancelled = false
+    let es: EventSource | null = null
+    let fallbackTimer: ReturnType<typeof setInterval> | null = null
+
+    loadedBatchesRef.current = []
+    firstBatchIdRef.current = null
+    lastBatchIdRef.current = 0
+    pendingSseBatchesRef.current = []
+    if (sseFlushTimerRef.current) {
+      clearTimeout(sseFlushTimerRef.current)
+      sseFlushTimerRef.current = null
+    }
+    followTailRef.current = true
+    setLogLineState(createLogLineStreamState())
+    setLogLoadedBatches(0)
+    setLogTotalBatches(0)
+    setHasMoreBefore(false)
+    setLoadingInitialLogs(true)
+    setStreamMode('idle')
+
+    const startIncrementalPollFallback = () => {
+      if (cancelled || fallbackTimer) return
+      setStreamMode('poll')
+      fallbackTimer = setInterval(() => {
+        if (cancelled) return
+        void api
+          .queryTaskLogs(taskId, {
+            after_id: lastBatchIdRef.current,
+            limit: 200,
+            machine_code: logMachine,
+          })
+          .then((res) => {
+            if (cancelled) return
+            if (res.items.length > 0) appendIncomingBatches(res.items)
+            if (res.machine_codes.length > 0) setLogMachineOptions(res.machine_codes)
+            setLogTotalBatches((prev) => Math.max(prev, res.total_batches))
+          })
+          .catch(() => {})
+      }, 2000)
+    }
+
+    void api
+      .queryTaskLogs(taskId, {
+        tail: INITIAL_LOG_TAIL_BATCHES,
+        machine_code: logMachine,
+      })
+      .then((res) => {
+        if (cancelled) return
+        loadedBatchesRef.current = res.items
+        firstBatchIdRef.current = res.first_id ?? res.items[0]?.id ?? null
+        lastBatchIdRef.current = res.last_id ?? res.items[res.items.length - 1]?.id ?? 0
+        setLogLoadedBatches(res.items.length)
+        setLogTotalBatches(res.total_batches)
+        setHasMoreBefore(res.has_more_before)
+        setLogMachineOptions(res.machine_codes)
+        setLogLineState(buildLineStateFromBatches(res.items, logMachine))
+        setLoadingInitialLogs(false)
+
+        if (isTerminal) {
+          setStreamMode('done')
+          return
+        }
+
+        if (typeof EventSource === 'undefined') {
+          startIncrementalPollFallback()
+          return
+        }
+
+        const streamUrl = api.taskLogsStreamUrl(taskId, {
+          after_id: lastBatchIdRef.current,
+          machine_code: logMachine,
+        })
+        es = new EventSource(streamUrl)
+        setStreamMode('sse')
+
+        es.addEventListener('batch', (evt) => {
+          if (cancelled) return
+          try {
+            const batch = JSON.parse((evt as MessageEvent).data) as LogBatch
+            enqueueSseBatch(batch)
+          } catch {
+            // ignore malformed frame
+          }
+        })
+
+        es.addEventListener('done', () => {
+          if (cancelled) return
+          flushPendingSse()
+          setStreamMode('done')
+          es?.close()
+          es = null
+          void refetchTask()
+        })
+
+        es.onerror = () => {
+          if (cancelled) return
+          es?.close()
+          es = null
+          startIncrementalPollFallback()
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLoadingInitialLogs(false)
+          if (!isTerminal) startIncrementalPollFallback()
+        }
+      })
+
+    return () => {
+      cancelled = true
+      if (es) es.close()
+      if (fallbackTimer) clearInterval(fallbackTimer)
+      if (sseFlushTimerRef.current) {
+        clearTimeout(sseFlushTimerRef.current)
+        sseFlushTimerRef.current = null
+      }
+    }
+  }, [taskId, activeTab, logMachine, isTerminal, logReloadSeq, appendIncomingBatches, enqueueSseBatch, flushPendingSse, refetchTask])
+
+  // 当用户输入搜索词且尚有未加载的早期历史日志时，后台自动分批补齐以保证全量检索不漏行
+  useEffect(() => {
+    if (activeTab !== 'logs' || !debouncedLogSearch.trim() || !hasMoreBefore) {
+      setBackfillingForSearch(false)
+      return
+    }
+    let cancelled = false
+    setBackfillingForSearch(true)
+    const run = async () => {
+      let more = true
+      while (more && !cancelled) {
+        more = await loadEarlierLogs(300)
+      }
+      if (!cancelled) setBackfillingForSearch(false)
+    }
+    void run()
+    return () => {
+      cancelled = true
+      setBackfillingForSearch(false)
+    }
+  }, [activeTab, debouncedLogSearch, hasMoreBefore, loadEarlierLogs])
+
   const retryMutation = useMutation({
-    mutationFn: (keys: string[]) => api.retryTaskCases(taskId, keys),
+    mutationFn: ({ caseKeys, mode }: { caseKeys: string[]; mode: 'failed' | 'selected' }) =>
+      api.retryTaskCases(taskId, caseKeys, mode),
     onSuccess: (next) => {
       toast.success('重跑任务已创建')
       void qc.invalidateQueries({ queryKey: ['tasks'] })
+      void qc.invalidateQueries({ queryKey: ['tasks-page'] })
       navigate(`/test/execution/${next.id}`)
     },
     onError: (e: Error) => toast.error(e.message),
   })
 
-  const caseMachineOptions = useMemo(() => {
-    const set = new Set<string>()
-    for (const c of cases) {
-      if (c.machine_code) set.add(c.machine_code)
-    }
-    return [...set].sort()
-  }, [cases])
-
-  const filteredCases = useMemo(() => {
-    const q = caseQuery.trim().toLowerCase()
-    return cases.filter((c) => {
-      if (q) {
-        const hay = `${c.case_key} ${c.display_name || ''} ${c.case_id}`.toLowerCase()
-        if (!hay.includes(q)) return false
-      }
-      if (caseMachine !== '__all__' && (c.machine_code || '') !== caseMachine) return false
-      if (caseStatus !== '__all__' && c.status !== caseStatus) return false
-      return true
-    })
-  }, [cases, caseQuery, caseMachine, caseStatus])
-
-  const caseTotalPages = Math.max(1, Math.ceil(filteredCases.length / casePageSize))
+  const pagedCases = casesPage?.items || []
+  const caseTotal = casesPage?.total ?? 0
+  const caseMachineOptions = casesPage?.machine_codes || []
+  const caseTotalPages = Math.max(1, Math.ceil(caseTotal / casePageSize))
   const currentCasePage = Math.min(casePage, caseTotalPages)
-  const pagedCases = filteredCases.slice((currentCasePage - 1) * casePageSize, currentCasePage * casePageSize)
-
-  const logMachineOptions = useMemo(() => {
-    const set = new Set<string>()
-    for (const b of logBatches) {
-      if (b.machine_code) set.add(b.machine_code)
-    }
-    return [...set].sort()
-  }, [logBatches])
-
-  const mergedLogs = useMemo(() => {
-    const out: string[] = []
-    for (const batch of logBatches) {
-      if (logMachine !== '__all__' && batch.machine_code !== logMachine) continue
-      for (const item of batch.items || []) {
-        const chunk = item.content || ''
-        if (!chunk) continue
-        if (out.length === 0 || out[out.length - 1].endsWith('\n')) {
-          out.push(`[${batch.machine_code}][${item.stream}] ${chunk}`)
-        } else {
-          out.push(chunk)
-        }
-      }
-    }
-    return out.join('')
-  }, [logBatches, logMachine])
 
   const failedCount = (task?.failed_cases || 0) + (task?.error_cases || 0)
 
@@ -171,8 +442,6 @@ export default function ExecutionDetailPage() {
 
   const back = (location.state as { from?: string } | null)?.from || '/test/execution'
   const reportHref = caps?.report_link ? safeHref(task.result_url) : undefined
-  const parallelism = Math.max(1, Number(task.parallelism || 1))
-  const isDistributed = task.execution_mode === 'distributed' || parallelism > 1
   const targetOsTypes = Array.isArray(task.target_os_types) ? task.target_os_types.filter(Boolean) : []
   const hasAnyCapability = Boolean(
     caps?.case_results ||
@@ -189,17 +458,6 @@ export default function ExecutionDetailPage() {
   ).length
   const uniqueMachineCount = new Set(allocations.map((a) => a.machine_code).filter(Boolean)).size
 
-  const allowedTabs = [
-    ...(caps?.case_results ? ['results'] : []),
-    'details',
-    ...(caps?.shard_artifacts ? ['shards'] : []),
-    'failure',
-    'logs',
-  ]
-  const defaultTab = caps?.case_results ? 'results' : 'logs'
-  const requestedTab = searchParams.get('tab') || ''
-  const activeTab = allowedTabs.includes(requestedTab) ? requestedTab : defaultTab
-
   const setActiveTab = (nextTab: string) => {
     setSearchParams(
       (prev) => {
@@ -213,9 +471,9 @@ export default function ExecutionDetailPage() {
 
   const refreshAll = () => {
     void refetchTask()
-    if (caps?.case_results) void refetchCases()
-    void refetchAllocs()
-    void refetchLogs()
+    if (caps?.case_results && activeTab === 'results') void refetchCases()
+    if (activeTab === 'details' || isDistributed) void refetchAllocs()
+    if (activeTab === 'logs') setLogReloadSeq((n) => n + 1)
     if (caps?.shard_artifacts) void refetchShards()
     void refetchFailure()
   }
@@ -240,17 +498,20 @@ export default function ExecutionDetailPage() {
   }
 
   const downloadLogFile = () => {
-    if (!mergedLogs) return
-    const blob = new Blob([mergedLogs], { type: 'text/plain;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
-    a.href = url
+    a.href = api.taskLogsDownloadUrl(task.id, logMachine)
     a.download = `${task.id}-${logMachine === '__all__' ? 'all' : logMachine}.log`
     a.click()
-    URL.revokeObjectURL(url)
   }
 
   const paramEntries = Object.entries(task.params || {})
+  const logStatusText = isTerminal
+    ? '执行已结束'
+    : streamMode === 'sse'
+      ? '实时推送中'
+      : streamMode === 'poll'
+        ? '增量刷新中'
+        : '连接中...'
 
   return (
     <Page
@@ -273,7 +534,7 @@ export default function ExecutionDetailPage() {
         </>
       }
     >
-      {/* 状态与拓扑徽标栏（对齐老版 TestX） */}
+      {/* 状态与拓扑徽标栏 */}
       <div className="flex flex-wrap items-center gap-2">
         <StatusBadge value={task.status} />
         <StatusBadge value={isDistributed ? 'distributed' : 'standalone'} />
@@ -313,7 +574,7 @@ export default function ExecutionDetailPage() {
         )}
       </div>
 
-      {/* 四列统计指标条（仅当框架声明 case_results 时展示，对齐老版 metric-strip） */}
+      {/* 四列统计指标条 */}
       {caps?.case_results && (
         <div className="metric-strip">
           {[
@@ -330,7 +591,7 @@ export default function ExecutionDetailPage() {
         </div>
       )}
 
-      {/* 主内容 Tabs（对齐老版 TestX：执行结果 / 任务信息 / 分片产物 / 失败分析 / 实时日志，按能力动态显隐） */}
+      {/* 主内容 Tabs */}
       <Tabs key={task.id} value={activeTab} onValueChange={setActiveTab}>
         <TabsList className="max-w-full overflow-x-auto">
           {caps?.case_results && <TabsTrigger value="results">执行结果</TabsTrigger>}
@@ -340,7 +601,7 @@ export default function ExecutionDetailPage() {
           <TabsTrigger value="logs">实时日志</TabsTrigger>
         </TabsList>
 
-        {/* Tab 1: 执行结果（仅 case_results=true） */}
+        {/* Tab 1: 执行结果（后端真 SQL 分页） */}
         {caps?.case_results && (
           <TabsContent value="results" className="space-y-4 pt-4">
             <div className="filters">
@@ -387,10 +648,13 @@ export default function ExecutionDetailPage() {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="__all__">全部状态</SelectItem>
+                    <SelectItem value="running">运行中</SelectItem>
+                    <SelectItem value="pending">待执行</SelectItem>
                     <SelectItem value="passed">通过</SelectItem>
                     <SelectItem value="failed">失败</SelectItem>
                     <SelectItem value="error">错误</SelectItem>
                     <SelectItem value="skipped">跳过</SelectItem>
+                    <SelectItem value="cancelled">已取消</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -418,7 +682,7 @@ export default function ExecutionDetailPage() {
                   <Button
                     variant="outline"
                     disabled={!selectedKeys.length || retryMutation.isPending || !isTerminal}
-                    onClick={() => retryMutation.mutate(selectedKeys)}
+                    onClick={() => retryMutation.mutate({ caseKeys: selectedKeys, mode: 'selected' })}
                   >
                     {retryMutation.isPending ? (
                       <LoaderCircle data-icon="inline-start" className="animate-spin" />
@@ -431,7 +695,7 @@ export default function ExecutionDetailPage() {
                     <Button
                       variant="outline"
                       disabled={retryMutation.isPending || !isTerminal}
-                      onClick={() => retryMutation.mutate([])}
+                      onClick={() => retryMutation.mutate({ caseKeys: [], mode: 'failed' })}
                     >
                       {retryMutation.isPending ? (
                         <LoaderCircle data-icon="inline-start" className="animate-spin" />
@@ -508,9 +772,9 @@ export default function ExecutionDetailPage() {
                   </TableBody>
                 </Table>
               </div>
-              {filteredCases.length > 0 && (
+              {caseTotal > 0 && (
                 <TablePagination
-                  total={filteredCases.length}
+                  total={caseTotal}
                   page={currentCasePage}
                   pageSize={casePageSize}
                   onPageChange={setCasePage}
@@ -524,7 +788,7 @@ export default function ExecutionDetailPage() {
           </TabsContent>
         )}
 
-        {/* Tab 2: 任务信息（对齐老版 TestX detail-grid + 执行拓扑 + 任务前/后命令 + 执行参数） */}
+        {/* Tab 2: 任务信息 */}
         <TabsContent value="details" className="space-y-6 pt-5">
           <div className="detail-grid">
             {[
@@ -582,9 +846,17 @@ export default function ExecutionDetailPage() {
                           </TableCell>
                           <TableCell className="text-xs">
                             <div className="flex items-center gap-1.5">
-                              <span className="font-mono">{m ? `${machineDisplayName(m)} (${a.machine_code})` : a.machine_code}</span>
+                              <span className="font-mono">
+                                {m ? `${machineDisplayName(m)} (${a.machine_code})` : a.machine_code}
+                              </span>
                               {m && isHCIManaged(m) && canConsole && (
-                                <Button size="icon" variant="ghost" className="size-6" asChild title="打开远程控制台（运行中默认观摩只读）">
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  className="size-6"
+                                  asChild
+                                  title="打开远程控制台（运行中默认观摩只读）"
+                                >
                                   <a
                                     href={`/test/machines/${encodeURIComponent(a.machine_code)}/console`}
                                     target="_blank"
@@ -692,7 +964,7 @@ export default function ExecutionDetailPage() {
           )}
         </TabsContent>
 
-        {/* Tab 3: 分片产物（仅 shard_artifacts=true） */}
+        {/* Tab 3: 分片产物 */}
         {caps?.shard_artifacts && (
           <TabsContent value="shards" className="pt-4">
             <div className="table-scroll">
@@ -738,7 +1010,7 @@ export default function ExecutionDetailPage() {
           </div>
         </TabsContent>
 
-        {/* Tab 5: 实时日志（对齐老版 log-console 与顶部工具栏） */}
+        {/* Tab 5: 实时日志（虚拟滚动 + SSE 推送 + 尾读秒开 + 后端全量流式下载） */}
         <TabsContent value="logs" className="pt-4">
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -772,39 +1044,49 @@ export default function ExecutionDetailPage() {
                   </IconButton>
                 )}
               </div>
-              <IconButton label="刷新日志" onClick={() => void refetchLogs()}>
-                <RefreshCw className="size-4" />
+              <IconButton label="刷新日志" onClick={() => setLogReloadSeq((n) => n + 1)}>
+                <RefreshCw className={`size-4 ${loadingInitialLogs ? 'animate-spin' : ''}`} />
               </IconButton>
-              <IconButton label="下载全量日志" disabled={!mergedLogs} onClick={downloadLogFile}>
+              <IconButton label="下载全量日志" disabled={logTotalBatches === 0} onClick={downloadLogFile}>
                 <Download className="size-4" />
               </IconButton>
               <IconButton
                 label="滚动到底部"
-                disabled={!mergedLogs}
+                disabled={logLineState.lines.length === 0}
                 onClick={() => {
+                  followTailRef.current = true
                   const el = logViewportRef.current
                   if (el) el.scrollTop = el.scrollHeight
                 }}
               >
                 <ArrowDown className="size-4" />
               </IconButton>
-              <span className="text-xs text-muted-foreground">
-                {isTerminal ? '执行已结束' : '实时刷新中'} · {logBatches.length} 批
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {logStatusText}
+                {backfillingForSearch
+                  ? ` · 补齐历史检索中 (${logLoadedBatches}/${logTotalBatches} 批)`
+                  : logTotalBatches > logLoadedBatches
+                    ? ` · 已载 ${logLoadedBatches}/${logTotalBatches} 批`
+                    : ` · ${logTotalBatches} 批`}
               </span>
             </div>
 
-            <div ref={logViewportRef} className="log-console" role="log" aria-label="执行日志">
-              {mergedLogs ? (
-                <AnsiLog content={mergedLogs} search={logSearch} />
-              ) : (
-                <span className="text-muted-foreground">暂无日志</span>
-              )}
-            </div>
+            <VirtualAnsiLog
+              lines={logLineState.lines}
+              search={debouncedLogSearch}
+              viewportRef={logViewportRef}
+              followTailRef={followTailRef}
+              hasMoreBefore={hasMoreBefore}
+              loadingBefore={loadingBeforeLogs}
+              onLoadBefore={() => void loadEarlierLogs()}
+              emptyText={loadingInitialLogs ? '正在加载日志...' : '暂无日志'}
+              prependAnchorVersion={prependAnchorVersion}
+            />
           </div>
         </TabsContent>
       </Tabs>
 
-      {/* 用例详情抽屉（对齐老版点击 NodeID 弹窗查看完整堆栈与输出） */}
+      {/* 用例详情抽屉 */}
       <Editor
         open={Boolean(selectedCase)}
         onOpenChange={(open) => {

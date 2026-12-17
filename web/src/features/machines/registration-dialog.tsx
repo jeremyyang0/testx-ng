@@ -91,18 +91,18 @@ chmod +x /usr/local/bin/pzagent
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
+      <DialogContent className="max-h-[90vh] overflow-x-hidden overflow-y-auto sm:max-w-3xl">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-1.5">
+          <DialogTitle className="flex items-center gap-1.5 pr-6">
             下载 PZAgent 与测试机接入
             <HelpTip content="从平台托管仓库直接按系统与架构下载对应单二进制文件；下载接口免登录开放，便于测试机直接 curl / Invoke-WebRequest 拉取并安装自启服务。" />
           </DialogTitle>
         </DialogHeader>
 
-        <div className="space-y-4 py-1 text-xs">
+        <div className="min-w-0 space-y-4 py-1 text-xs">
           {/* 系统 / 架构 / 版本选择条 */}
           <div className="grid gap-3 sm:grid-cols-3">
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>操作系统</Label>
               <div className="grid grid-cols-2 gap-1.5">
                 <Button
@@ -126,13 +126,13 @@ chmod +x /usr/local/bin/pzagent
               </div>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label className="inline-flex items-center gap-1">
                 CPU 架构
                 <HelpTip content="当前仅开放 amd64 (x86_64)，arm64 已预留后续版本支持。" />
               </Label>
               <Select value={arch} onValueChange={setArch}>
-                <SelectTrigger className="h-9 font-mono text-xs">
+                <SelectTrigger className="h-9 w-full font-mono text-xs">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -144,14 +144,14 @@ chmod +x /usr/local/bin/pzagent
               </Select>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label>发行版本</Label>
               <Select
                 value={selectedRelease?.version || '__none__'}
                 onValueChange={(v) => v !== '__none__' && setVersion(v)}
                 disabled={releases.length === 0}
               >
-                <SelectTrigger className="h-9 font-mono text-xs">
+                <SelectTrigger className="h-9 w-full font-mono text-xs">
                   <SelectValue placeholder="暂无托管版本" />
                 </SelectTrigger>
                 <SelectContent>
@@ -172,11 +172,11 @@ chmod +x /usr/local/bin/pzagent
 
           {/* 托管二进制下载卡片 */}
           {artifact && selectedRelease ? (
-            <div className="space-y-2.5 rounded-lg border bg-muted/20 p-3.5">
+            <div className="min-w-0 space-y-2.5 rounded-lg border bg-muted/20 p-3.5">
               <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="min-w-0 space-y-1">
+                <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="truncate font-mono text-sm font-semibold">{artifact.filename}</span>
+                    <span className="break-all font-mono text-sm font-semibold">{artifact.filename}</span>
                     {selectedRelease.is_active && (
                       <Badge variant="secondary" className="gap-1 text-[10px]">
                         <CheckCircle2 className="size-3 text-emerald-600" /> 当前推荐
@@ -188,14 +188,14 @@ chmod +x /usr/local/bin/pzagent
                     {os === 'windows' ? 'Windows 7 SP1 / 10 / 11 (x64)' : 'Linux glibc 2.16+ / 麒麟 / 统信 UOS'}
                   </div>
                 </div>
-                <Button size="sm" asChild>
+                <Button size="sm" className="shrink-0" asChild>
                   <a href={downloadPath} download={artifact.filename}>
                     <Download className="mr-1.5 size-3.5" /> 立即下载
                   </a>
                 </Button>
               </div>
-              <div className="flex items-center justify-between gap-2 rounded border bg-background px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
-                <span className="truncate" title={artifact.sha256}>
+              <div className="flex min-w-0 items-center justify-between gap-2 rounded border bg-background px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
+                <span className="min-w-0 flex-1 truncate" title={artifact.sha256}>
                   SHA-256: {artifact.sha256}
                 </span>
                 <Button
@@ -229,14 +229,14 @@ chmod +x /usr/local/bin/pzagent
           )}
 
           {/* 一键安装与自启命令 */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
+          <div className="min-w-0 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <Label>一键下载并注册开机自启命令</Label>
-              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void copy(installCmd, '已复制接入命令')}>
+              <Button size="sm" variant="outline" className="h-7 shrink-0 text-xs" onClick={() => void copy(installCmd, '已复制接入命令')}>
                 <Copy className="mr-1.5 size-3.5" /> 复制命令
               </Button>
             </div>
-            <pre className="overflow-x-auto rounded-lg border bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-100">
+            <pre className="w-full max-w-full overflow-x-hidden whitespace-pre-wrap [overflow-wrap:anywhere] rounded-lg border bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-100">
               {installCmd}
             </pre>
           </div>

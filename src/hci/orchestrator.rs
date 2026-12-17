@@ -1127,17 +1127,29 @@ impl Orchestrator {
                 continue;
             };
             if t.status == "aggregating" {
-                let allocs = self
-                    .repo
-                    .list_allocations_by_task(&t.id)
-                    .await
-                    .unwrap_or_default();
-                if !allocs.iter().any(|a| a.role == "aggregator") {
-                    demands.push(TaskDemand {
-                        task: t,
-                        project: proj,
-                        shortfall: 1,
-                    });
+                // 仅 command 聚合模式需要调度执行机，Allure Server 模式由平台内核直推，不唤醒 VM
+                let needs_machine = match self.repo.get_framework(&t.framework_name).await {
+                    Ok(fw) => matches!(
+                        fw.execution_spec
+                            .merge_with(&proj.execution_spec_override)
+                            .effective_aggregate_mode(),
+                        domain::EffectiveAggregateMode::Command
+                    ),
+                    Err(_) => false,
+                };
+                if needs_machine {
+                    let allocs = self
+                        .repo
+                        .list_allocations_by_task(&t.id)
+                        .await
+                        .unwrap_or_default();
+                    if !allocs.iter().any(|a| a.role == "aggregator") {
+                        demands.push(TaskDemand {
+                            task: t,
+                            project: proj,
+                            shortfall: 1,
+                        });
+                    }
                 }
                 continue;
             }
@@ -1591,7 +1603,7 @@ fn matches_task_machine_scope(
     {
         return false;
     }
-    if !proj.machine_codes.is_empty() && !proj.machine_codes.iter().any(|c| c == &m.machine_code) {
+    if !proj.machine_codes.iter().any(|c| c == &m.machine_code) {
         return false;
     }
     if !task.target_os_types.is_empty()

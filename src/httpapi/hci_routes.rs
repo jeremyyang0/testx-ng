@@ -363,6 +363,12 @@ impl Default for MachineConsoleCreateRequest {
 pub struct MachineConsoleHeartbeatRequest {
     #[serde(default)]
     pub read_only: Option<bool>,
+    /// 触发一次非增量 VNC 全帧刷新（FramebufferUpdateRequest incremental=0，只读安全）
+    #[serde(default)]
+    pub refresh_frame: bool,
+    /// 触发一次无害显示器唤醒（发送 Shift_L 轻触 + 全帧刷新；仅非观摩只读模式生效）
+    #[serde(default)]
+    pub wake_display: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1138,13 +1144,15 @@ async fn heartbeat_machine_console(
     Path((_machine_code, session_id)): Path<(String, String)>,
     OptJson(body): OptJson<MachineConsoleHeartbeatRequest>,
 ) -> ApiResult<Json<SimpleAck>> {
-    let sess = state
-        .hci()?
-        .console_proxy()
-        .heartbeat_session(&session_id, body.read_only)
-        .await;
+    let proxy = state.hci()?.console_proxy();
+    let sess = proxy.heartbeat_session(&session_id, body.read_only).await;
     if sess.is_none() {
         return Err(ApiError::not_found("控制台会话已过期"));
+    }
+    if body.wake_display {
+        let _ = proxy.trigger_console_action(&session_id, true).await;
+    } else if body.refresh_frame {
+        let _ = proxy.trigger_console_action(&session_id, false).await;
     }
     Ok(Json(SimpleAck {
         ok: true,
