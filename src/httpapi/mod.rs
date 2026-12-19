@@ -1,5 +1,6 @@
 pub mod agent_bridge;
 pub mod agent_releases;
+pub mod ai_proxy;
 pub mod alerts_routes;
 pub mod analytics_routes;
 pub mod commands;
@@ -43,9 +44,10 @@ use crate::command::{Bus, CommandError, Deps as CommandDeps};
 use crate::domain;
 use crate::hci::ensure_rustls_provider;
 use crate::service::{
-    AgentReleaseService, AlertService, AnalyticsService, AuthService, BridgeService,
-    CredentialService, FrameworkService, HCIService, NotifierService, OpenRunService, RBACService,
-    ReportStorage, ServiceError, TemplateService, TokenService,
+    ActionAuditService, AgentReleaseService, AlertService, AnalyticsService, AuthService,
+    BridgeService, CredentialService, FrameworkService, HCIService, NotifierService,
+    OpenRunService, RBACService, ReportStorage, SemanticAnalyticsService, ServiceError,
+    TemplateService, TokenService,
 };
 
 /// 汇总 HTTP 路由装配所需的业务服务。
@@ -61,11 +63,15 @@ pub struct Dependencies {
     pub notifier: Option<Arc<NotifierService>>,
     pub templates: Option<Arc<TemplateService>>,
     pub analytics: Option<Arc<AnalyticsService>>,
+    pub semantic_analytics: Option<Arc<SemanticAnalyticsService>>,
     pub hci: Option<Arc<HCIService>>,
     pub alerts: Option<Arc<AlertService>>,
     pub agent_releases: Option<Arc<AgentReleaseService>>,
     pub commands: Option<Arc<Bus>>,
+    pub action_audits: Option<Arc<ActionAuditService>>,
     pub reports: Option<Arc<dyn ReportStorage>>,
+    pub ai_service_url: String,
+    pub ai_internal_token: String,
     pub web_dist_dir: String,
 }
 
@@ -81,11 +87,15 @@ pub struct AppState {
     pub notifier: Option<Arc<NotifierService>>,
     pub templates: Option<Arc<TemplateService>>,
     pub analytics: Option<Arc<AnalyticsService>>,
+    pub semantic_analytics: Option<Arc<SemanticAnalyticsService>>,
     pub hci: Option<Arc<HCIService>>,
     pub alerts: Option<Arc<AlertService>>,
     pub agent_releases: Option<Arc<AgentReleaseService>>,
     pub commands: Option<Arc<Bus>>,
+    pub action_audits: Option<Arc<ActionAuditService>>,
     pub reports: Option<Arc<dyn ReportStorage>>,
+    pub ai_service_url: String,
+    pub ai_internal_token: String,
     pub short_client: reqwest::Client,
     pub stream_client: reqwest::Client,
 }
@@ -136,6 +146,11 @@ impl AppState {
             .as_ref()
             .ok_or_else(|| ApiError::internal("未初始化质量度量服务"))
     }
+    pub fn semantic_analytics(&self) -> ApiResult<&Arc<SemanticAnalyticsService>> {
+        self.semantic_analytics
+            .as_ref()
+            .ok_or_else(|| ApiError::internal("未初始化语义分析服务"))
+    }
     pub fn hci(&self) -> ApiResult<&Arc<HCIService>> {
         self.hci
             .as_ref()
@@ -155,6 +170,11 @@ impl AppState {
         self.commands
             .as_ref()
             .ok_or_else(|| ApiError::internal("未初始化命令总线"))
+    }
+    pub fn action_audits(&self) -> ApiResult<&Arc<ActionAuditService>> {
+        self.action_audits
+            .as_ref()
+            .ok_or_else(|| ApiError::internal("未初始化审批审计服务"))
     }
 }
 
@@ -424,6 +444,7 @@ pub async fn build_router(deps: Dependencies) -> Router {
             bridge: deps.bridge.clone(),
             templates: deps.templates.clone(),
             analytics: deps.analytics.clone(),
+            semantic_analytics: deps.semantic_analytics.clone(),
             rbac: deps.rbac.clone(),
             hci: deps.hci.clone(),
             credentials: deps.credentials.clone(),
@@ -454,11 +475,15 @@ pub async fn build_router(deps: Dependencies) -> Router {
         notifier: deps.notifier.clone(),
         templates: deps.templates.clone(),
         analytics: deps.analytics.clone(),
+        semantic_analytics: deps.semantic_analytics.clone(),
         hci: deps.hci.clone(),
         alerts: deps.alerts.clone(),
         agent_releases: deps.agent_releases.clone(),
         commands,
+        action_audits: deps.action_audits.clone(),
         reports: deps.reports.clone(),
+        ai_service_url: deps.ai_service_url.clone(),
+        ai_internal_token: deps.ai_internal_token.clone(),
         short_client,
         stream_client,
     };
@@ -498,7 +523,7 @@ pub async fn build_router(deps: Dependencies) -> Router {
     if state.templates.is_some() {
         oapi_router = oapi_router.merge(ops_routes::template_openapi_routes());
     }
-    if state.analytics.is_some() {
+    if state.analytics.is_some() || state.semantic_analytics.is_some() {
         oapi_router = oapi_router.merge(analytics_routes::openapi_routes());
     }
     if state.commands.is_some() {
@@ -541,6 +566,7 @@ pub async fn build_router(deps: Dependencies) -> Router {
     if let Some(ref reports) = state.reports {
         router = router.merge(ops_routes::raw_hosted_report_routes(reports.as_ref()));
     }
+    router = router.merge(ai_proxy::raw_ai_proxy_routes());
 
     // 暴露 /openapi.json、/openapi.yaml 与 /docs (Scalar UI)
     let openapi_arc = Arc::new(openapi.clone());
@@ -624,8 +650,10 @@ fn is_compressible_content_type(ct: &str) -> bool {
 }
 
 fn is_streaming_or_passthrough_path(path: &str) -> bool {
-    path.ends_with("/stream")
+    path.starts_with("/api/v1/ai/")
+        || path.ends_with("/stream")
         || path.ends_with("/download")
+        || path.ends_with("/screenshot")
         || path.contains("/console-proxy/")
         || path.contains("/debug/commands")
         || path.ends_with("/self-update")
@@ -790,7 +818,9 @@ fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&str>)
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type, Accept, If-None-Match"),
+        HeaderValue::from_static(
+            "Authorization, Content-Type, Accept, If-None-Match, Idempotency-Key, Last-Event-ID, X-Command-Source",
+        ),
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,

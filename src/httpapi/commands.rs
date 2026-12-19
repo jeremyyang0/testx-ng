@@ -14,7 +14,10 @@ use crate::command::{
     SOURCE_WEB,
 };
 use crate::httpapi::{
-    current_user_from_ext, ApiError, ApiResult, AppState, CurrentUser, OptJson,
+    current_user_from_ext, ApiError, ApiJson, ApiResult, AppState, CurrentUser, OptJson,
+};
+use crate::service::{
+    ActionAuditView, ConfirmActionRequest, ConfirmActionResponse, CreateActionDraftRequest,
 };
 
 pub(crate) fn web_command_context(
@@ -332,10 +335,216 @@ async fn execute_command(
     Ok(Json(action_resp(&command_id, res, None)))
 }
 
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct ListActionAuditsQuery {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ActionAuditListResponse {
+    pub items: Vec<crate::domain::CommandActionAudit>,
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct ResolveActionFormRequest {
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub values: JsonMap,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/commands/actions/draft",
+    operation_id = "create-command-action-draft",
+    summary = "创建单对象、同构批量或异构组合写操作审批草稿并落库审计",
+    tag = "Commands",
+    request_body = CreateActionDraftRequest,
+    responses((status = 200, body = ActionAuditView))
+)]
+async fn create_action_draft(
+    State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<CreateActionDraftRequest>,
+) -> ApiResult<Json<ActionAuditView>> {
+    let svc = state.action_audits()?;
+    let cctx = api_command_context(&state, cur, &headers, SOURCE_AI);
+    let view = svc
+        .create_draft(&body, &cctx)
+        .await
+        .map_err(ApiError::from_command_error)?;
+    Ok(Json(view))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/commands/actions",
+    operation_id = "list-command-actions",
+    summary = "查询当前用户或指定会话的写操作审批审计记录",
+    tag = "Commands",
+    params(ListActionAuditsQuery),
+    responses((status = 200, body = ActionAuditListResponse))
+)]
+async fn list_action_audits(
+    State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
+    headers: HeaderMap,
+    Query(q): Query<ListActionAuditsQuery>,
+) -> ApiResult<Json<ActionAuditListResponse>> {
+    let svc = state.action_audits()?;
+    let cctx = api_command_context(&state, cur, &headers, SOURCE_AI);
+    let items = svc
+        .list_audits(
+            Some(&q.session_id),
+            Some(&q.status),
+            q.limit.unwrap_or(50),
+            &cctx,
+        )
+        .await
+        .map_err(ApiError::from_command_error)?;
+    Ok(Json(ActionAuditListResponse { items }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/commands/actions/{audit_id}",
+    operation_id = "get-command-action",
+    summary = "查询单条写操作审批记录与最新动态表单规格",
+    tag = "Commands",
+    params(("audit_id" = String, Path, description = "审批记录 ID")),
+    responses((status = 200, body = ActionAuditView))
+)]
+async fn get_action_audit(
+    State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
+    headers: HeaderMap,
+    Path(audit_id): Path<String>,
+) -> ApiResult<Json<ActionAuditView>> {
+    let svc = state.action_audits()?;
+    let cctx = api_command_context(&state, cur, &headers, SOURCE_AI);
+    let view = svc
+        .get_audit_view(&audit_id, &cctx)
+        .await
+        .map_err(ApiError::from_command_error)?;
+    Ok(Json(view))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/commands/actions/{audit_id}/resolve",
+    operation_id = "resolve-command-action-form",
+    summary = "在用户编辑审批卡片字段时联动刷新表单选项、校验错误与 Diff 预览",
+    tag = "Commands",
+    params(("audit_id" = String, Path, description = "审批记录 ID")),
+    request_body = ResolveActionFormRequest,
+    responses((status = 200, body = ActionAuditView))
+)]
+async fn resolve_action_form(
+    State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
+    headers: HeaderMap,
+    Path(audit_id): Path<String>,
+    OptJson(body): OptJson<ResolveActionFormRequest>,
+) -> ApiResult<Json<ActionAuditView>> {
+    let svc = state.action_audits()?;
+    let cctx = api_command_context(&state, cur, &headers, SOURCE_AI);
+    let view = svc
+        .resolve_form(&audit_id, &body.values, &cctx)
+        .await
+        .map_err(ApiError::from_command_error)?;
+    Ok(Json(view))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/commands/actions/{audit_id}/confirm",
+    operation_id = "confirm-command-action",
+    summary = "确认并防重放执行审批草稿（支持单对象、勾选批量、异构组合与失败重试）",
+    tag = "Commands",
+    params(("audit_id" = String, Path, description = "审批记录 ID")),
+    request_body = ConfirmActionRequest,
+    responses((status = 200, body = ConfirmActionResponse))
+)]
+async fn confirm_action_audit(
+    State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
+    headers: HeaderMap,
+    Path(audit_id): Path<String>,
+    OptJson(body): OptJson<ConfirmActionRequest>,
+) -> ApiResult<Json<ConfirmActionResponse>> {
+    let svc = state.action_audits()?;
+    let cctx = api_command_context(&state, cur, &headers, SOURCE_AI);
+    let res = svc
+        .confirm(&audit_id, &body, &cctx)
+        .await
+        .map_err(ApiError::from_command_error)?;
+    Ok(Json(res))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/commands/actions/{audit_id}/cancel",
+    operation_id = "cancel-command-action",
+    summary = "取消待确认的写操作审批草稿",
+    tag = "Commands",
+    params(("audit_id" = String, Path, description = "审批记录 ID")),
+    responses((status = 200, body = crate::domain::CommandActionAudit))
+)]
+async fn cancel_action_audit(
+    State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
+    headers: HeaderMap,
+    Path(audit_id): Path<String>,
+) -> ApiResult<Json<crate::domain::CommandActionAudit>> {
+    let svc = state.action_audits()?;
+    let cctx = api_command_context(&state, cur, &headers, SOURCE_AI);
+    let audit = svc
+        .cancel(&audit_id, &cctx)
+        .await
+        .map_err(ApiError::from_command_error)?;
+    Ok(Json(audit))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/commands/actions/{audit_id}/retry-failed",
+    operation_id = "retry-failed-command-action",
+    summary = "针对含失败项的批量或组合审批记录，仅提取失败项生成新的待审批草稿卡片",
+    tag = "Commands",
+    params(("audit_id" = String, Path, description = "原审批记录 ID")),
+    responses((status = 200, body = ActionAuditView))
+)]
+async fn retry_failed_action_audit(
+    State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
+    headers: HeaderMap,
+    Path(audit_id): Path<String>,
+) -> ApiResult<Json<ActionAuditView>> {
+    let svc = state.action_audits()?;
+    let cctx = api_command_context(&state, cur, &headers, SOURCE_AI);
+    let view = svc
+        .retry_failed(&audit_id, &cctx)
+        .await
+        .map_err(ApiError::from_command_error)?;
+    Ok(Json(view))
+}
+
 pub fn openapi_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_commands))
         .routes(routes!(list_mcp_tools))
+        .routes(routes!(list_action_audits))
+        .routes(routes!(create_action_draft))
+        .routes(routes!(get_action_audit))
+        .routes(routes!(resolve_action_form))
+        .routes(routes!(confirm_action_audit))
+        .routes(routes!(cancel_action_audit))
+        .routes(routes!(retry_failed_action_audit))
         .routes(routes!(get_command))
         .routes(routes!(draft_command_form))
         .routes(routes!(submit_command_form))

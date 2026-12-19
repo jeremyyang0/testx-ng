@@ -34,6 +34,7 @@ pub async fn auth_middleware(
     if !p.starts_with("/api/v1/")
         || p == "/api/v1/auth/login"
         || p == "/api/v1/auth/me"
+        || p == "/api/v1/ai/status"
         || p.starts_with("/api/v1/open/")
         || p.starts_with("/api/v1/agent/")
         || p.starts_with("/api/v1/machines/console-proxy/")
@@ -63,6 +64,7 @@ pub async fn auth_middleware(
         || p == "/api/v1/machines/favorites"
         || (p.starts_with("/api/v1/machines/") && p.ends_with("/favorite"));
     let is_command_bus_api = p == "/api/v1/commands" || p.starts_with("/api/v1/commands/");
+    let is_ai_api = p.starts_with("/api/v1/ai/");
 
     // 1. 携带 Token 时：无论是否开启 TESTX_AUTH_ENABLED，均严格校验 JWT 与 Casbin 策略
     if !token.is_empty() {
@@ -86,7 +88,7 @@ pub async fn auth_middleware(
                         return ApiError::unauthorized("用户不存在或登录态已失效").into_response();
                     }
                 };
-                if !is_self_auth_api && !is_command_bus_api {
+                if !is_self_auth_api && !is_command_bus_api && !is_ai_api {
                     match rbac.enforce_api(&user, req.method().as_str(), &p).await {
                         Ok(true) => {}
                         Ok(false) => {
@@ -149,6 +151,7 @@ pub fn collect_managed_apis(openapi: &OpenApi) -> Vec<domain::APIRoute> {
         let p = path.trim();
         if !p.starts_with("/api/v1/")
             || p.starts_with("/api/v1/auth/")
+            || p.starts_with("/api/v1/ai/")
             || p.starts_with("/api/v1/open/")
             || p.starts_with("/api/v1/agent/")
             || p.starts_with("/api/v1/machines/console-proxy/")
@@ -251,6 +254,30 @@ pub fn collect_managed_apis(openapi: &OpenApi) -> Vec<domain::APIRoute> {
             "GET",
             "/api/v1/machines/{machine_code}/files/list",
             "浏览测试机工作区文件",
+            "Machines",
+        ),
+        (
+            "GET",
+            "/api/v1/machines/{machine_code}/files/read",
+            "分页读取测试机文本与日志文件",
+            "Machines",
+        ),
+        (
+            "POST",
+            "/api/v1/machines/{machine_code}/files/write",
+            "原子写入测试机文本文件",
+            "Machines",
+        ),
+        (
+            "POST",
+            "/api/v1/machines/{machine_code}/files/edit",
+            "局部替换编辑测试机文本文件",
+            "Machines",
+        ),
+        (
+            "GET",
+            "/api/v1/machines/{machine_code}/screenshot",
+            "实时截取测试机桌面屏幕截图",
             "Machines",
         ),
         (

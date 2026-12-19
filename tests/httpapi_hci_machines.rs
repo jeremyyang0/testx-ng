@@ -45,6 +45,7 @@ async fn test_hci_clusters_machines_console_alerts_and_rbac() {
             bridge: Some(Arc::clone(&bridge)),
             templates: Some(Arc::clone(&templates)),
             analytics: Some(Arc::clone(&analytics)),
+            semantic_analytics: None,
             rbac: Some(Arc::clone(&rbac_svc)),
             hci: Some(Arc::clone(&hci_svc)),
             credentials: None,

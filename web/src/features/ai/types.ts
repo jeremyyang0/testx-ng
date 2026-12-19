@@ -1,0 +1,425 @@
+export interface AiStatus {
+  enabled: boolean
+  reachable: boolean
+}
+
+export interface ModelEndpoint {
+  url: string
+  weight?: number
+  api_key?: string
+  has_api_key?: boolean
+  label?: string
+}
+
+export type PermissionMode = 'request_review' | 'bypass'
+
+export interface AiModelRecord {
+  id: string
+  name: string
+  provider: string
+  model_type: 'chat' | 'embedding' | 'rerank' | string
+  model_id: string
+  wire_api: 'chat_completions' | 'responses' | string
+  base_url: string
+  has_api_key: boolean
+  endpoints: ModelEndpoint[]
+  endpoint_strategy: 'failover' | 'balanced' | string
+  compat: Record<string, unknown>
+  request_overrides: Record<string, unknown>
+  supports_images: boolean
+  supports_reasoning: boolean
+  thinking_prefill: boolean
+  thinking_levels: string[]
+  default_thinking_level: string
+  context_window: number
+  max_tokens: number
+  input_price_per_1m: number
+  output_price_per_1m: number
+  is_default: boolean
+  is_enabled: boolean
+  max_concurrency: number
+  created_at: string
+  updated_at: string
+}
+
+export interface ProviderPreset {
+  key: string
+  label: string
+  base_url: string
+  compat: Record<string, unknown>
+  supports_images: boolean
+  supports_reasoning: boolean
+  thinking_levels?: string[]
+  default_thinking_level?: string
+  note: string
+  model_types: string[]
+}
+
+export interface WorkspaceAgentConfig {
+  key?: string
+  name: string
+  default_model_id: string | null
+  system_prompt: string
+  thinking_level: string
+  default_permission_mode: PermissionMode
+  max_tool_turns: number
+  tool_timeout_secs: number
+  allow_user_mcp: boolean
+  allow_user_skills: boolean
+  mcp_allowed_hosts: string[]
+  updated_at?: string
+}
+
+export interface WorkspaceProject {
+  id: string
+  user_id: string
+  name: string
+  description: string
+  testx_project_id: string
+  system_prompt: string
+  default_model_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface AiSessionRecord {
+  id: string
+  user_id: string
+  username: string
+  project_id: string | null
+  title: string
+  model_id: string | null
+  thinking_level: string
+  permission_mode: PermissionMode
+  parent_session_id: string | null
+  is_archived: boolean
+  last_seq: number
+  message_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface SkillRecord {
+  id: string
+  user_id?: string | null
+  slug: string
+  name: string
+  description: string
+  content: string
+  files: Record<string, string>
+  is_builtin: boolean
+  is_enabled: boolean
+  scope: 'global' | 'user' | string
+  created_at: string
+  updated_at: string
+}
+
+export interface McpServerRecord {
+  id: string
+  user_id?: string | null
+  name: string
+  description: string
+  url: string
+  header_keys: string[]
+  timeout_secs: number
+  is_enabled: boolean
+  scope: 'global' | 'user' | string
+  created_at: string
+  updated_at: string
+}
+
+export interface UserWorkspacePrefs {
+  user_id?: string
+  preferred_model_id: string | null
+  disabled_skill_ids: string[]
+  disabled_mcp_ids: string[]
+}
+
+export interface AttachmentRecord {
+  id: string
+  user_id: string
+  session_id: string
+  filename: string
+  mime_type: string
+  kind: 'image' | 'text' | 'document' | string
+  size_bytes: number
+  text_preview: string
+  expires_at: string
+  created_at: string
+}
+
+export interface UsageLedgerEntry {
+  id: number
+  user_id: string
+  username: string
+  session_id: string
+  model_name: string
+  provider: string
+  endpoint_url: string
+  input_tokens: number
+  output_tokens: number
+  cached_tokens: number
+  estimated_cost_usd: number
+  latency_ms: number
+  status: string
+  error_message: string
+  created_at: string
+}
+
+export interface UsageSummary {
+  total_requests: number
+  error_requests: number
+  total_input_tokens: number
+  total_output_tokens: number
+  total_cached_tokens: number
+  total_cost_usd: number
+  recent_limit?: number
+  recent: UsageLedgerEntry[]
+}
+
+export interface DisplayMessage {
+  id: string
+  role: 'user' | 'assistant' | 'tool' | 'platform_action' | 'compaction' | string
+  text: string
+  thinking?: string
+  has_image?: boolean
+  tool_name?: string
+  is_error?: boolean
+  tool_calls?: Array<{ id: string; name: string; arguments: unknown }>
+  details?: Record<string, unknown>
+  timestamp: number
+  usage?: { input: number; output: number; total_tokens: number }
+  data?: Record<string, unknown>
+}
+
+export interface SessionTreeNode {
+  id: string
+  parent_id: string | null
+  seq: number
+  timestamp: number
+  kind: string
+  preview: string
+}
+
+export interface FormRules {
+  min_length?: number
+  max_length?: number
+  pattern?: string
+  pattern_message?: string
+  integer?: boolean
+  min?: number
+  max?: number
+  min_items?: number
+  max_items?: number
+}
+
+export interface FormFieldSpec {
+  key: string
+  label: string
+  widget: 'input' | 'textarea' | 'number' | 'select' | 'radio' | 'multiselect' | 'switch' | string
+  required: boolean
+  readonly?: boolean
+  options?: Array<{ value: unknown; label: string }>
+  depends_on?: string[]
+  default?: unknown
+  description?: string
+  section?: string
+  rules?: FormRules
+}
+
+export interface BatchDiff {
+  key: string
+  label: string
+  before: string
+  after: string
+  changed: boolean
+}
+
+export interface BatchItemSpec {
+  item_id: string
+  index: number
+  key_label: string
+  title: string
+  subtitle?: string
+  selected: boolean
+  target_values: Record<string, unknown>
+  original_values: Record<string, unknown>
+  original_display: Record<string, string>
+  values: Record<string, unknown>
+  overrides: Record<string, unknown>
+  diffs: BatchDiff[]
+  precheck_error?: string | null
+  field_errors: Record<string, string>
+  href?: string | null
+}
+
+export interface BatchFormSpec {
+  command_id: string
+  command_label: string
+  batch_mode: 'uniform' | 'per_item' | string
+  common_values: Record<string, unknown>
+  active_patch_keys: string[]
+  editable_keys: string[]
+  patch_fields: FormFieldSpec[]
+  items: BatchItemSpec[]
+}
+
+export interface PlanStepSpec {
+  step_id: string
+  order: number
+  command_id: string
+  command_label: string
+  danger: boolean
+  selected: boolean
+  key_label: string
+  target_label: string
+  target_subtitle?: string
+  target_values: Record<string, unknown>
+  fields: FormFieldSpec[]
+  touched_keys: string[]
+  original_values: Record<string, unknown>
+  original_display: Record<string, string>
+  values: Record<string, unknown>
+  diffs: BatchDiff[]
+  precheck_error?: string | null
+  field_errors: Record<string, string>
+  href?: string | null
+}
+
+export interface PlanFormSpec {
+  steps: PlanStepSpec[]
+}
+
+export interface FormSpec {
+  mode?: 'single' | 'batch' | 'plan' | string
+  title: string
+  submit_label: string
+  danger: boolean
+  fields: FormFieldSpec[]
+  values: Record<string, unknown>
+  items?: Array<{ label: string; value: unknown }>
+  refs?: Record<string, unknown>
+  notices?: string[]
+  batch?: BatchFormSpec
+  plan?: PlanFormSpec
+}
+
+export interface BatchResultItem {
+  id: string
+  index: number
+  key_label?: string
+  title?: string
+  command_id?: string
+  command_label?: string
+  status: 'success' | 'failed' | 'skipped' | string
+  message?: string
+  summary?: Record<string, unknown>
+  field_errors?: Record<string, string>
+  href?: string | null
+}
+
+export interface CompositeActionResult {
+  kind?: 'batch' | 'plan' | string
+  message?: string
+  total?: number
+  succeeded_count?: number
+  failed_count?: number
+  skipped_count?: number
+  succeeded?: boolean
+  partial?: boolean
+  can_retry_failed?: boolean
+  items?: BatchResultItem[]
+}
+
+export interface ActionAuditRecord {
+  id: string
+  kind: 'single' | 'batch' | 'composite' | string
+  command_id: string
+  title: string
+  danger: boolean
+  status: 'pending' | 'executing' | 'confirmed' | 'partial' | 'failed' | 'cancelled' | 'expired' | string
+  request_data: Record<string, unknown>
+  submitted_data?: Record<string, unknown>
+  result_data?: Record<string, unknown>
+  error_message?: string
+  created_at: string
+}
+
+export interface ActionItemPreview {
+  index: number
+  command_id: string
+  label: string
+  danger: boolean
+  valid: boolean
+  values: Record<string, unknown>
+  errors?: Record<string, string>
+  target?: {
+    items?: Array<{ label: string; value: unknown }>
+    refs?: Record<string, unknown>
+    notices?: string[]
+  }
+}
+
+export interface ActionCardPayload {
+  audit: ActionAuditRecord
+  spec?: FormSpec
+  errors?: Record<string, string>
+  previews?: ActionItemPreview[]
+  auto_executed?: boolean
+}
+
+export interface DataViewPayload {
+  id: string
+  title: string
+  dataset: string
+  columns: Array<{ key: string; label: string; kind: string; value_type: string }>
+  rows: Array<Record<string, unknown>>
+  truncated?: boolean
+  chart_hint?: 'line' | 'bar' | 'table' | string
+}
+
+export interface ScreenshotCardPayload {
+  machine_code: string
+  width: number
+  height: number
+  backend: string
+  attachment_id?: string
+  image_url?: string | null
+  compressed_bytes?: number
+}
+
+export interface AskUserRequestPayload {
+  request_id: string
+  question: string
+  options?: Array<{ label: string; value?: string; description?: string }>
+  multi_select?: boolean
+  allow_custom?: boolean
+}
+
+export interface SessionDetailResponse {
+  session: AiSessionRecord
+  running: boolean
+  active_leaf_id: string | null
+  messages: DisplayMessage[]
+  tree: SessionTreeNode[]
+  audits: ActionAuditRecord[]
+  cards: Array<{ type: string; data: unknown; timestamp: number }>
+  attachments: AttachmentRecord[]
+}
+
+export interface WorkspaceBootstrap {
+  agent: {
+    name: string
+    default_model_id: string | null
+    thinking_level: string
+    default_permission_mode?: PermissionMode
+    allow_user_mcp: boolean
+    allow_user_skills: boolean
+  }
+  models: AiModelRecord[]
+  projects: WorkspaceProject[]
+  sessions: AiSessionRecord[]
+  prefs: UserWorkspacePrefs
+  skills: { global: SkillRecord[]; user: SkillRecord[] }
+  mcp_servers: { global: McpServerRecord[]; user: McpServerRecord[] }
+}

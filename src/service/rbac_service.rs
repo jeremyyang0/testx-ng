@@ -36,6 +36,7 @@ const MENU_POLICY_ACTION: &str = "VIEW";
 /// 绝不放行 RBAC 管理、Git 凭据、Webhook 通知或测试机控制面敏感接口。
 const GUEST_READ_PATTERNS: &[(&str, &str)] = &[
     ("GET", "/api/v1/analytics/overview"),
+    ("GET", "/api/v1/analytics/semantic/meta"),
     ("GET", "/api/v1/failure-analyses"),
     ("GET", "/api/v1/tasks"),
     ("GET", "/api/v1/tasks/{task_id}"),

@@ -1,6 +1,8 @@
+use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::types::Json;
 use sqlx::Row;
+use uuid::Uuid;
 
 use super::{decode_json, map_pg_err, to_json_value, PostgresStore};
 use crate::domain;
@@ -562,4 +564,185 @@ impl PostgresStore {
         .map_err(map_pg_err)?;
         rows.iter().map(scan_failure_analysis).collect()
     }
+
+    pub(crate) async fn pg_create_command_action_audit(
+        &self,
+        mut audit: domain::CommandActionAudit,
+    ) -> StoreResult<domain::CommandActionAudit> {
+        if audit.id.trim().is_empty() {
+            audit.id = Uuid::new_v4().to_string();
+        }
+        let row = sqlx::query(
+            r#"
+            INSERT INTO command_action_audits (
+                id, user_id, username, session_id, kind, command_id, title, danger,
+                status, request_data, submitted_data, result_data, error_message,
+                expires_at, created_at, updated_at, confirmed_at
+            )
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),NOW(),$15)
+            RETURNING id, user_id, username, session_id, kind, command_id, title, danger,
+                      status, request_data, submitted_data, result_data, error_message,
+                      expires_at, created_at, updated_at, confirmed_at
+            "#,
+        )
+        .bind(&audit.id)
+        .bind(&audit.user_id)
+        .bind(&audit.username)
+        .bind(&audit.session_id)
+        .bind(&audit.kind)
+        .bind(&audit.command_id)
+        .bind(&audit.title)
+        .bind(audit.danger)
+        .bind(&audit.status)
+        .bind(Json(&audit.request_data))
+        .bind(audit.submitted_data.as_ref().map(Json))
+        .bind(audit.result_data.as_ref().map(Json))
+        .bind(&audit.error_message)
+        .bind(audit.expires_at)
+        .bind(audit.confirmed_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        scan_command_action_audit(&row)
+    }
+
+    pub(crate) async fn pg_get_command_action_audit(
+        &self,
+        id: &str,
+    ) -> StoreResult<domain::CommandActionAudit> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, user_id, username, session_id, kind, command_id, title, danger,
+                   status, request_data, submitted_data, result_data, error_message,
+                   expires_at, created_at, updated_at, confirmed_at
+            FROM command_action_audits WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        scan_command_action_audit(&row)
+    }
+
+    pub(crate) async fn pg_claim_command_action_audit(
+        &self,
+        id: &str,
+        allowed_statuses: &[&str],
+    ) -> StoreResult<domain::CommandActionAudit> {
+        let allowed: Vec<String> = allowed_statuses.iter().map(|s| (*s).to_string()).collect();
+        let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
+        let row = sqlx::query(
+            r#"
+            SELECT status FROM command_action_audits WHERE id = $1 FOR UPDATE
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        let Some(r) = row else {
+            return Err(StoreError::NotFound);
+        };
+        let status: String = r.try_get("status").map_err(map_pg_err)?;
+        if !allowed.iter().any(|s| s == &status) {
+            return Err(StoreError::Conflict);
+        }
+        let updated = sqlx::query(
+            r#"
+            UPDATE command_action_audits
+            SET status = 'executing', updated_at = NOW()
+            WHERE id = $1
+            RETURNING id, user_id, username, session_id, kind, command_id, title, danger,
+                      status, request_data, submitted_data, result_data, error_message,
+                      expires_at, created_at, updated_at, confirmed_at
+            "#,
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        scan_command_action_audit(&updated)
+    }
+
+    pub(crate) async fn pg_update_command_action_audit(
+        &self,
+        audit: domain::CommandActionAudit,
+    ) -> StoreResult<domain::CommandActionAudit> {
+        let row = sqlx::query(
+            r#"
+            UPDATE command_action_audits
+            SET status = $2, submitted_data = $3, result_data = $4,
+                error_message = $5, confirmed_at = $6, updated_at = NOW()
+            WHERE id = $1
+            RETURNING id, user_id, username, session_id, kind, command_id, title, danger,
+                      status, request_data, submitted_data, result_data, error_message,
+                      expires_at, created_at, updated_at, confirmed_at
+            "#,
+        )
+        .bind(&audit.id)
+        .bind(&audit.status)
+        .bind(audit.submitted_data.as_ref().map(Json))
+        .bind(audit.result_data.as_ref().map(Json))
+        .bind(&audit.error_message)
+        .bind(audit.confirmed_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        scan_command_action_audit(&row)
+    }
+
+    pub(crate) async fn pg_list_command_action_audits(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        limit: i64,
+    ) -> StoreResult<Vec<domain::CommandActionAudit>> {
+        let lim = limit.clamp(1, 200);
+        let rows = sqlx::query(
+            r#"
+            SELECT id, user_id, username, session_id, kind, command_id, title, danger,
+                   status, request_data, submitted_data, result_data, error_message,
+                   expires_at, created_at, updated_at, confirmed_at
+            FROM command_action_audits
+            WHERE ($1 = '' OR session_id = $1)
+              AND ($2 = '' OR user_id = $2)
+            ORDER BY created_at DESC
+            LIMIT $3
+            "#,
+        )
+        .bind(session_id)
+        .bind(user_id)
+        .bind(lim)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        rows.iter().map(scan_command_action_audit).collect()
+    }
+}
+
+fn scan_command_action_audit(row: &PgRow) -> StoreResult<domain::CommandActionAudit> {
+    let req_json: Json<Value> = row.try_get("request_data").map_err(map_pg_err)?;
+    let sub_json: Option<Json<Value>> = row.try_get("submitted_data").map_err(map_pg_err)?;
+    let res_json: Option<Json<Value>> = row.try_get("result_data").map_err(map_pg_err)?;
+    Ok(domain::CommandActionAudit {
+        id: row.try_get("id").map_err(map_pg_err)?,
+        user_id: row.try_get("user_id").map_err(map_pg_err)?,
+        username: row.try_get("username").map_err(map_pg_err)?,
+        session_id: row.try_get("session_id").map_err(map_pg_err)?,
+        kind: row.try_get("kind").map_err(map_pg_err)?,
+        command_id: row.try_get("command_id").map_err(map_pg_err)?,
+        title: row.try_get("title").map_err(map_pg_err)?,
+        danger: row.try_get("danger").map_err(map_pg_err)?,
+        status: row.try_get("status").map_err(map_pg_err)?,
+        request_data: req_json.0,
+        submitted_data: sub_json.map(|j| j.0),
+        result_data: res_json.map(|j| j.0),
+        error_message: row.try_get("error_message").map_err(map_pg_err)?,
+        expires_at: row.try_get("expires_at").map_err(map_pg_err)?,
+        created_at: row.try_get("created_at").map_err(map_pg_err)?,
+        updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
+        confirmed_at: row.try_get("confirmed_at").map_err(map_pg_err)?,
+    })
 }

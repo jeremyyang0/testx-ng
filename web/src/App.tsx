@@ -17,6 +17,8 @@ const ProjectsPage = lazy(() => import('@/features/projects/page'))
 const HciClustersPage = lazy(() => import('@/features/system/hci-clusters-page'))
 const AgentReleasesPage = lazy(() => import('@/features/system/agent-releases-page'))
 const SettingsPage = lazy(() => import('@/features/system/settings-page'))
+const AiConfigPage = lazy(() => import('@/features/system/ai-config-page'))
+const AiWorkspacePage = lazy(() => import('@/features/ai/workspace-page'))
 const UsersPage = lazy(() => import('@/features/system/users-page'))
 const RolesPage = lazy(() => import('@/features/system/roles-page'))
 
@@ -83,6 +85,22 @@ export default function App() {
             <RequireMenu path="/workbench">
               <DashboardPage />
             </RequireMenu>
+          }
+        />
+        <Route
+          path="/agent"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <AiWorkspacePage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="/agent/:sessionId"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <AiWorkspacePage />
+            </Suspense>
           }
         />
         <Route
@@ -155,6 +173,14 @@ export default function App() {
           element={
             <RequireMenu path="/system/settings">
               <SettingsPage />
+            </RequireMenu>
+          }
+        />
+        <Route
+          path="/system/ai-config"
+          element={
+            <RequireMenu path="/system/ai-config">
+              <AiConfigPage />
             </RequireMenu>
           }
         />

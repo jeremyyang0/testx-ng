@@ -17,7 +17,7 @@ use crate::domain;
 use crate::hci::ensure_rustls_provider;
 use crate::service::{
     AnalyticsService, BridgeService, CredentialService, FrameworkService, HCIService, RBACService,
-    ServiceError, TemplateService,
+    SemanticAnalyticsService, ServiceError, TemplateService,
 };
 
 pub type JsonMap = Map<String, Value>;
@@ -34,6 +34,7 @@ pub const SOURCE_CLI: &str = "cli";
 pub const FORBIDDEN_PERMISSION_PREFIXES: &[&str] = &[
     "/api/v1/rbac/",
     "/api/v1/auth/",
+    "/api/v1/ai/",
     "/api/v1/git-credentials",
     "/api/v1/webhooks",
     "/api/v1/system/hci-clusters",
@@ -304,6 +305,7 @@ pub struct Deps {
     pub bridge: Option<Arc<BridgeService>>,
     pub templates: Option<Arc<TemplateService>>,
     pub analytics: Option<Arc<AnalyticsService>>,
+    pub semantic_analytics: Option<Arc<SemanticAnalyticsService>>,
     pub rbac: Option<Arc<RBACService>>,
     pub hci: Option<Arc<HCIService>>,
     pub credentials: Option<Arc<CredentialService>>,
@@ -590,8 +592,8 @@ impl Bus {
         let df = domain_filter.trim().to_ascii_lowercase();
         let mf = mode_filter.trim().to_ascii_lowercase();
         let kw = keyword.trim().to_ascii_lowercase();
-        let mut items = Vec::with_capacity(cmds.len());
-        for cmd in cmds {
+        let mut scored: Vec<(usize, usize, CatalogItem)> = Vec::with_capacity(cmds.len());
+        for (order_idx, cmd) in cmds.into_iter().enumerate() {
             let m = cmd.meta().normalized();
             if !df.is_empty() && m.domain.to_ascii_lowercase() != df {
                 continue;
@@ -599,30 +601,32 @@ impl Bus {
             if !mf.is_empty() && m.mode.to_ascii_lowercase() != mf {
                 continue;
             }
-            if !kw.is_empty() {
-                let hay = format!(
-                    "{} {} {} {}",
-                    m.id,
-                    m.label,
-                    m.summary,
-                    m.keywords.join(" ")
-                )
-                .to_ascii_lowercase();
-                if !hay.contains(&kw) {
-                    continue;
-                }
+            let score = if kw.is_empty() {
+                1
+            } else {
+                score_catalog_keyword(&m, &kw)
+            };
+            if score == 0 {
+                continue;
             }
             let input_schema = if include_schema {
                 Some(self.schema_for_command(cmd.as_ref(), cctx).await)
             } else {
                 None
             };
-            items.push(CatalogItem {
-                meta: m,
-                input_schema,
-            });
+            scored.push((
+                score,
+                order_idx,
+                CatalogItem {
+                    meta: m,
+                    input_schema,
+                },
+            ));
         }
-        Ok(items)
+        if !kw.is_empty() {
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        Ok(scored.into_iter().map(|(_, _, item)| item).collect())
     }
 
     pub async fn mcp_tools(&self, cctx: &CommandContext) -> CmdResult<Vec<MCPToolDefinition>> {
@@ -680,6 +684,66 @@ pub fn mcp_tool_name(id: &str) -> String {
         })
         .collect();
     format!("testx_{replaced}")
+}
+
+/// 面向中文自然语言与英文标识符的轻量关键词相关性打分：
+/// 支持完整子串命中、多词分词命中与中文二元组（bigram）匹配。
+fn score_catalog_keyword(m: &Meta, kw_lower: &str) -> usize {
+    let id_l = m.id.to_ascii_lowercase();
+    let label_l = m.label.to_ascii_lowercase();
+    let summary_l = m.summary.to_ascii_lowercase();
+    let kws_l = m.keywords.join(" ").to_ascii_lowercase();
+    let hay = format!("{id_l} {label_l} {kws_l} {summary_l}");
+
+    let mut score = 0usize;
+    if id_l == kw_lower {
+        score += 100;
+    } else if id_l.contains(kw_lower) {
+        score += 60;
+    }
+    if label_l.contains(kw_lower) {
+        score += 50;
+    }
+    if kws_l.contains(kw_lower) {
+        score += 40;
+    }
+    if summary_l.contains(kw_lower) {
+        score += 20;
+    }
+    if score > 0 {
+        return score;
+    }
+
+    // 拆分为英文词块与中文二元组，支持“查看机器截图”“编辑机器文件”等自然语言检索
+    let mut tokens: Vec<String> = Vec::new();
+    for part in kw_lower.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、' | ';' | '/')) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        tokens.push(p.to_string());
+        let cjk: Vec<char> = p.chars().filter(|c| !c.is_ascii()).collect();
+        if cjk.len() >= 2 {
+            for win in cjk.windows(2) {
+                tokens.push(win.iter().collect());
+            }
+        }
+    }
+    tokens.sort();
+    tokens.dedup();
+    for tok in tokens {
+        if tok.chars().count() < 2 {
+            continue;
+        }
+        if id_l.contains(&tok) {
+            score += 15;
+        } else if label_l.contains(&tok) || kws_l.contains(&tok) {
+            score += 12;
+        } else if hay.contains(&tok) {
+            score += 6;
+        }
+    }
+    score
 }
 
 // --- 公共错误映射与取值辅助 ---

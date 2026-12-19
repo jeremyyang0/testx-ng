@@ -1,3 +1,4 @@
+pub mod action_audit_service;
 pub mod agent_release_service;
 pub mod alert_service;
 pub mod allure_server;
@@ -14,8 +15,14 @@ pub mod notifier_service;
 pub mod open_run_service;
 pub mod rbac_service;
 pub mod report_storage;
+pub mod semantic_analytics;
 pub mod template_cron_service;
 pub mod token_service;
+
+pub use action_audit_service::{
+    ActionAuditService, ActionAuditView, ActionItemOutcome, ActionItemPreview, CompositeStepDraft,
+    ConfirmActionRequest, ConfirmActionResponse, CreateActionDraftRequest,
+};
 
 pub use agent_release_service::{
     evaluate_machine_update, AgentReleaseService, ResolvedDownload, UploadArtifactInput,
@@ -54,6 +61,11 @@ pub use rbac_service::{
 };
 pub use report_storage::{
     LocalReportStorage, ReportArchiveMeta, ReportStorage, ReportUploadOptions,
+};
+pub use semantic_analytics::{
+    SemanticAnalyticsService, SemanticColumn, SemanticDatasetMeta, SemanticFilter,
+    SemanticMemberMeta, SemanticMetaResponse, SemanticOrder, SemanticQueryRequest,
+    SemanticQueryResponse, SemanticTimeRange,
 };
 pub use template_cron_service::{
     compute_next_run_at, match_cron5, next_cron_time, TemplateService,

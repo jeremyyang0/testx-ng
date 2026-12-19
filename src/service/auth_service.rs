@@ -177,6 +177,42 @@ impl AuthService {
         })
     }
 
+    pub fn sign_delegated_token(
+        &self,
+        user: Option<&domain::User>,
+        ttl_secs: i64,
+    ) -> ServiceResult<String> {
+        let now = Utc::now();
+        let ttl = ttl_secs.clamp(30, 900);
+        let claims = if let Some(u) = user {
+            let role_label = if u.is_superuser {
+                "admin".to_string()
+            } else if let Some(first) = u.roles.first() {
+                first.code.clone()
+            } else {
+                "user".to_string()
+            };
+            AuthClaims {
+                user_id: u.id.clone(),
+                username: u.username.clone(),
+                role: role_label,
+                is_superuser: u.is_superuser,
+                iat: now.timestamp(),
+                exp: (now + ChronoDuration::seconds(ttl)).timestamp(),
+            }
+        } else {
+            AuthClaims {
+                user_id: String::new(),
+                username: self.admin_username.clone(),
+                role: "admin".to_string(),
+                is_superuser: true,
+                iat: now.timestamp(),
+                exp: (now + ChronoDuration::seconds(ttl)).timestamp(),
+            }
+        };
+        self.sign(&claims)
+    }
+
     fn sign(&self, claims: &AuthClaims) -> ServiceResult<String> {
         let jc = JwtClaims {
             user_id: claims.user_id.clone(),

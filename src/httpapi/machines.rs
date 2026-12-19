@@ -550,7 +550,16 @@ async fn proxy_to_agent(
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
     let mut builder = Response::builder().status(status);
-    for name in ["content-type", "content-disposition", "content-length"] {
+    for name in [
+        "content-type",
+        "content-disposition",
+        "content-length",
+        "cache-control",
+        "x-screen-width",
+        "x-screen-height",
+        "x-screen-monitors",
+        "x-screen-backend",
+    ] {
         if let Some(v) = resp.headers().get(name) {
             if let (Ok(hn), Ok(hv)) = (
                 HeaderName::from_bytes(name.as_bytes()),
@@ -654,6 +663,38 @@ pub fn raw_ops_proxy_routes() -> Router<AppState> {
             get(
                 |State(state): State<AppState>, Path(code): Path<String>, req: Request| async move {
                     proxy_to_agent(&state, &code, "/api/v1/agent/files/list", false, req).await
+                },
+            ),
+        )
+        .route(
+            "/api/v1/machines/{machine_code}/files/read",
+            get(
+                |State(state): State<AppState>, Path(code): Path<String>, req: Request| async move {
+                    proxy_to_agent(&state, &code, "/api/v1/agent/files/read", false, req).await
+                },
+            ),
+        )
+        .route(
+            "/api/v1/machines/{machine_code}/files/write",
+            post(
+                |State(state): State<AppState>, Path(code): Path<String>, req: Request| async move {
+                    proxy_to_agent(&state, &code, "/api/v1/agent/files/write", false, req).await
+                },
+            ),
+        )
+        .route(
+            "/api/v1/machines/{machine_code}/files/edit",
+            post(
+                |State(state): State<AppState>, Path(code): Path<String>, req: Request| async move {
+                    proxy_to_agent(&state, &code, "/api/v1/agent/files/edit", false, req).await
+                },
+            ),
+        )
+        .route(
+            "/api/v1/machines/{machine_code}/screenshot",
+            get(
+                |State(state): State<AppState>, Path(code): Path<String>, req: Request| async move {
+                    proxy_to_agent(&state, &code, "/api/v1/agent/screen/capture", false, req).await
                 },
             ),
         )

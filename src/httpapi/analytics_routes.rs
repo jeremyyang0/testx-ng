@@ -11,6 +11,9 @@ use crate::httpapi::commands::web_command_context;
 use crate::httpapi::{
     default_days_14, struct_to_payload, ApiError, ApiJson, ApiResult, AppState, CurrentUser,
 };
+use crate::service::{
+    SemanticMetaResponse, SemanticQueryRequest, SemanticQueryResponse,
+};
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct FailureAnalysisPutRequest {
@@ -142,9 +145,56 @@ async fn get_analytics_overview(
     Ok(Json(data))
 }
 
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct SemanticMetaQuery {
+    #[serde(default)]
+    pub dataset: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/analytics/semantic/meta",
+    operation_id = "get-semantic-analytics-meta",
+    summary = "查询受控语义分析数据集、度量与维度元数据",
+    tag = "Analytics",
+    params(SemanticMetaQuery),
+    responses((status = 200, body = SemanticMetaResponse))
+)]
+async fn get_semantic_analytics_meta(
+    State(state): State<AppState>,
+    Query(q): Query<SemanticMetaQuery>,
+) -> ApiResult<Json<SemanticMetaResponse>> {
+    let svc = state.semantic_analytics()?;
+    let ds = q.dataset.trim();
+    Ok(Json(svc.meta(if ds.is_empty() { None } else { Some(ds) })))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/analytics/semantic/query",
+    operation_id = "run-semantic-analytics-query",
+    summary = "执行受控语义分析只读聚合查询",
+    tag = "Analytics",
+    request_body = SemanticQueryRequest,
+    responses((status = 200, body = SemanticQueryResponse))
+)]
+async fn run_semantic_analytics_query(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<SemanticQueryRequest>,
+) -> ApiResult<Json<SemanticQueryResponse>> {
+    let res = state
+        .semantic_analytics()?
+        .query(body)
+        .await
+        .map_err(|e| ApiError::from_service_error(e, "数据集不存在"))?;
+    Ok(Json(res))
+}
+
 pub fn openapi_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_task_failure_analysis, upsert_task_failure_analysis))
         .routes(routes!(list_failure_analyses))
         .routes(routes!(get_analytics_overview))
+        .routes(routes!(get_semantic_analytics_meta))
+        .routes(routes!(run_semantic_analytics_query))
 }

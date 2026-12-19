@@ -1,0 +1,425 @@
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ChevronRight, Puzzle } from 'lucide-react'
+import ReactMarkdown, { type Components } from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
+import { cn } from '@/lib/utils'
+import { ToolGlyph, ToolLine, type ToolView } from '@/shared/tool-line'
+
+export type ActivityItem = {
+  id: string
+  role: 'thinking' | 'tool'
+  title?: string
+  text: string
+  pending?: boolean
+  tool?: ToolView
+}
+
+export type SkillLoadedInfo = {
+  name: string
+  file?: string
+  description?: string
+}
+
+type RevealChunk = { end: number; at: number; start: number; step: number; finish: number }
+type HastNode = {
+  type: string
+  tagName?: string
+  value?: string
+  properties?: Record<string, unknown>
+  children?: HastNode[]
+  position?: { start?: { offset?: number } }
+}
+
+const MAX_REVEAL_CHUNKS = 400
+const REVEAL_STAGGER_MS = 30
+const REVEAL_SPREAD_MS = 360
+const REVEAL_CHAR_MS = 120
+const REVEAL_MAX_LAG_MS = 300
+const REVEAL_MOUNT_MAX = 80
+
+function scheduleChunk(prev: RevealChunk | undefined, end: number, length: number, at: number): RevealChunk {
+  const begin = Math.max(at, prev && prev.at > 0 ? prev.finish + (prev.step || REVEAL_STAGGER_MS) : at)
+  const lag = begin - at
+  const budget = Math.max(REVEAL_SPREAD_MS - lag, 60)
+  const step = Math.min(REVEAL_STAGGER_MS, budget / Math.max(length, 1))
+  const start = Math.min(begin, at + REVEAL_MAX_LAG_MS)
+  return { end, at, start, step, finish: start + step * Math.max(length - 1, 0) }
+}
+
+function revealChars(text: string, first: number, chunk: RevealChunk): HastNode[] {
+  return Array.from(text).map((char, index) =>
+    /\s/.test(char)
+      ? { type: 'text', value: char }
+      : {
+          type: 'element',
+          tagName: 'span',
+          properties: {
+            className: ['ws-char'],
+            style: `--d:${Math.round(chunk.start - chunk.at + (first + index) * chunk.step)}ms`,
+          },
+          children: [{ type: 'text', value: char }],
+        },
+  )
+}
+
+function rehypeReveal(chunks: RevealChunk[], now: number) {
+  const split = (node: HastNode, offset: number): HastNode[] => {
+    const text = node.value ?? ''
+    const out: HastNode[] = []
+    let covered = 0
+    let prevEnd = 0
+    for (const chunk of chunks) {
+      const chunkStart = prevEnd
+      const from = Math.max(prevEnd, offset)
+      const to = Math.min(chunk.end, offset + text.length)
+      prevEnd = chunk.end
+      if (to <= from) continue
+      const value = text.slice(from - offset, to - offset)
+      covered += value.length
+      const live = chunk.at > 0 && now < chunk.finish + REVEAL_CHAR_MS + 80
+      out.push(
+        live
+          ? {
+              type: 'element',
+              tagName: 'span',
+              properties: { className: ['ws-reveal'] },
+              children: revealChars(value, from - chunkStart, chunk),
+            }
+          : { type: 'element', tagName: 'span', properties: {}, children: [{ type: 'text', value }] },
+      )
+    }
+    if (covered < text.length) out.push({ type: 'text', value: text.slice(covered) })
+    return out
+  }
+  const walk = (node: HastNode, inPre: boolean) => {
+    if (!node.children) return
+    const next: HastNode[] = []
+    for (const child of node.children) {
+      const offset = child.position?.start?.offset
+      if (child.type === 'text' && !inPre && typeof offset === 'number' && child.value?.trim()) {
+        next.push(...split(child, offset))
+        continue
+      }
+      walk(child, inPre || child.tagName === 'pre')
+      next.push(child)
+    }
+    node.children = next
+  }
+  return () => (tree: HastNode) => walk(tree, false)
+}
+
+function useRevealChunks(content: string, enabled: boolean) {
+  const [chunks, setChunks] = useState<RevealChunk[]>(() => [
+    enabled && content.length <= REVEAL_MOUNT_MAX
+      ? scheduleChunk(undefined, content.length, content.length, Date.now())
+      : { end: content.length, at: 0, start: 0, step: 0, finish: 0 },
+  ])
+  const tail = chunks[chunks.length - 1]
+  if (enabled && content.length !== tail.end) {
+    if (content.length < tail.end) setChunks([{ end: content.length, at: 0, start: 0, step: 0, finish: 0 }])
+    else if (chunks.length >= MAX_REVEAL_CHUNKS)
+      setChunks([...chunks.slice(0, -1), { ...tail, end: content.length }])
+    else setChunks([...chunks, scheduleChunk(tail, content.length, content.length - tail.end, Date.now())])
+  }
+  return chunks
+}
+
+type LinkHandler = (href: string) => void
+
+function markdownComponents(linkRef: { current?: LinkHandler }): Components {
+  return {
+    p: ({ children, id }) => <p id={id} className="mb-2 last:mb-0">{children}</p>,
+    h1: ({ children, id }) => <h1 id={id} className="mb-2 text-base font-semibold">{children}</h1>,
+    h2: ({ children, id }) => <h2 id={id} className="mb-2 text-sm font-semibold">{children}</h2>,
+    h3: ({ children, id }) => <h3 id={id} className="mb-1 text-sm font-semibold">{children}</h3>,
+    ul: ({ children, id }) => <ul id={id} className="mb-2 flex list-disc flex-col gap-1 pl-5 last:mb-0">{children}</ul>,
+    ol: ({ children, id }) => <ol id={id} className="mb-2 flex list-decimal flex-col gap-1 pl-5 last:mb-0">{children}</ol>,
+    blockquote: ({ children, id }) => (
+      <blockquote id={id} className="my-2 border-l-2 border-border pl-3 text-muted-foreground">{children}</blockquote>
+    ),
+    a: ({ children, href, id, title }) => (
+      <a
+        className="cursor-pointer text-primary underline underline-offset-2"
+        href={href}
+        id={id}
+        title={title}
+        target={linkRef.current ? undefined : '_blank'}
+        rel={linkRef.current ? undefined : 'noreferrer'}
+        onClick={(event) => {
+          const onLinkClick = linkRef.current
+          if (onLinkClick && href) {
+            event.preventDefault()
+            onLinkClick(href)
+          }
+        }}
+      >
+        {children}
+      </a>
+    ),
+    pre: ({ children, id }) => (
+      <pre id={id} className="my-2 overflow-x-auto rounded-md bg-muted/70 p-3 text-xs">{children}</pre>
+    ),
+    code: ({ children, className, id }) => (
+      <code id={id} className={className ? `${className} text-xs` : 'rounded bg-muted/80 px-1 py-0.5 text-xs'}>
+        {children}
+      </code>
+    ),
+    table: ({ children, id }) => (
+      <div className="my-2 overflow-x-auto">
+        <table id={id} className="w-full border-collapse text-xs">{children}</table>
+      </div>
+    ),
+    th: ({ children, id }) => <th id={id} className="border bg-muted/60 px-2 py-1 text-left font-medium">{children}</th>,
+    td: ({ children, id }) => <td id={id} className="border px-2 py-1 align-top">{children}</td>,
+  }
+}
+
+const REMARK_PLUGINS = [remarkGfm]
+
+export const MarkdownMessage = memo(function MarkdownMessage({
+  content,
+  onLinkClick,
+  streaming = false,
+}: {
+  content: string
+  onLinkClick?: LinkHandler
+  streaming?: boolean
+}) {
+  const chunks = useRevealChunks(content, streaming)
+  const rehypePlugins = useMemo(
+    () => (streaming ? [rehypeReveal(chunks, Date.now()) as never] : []),
+    [streaming, chunks],
+  )
+  const linkRef = useRef(onLinkClick)
+  useEffect(() => {
+    linkRef.current = onLinkClick
+  })
+  const [components] = useState(() => markdownComponents(linkRef))
+  return (
+    <div className="ws-prose">
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={rehypePlugins} components={components}>
+        {content}
+      </ReactMarkdown>
+    </div>
+  )
+})
+
+export function TurnStatus({ failed, text }: { failed: boolean; text: string }) {
+  return (
+    <div className={failed ? 'text-sm text-destructive [overflow-wrap:anywhere]' : 'text-sm text-muted-foreground'}>
+      {text}
+    </div>
+  )
+}
+
+const CollapsibleStateContext = createContext({ open: false })
+const useCollapsibleState = () => useContext(CollapsibleStateContext)
+export const ScrollHoldContext = createContext<(trigger: HTMLElement) => void>(() => {})
+
+function SmoothContent({ className, children }: { className?: string; children: ReactNode }) {
+  const { open } = useCollapsibleState()
+  const [mounted, setMounted] = useState(open)
+  if (open && !mounted) setMounted(true)
+  return (
+    <CollapsibleContent forceMount className="ws-collapse" aria-hidden={!open}>
+      <div>{mounted && <div className={className}>{children}</div>}</div>
+    </CollapsibleContent>
+  )
+}
+
+function SmoothCollapsible({
+  open,
+  onOpenChange,
+  children,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  children: ReactNode
+}) {
+  const hold = useContext(ScrollHoldContext)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const toggle = (next: boolean) => {
+    if (rootRef.current) hold(rootRef.current)
+    onOpenChange(next)
+  }
+  return (
+    <Collapsible ref={rootRef} open={open} onOpenChange={toggle} className="min-w-0 max-w-full">
+      <CollapsibleStateContext.Provider value={{ open }}>{children}</CollapsibleStateContext.Provider>
+    </Collapsible>
+  )
+}
+
+export function ActivityBlock({ item }: { item: ActivityItem }) {
+  const [expanded, setExpanded] = useState(false)
+  const isTool = item.role === 'tool'
+  const preview = isTool ? item.text.slice(0, 6000).split('\n').slice(0, 80).join('\n') : item.text
+  const title = item.title || (isTool ? '工具执行结果' : '思考过程')
+  const hasDetail = Boolean(item.text.trim())
+  return (
+    <SmoothCollapsible open={expanded} onOpenChange={setExpanded}>
+      <CollapsibleTrigger
+        disabled={!hasDetail}
+        className="group inline-flex max-w-full items-center gap-1 rounded-sm py-0.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:hover:text-muted-foreground"
+      >
+        {item.tool ? <ToolLine tool={item.tool} /> : <span className="min-w-0 [overflow-wrap:anywhere]">{title}</span>}
+        {hasDetail && (
+          <ChevronRight
+            aria-hidden="true"
+            className="size-3.5 shrink-0 opacity-0 transition duration-200 group-hover:opacity-100 group-focus-visible:opacity-100 group-data-[state=open]:rotate-90 group-data-[state=open]:opacity-100"
+          />
+        )}
+      </CollapsibleTrigger>
+      {hasDetail && (
+        <SmoothContent className="pt-2 text-xs leading-relaxed text-muted-foreground">
+          {isTool ? (
+            <>
+              <pre className="max-h-56 overflow-y-auto rounded-md bg-muted/60 px-3 py-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                {preview}
+              </pre>
+              {preview.length < item.text.length && <p className="mt-2">已截取部分返回数据</p>}
+            </>
+          ) : (
+            <div className="whitespace-pre-wrap [overflow-wrap:anywhere] [text-wrap:pretty]">{item.text}</div>
+          )}
+        </SmoothContent>
+      )}
+    </SmoothCollapsible>
+  )
+}
+
+function Elapsed() {
+  const [start] = useState(() => Date.now())
+  const [now, setNow] = useState(start)
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  const seconds = Math.floor((now - start) / 1000)
+  return (
+    <span className="font-mono text-[11px] tabular-nums text-muted-foreground/70">
+      {seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`}
+    </span>
+  )
+}
+
+export function SkillLoadedMarker({ skill }: { skill: SkillLoadedInfo }) {
+  const [expanded, setExpanded] = useState(false)
+  const extraFile = skill.file && skill.file !== 'SKILL.md' ? skill.file : null
+  const hasDesc = Boolean(skill.description)
+  return (
+    <SmoothCollapsible open={expanded} onOpenChange={setExpanded}>
+      <div className="inline-flex max-w-full items-center">
+        <CollapsibleTrigger
+          disabled={!hasDesc}
+          title={skill.description || skill.name}
+          className={cn(
+            'group inline-flex max-w-full items-center gap-1.5 rounded-full border border-primary/20 bg-primary/[0.06] px-2.5 py-0.5 text-xs text-foreground/85 transition-colors',
+            hasDesc
+              ? 'cursor-pointer hover:border-primary/35 hover:bg-primary/[0.1] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'
+              : 'cursor-default',
+          )}
+        >
+          <Puzzle aria-hidden="true" className="size-3.5 shrink-0 text-primary" />
+          <span className="shrink-0 text-muted-foreground">已加载技能</span>
+          <span className="min-w-0 truncate font-medium text-foreground">{skill.name}</span>
+          {extraFile && (
+            <span className="shrink-0 rounded bg-background/70 px-1 font-mono text-[10px] text-muted-foreground">
+              {extraFile}
+            </span>
+          )}
+          {hasDesc && (
+            <ChevronRight
+              aria-hidden="true"
+              className="size-3 shrink-0 text-muted-foreground/70 transition duration-200 group-data-[state=open]:rotate-90"
+            />
+          )}
+        </CollapsibleTrigger>
+      </div>
+      {hasDesc && (
+        <SmoothContent className="pt-1.5 pl-1 text-xs leading-relaxed text-muted-foreground">
+          <div className="max-w-xl rounded-md bg-muted/55 px-3 py-2">{skill.description}</div>
+        </SmoothContent>
+      )}
+    </SmoothCollapsible>
+  )
+}
+
+const THINKING_TITLE = '正在思考…'
+
+export function ThinkingIndicator() {
+  return (
+    <span role="status" aria-label="正在思考" className="ws-thinking inline-flex items-center text-foreground/70">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
+        <rect
+          className="ws-thinking-star"
+          x="8.6"
+          y="8.6"
+          width="6.8"
+          height="6.8"
+          rx="2.2"
+          fill="currentColor"
+        />
+        <g className="ws-thinking-orbit">
+          <circle className="ws-thinking-dot" cx="12" cy="2.2" r="1.35" fill="currentColor" />
+          <circle className="ws-thinking-dot" cx="20.1" cy="16.2" r="1.15" fill="currentColor" />
+          <circle className="ws-thinking-dot" cx="3.9" cy="16.2" r="0.95" fill="currentColor" />
+        </g>
+      </svg>
+    </span>
+  )
+}
+
+export function ActivityGroup({
+  items,
+  pending = false,
+  placeholder,
+}: {
+  items: ActivityItem[]
+  pending?: boolean
+  placeholder?: string
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const tools = items.filter((item) => item.role === 'tool').length
+  const current = items.filter((item) => item.pending).at(-1)
+  const lastTool = items.filter((item) => item.role === 'tool').at(-1)
+  const title = pending
+    ? (lastTool?.title?.replace(/…$/, '') ?? current?.title ?? placeholder ?? THINKING_TITLE)
+    : tools > 0
+      ? `已调用 ${tools} 个工具`
+      : '思考过程'
+
+  return (
+    <SmoothCollapsible open={expanded} onOpenChange={setExpanded}>
+      <CollapsibleTrigger
+        disabled={items.length === 0}
+        className="group inline-flex max-w-full items-center gap-1.5 rounded-sm py-0.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
+      >
+        {pending && title === THINKING_TITLE ? (
+          <span key={title} className="ws-swap inline-flex">
+            <ThinkingIndicator />
+          </span>
+        ) : (
+          <span key={title} className="inline-flex min-w-0 items-center gap-1.5">
+            {pending && lastTool?.tool && <ToolGlyph icon={lastTool.tool.icon} className="ws-swap" />}
+            <span title={title} className={cn('min-w-0 truncate', pending && 'ws-swap ws-shimmer')}>
+              {title}
+            </span>
+          </span>
+        )}
+        {pending && <Elapsed />}
+        {items.length > 0 && (
+          <ChevronRight
+            aria-hidden="true"
+            className="size-3.5 shrink-0 opacity-60 transition duration-200 group-data-[state=open]:rotate-90 group-data-[state=open]:opacity-100"
+          />
+        )}
+      </CollapsibleTrigger>
+      <SmoothContent className="mt-1.5 flex flex-col gap-1 border-l border-border pl-3">
+        {items.map((item) => (
+          <ActivityBlock key={item.id} item={item} />
+        ))}
+      </SmoothContent>
+    </SmoothCollapsible>
+  )
+}

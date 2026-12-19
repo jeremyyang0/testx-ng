@@ -1,0 +1,158 @@
+export type ToolIcon =
+  | 'read'
+  | 'write'
+  | 'edit'
+  | 'bash'
+  | 'search'
+  | 'find'
+  | 'list'
+  | 'agent'
+  | 'capability'
+  | 'invoke'
+  | 'data'
+  | 'chart'
+  | 'knowledge'
+  | 'attachment'
+  | 'skill'
+  | 'ask'
+  | 'mcp'
+  | 'camera'
+  | 'tool'
+
+export type ToolSummary = {
+  icon: ToolIcon
+  verb: string
+  target?: string
+  full?: string
+  code?: boolean
+  added?: number
+  removed?: number
+  note?: string
+  warn?: boolean
+}
+
+type Args = Record<string, unknown>
+const MAX_TARGET = 220
+
+function parseArgs(raw: unknown): Args | null {
+  if (!raw) return null
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw as Args
+  if (typeof raw !== 'string') return null
+  try {
+    const value = JSON.parse(raw)
+    return value && typeof value === 'object' && !Array.isArray(value) ? (value as Args) : null
+  } catch {
+    return null
+  }
+}
+
+const baseName = (path: string) => path.replaceAll('\\', '/').split('/').filter(Boolean).pop() ?? path
+const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim().slice(0, MAX_TARGET)
+
+const MACHINE_COMMAND_SUMMARY: Record<string, { icon: ToolIcon; verb: string }> = {
+  'machine.file_list': { icon: 'list', verb: '浏览测试机目录' },
+  'machine.file_read': { icon: 'read', verb: '读取测试机文件' },
+  'machine.file_write': { icon: 'write', verb: '写入测试机文件' },
+  'machine.file_edit': { icon: 'edit', verb: '编辑测试机文件' },
+  'machine.screenshot': { icon: 'camera', verb: '采集测试机截屏' },
+  'machine.exec': { icon: 'bash', verb: '测试机执行命令' },
+}
+
+export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSummary {
+  const args = parseArgs(rawArgs)
+  const str = (k: string) => (typeof args?.[k] === 'string' ? (args[k] as string) : undefined)
+
+  switch (name) {
+    case 'capability_search': {
+      const q = str('query') || str('domain')
+      return { icon: 'capability', verb: '检索平台能力', ...(q ? { target: oneLine(q), code: true } : {}) }
+    }
+    case 'capability_describe': {
+      const cid = str('command_id')
+      return { icon: 'capability', verb: '查看能力参数', ...(cid ? { target: cid, code: true } : {}) }
+    }
+    case 'capability_invoke': {
+      const cid = str('command_id') || ''
+      const title = str('title')
+      const itemsArr = Array.isArray(args?.items) ? args.items : null
+      const stepsArr = Array.isArray(args?.steps) ? args.steps : null
+      if (stepsArr && stepsArr.length > 0) {
+        return {
+          icon: 'invoke',
+          verb: '组合执行平台能力',
+          ...(title ? { target: oneLine(title) } : {}),
+          note: `${stepsArr.length} 步`,
+        }
+      }
+      if (itemsArr && itemsArr.length > 0) {
+        return {
+          icon: 'invoke',
+          verb: '批量调用平台能力',
+          ...(cid ? { target: cid, code: true } : title ? { target: oneLine(title) } : {}),
+          note: `${itemsArr.length} 项`,
+        }
+      }
+      const payload = parseArgs(args?.payload ?? args?.values)
+      const machine = typeof payload?.machine_code === 'string' ? payload.machine_code : undefined
+      const path = typeof payload?.path === 'string' ? payload.path : undefined
+      const cmd = typeof payload?.command === 'string' ? payload.command : undefined
+      if (cid && MACHINE_COMMAND_SUMMARY[cid]) {
+        const meta = MACHINE_COMMAND_SUMMARY[cid]
+        const target = path ? baseName(path) : cmd ? oneLine(cmd) : machine
+        const full = path || cmd || machine
+        return {
+          icon: meta.icon,
+          verb: meta.verb,
+          ...(target ? { target, full, code: Boolean(cmd) } : {}),
+          ...(machine && target !== machine ? { note: machine } : {}),
+        }
+      }
+      return {
+        icon: 'invoke',
+        verb: cid ? '调用平台能力' : '执行平台操作',
+        ...(cid ? { target: cid, code: true } : {}),
+      }
+    }
+    case 'analytics_meta':
+      return { icon: 'data', verb: '查询指标目录' }
+    case 'analytics_query': {
+      const title = str('title')
+      const ds = str('dataset')
+      return {
+        icon: 'chart',
+        verb: title ? `查询 ${title}` : '执行语义分析',
+        ...(!title && ds ? { target: ds, code: true } : {}),
+      }
+    }
+    case 'load_skill': {
+      const slug = str('slug') || str('name')
+      const file = str('file') || str('path')
+      return {
+        icon: 'skill',
+        verb: '加载技能',
+        ...(slug ? { target: slug, full: file ? `${slug}/${file}` : slug } : {}),
+        ...(file && file !== 'SKILL.md' ? { note: baseName(file) } : {}),
+      }
+    }
+    case 'ask_user':
+    case 'askUser': {
+      const q = str('question')
+      return { icon: 'ask', verb: '询问用户', ...(q ? { target: oneLine(q), full: q } : {}) }
+    }
+    case 'read_attachment': {
+      const id = str('attachment_id')
+      return { icon: 'attachment', verb: '读取会话附件', ...(id ? { target: id.slice(0, 8), code: true } : {}) }
+    }
+    default: {
+      if (name.startsWith('mcp__') || name.includes('__')) {
+        return { icon: 'mcp', verb: '调用 MCP 工具', target: name, code: true }
+      }
+      return { icon: 'tool', verb: name || '工具' }
+    }
+  }
+}
+
+export function toolTitle(summary: ToolSummary, state: 'running' | 'done' | 'failed') {
+  const parts = [summary.verb, summary.target, summary.note].filter(Boolean).join(' ')
+  return state === 'running' ? `${parts}…` : state === 'failed' ? `${parts} 失败` : parts
+}

@@ -9,9 +9,10 @@ use testx::config::Config;
 use testx::hci::ensure_rustls_provider;
 use testx::httpapi::{build_router, Dependencies};
 use testx::service::{
-    AgentReleaseService, AlertService, AnalyticsService, AuthService, BridgeService,
-    CredentialService, Dispatcher, FrameworkService, HCIService, LocalReportStorage,
-    NotifierService, OpenRunService, RBACService, ReportStorage, TemplateService, TokenService,
+    ActionAuditService, AgentReleaseService, AlertService, AnalyticsService, AuthService,
+    BridgeService, CredentialService, Dispatcher, FrameworkService, HCIService, LocalReportStorage,
+    NotifierService, OpenRunService, RBACService, ReportStorage, SemanticAnalyticsService,
+    TemplateService, TokenService,
 };
 use testx::store::memory::MemoryStore;
 use testx::store::postgres::PostgresStore;
@@ -131,12 +132,14 @@ async fn main() {
         Arc::clone(&bridge_svc),
     ));
     let analytics_svc = Arc::new(AnalyticsService::new(Arc::clone(&repo)));
+    let semantic_analytics_svc = Arc::new(SemanticAnalyticsService::new(Arc::clone(&repo)));
 
     let cmd_bus = match Bus::new_registry(CommandDeps {
         frameworks: Some(Arc::clone(&framework_svc)),
         bridge: Some(Arc::clone(&bridge_svc)),
         templates: Some(Arc::clone(&template_svc)),
         analytics: Some(Arc::clone(&analytics_svc)),
+        semantic_analytics: Some(Arc::clone(&semantic_analytics_svc)),
         rbac: Some(Arc::clone(&rbac_svc)),
         hci: Some(Arc::clone(&hci_svc)),
         credentials: Some(Arc::clone(&cred_svc)),
@@ -148,6 +151,10 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let action_audit_svc = Arc::new(ActionAuditService::new(
+        Arc::clone(&repo),
+        Arc::clone(&cmd_bus),
+    ));
     info!(commands = cmd_bus.all().len(), "已注册统一业务命令总线");
 
     let cancel = CancellationToken::new();
@@ -173,11 +180,15 @@ async fn main() {
         notifier: Some(notifier_svc),
         templates: Some(template_svc),
         analytics: Some(analytics_svc),
+        semantic_analytics: Some(semantic_analytics_svc),
         hci: Some(hci_svc),
         alerts: Some(alert_svc),
         agent_releases: Some(agent_release_svc),
         commands: Some(cmd_bus),
+        action_audits: Some(action_audit_svc),
         reports: Some(report_storage as Arc<dyn ReportStorage>),
+        ai_service_url: cfg.ai_service_url.clone(),
+        ai_internal_token: cfg.ai_internal_token.clone(),
         web_dist_dir: cfg.web_dist_dir.clone(),
     })
     .await;

@@ -81,14 +81,20 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (!resp.ok) {
     let msg = `HTTP ${resp.status}`
+    let fieldErrors: Record<string, string> | undefined
     try {
       const data = await resp.json()
       msg = data.detail || data.message || data.title || msg
+      if (data.field_errors && typeof data.field_errors === 'object') {
+        fieldErrors = data.field_errors as Record<string, string>
+      }
     } catch {
       const txt = await resp.text()
       if (txt) msg = txt
     }
-    throw new Error(msg)
+    const err = new Error(msg) as Error & { fieldErrors?: Record<string, string> }
+    if (fieldErrors) err.fieldErrors = fieldErrors
+    throw err
   }
   if (resp.status === 204) return undefined as T
   const text = await resp.text()

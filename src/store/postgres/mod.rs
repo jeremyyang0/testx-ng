@@ -2252,4 +2252,45 @@ impl Store for PostgresStore {
     async fn increment_agent_release_download(&self, id: &str) -> StoreResult<()> {
         self.pg_increment_agent_release_download(id).await
     }
+
+    async fn create_command_action_audit(
+        &self,
+        audit: domain::CommandActionAudit,
+    ) -> StoreResult<domain::CommandActionAudit> {
+        self.pg_create_command_action_audit(audit).await
+    }
+
+    async fn get_command_action_audit(&self, id: &str) -> StoreResult<domain::CommandActionAudit> {
+        self.pg_get_command_action_audit(id).await
+    }
+
+    async fn claim_command_action_audit(
+        &self,
+        id: &str,
+        allowed_statuses: &[&str],
+    ) -> StoreResult<domain::CommandActionAudit> {
+        self.pg_claim_command_action_audit(id, allowed_statuses)
+            .await
+    }
+
+    async fn update_command_action_audit(
+        &self,
+        audit: domain::CommandActionAudit,
+    ) -> StoreResult<domain::CommandActionAudit> {
+        self.pg_update_command_action_audit(audit).await
+    }
+
+    async fn list_command_action_audits(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        limit: i64,
+    ) -> StoreResult<Vec<domain::CommandActionAudit>> {
+        self.pg_list_command_action_audits(session_id, user_id, limit)
+            .await
+    }
+
+    fn pg_pool(&self) -> Option<&sqlx::PgPool> {
+        Some(&self.pool)
+    }
 }

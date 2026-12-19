@@ -735,6 +735,7 @@ impl Command for ExecRetryCmd {
                 .map(String::from)
                 .collect(),
             mode: MODE_WRITE.into(),
+            batchable: true,
             permission: Permission::new("POST", "/api/v1/tasks/{task_id}/retry"),
             form_title: "重跑任务".into(),
             submit_label: "发起重跑".into(),

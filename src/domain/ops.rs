@@ -128,3 +128,46 @@ pub struct TaskTemplate {
     #[serde(default)]
     pub updated_at: DateTime<Utc>,
 }
+
+/// 统一业务命令写操作草稿与审批审计记录（支持单对象、同构批量、异构组合）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct CommandActionAudit {
+    pub id: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub session_id: String,
+    /// `single` | `batch` | `composite`
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub command_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub danger: bool,
+    /// `pending` | `executing` | `confirmed` | `partial` | `failed` | `cancelled` | `expired`
+    #[serde(default)]
+    pub status: String,
+    /// AI 原始生成的草稿载荷（不可被用户提交覆写，独立留痕）
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub request_data: Value,
+    /// 用户修改后实际确认提交的载荷
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub submitted_data: Option<Value>,
+    /// 执行结果（含批量/组合逐项结果）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub result_data: Option<Value>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_message: String,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_at: Option<DateTime<Utc>>,
+}

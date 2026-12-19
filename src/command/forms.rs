@@ -105,7 +105,112 @@ pub struct FormField {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct BatchDiff {
+    pub key: String,
+    pub label: String,
+    pub before: String,
+    pub after: String,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct BatchItemSpec {
+    pub item_id: String,
+    pub index: usize,
+    pub key_label: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    pub selected: bool,
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub target_values: JsonMap,
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub original_values: JsonMap,
+    #[serde(default)]
+    pub original_display: BTreeMap<String, String>,
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub values: JsonMap,
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub overrides: JsonMap,
+    #[serde(default)]
+    pub diffs: Vec<BatchDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precheck_error: Option<String>,
+    #[serde(default)]
+    pub field_errors: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct BatchFormSpec {
+    pub command_id: String,
+    pub command_label: String,
+    pub batch_mode: String,
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub common_values: JsonMap,
+    #[serde(default)]
+    pub active_patch_keys: Vec<String>,
+    #[serde(default)]
+    pub editable_keys: Vec<String>,
+    #[serde(default)]
+    pub patch_fields: Vec<FormField>,
+    #[serde(default)]
+    pub items: Vec<BatchItemSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct PlanStepSpec {
+    pub step_id: String,
+    pub order: usize,
+    pub command_id: String,
+    pub command_label: String,
+    pub danger: bool,
+    pub selected: bool,
+    pub key_label: String,
+    pub target_label: String,
+    #[serde(default)]
+    pub target_subtitle: String,
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub target_values: JsonMap,
+    #[serde(default)]
+    pub fields: Vec<FormField>,
+    #[serde(default)]
+    pub touched_keys: Vec<String>,
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub original_values: JsonMap,
+    #[serde(default)]
+    pub original_display: BTreeMap<String, String>,
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub values: JsonMap,
+    #[serde(default)]
+    pub diffs: Vec<BatchDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precheck_error: Option<String>,
+    #[serde(default)]
+    pub field_errors: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct PlanFormSpec {
+    #[serde(default)]
+    pub steps: Vec<PlanStepSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct FormSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub title: String,
     pub submit_label: String,
     pub danger: bool,
@@ -125,6 +230,10 @@ pub struct FormSpec {
     pub notices: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub summary_items: Vec<SummaryItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<BatchFormSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanFormSpec>,
 }
 
 pub(crate) fn f_readonly(k: &str, l: &str) -> FormField {
@@ -262,6 +371,73 @@ fn split_field_path(key: &str) -> Vec<&str> {
         }
     }
     key.split('.').collect()
+}
+
+pub fn has_path(values: &JsonMap, key: &str) -> bool {
+    let parts = split_field_path(key);
+    let mut cur_map = values;
+    for (i, part) in parts.iter().enumerate() {
+        let Some(val) = cur_map.get(*part) else {
+            return false;
+        };
+        if i + 1 == parts.len() {
+            return true;
+        }
+        let Some(next) = val.as_object() else {
+            return false;
+        };
+        cur_map = next;
+    }
+    false
+}
+
+pub fn get_path_raw<'a>(values: &'a JsonMap, key: &str) -> Option<&'a Value> {
+    let parts = split_field_path(key);
+    let mut cur_map = values;
+    for (i, part) in parts.iter().enumerate() {
+        let val = cur_map.get(*part)?;
+        if i + 1 == parts.len() {
+            return Some(val);
+        }
+        cur_map = val.as_object()?;
+    }
+    None
+}
+
+pub fn format_field_value(field: &FormField, value: Option<&Value>) -> String {
+    let Some(val) = value else {
+        return "（空）".to_string();
+    };
+    match val {
+        Value::Null => return "（空）".to_string(),
+        Value::String(s) if s.trim().is_empty() => return "（空）".to_string(),
+        Value::Array(arr) if arr.is_empty() => return "（空）".to_string(),
+        _ => {}
+    }
+    if field.widget == WIDGET_SWITCH {
+        let b = match val {
+            Value::Bool(b) => *b,
+            other => parse_bool_string(other).unwrap_or(false),
+        };
+        return if b { "是" } else { "否" }.to_string();
+    }
+    let labels: HashMap<String, String> = field
+        .options
+        .iter()
+        .map(|o| (value_to_string(&o.value), o.label.clone()))
+        .collect();
+    if let Value::Array(arr) = val {
+        return arr
+            .iter()
+            .map(|e| {
+                let k = value_to_string(e);
+                labels.get(&k).cloned().unwrap_or(k)
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+    }
+    let k = value_to_string(val);
+    labels.get(&k).cloned().unwrap_or(k)
 }
 
 pub fn get_path<'a>(values: &'a JsonMap, key: &str) -> Option<&'a Value> {
@@ -724,6 +900,7 @@ pub fn build_spec(
     let unknown = unknown_keys(&fields, values);
     let summary_items = build_summary_items(&fields, &merged);
     FormSpec {
+        mode: Some("single".to_string()),
         title: title.to_string(),
         submit_label: submit_label.to_string(),
         danger,
@@ -735,6 +912,8 @@ pub fn build_spec(
         refs: target.refs,
         notices: target.notices,
         summary_items,
+        batch: None,
+        plan: None,
     }
 }
 

@@ -23,6 +23,8 @@ pub struct Config {
     pub jwt_secret: String,
     pub hci_enabled: bool,
     pub hci_orchestrator_interval: Duration,
+    pub ai_service_url: String,
+    pub ai_internal_token: String,
 }
 
 fn env_trimmed(key: &str) -> String {
@@ -148,6 +150,16 @@ impl Config {
             .filter(|v| *v >= 2)
             .unwrap_or(10);
 
+        let ai_service_url = env_trimmed("TESTX_AI_URL").trim_end_matches('/').to_string();
+        let mut ai_internal_token = env_trimmed("TESTX_AI_INTERNAL_TOKEN");
+        if ai_internal_token.is_empty() {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(b"testx-ai-internal-token:");
+            h.update(secret_key.as_bytes());
+            ai_internal_token = hex::encode(h.finalize());
+        }
+
         Self {
             server_addr: addr,
             database_url: env_trimmed("TESTX_DATABASE_URL"),
@@ -167,6 +179,8 @@ impl Config {
             jwt_secret,
             hci_enabled,
             hci_orchestrator_interval: Duration::from_secs(hci_interval_secs),
+            ai_service_url,
+            ai_internal_token,
         }
     }
 

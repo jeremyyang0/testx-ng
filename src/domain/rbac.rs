@@ -222,17 +222,24 @@ pub fn builtin_menus() -> Vec<MenuItem> {
             guest_allowed: false,
         },
         MenuItem {
+            key: "/system/ai-config".into(),
+            name: "AI 配置".into(),
+            group: "平台配置".into(),
+            order: 10,
+            guest_allowed: false,
+        },
+        MenuItem {
             key: "/system/users".into(),
             name: "用户管理".into(),
             group: "平台配置".into(),
-            order: 10,
+            order: 11,
             guest_allowed: false,
         },
         MenuItem {
             key: "/system/roles".into(),
             name: "角色与权限".into(),
             group: "平台配置".into(),
-            order: 11,
+            order: 12,
             guest_allowed: false,
         },
     ]

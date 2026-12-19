@@ -1,12 +1,16 @@
 use async_trait::async_trait;
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::command::ops_assets::get_pzagent;
 use crate::command::{
     clamp_int, clip_text, int_val, map_service_error, require_fields, str_val, CmdResult, Command,
     CommandContext, CommandError, CommandResult, Deps, JsonMap, Meta, Permission, MODE_READ,
 };
+use crate::service::SemanticQueryRequest;
 
 const READ_MAX_PAGE_SIZE: i32 = 50;
 const READ_MAX_LOG_CHARS: i32 = 8000;
@@ -563,6 +567,290 @@ impl Command for FailureListCmd {
     }
 }
 
+struct MachineFileListCmd(Deps);
+#[async_trait]
+impl Command for MachineFileListCmd {
+    fn meta(&self) -> Meta {
+        read_meta(
+            "machine.file_list",
+            "machine",
+            "浏览测试机目录文件",
+            "列出目标测试机指定目录（默认 PZAgent 工作区）下的文件与子目录",
+            "/api/v1/machines/{machine_code}/files/list",
+            &["目录", "文件列表", "测试机文件", "ls", "dir", "file list"],
+            json!({
+                "machine_code": { "type": "string", "description": "目标测试机机器码" },
+                "path": { "type": "string", "description": "目录路径（留空表示默认工作区）" }
+            }),
+            &["machine_code"],
+        )
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(p, "缺少必填查询参数", &[("machine_code", "请填写 machine_code")])
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let code = str_val(p, "machine_code");
+        let path = str_val(p, "path");
+        let mut query = Vec::new();
+        if !path.is_empty() {
+            query.push(("path", path));
+        }
+        let resp = get_pzagent(
+            &self.0,
+            &code,
+            "/api/v1/agent/files/list",
+            &query,
+            Duration::from_secs(15),
+        )
+        .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(CommandError::new(
+                status.as_u16(),
+                format!("浏览测试机目录失败: {}", text.trim()),
+            ));
+        }
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| CommandError::new(502, format!("解析 PZAgent 返回失败: {e}")))?;
+        Ok(ok_data(parsed))
+    }
+}
+
+struct MachineFileReadCmd(Deps);
+#[async_trait]
+impl Command for MachineFileReadCmd {
+    fn meta(&self) -> Meta {
+        read_meta(
+            "machine.file_read",
+            "machine",
+            "读取测试机文本/日志文件",
+            "分页或按尾部行读取测试机上的日志、脚本或配置文件，自动识别 UTF-8/GB18030 并拦截二进制文件",
+            "/api/v1/machines/{machine_code}/files/read",
+            &["读文件", "查看日志", "配置内容", "cat", "tail", "read file"],
+            json!({
+                "machine_code": { "type": "string", "description": "目标测试机机器码" },
+                "path": { "type": "string", "description": "待读取的文件路径" },
+                "offset_line": { "type": "integer", "minimum": 1, "description": "起始行号（1-based）" },
+                "limit_lines": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200, "description": "最多读取行数" },
+                "tail_lines": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "仅读取末尾 N 行（与 offset_line 互斥）" },
+                "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144, "description": "返回文本字节上限" }
+            }),
+            &["machine_code", "path"],
+        )
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            p,
+            "缺少必填查询参数",
+            &[
+                ("machine_code", "请填写 machine_code"),
+                ("path", "请填写文件路径 path"),
+            ],
+        )
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let code = str_val(p, "machine_code");
+        let path = str_val(p, "path");
+        let mut query = vec![("path", path)];
+        if let Some(v) = p.get("offset_line").and_then(|v| v.as_i64()) {
+            query.push(("offset_line", v.max(1).to_string()));
+        }
+        if let Some(v) = p.get("limit_lines").and_then(|v| v.as_i64()) {
+            query.push(("limit_lines", v.clamp(1, 1000).to_string()));
+        }
+        if let Some(v) = p.get("tail_lines").and_then(|v| v.as_i64()) {
+            query.push(("tail_lines", v.clamp(1, 1000).to_string()));
+        }
+        if let Some(v) = p.get("max_bytes").and_then(|v| v.as_i64()) {
+            query.push(("max_bytes", v.clamp(1024, 262144).to_string()));
+        }
+        let resp = get_pzagent(
+            &self.0,
+            &code,
+            "/api/v1/agent/files/read",
+            &query,
+            Duration::from_secs(20),
+        )
+        .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(CommandError::new(
+                status.as_u16(),
+                format!("读取测试机文件失败: {}", text.trim()),
+            ));
+        }
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| CommandError::new(502, format!("解析 PZAgent 返回失败: {e}")))?;
+        Ok(ok_data(parsed))
+    }
+}
+
+struct MachineScreenshotCmd(Deps);
+#[async_trait]
+impl Command for MachineScreenshotCmd {
+    fn meta(&self) -> Meta {
+        read_meta(
+            "machine.screenshot",
+            "machine",
+            "截取测试机实时屏幕截图",
+            "采集目标测试机当前桌面屏幕画面（PNG），用于排查 UI 卡死、弹窗报错或桌面状态",
+            "/api/v1/machines/{machine_code}/screenshot",
+            &["截屏", "截图", "屏幕", "弹窗", "桌面", "screenshot", "screen"],
+            json!({
+                "machine_code": { "type": "string", "description": "目标测试机机器码" }
+            }),
+            &["machine_code"],
+        )
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(p, "缺少必填查询参数", &[("machine_code", "请填写 machine_code")])
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let code = str_val(p, "machine_code");
+        let resp = get_pzagent(
+            &self.0,
+            &code,
+            "/api/v1/agent/screen/capture",
+            &[],
+            Duration::from_secs(15),
+        )
+        .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    v.get("message")
+                        .or_else(|| v.get("detail"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| text.trim().to_string());
+            return Err(CommandError::new(
+                status.as_u16(),
+                if detail.is_empty() {
+                    format!("截屏失败 (HTTP {})", status.as_u16())
+                } else {
+                    detail
+                },
+            ));
+        }
+
+        let header_u32 = |name: &str| -> u32 {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0)
+        };
+        let width = header_u32("x-screen-width");
+        let height = header_u32("x-screen-height");
+        let monitor_count = header_u32("x-screen-monitors");
+        let backend = resp
+            .headers()
+            .get("x-screen-backend")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("unknown")
+            .to_string();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| CommandError::new(502, format!("读取截屏数据失败: {e}")))?;
+        let image_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(ok_data(json!({
+            "machine_code": code,
+            "width": width,
+            "height": height,
+            "monitor_count": monitor_count,
+            "backend": backend,
+            "mime_type": "image/png",
+            "bytes": bytes.len(),
+            "image_base64": image_base64,
+        })))
+    }
+}
+
+struct AnalyticsMetaCmd(Deps);
+#[async_trait]
+impl Command for AnalyticsMetaCmd {
+    fn meta(&self) -> Meta {
+        read_meta(
+            "analytics.meta",
+            "analytics",
+            "查询语义分析数据集元数据",
+            "获取受控语义分析引擎支持的数据集、度量指标与维度列表",
+            "/api/v1/analytics/semantic/meta",
+            &["指标目录", "维度", "度量", "数据集", "semantic meta"],
+            json!({
+                "dataset": { "type": "string", "description": "可选：仅返回指定数据集的元数据" }
+            }),
+            &[],
+        )
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let svc = self
+            .0
+            .semantic_analytics
+            .as_ref()
+            .ok_or_else(|| CommandError::new(503, "语义分析服务未启用"))?;
+        let ds = str_val(p, "dataset");
+        let meta = svc.meta(if ds.is_empty() { None } else { Some(&ds) });
+        Ok(ok_data(json!(meta)))
+    }
+}
+
+struct AnalyticsQueryCmd(Deps);
+#[async_trait]
+impl Command for AnalyticsQueryCmd {
+    fn meta(&self) -> Meta {
+        let mut m = read_meta(
+            "analytics.query",
+            "analytics",
+            "执行多维语义统计查询",
+            "按受控数据集、度量、维度、过滤与时间范围执行只读聚合分析，并自动推荐可视化图表类型",
+            "/api/v1/analytics/semantic/query",
+            &["统计", "报表", "聚合", "排行", "趋势", "分析", "semantic query"],
+            json!({
+                "dataset": { "type": "string", "description": "数据集名：tasks / task_cases / projects / machines / failure_analyses / templates / alerts" },
+                "measures": { "type": "array", "items": { "type": "string" } },
+                "dimensions": { "type": "array", "items": { "type": "string" } },
+                "filters": { "type": "array", "items": { "type": "object" } },
+                "time_range": { "type": "object" },
+                "order_by": { "type": "array", "items": { "type": "object" } },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }
+            }),
+            &["dataset"],
+        );
+        m.permission = Permission::new("POST", "/api/v1/analytics/semantic/query");
+        m
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let svc = self
+            .0
+            .semantic_analytics
+            .as_ref()
+            .ok_or_else(|| CommandError::new(503, "语义分析服务未启用"))?;
+        let req: SemanticQueryRequest = serde_json::from_value(Value::Object(p.clone()))
+            .map_err(|e| CommandError::new(422, format!("统计查询参数不合法: {e}")))?;
+        let res = svc
+            .query(req)
+            .await
+            .map_err(|e| map_service_error(e, "数据集不存在", ""))?;
+        Ok(ok_data(json!(res)))
+    }
+}
+
 pub fn read_commands(deps: &Deps) -> Vec<Arc<dyn Command>> {
     let mut cmds: Vec<Arc<dyn Command>> = Vec::new();
     if deps.bridge.is_some() {
@@ -574,6 +862,9 @@ pub fn read_commands(deps: &Deps) -> Vec<Arc<dyn Command>> {
             Arc::new(ProjectListCmd(deps.clone())),
             Arc::new(MachineListCmd(deps.clone())),
             Arc::new(MachineGetCmd(deps.clone())),
+            Arc::new(MachineFileListCmd(deps.clone())),
+            Arc::new(MachineFileReadCmd(deps.clone())),
+            Arc::new(MachineScreenshotCmd(deps.clone())),
         ]);
     }
     if deps.frameworks.is_some() {
@@ -589,6 +880,12 @@ pub fn read_commands(deps: &Deps) -> Vec<Arc<dyn Command>> {
         cmds.extend([
             Arc::new(AnalyticsOverviewCmd(deps.clone())) as Arc<dyn Command>,
             Arc::new(FailureListCmd(deps.clone())),
+        ]);
+    }
+    if deps.semantic_analytics.is_some() {
+        cmds.extend([
+            Arc::new(AnalyticsMetaCmd(deps.clone())) as Arc<dyn Command>,
+            Arc::new(AnalyticsQueryCmd(deps.clone())),
         ]);
     }
     cmds

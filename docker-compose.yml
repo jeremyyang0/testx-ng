@@ -67,10 +67,39 @@ services:
       TESTX_HEARTBEAT_TIMEOUT_SECS: "${TESTX_HEARTBEAT_TIMEOUT_SECS:-30}"
       TESTX_AUTH_ENABLED: "${TESTX_AUTH_ENABLED:-false}"
       TESTX_GUEST_READ_ENABLED: "${TESTX_GUEST_READ_ENABLED:-true}"
+      TESTX_SECRET_KEY: "${TESTX_SECRET_KEY:-testx-ng-default-aes-key-change-me-in-production}"
+      TESTX_AI_URL: "${TESTX_AI_URL:-}"
+      TESTX_AI_INTERNAL_TOKEN: "${TESTX_AI_INTERNAL_TOKEN:-}"
     volumes:
       - testx_ng_shards:/data/shards
       - testx_ng_reports:/data/reports
       - testx_ng_agent_releases:/data/agent-releases
+
+  testx-ai:
+    profiles: ["ai"]
+    build:
+      context: ../testx-ai
+      dockerfile: Dockerfile
+    image: pzauto/testx-ai:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TESTX_AI_ADDR: ":8091"
+      TESTX_AI_SELF_GATEWAY_URL: "http://127.0.0.1:8091/v1"
+      TESTX_CORE_URL: "http://testx:8080"
+      TESTX_DATABASE_URL: "postgres://${TESTX_PG_USER:-testx}:${TESTX_PG_PASSWORD:-testx_ng_dev}@postgres:5432/${TESTX_PG_DB:-testx_ng}?sslmode=disable"
+      TESTX_SECRET_KEY: "${TESTX_SECRET_KEY:-testx-ng-default-aes-key-change-me-in-production}"
+      TESTX_AI_INTERNAL_TOKEN: "${TESTX_AI_INTERNAL_TOKEN:-}"
+      TESTX_AI_ATTACHMENT_DIR: "/data/ai_attachments"
+      TESTX_AI_ATTACHMENT_TTL_HOURS: "${TESTX_AI_ATTACHMENT_TTL_HOURS:-72}"
+      TESTX_AI_DOC_PARSER_URL: "${TESTX_AI_DOC_PARSER_URL:-}"
+      TESTX_AI_DOC_PARSER_TOKEN: "${TESTX_AI_DOC_PARSER_TOKEN:-}"
+    volumes:
+      - testx_ng_ai_attachments:/data/ai_attachments
 
 volumes:
   testx_ng_pgdata:
@@ -78,3 +107,4 @@ volumes:
   testx_ng_reports:
   testx_ng_agent_releases:
   testx_ng_allure_results:
+  testx_ng_ai_attachments:

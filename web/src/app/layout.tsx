@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   Blocks,
+  BrainCircuit,
   ClipboardList,
   FileClock,
   FolderKanban,
@@ -27,7 +28,6 @@ import {
   SidebarGroupContent,
   SidebarGroupLabel,
   SidebarHeader,
-  SidebarInset,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
@@ -54,6 +54,11 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { ProfileDialog } from '@/features/account/profile-dialog'
 import { AlertsBell } from '@/features/alerts/alerts-bell'
+import { CompanionDock } from '@/features/ai/companion-dock'
+import { WorkspaceShellProvider, isAgentPath } from '@/features/ai/dock-context'
+import { PagePet } from '@/features/ai/page-pet'
+import { useAiStatus } from '@/features/ai/status'
+import { AiMarkIcon } from '@/shared/ai-icons'
 import { useTheme } from './theme'
 import { useAuth } from './auth'
 
@@ -62,6 +67,7 @@ const NAV_GROUPS = [
     label: '执行中心',
     items: [
       { path: '/workbench', title: '工作台', icon: LayoutDashboard },
+      { path: '/agent', title: '智测对话', icon: AiMarkIcon, requireAi: true },
       { path: '/test/execution', title: '任务执行', icon: ClipboardList },
       { path: '/test/templates', title: '任务模板', icon: FileClock },
     ],
@@ -80,6 +86,7 @@ const NAV_GROUPS = [
       { path: '/system/hci-clusters', title: '超融合集群', icon: ServerCog },
       { path: '/system/agent-releases', title: 'Agent 版本', icon: Package },
       { path: '/system/settings', title: '凭据与通知', icon: Settings2 },
+      { path: '/system/ai-config', title: 'AI 配置', icon: BrainCircuit, requireAi: true },
       { path: '/system/users', title: '用户管理', icon: Users },
       { path: '/system/roles', title: '角色与权限', icon: ShieldCheck },
     ],
@@ -88,6 +95,7 @@ const NAV_GROUPS = [
 
 const TITLES: Record<string, string> = {
   '/workbench': '工作台',
+  '/agent': '智测对话',
   '/test/execution': '任务执行',
   '/test/templates': '任务模板',
   '/test/machines': '测试机池',
@@ -96,30 +104,47 @@ const TITLES: Record<string, string> = {
   '/system/hci-clusters': '超融合集群',
   '/system/agent-releases': 'Agent 版本',
   '/system/settings': '凭据与通知',
+  '/system/ai-config': 'AI 配置',
   '/system/users': '用户管理',
   '/system/roles': '角色与权限',
 }
 
 function resolvePageTitle(pathname: string): string {
   if (pathname.startsWith('/test/execution/')) return '任务执行详情'
+  if (pathname.startsWith('/agent/')) return '智测对话'
   return TITLES[pathname] || 'TestX NG'
 }
 
-export function AppLayout() {
+function UnifiedShell() {
   const location = useLocation()
   const navigate = useNavigate()
   const { resolved, setTheme } = useTheme()
   const { me, hasToken, canMenu, logout } = useAuth()
+  const aiStatus = useAiStatus()
   const [profileOpen, setProfileOpen] = useState(false)
+  const [userSidebarOpen, setUserSidebarOpen] = useState(true)
+  const [agentRailOpen, setAgentRailOpen] = useState(false)
+
   const title = resolvePageTitle(location.pathname)
+  const agentMode = isAgentPath(location.pathname)
+  const agentSessionHeader = agentMode && location.pathname.startsWith('/agent/')
+
+  // 进入智测会话时自动收起最外层侧栏为图标栏，回到平台页时恢复展开。
+  useEffect(() => {
+    if (agentMode) setAgentRailOpen(false)
+  }, [agentMode])
 
   const visibleGroups = useMemo(
     () =>
       NAV_GROUPS.map((g) => ({
         ...g,
-        items: g.items.filter((item) => canMenu(item.path)),
+        items: g.items.filter((item) => {
+          if ('requireAi' in item && item.requireAi && !aiStatus.enabled) return false
+          if (item.path === '/agent') return !me.guest
+          return canMenu(item.path)
+        }),
       })).filter((g) => g.items.length > 0),
-    [canMenu],
+    [canMenu, aiStatus.enabled, me.guest],
   )
 
   const roleBadge = me.guest
@@ -130,17 +155,24 @@ export function AppLayout() {
         : '超级管理员'
       : me.user?.roles?.[0]?.name || me.role || '成员'
 
+  const showCompanion = aiStatus.enabled && !me.guest && !agentMode
+
   return (
-    <SidebarProvider>
-      <Sidebar collapsible="icon" variant="inset">
+    <SidebarProvider
+      open={agentMode ? agentRailOpen : userSidebarOpen}
+      onOpenChange={(next) => (agentMode ? setAgentRailOpen(next) : setUserSidebarOpen(next))}
+      className="app-layout"
+      style={{ '--sidebar-width': '14.5rem', '--sidebar-width-icon': '3.25rem' } as React.CSSProperties}
+    >
+      <Sidebar collapsible="icon">
         <SidebarHeader className="px-3 py-3">
           <Link to="/workbench" className="flex items-center gap-2.5 overflow-hidden">
-            <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground font-semibold text-sm">
+            <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-sm font-semibold text-primary-foreground">
               TX
             </div>
             <div className="flex min-w-0 flex-col group-data-[collapsible=icon]:hidden">
               <span className="truncate text-sm font-semibold tracking-tight">TestX NG</span>
-              <span className="truncate text-[11px] text-muted-foreground">Open Run v1.3</span>
+              <span className="truncate text-[11px] text-muted-foreground">智能测试平台</span>
             </div>
           </Link>
         </SidebarHeader>
@@ -229,42 +261,60 @@ export function AppLayout() {
         <SidebarRail />
       </Sidebar>
 
-      <SidebarInset>
-        <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center gap-2 border-b bg-background/85 px-4 backdrop-blur">
-          <SidebarTrigger className="-ml-1" />
-          <Separator orientation="vertical" className="mr-2 h-4" />
-          <Breadcrumb>
-            <BreadcrumbList>
-              <BreadcrumbItem>
-                <BreadcrumbPage className="font-medium">{title}</BreadcrumbPage>
-              </BreadcrumbItem>
-            </BreadcrumbList>
-          </Breadcrumb>
-          <div className="ml-auto flex items-center gap-2">
-            <AlertsBell />
-            {me.guest && (
-              <Button size="sm" variant="outline" onClick={() => navigate('/login')}>
-                <LogIn className="mr-1.5 size-3.5" /> 登录
-              </Button>
-            )}
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-8"
-              onClick={() => setTheme(resolved === 'dark' ? 'light' : 'dark')}
-              aria-label="切换明暗主题"
-            >
-              {resolved === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />}
-            </Button>
-          </div>
-        </header>
+      <div className="tx-workspace-row">
+        <div className="app-body">
+          {!agentSessionHeader && (
+            <header className="app-header border-b">
+              <SidebarTrigger aria-label="切换侧栏" />
+              <Separator orientation="vertical" className="self-center data-[orientation=vertical]:h-4" />
+              <Breadcrumb>
+                <BreadcrumbList>
+                  <BreadcrumbItem>
+                    <BreadcrumbPage className="font-medium">{title}</BreadcrumbPage>
+                  </BreadcrumbItem>
+                </BreadcrumbList>
+              </Breadcrumb>
+              <div className="ml-auto flex items-center gap-2">
+                <AlertsBell />
+                {me.guest && (
+                  <Button size="sm" variant="outline" onClick={() => navigate('/login')}>
+                    <LogIn className="mr-1.5 size-3.5" /> 登录
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-8"
+                  onClick={() => setTheme(resolved === 'dark' ? 'light' : 'dark')}
+                  aria-label="切换明暗主题"
+                >
+                  {resolved === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />}
+                </Button>
+              </div>
+            </header>
+          )}
 
-        <main className="flex-1 p-5 md:p-6">
-          <Outlet />
-        </main>
-      </SidebarInset>
+          <main
+            id="main-content"
+            className={agentMode ? 'app-content !overflow-hidden' : 'app-content p-5 md:p-6'}
+          >
+            <Outlet />
+          </main>
+        </div>
 
+        <CompanionDock enabled={showCompanion} />
+      </div>
+
+      <PagePet visible={showCompanion} />
       <ProfileDialog open={profileOpen} onOpenChange={setProfileOpen} />
     </SidebarProvider>
+  )
+}
+
+export function AppLayout() {
+  return (
+    <WorkspaceShellProvider>
+      <UnifiedShell />
+    </WorkspaceShellProvider>
   )
 }

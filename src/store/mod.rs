@@ -91,6 +91,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0012_performance_indexes.sql",
         include_str!("../../migrations/0012_performance_indexes.sql"),
     ),
+    (
+        "0013_ai_platform_primitives.sql",
+        include_str!("../../migrations/0013_ai_platform_primitives.sql"),
+    ),
 ];
 
 /// 平台核心领域仓储抽象（PostgreSQL 与 Memory 双实现）。
@@ -419,4 +423,31 @@ pub trait Store: Send + Sync + 'static {
         arch: &str,
     ) -> StoreResult<()>;
     async fn increment_agent_release_download(&self, id: &str) -> StoreResult<()>;
+
+    // Unified Command Action Audits (AI/Workspace HITL Approvals)
+    async fn create_command_action_audit(
+        &self,
+        audit: domain::CommandActionAudit,
+    ) -> StoreResult<domain::CommandActionAudit>;
+    async fn get_command_action_audit(&self, id: &str) -> StoreResult<domain::CommandActionAudit>;
+    async fn claim_command_action_audit(
+        &self,
+        id: &str,
+        allowed_statuses: &[&str],
+    ) -> StoreResult<domain::CommandActionAudit>;
+    async fn update_command_action_audit(
+        &self,
+        audit: domain::CommandActionAudit,
+    ) -> StoreResult<domain::CommandActionAudit>;
+    async fn list_command_action_audits(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        limit: i64,
+    ) -> StoreResult<Vec<domain::CommandActionAudit>>;
+
+    /// 若底层为 PostgreSQL 存储，返回连接池供只读语义分析事务使用；内存实现返回 None。
+    fn pg_pool(&self) -> Option<&sqlx::PgPool> {
+        None
+    }
 }

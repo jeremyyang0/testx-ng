@@ -45,6 +45,7 @@ struct MemState {
     system_alerts: HashMap<String, domain::SystemAlert>,
     agent_releases: HashMap<String, domain::AgentRelease>,
     agent_release_artifacts: HashMap<String, domain::AgentReleaseArtifact>,
+    command_action_audits: HashMap<String, domain::CommandActionAudit>,
 }
 
 /// 线程安全内存仓储（用于无 DB 快速启动与离线单测/API 测试）。
@@ -2558,5 +2559,85 @@ impl Store for MemoryStore {
             art.download_count += 1;
         }
         Ok(())
+    }
+
+    async fn create_command_action_audit(
+        &self,
+        mut audit: domain::CommandActionAudit,
+    ) -> StoreResult<domain::CommandActionAudit> {
+        let mut st = self.state.write().unwrap();
+        let now = Utc::now();
+        if audit.id.trim().is_empty() {
+            audit.id = Uuid::new_v4().to_string();
+        }
+        audit.created_at = now;
+        audit.updated_at = now;
+        st.command_action_audits
+            .insert(audit.id.clone(), audit.clone());
+        Ok(audit)
+    }
+
+    async fn get_command_action_audit(&self, id: &str) -> StoreResult<domain::CommandActionAudit> {
+        let st = self.state.read().unwrap();
+        st.command_action_audits
+            .get(id)
+            .cloned()
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn claim_command_action_audit(
+        &self,
+        id: &str,
+        allowed_statuses: &[&str],
+    ) -> StoreResult<domain::CommandActionAudit> {
+        let mut st = self.state.write().unwrap();
+        let item = st
+            .command_action_audits
+            .get_mut(id)
+            .ok_or(StoreError::NotFound)?;
+        if !allowed_statuses.iter().any(|s| *s == item.status) {
+            return Err(StoreError::Conflict);
+        }
+        item.status = "executing".to_string();
+        item.updated_at = Utc::now();
+        Ok(item.clone())
+    }
+
+    async fn update_command_action_audit(
+        &self,
+        mut audit: domain::CommandActionAudit,
+    ) -> StoreResult<domain::CommandActionAudit> {
+        let mut st = self.state.write().unwrap();
+        let existing = st
+            .command_action_audits
+            .get(&audit.id)
+            .ok_or(StoreError::NotFound)?;
+        audit.created_at = existing.created_at;
+        audit.updated_at = Utc::now();
+        st.command_action_audits
+            .insert(audit.id.clone(), audit.clone());
+        Ok(audit)
+    }
+
+    async fn list_command_action_audits(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        limit: i64,
+    ) -> StoreResult<Vec<domain::CommandActionAudit>> {
+        let st = self.state.read().unwrap();
+        let lim = limit.clamp(1, 200) as usize;
+        let mut items: Vec<domain::CommandActionAudit> = st
+            .command_action_audits
+            .values()
+            .filter(|a| {
+                (session_id.is_empty() || a.session_id == session_id)
+                    && (user_id.is_empty() || a.user_id == user_id)
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        items.truncate(lim);
+        Ok(items)
     }
 }
