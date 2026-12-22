@@ -33,13 +33,15 @@ import {
   type TypeFilter,
 } from './ai-config/model-config'
 import { ModelEditor, type EditorTarget } from './ai-config/model-editor'
+import { KnowledgeConfigSection } from './ai-config/knowledge-section'
 import { AgentSection, McpSection, SkillsSection, UsageSection } from './ai-config/sections'
 
-type SectionKey = 'models' | 'agent' | 'skills' | 'mcp' | 'usage'
+type SectionKey = 'models' | 'agent' | 'knowledge' | 'skills' | 'mcp' | 'usage'
 
 const SECTION_LABELS: Record<SectionKey, string> = {
   models: '模型服务',
   agent: 'Agent',
+  knowledge: '知识库',
   skills: '技能',
   mcp: 'MCP',
   usage: '用量统计',
@@ -48,13 +50,21 @@ const SECTION_LABELS: Record<SectionKey, string> = {
 const SECTION_HINTS: Record<SectionKey, string> = {
   models: '平台统一维护的模型：支持 11 家服务商预设、多端点故障切换/负载均衡与流式思考归一化。',
   agent: '智测工作台与伴随小测默认使用的 Agent 参数、系统提示词与安全开关。',
+  knowledge: '原生 Rust RAG 知识库平台默认配置：模型角色绑定、父子分块/检索参数与可选外部 OCR 服务。',
   skills: '平台共享 Markdown 技能目录，内置技能对所有用户默认开启。',
   mcp: '平台共享远程 Streamable HTTP MCP 工具服务，凭据头只写不读。',
   usage: '经由内置 Rust Model Gateway 的请求台账、Token 统计与费用估算。',
 }
 
 function isSection(val: string | null): val is SectionKey {
-  return val === 'models' || val === 'agent' || val === 'skills' || val === 'mcp' || val === 'usage'
+  return (
+    val === 'models' ||
+    val === 'agent' ||
+    val === 'knowledge' ||
+    val === 'skills' ||
+    val === 'mcp' ||
+    val === 'usage'
+  )
 }
 
 export default function AiConfigPage() {
@@ -261,6 +271,7 @@ export default function AiConfigPage() {
             {(
               [
                 ['agent', undefined],
+                ['knowledge', undefined],
                 ['skills', skills.length],
                 ['mcp', mcps.length],
                 ['usage', undefined],
@@ -412,6 +423,8 @@ export default function AiConfigPage() {
               }}
             />
           )}
+
+          {active === 'knowledge' && <KnowledgeConfigSection models={models} />}
 
           {active === 'skills' && (
             <SkillsSection

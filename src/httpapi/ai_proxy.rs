@@ -93,10 +93,13 @@ async fn proxy_ai_request(
 
     let mut out_req = state.stream_client.request(method, &target_url);
 
-    // 透传客户端安全请求头
+    // 透传客户端安全请求头（含 Range 以支持大 PDF / 音视频分片流式加载）
     for key in [
         header::CONTENT_TYPE,
         header::ACCEPT,
+        header::RANGE,
+        header::IF_RANGE,
+        header::IF_NONE_MATCH,
         header::HeaderName::from_static("idempotency-key"),
         header::HeaderName::from_static("last-event-id"),
     ] {
@@ -153,6 +156,9 @@ async fn proxy_ai_request(
         "content-type",
         "content-disposition",
         "content-length",
+        "content-range",
+        "accept-ranges",
+        "etag",
         "cache-control",
         "x-accel-buffering",
     ] {
@@ -174,5 +180,6 @@ pub fn raw_ai_proxy_routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/ai/status", get(ai_status))
         .route("/api/v1/ai/{*rest}", any(proxy_ai_request))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .route("/api/v1/knowledge/{*rest}", any(proxy_ai_request))
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
 }

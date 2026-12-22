@@ -25,6 +25,9 @@ use crate::hci::{build_http_client, build_insecure_ws_rustls_config, first_non_e
 use crate::store::Store;
 
 pub const CONSOLE_PROXY_PREFIX: &str = "/api/v1/machines/console-proxy";
+pub const AGENT_CONSOLE_WS_PATH: &str = "/api/v1/agent/console/ws";
+pub const AGENT_TERMINAL_WS_PATH: &str = "/api/v1/agent/terminal/ws";
+pub const AGENT_CONSOLE_TOKEN_HEADER: &str = "x-pzagent-console-token";
 const RFB_KEYSYM_SHIFT_L: u32 = 0xFFE1;
 
 /// 向活跃 VNC WebSocket 注入的控制指令。
@@ -48,6 +51,8 @@ pub struct ConsoleProxySession {
     pub direct_url: String,
     pub protocol: String,
     pub console_type: String,
+    #[serde(default)]
+    pub channel: String,
     pub verify_ssl: bool,
     #[serde(skip)]
     pub upstream_headers: BTreeMap<String, String>,
@@ -65,6 +70,10 @@ impl ConsoleProxySession {
 
     pub fn entry_proxy_url(&self) -> String {
         format!("{}/entry", self.proxy_prefix())
+    }
+
+    pub fn ws_proxy_url(&self) -> String {
+        format!("{}/ws", self.proxy_prefix())
     }
 }
 
@@ -117,7 +126,7 @@ impl ConsoleProxyManager {
         let Some(sess) = self.get_session(session_id) else {
             return Err(anyhow!("控制台会话已过期"));
         };
-        if sess.is_mock {
+        if sess.is_mock || sess.console_type == "agent_terminal" {
             return Ok(false);
         }
         let cmd = if wake_display && !sess.read_only {
@@ -204,12 +213,148 @@ impl ConsoleProxyManager {
             direct_url: raw_url,
             protocol: first_non_empty(&[&cs.protocol, "vnc"]),
             console_type: first_non_empty(&[&cs.console_type, "novnc"]),
+            channel: "hci".to_string(),
             verify_ssl: cluster.verify_ssl,
             upstream_headers: cs.headers.clone(),
             cookies: HashMap::new(),
             is_mock,
             read_only,
             expires_at: now + ChronoDuration::seconds(ttl),
+        };
+
+        {
+            let mut map = self.sessions.write().unwrap();
+            Self::cleanup_locked(&mut map, now);
+            map.insert(sess.session_id.clone(), sess.clone());
+        }
+
+        self.touch_machine_activity(&machine.machine_code, Duration::from_secs(120))
+            .await;
+        Ok(sess)
+    }
+
+    /// 创建指向目标机 `pzagent-ng` 内置 RFB WebSocket 控制面的同源代理会话（免超融合直连）。
+    pub async fn create_agent_session(
+        &self,
+        machine: &domain::Machine,
+        console_token: &str,
+        user_id: &str,
+        read_only: bool,
+    ) -> Result<ConsoleProxySession> {
+        let host = machine.advertise_host.trim();
+        if host.is_empty() || machine.api_port <= 0 {
+            return Err(anyhow!("目标机未上报有效的 PZAgent 控制面地址"));
+        }
+        let now = Utc::now();
+        let upstream_origin = format!("http://{}:{}", host, machine.api_port);
+        let direct_url = format!("ws://{}:{}{}", host, machine.api_port, AGENT_CONSOLE_WS_PATH);
+        let mut upstream_headers = BTreeMap::new();
+        if !console_token.trim().is_empty() {
+            upstream_headers.insert(
+                AGENT_CONSOLE_TOKEN_HEADER.to_string(),
+                console_token.trim().to_string(),
+            );
+        }
+
+        let sess = ConsoleProxySession {
+            session_id: generate_session_id(),
+            machine_code: machine.machine_code.clone(),
+            machine_name: machine.display_name().to_string(),
+            user_id: user_id.to_string(),
+            upstream_origin,
+            entry_path_query: AGENT_CONSOLE_WS_PATH.to_string(),
+            direct_url,
+            protocol: "vnc".to_string(),
+            console_type: "agent_rfb".to_string(),
+            channel: "agent".to_string(),
+            verify_ssl: false,
+            upstream_headers,
+            cookies: HashMap::new(),
+            is_mock: false,
+            read_only,
+            expires_at: now + ChronoDuration::seconds(3600),
+        };
+
+        {
+            let mut map = self.sessions.write().unwrap();
+            Self::cleanup_locked(&mut map, now);
+            map.insert(sess.session_id.clone(), sess.clone());
+        }
+
+        self.touch_machine_activity(&machine.machine_code, Duration::from_secs(120))
+            .await;
+        Ok(sess)
+    }
+
+    /// 创建指向目标机 `pzagent-ng` 内置交互式远程终端 WebSocket 的同源代理会话。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_agent_terminal_session(
+        &self,
+        machine: &domain::Machine,
+        console_token: &str,
+        user_id: &str,
+        shell: Option<&str>,
+        cwd: Option<&str>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+    ) -> Result<ConsoleProxySession> {
+        let host = machine.advertise_host.trim();
+        if host.is_empty() || machine.api_port <= 0 {
+            return Err(anyhow!("目标机未上报有效的 PZAgent 控制面地址"));
+        }
+        let now = Utc::now();
+        let upstream_origin = format!("http://{}:{}", host, machine.api_port);
+
+        let mut target_url = Url::parse(&format!("ws://{}:{}{}", host, machine.api_port, AGENT_TERMINAL_WS_PATH))
+            .map_err(|e| anyhow!("构造目标机终端 WebSocket 地址失败: {e}"))?;
+        {
+            let mut qp = target_url.query_pairs_mut();
+            if let Some(sh) = shell.map(str::trim).filter(|s| !s.is_empty()) {
+                qp.append_pair("shell", sh);
+            }
+            if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+                qp.append_pair("cwd", dir);
+            }
+            if let Some(c) = cols {
+                qp.append_pair("cols", &c.clamp(20, 500).to_string());
+            }
+            if let Some(r) = rows {
+                qp.append_pair("rows", &r.clamp(5, 200).to_string());
+            }
+        }
+        let mut entry_path_query = target_url.path().to_string();
+        if let Some(q) = target_url.query() {
+            if !q.is_empty() {
+                entry_path_query.push('?');
+                entry_path_query.push_str(q);
+            }
+        }
+
+        let mut upstream_headers = BTreeMap::new();
+        if !console_token.trim().is_empty() {
+            upstream_headers.insert(
+                AGENT_CONSOLE_TOKEN_HEADER.to_string(),
+                console_token.trim().to_string(),
+            );
+        }
+
+        let sess = ConsoleProxySession {
+            session_id: generate_session_id(),
+            machine_code: machine.machine_code.clone(),
+            machine_name: machine.display_name().to_string(),
+            user_id: user_id.to_string(),
+            upstream_origin,
+            entry_path_query,
+            direct_url: target_url.to_string(),
+            protocol: "pty".to_string(),
+            console_type: "agent_terminal".to_string(),
+            channel: "agent".to_string(),
+            verify_ssl: false,
+            upstream_headers,
+            cookies: HashMap::new(),
+            is_mock: false,
+            read_only: false,
+            expires_at: now + ChronoDuration::seconds(3600),
         };
 
         {
@@ -319,6 +464,12 @@ impl ConsoleProxyManager {
 
         if sess.is_mock {
             return html_response(StatusCode::OK, &render_mock_console_html(&sess));
+        }
+        if sess.channel == "agent" || sess.console_type == "agent_rfb" || sess.console_type == "agent_terminal" {
+            return html_response(
+                StatusCode::BAD_REQUEST,
+                "<h3>当前会话为 PZAgent 内置 WebSocket 通道，请通过 WebSocket 协议连接。</h3>",
+            );
         }
 
         let is_entry = subpath.is_empty() || subpath == "entry";
@@ -501,14 +652,22 @@ impl ConsoleProxyManager {
             .upstream_origin
             .replacen("https://", "wss://", 1)
             .replacen("http://", "ws://", 1);
-        let mut rel = format!("/{}", subpath.trim_start_matches('/'));
-        if let Some(ref q) = raw_query {
-            if !q.is_empty() {
-                rel.push('?');
-                rel.push_str(q);
+        let upstream_ws_url = if sess.channel == "agent"
+            || sess.console_type == "agent_rfb"
+            || sess.console_type == "agent_terminal"
+        {
+            // Agent 内置 RFB / Terminal 通道固定锁定到创建会话时绑定的路径，禁止外部拼接任意路径
+            format!("{ws_origin}{}", sess.entry_path_query)
+        } else {
+            let mut rel = format!("/{}", subpath.trim_start_matches('/'));
+            if let Some(ref q) = raw_query {
+                if !q.is_empty() {
+                    rel.push('?');
+                    rel.push_str(q);
+                }
             }
-        }
-        let upstream_ws_url = format!("{ws_origin}{rel}");
+            format!("{ws_origin}{rel}")
+        };
 
         let subprotocols: Vec<String> = req_headers
             .get("sec-websocket-protocol")
@@ -584,12 +743,23 @@ impl ConsoleProxyManager {
         };
 
         let machine_code = sess.machine_code.clone();
+        let is_agent_rfb = sess.console_type == "agent_rfb";
+        let allow_rfb_detect = sess.console_type != "agent_terminal";
         let sid = session_id.clone();
         let manager = self.clone();
         ws.on_upgrade(move |client_ws| async move {
             let cmd_rx = manager.register_ws_channel(&sid);
-            relay_websockets(manager.clone(), sid.clone(), machine_code, client_ws, up_ws, cmd_rx)
-                .await;
+            relay_websockets(
+                manager.clone(),
+                sid.clone(),
+                machine_code,
+                is_agent_rfb,
+                allow_rfb_detect,
+                client_ws,
+                up_ws,
+                cmd_rx,
+            )
+            .await;
             manager.prune_ws_channels(&sid);
         })
     }
@@ -735,10 +905,190 @@ async fn send_rfb_wake_sequence(up_send_tx: &mpsc::Sender<TungMsg>, w: u16, h: u
         .await;
 }
 
+/// 服务端协议级 RFB C2S 只读过滤状态机：
+/// - 跟踪 RFB 3.x 握手阶段（`ClientVersion` -> `SecurityType::None` -> `ClientInit`）与后续消息边界；
+/// - 观摩只读模式 (`read_only=true`) 下自动拦截丢弃 `KeyEvent(4)`、`PointerEvent(5)`、`ClientCutText(6)`，
+///   同时放行 `SetPixelFormat(0)`、`SetEncodings(2)`、`FramebufferUpdateRequest(3)`；
+/// - 遇到自定义安全握手或非标准扩展消息自动退回安全透传，绝不破坏连接。
+#[derive(Debug)]
+pub struct RfbClientReadOnlyFilter {
+    stage: RfbFilterStage,
+    buf: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RfbFilterStage {
+    HandshakeVersion,
+    HandshakeSecuritySelect,
+    HandshakeClientInit,
+    Messages,
+    Passthrough,
+}
+
+#[derive(Debug, Default)]
+pub struct RfbFilterOutput {
+    pub forward_bytes: Vec<u8>,
+    pub last_fbur_size: Option<(u16, u16)>,
+}
+
+impl RfbClientReadOnlyFilter {
+    pub fn new() -> Self {
+        Self {
+            stage: RfbFilterStage::HandshakeVersion,
+            buf: Vec::new(),
+        }
+    }
+
+    pub fn process(&mut self, incoming: &[u8], read_only: bool) -> RfbFilterOutput {
+        let mut out = RfbFilterOutput::default();
+        if incoming.is_empty() {
+            return out;
+        }
+        if self.stage == RfbFilterStage::Passthrough {
+            out.forward_bytes.extend_from_slice(incoming);
+            return out;
+        }
+
+        self.buf.extend_from_slice(incoming);
+
+        loop {
+            match self.stage {
+                RfbFilterStage::HandshakeVersion => {
+                    let prefix_len = self.buf.len().min(4);
+                    if self.buf[..prefix_len] != b"RFB "[..prefix_len] {
+                        self.stage = RfbFilterStage::Passthrough;
+                        out.forward_bytes.append(&mut self.buf);
+                        break;
+                    }
+                    if self.buf.len() < 12 {
+                        break;
+                    }
+                    if !self.buf.starts_with(b"RFB ") || self.buf[7] != b'.' || self.buf[11] != b'\n'
+                    {
+                        self.stage = RfbFilterStage::Passthrough;
+                        out.forward_bytes.append(&mut self.buf);
+                        break;
+                    }
+                    let minor = std::str::from_utf8(&self.buf[8..11])
+                        .ok()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or(8);
+                    out.forward_bytes.extend(self.buf.drain(..12));
+                    self.stage = if minor >= 7 {
+                        RfbFilterStage::HandshakeSecuritySelect
+                    } else {
+                        RfbFilterStage::HandshakeClientInit
+                    };
+                }
+                RfbFilterStage::HandshakeSecuritySelect => {
+                    if self.buf.is_empty() {
+                        break;
+                    }
+                    let sec = self.buf.remove(0);
+                    out.forward_bytes.push(sec);
+                    // 仅 SecurityType::None (1) 无后续质询字节，其他认证协议回退透传避免误判
+                    self.stage = if sec == 1 {
+                        RfbFilterStage::HandshakeClientInit
+                    } else {
+                        RfbFilterStage::Passthrough
+                    };
+                    if self.stage == RfbFilterStage::Passthrough {
+                        out.forward_bytes.append(&mut self.buf);
+                        break;
+                    }
+                }
+                RfbFilterStage::HandshakeClientInit => {
+                    if self.buf.is_empty() {
+                        break;
+                    }
+                    out.forward_bytes.push(self.buf.remove(0));
+                    self.stage = RfbFilterStage::Messages;
+                }
+                RfbFilterStage::Messages => {
+                    if self.buf.is_empty() {
+                        break;
+                    }
+                    let msg_type = self.buf[0];
+                    let msg_len = match msg_type {
+                        // SetPixelFormat (20 bytes)
+                        0 => Some(20usize),
+                        // SetEncodings (4 + 4*n bytes)
+                        2 => {
+                            if self.buf.len() < 4 {
+                                break;
+                            }
+                            let n = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+                            4usize.checked_add(n.saturating_mul(4))
+                        }
+                        // FramebufferUpdateRequest (10 bytes)
+                        3 => Some(10usize),
+                        // KeyEvent (8 bytes)
+                        4 => Some(8usize),
+                        // PointerEvent (6 bytes)
+                        5 => Some(6usize),
+                        // ClientCutText (8 + len bytes)
+                        6 => {
+                            if self.buf.len() < 8 {
+                                break;
+                            }
+                            let len = u32::from_be_bytes([
+                                self.buf[4],
+                                self.buf[5],
+                                self.buf[6],
+                                self.buf[7],
+                            ]) as usize;
+                            if len > 16 * 1024 * 1024 {
+                                None
+                            } else {
+                                8usize.checked_add(len)
+                            }
+                        }
+                        _ => None,
+                    };
+
+                    let Some(total) = msg_len else {
+                        self.stage = RfbFilterStage::Passthrough;
+                        out.forward_bytes.append(&mut self.buf);
+                        break;
+                    };
+                    if self.buf.len() < total {
+                        break;
+                    }
+
+                    if msg_type == 3 {
+                        let x = u16::from_be_bytes([self.buf[2], self.buf[3]]);
+                        let y = u16::from_be_bytes([self.buf[4], self.buf[5]]);
+                        let w = u16::from_be_bytes([self.buf[6], self.buf[7]]);
+                        let h = u16::from_be_bytes([self.buf[8], self.buf[9]]);
+                        if x == 0 && y == 0 && w >= 64 && h >= 64 {
+                            out.last_fbur_size = Some((w, h));
+                        }
+                    }
+
+                    let drop_for_ro = read_only && matches!(msg_type, 4 | 5 | 6);
+                    if drop_for_ro {
+                        self.buf.drain(..total);
+                    } else {
+                        out.forward_bytes.extend(self.buf.drain(..total));
+                    }
+                }
+                RfbFilterStage::Passthrough => {
+                    out.forward_bytes.append(&mut self.buf);
+                    break;
+                }
+            }
+        }
+
+        out
+    }
+}
+
 async fn relay_websockets<S>(
     manager: Arc<ConsoleProxyManager>,
     session_id: String,
     machine_code: String,
+    is_agent_rfb: bool,
+    allow_rfb_detect: bool,
     client_ws: WebSocket,
     up_ws: tokio_tungstenite::WebSocketStream<S>,
     mut cmd_rx: mpsc::Receiver<ConsoleWsCommand>,
@@ -752,7 +1102,10 @@ async fn relay_websockets<S>(
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut up_tx, mut up_rx) = up_ws.split();
     let (up_send_tx, mut up_send_rx) = mpsc::channel::<TungMsg>(256);
-    let rfb_state = Arc::new(RwLock::new(RfbRelayState::default()));
+    let rfb_state = Arc::new(RwLock::new(RfbRelayState {
+        is_rfb: is_agent_rfb,
+        ..Default::default()
+    }));
 
     // 单一上游写入协程：串行化客户端透传、保活 Ping、全帧刷新与唤醒序列，绝不交错破坏 RFB 帧边界
     let up_writer = async move {
@@ -822,24 +1175,36 @@ async fn relay_websockets<S>(
     let auto_refresh_holder = auto_refresh_handle.clone();
 
     let c2u = async move {
+        let mut ro_filter = RfbClientReadOnlyFilter::new();
         while let Some(Ok(msg)) = client_rx.next().await {
             let mut should_schedule_refresh = false;
-            if let AxumWsMsg::Binary(ref b) = msg {
-                let is_rfb = c2u_state.read().unwrap().is_rfb;
-                if is_rfb {
-                    if let Some((w, h)) = extract_rfb_fbur_size(b) {
-                        let mut st = c2u_state.write().unwrap();
-                        st.fb_size = Some((w, h));
-                        if !st.auto_refresh_scheduled {
-                            st.auto_refresh_scheduled = true;
-                            should_schedule_refresh = true;
+            let out = match msg {
+                AxumWsMsg::Binary(b) => {
+                    let is_rfb = c2u_state.read().unwrap().is_rfb;
+                    if is_rfb {
+                        let is_ro = c2u_mgr
+                            .get_session(&c2u_sid)
+                            .map(|s| s.read_only)
+                            .unwrap_or(false);
+                        let filtered = ro_filter.process(&b, is_ro);
+                        let fbur_dims = filtered.last_fbur_size.or_else(|| extract_rfb_fbur_size(&b));
+                        if let Some((w, h)) = fbur_dims {
+                            let mut st = c2u_state.write().unwrap();
+                            st.fb_size = Some((w, h));
+                            if !st.auto_refresh_scheduled && !is_agent_rfb {
+                                st.auto_refresh_scheduled = true;
+                                should_schedule_refresh = true;
+                            }
                         }
+                        if filtered.forward_bytes.is_empty() {
+                            continue;
+                        }
+                        TungMsg::Binary(filtered.forward_bytes.into())
+                    } else {
+                        TungMsg::Binary(b)
                     }
                 }
-            }
-            let out = match msg {
                 AxumWsMsg::Text(t) => TungMsg::Text(t.to_string().into()),
-                AxumWsMsg::Binary(b) => TungMsg::Binary(b),
                 AxumWsMsg::Ping(p) => TungMsg::Ping(p),
                 AxumWsMsg::Pong(p) => TungMsg::Pong(p),
                 AxumWsMsg::Close(_) => {
@@ -895,16 +1260,18 @@ async fn relay_websockets<S>(
     let u2c = async move {
         let mut first_bin = true;
         while let Some(Ok(msg)) = up_rx.next().await {
-            if let TungMsg::Binary(ref b) = msg {
-                if first_bin {
-                    first_bin = false;
-                    if b.len() >= 12 && b.starts_with(b"RFB ") {
-                        u2c_state.write().unwrap().is_rfb = true;
-                    }
-                } else {
-                    let mut st = u2c_state.write().unwrap();
-                    if st.is_rfb && st.fb_size.is_some() {
-                        st.u2c_fb_bytes = st.u2c_fb_bytes.saturating_add(b.len() as u64);
+            if allow_rfb_detect {
+                if let TungMsg::Binary(ref b) = msg {
+                    if first_bin {
+                        first_bin = false;
+                        if b.len() >= 12 && b.starts_with(b"RFB ") {
+                            u2c_state.write().unwrap().is_rfb = true;
+                        }
+                    } else {
+                        let mut st = u2c_state.write().unwrap();
+                        if st.is_rfb && st.fb_size.is_some() {
+                            st.u2c_fb_bytes = st.u2c_fb_bytes.saturating_add(b.len() as u64);
+                        }
                     }
                 }
             }
@@ -1066,4 +1433,81 @@ fn render_mock_console_html(sess: &ConsoleProxySession) -> String {
         r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /><title>Mock 远程控制台 - {name}</title>{}<style>body{{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh}}.box{{border:1px solid #334155;background:#1e293b;border-radius:12px;padding:24px 28px;max-width:560px}}h1{{margin:0 0 8px;font-size:16px;color:#38bdf8}}p{{margin:6px 0;font-size:13px;color:#cbd5e1;line-height:1.6}}.badge{{display:inline-block;background:#065f46;color:#a7f3d0;padding:2px 8px;border-radius:999px;font-size:12px;margin-bottom:10px}}</style></head><body><div class="box"><span class="badge">Mock noVNC 演练控制台已连接</span><h1>{name} ({code})</h1><p>当前集群为内置 Mock 演练驱动，生产接入深信服 SCP 后此处直接展示虚拟机 noVNC 远程桌面。</p><p id="mode-note">{mode_text}</p><p>控制台活跃保护锁已生效：关闭本窗口前，弹性编排器不会自动关机或驱逐该虚拟机。</p></div></body></html>"#,
         build_read_only_guard_script(&sess.session_id, sess.read_only)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfb_read_only_filter_drops_input_and_preserves_display_requests() {
+        let mut filter = RfbClientReadOnlyFilter::new();
+
+        // 1) RFB 3.8 握手 + None 安全类型 + ClientInit 即使在只读模式下也必须完整放行
+        let mut handshake = Vec::new();
+        handshake.extend_from_slice(b"RFB 003.008\n");
+        handshake.push(1); // SecurityType::None
+        handshake.push(1); // ClientInit (shared=1)
+        let res = filter.process(&handshake, true);
+        assert_eq!(res.forward_bytes, handshake);
+
+        // 2) 合并帧：FBUR + KeyEvent + PointerEvent + ClientCutText -> 只读模式仅保留 FBUR
+        let fbur = build_rfb_fbur(true, 1920, 1080);
+        let key = build_rfb_key_event(true, 0x0061);
+        let ptr = vec![5, 1, 0, 100, 0, 200];
+        let cut = vec![6, 0, 0, 0, 0, 0, 0, 2, b'o', b'k'];
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(&fbur);
+        mixed.extend_from_slice(&key);
+        mixed.extend_from_slice(&ptr);
+        mixed.extend_from_slice(&cut);
+
+        // 刻意拆成两个半包验证跨帧状态机
+        let part1 = filter.process(&mixed[..13], true);
+        assert_eq!(part1.forward_bytes, fbur);
+        assert_eq!(part1.last_fbur_size, Some((1920, 1080)));
+        let part2 = filter.process(&mixed[13..], true);
+        assert!(part2.forward_bytes.is_empty());
+
+        // 3) 切换为交互模式后，键鼠与剪贴板立即恢复放行
+        let res_rw = filter.process(&[key.as_slice(), ptr.as_slice()].concat(), false);
+        assert_eq!(res_rw.forward_bytes.len(), key.len() + ptr.len());
+    }
+
+    #[tokio::test]
+    async fn agent_terminal_session_encodes_query_and_isolates_protocol() {
+        let store = Arc::new(crate::store::memory::MemoryStore::new());
+        let mgr = ConsoleProxyManager::new(store);
+        let machine = domain::Machine {
+            machine_code: "win-1".to_string(),
+            hostname: "DESKTOP-1".to_string(),
+            advertise_host: "10.0.0.5".to_string(),
+            api_port: 19700,
+            ..Default::default()
+        };
+        let sess = mgr
+            .create_agent_terminal_session(
+                &machine,
+                "secret-token-123",
+                "u1",
+                Some("powershell"),
+                Some("C:\\work dir\\中文"),
+                Some(140),
+                Some(40),
+            )
+            .await
+            .expect("create terminal session");
+
+        assert_eq!(sess.protocol, "pty");
+        assert_eq!(sess.console_type, "agent_terminal");
+        assert_eq!(sess.channel, "agent");
+        assert!(sess.entry_path_query.starts_with(AGENT_TERMINAL_WS_PATH));
+        assert!(sess.entry_path_query.contains("shell=powershell"));
+        assert!(sess.entry_path_query.contains("cols=140"));
+        assert!(sess.entry_path_query.contains("rows=40"));
+        assert_eq!(
+            sess.upstream_headers.get(AGENT_CONSOLE_TOKEN_HEADER).map(String::as_str),
+            Some("secret-token-123")
+        );
+    }
 }

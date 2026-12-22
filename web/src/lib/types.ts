@@ -182,6 +182,7 @@ export interface Machine {
   agent_arch_norm?: 'amd64' | 'arm64' | string
   agent_update_status?: 'up_to_date' | 'update_available' | 'no_package' | 'unsupported' | string
   latest_agent_version?: string
+  agent_rfb_available?: boolean
 }
 
 export interface AgentReleaseArtifact {
@@ -800,6 +801,8 @@ export interface MachineConsoleSession {
   proxy_url?: string
   protocol?: string
   console_type?: string
+  channel?: 'hci' | 'agent' | string
+  available_channels?: string[]
   read_only: boolean
   auto_read_only: boolean
   is_mock?: boolean
@@ -809,6 +812,16 @@ export interface MachineConsoleSession {
   execution_status: string
   power_operation_id?: string
   message?: string
+}
+
+export interface MachineTerminalSession {
+  session_id: string
+  machine_code: string
+  machine_name: string
+  proxy_url: string
+  protocol: string
+  shell: string
+  expires_at: string
 }
 
 export interface SystemAlert {
@@ -952,4 +965,50 @@ export interface AnalyticsOverview {
   daily_trends: DailyTrendPoint[]
   flaky_cases: FlakyCaseStat[]
   framework_breakdown: FrameworkUsageStat[]
+}
+
+export type WorkbenchTimelineWindow = '6h' | 'today' | '24h' | '7d'
+export type WorkbenchTimelineKind = 'all' | 'task' | 'scheduled' | 'machine_op'
+
+export interface WorkbenchTimelineItem {
+  id: string
+  kind: 'task' | 'scheduled' | 'machine_op' | string
+  title: string
+  subtitle?: string
+  state: 'running' | 'queued' | 'passed' | 'failed' | 'cancelled' | 'planned' | 'op_running' | 'op_ok' | 'op_failed' | string
+  raw_status: string
+  start_at: string
+  end_at: string
+  is_ongoing: boolean
+  is_point: boolean
+  project_id?: string
+  project_name?: string
+  template_id?: string
+  template_name?: string
+  task_id?: string
+  machine_codes: string[]
+  machine_label?: string
+  trigger_label?: string
+  progress: number
+  passed_cases: number
+  failed_cases: number
+  total_cases: number
+}
+
+export interface WorkbenchTimelineCounts {
+  total: number
+  tasks: number
+  running: number
+  scheduled_upcoming: number
+  machine_ops: number
+  failed: number
+}
+
+export interface WorkbenchTimelineResponse {
+  now: string
+  window_start: string
+  window_end: string
+  window: WorkbenchTimelineWindow | string
+  items: WorkbenchTimelineItem[]
+  counts: WorkbenchTimelineCounts
 }

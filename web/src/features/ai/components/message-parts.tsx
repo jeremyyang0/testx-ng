@@ -1,8 +1,10 @@
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ChevronRight, Puzzle } from 'lucide-react'
+import { ChevronRight, FileText, Puzzle } from 'lucide-react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
+import { FileIcon } from '@/features/knowledge/file-icon'
+import type { KbEvidenceItem } from '@/features/knowledge/types'
 import { cn } from '@/lib/utils'
 import { ToolGlyph, ToolLine, type ToolView } from '@/shared/tool-line'
 
@@ -126,8 +128,13 @@ function useRevealChunks(content: string, enabled: boolean) {
 }
 
 type LinkHandler = (href: string) => void
+type EvidenceHandler = (ev: KbEvidenceItem) => void
 
-function markdownComponents(linkRef: { current?: LinkHandler }): Components {
+function markdownComponents(
+  linkRef: { current?: LinkHandler },
+  evidencesRef: { current?: Record<string, KbEvidenceItem> },
+  evidenceClickRef: { current?: EvidenceHandler },
+): Components {
   return {
     p: ({ children, id }) => <p id={id} className="mb-2 last:mb-0">{children}</p>,
     h1: ({ children, id }) => <h1 id={id} className="mb-2 text-base font-semibold">{children}</h1>,
@@ -138,25 +145,51 @@ function markdownComponents(linkRef: { current?: LinkHandler }): Components {
     blockquote: ({ children, id }) => (
       <blockquote id={id} className="my-2 border-l-2 border-border pl-3 text-muted-foreground">{children}</blockquote>
     ),
-    a: ({ children, href, id, title }) => (
-      <a
-        className="cursor-pointer text-primary underline underline-offset-2"
-        href={href}
-        id={id}
-        title={title}
-        target={linkRef.current ? undefined : '_blank'}
-        rel={linkRef.current ? undefined : 'noreferrer'}
-        onClick={(event) => {
-          const onLinkClick = linkRef.current
-          if (onLinkClick && href) {
-            event.preventDefault()
-            onLinkClick(href)
-          }
-        }}
-      >
-        {children}
-      </a>
-    ),
+    a: ({ children, href, id, title }) => {
+      if (href?.startsWith('#evidence:')) {
+        const refId = href.slice('#evidence:'.length)
+        const ev = evidencesRef.current?.[refId]
+        if (!ev) {
+          // 降级防幻觉：未在当前会话证据池中查到的引用不渲染为坏链接
+          return <span className="text-muted-foreground">{children}</span>
+        }
+        const tip = [ev.kb_name, ev.relative_path || ev.file_name, ev.heading_path, `分块 #${ev.chunk_index}`]
+          .filter(Boolean)
+          .join(' · ')
+        return (
+          <button
+            type="button"
+            id={id}
+            title={tip}
+            data-evidence-ref={refId}
+            className="mx-0.5 inline-flex cursor-pointer items-center gap-1 rounded-md border border-primary/25 bg-primary/8 px-1.5 py-0.5 align-baseline text-[11px] font-medium text-primary transition-colors hover:bg-primary/15"
+            onClick={() => evidenceClickRef.current?.(ev)}
+          >
+            <FileIcon fileName={ev.file_name} className="size-3.5 shrink-0" />
+            <span className="max-w-44 truncate">{children}</span>
+          </button>
+        )
+      }
+      return (
+        <a
+          className="cursor-pointer text-primary underline underline-offset-2"
+          href={href}
+          id={id}
+          title={title}
+          target={linkRef.current ? undefined : '_blank'}
+          rel={linkRef.current ? undefined : 'noreferrer'}
+          onClick={(event) => {
+            const onLinkClick = linkRef.current
+            if (onLinkClick && href) {
+              event.preventDefault()
+              onLinkClick(href)
+            }
+          }}
+        >
+          {children}
+        </a>
+      )
+    },
     pre: ({ children, id }) => (
       <pre id={id} className="my-2 overflow-x-auto rounded-md bg-muted/70 p-3 text-xs">{children}</pre>
     ),
@@ -180,10 +213,14 @@ const REMARK_PLUGINS = [remarkGfm]
 export const MarkdownMessage = memo(function MarkdownMessage({
   content,
   onLinkClick,
+  evidences,
+  onEvidenceClick,
   streaming = false,
 }: {
   content: string
   onLinkClick?: LinkHandler
+  evidences?: Record<string, KbEvidenceItem>
+  onEvidenceClick?: EvidenceHandler
   streaming?: boolean
 }) {
   const chunks = useRevealChunks(content, streaming)
@@ -192,10 +229,14 @@ export const MarkdownMessage = memo(function MarkdownMessage({
     [streaming, chunks],
   )
   const linkRef = useRef(onLinkClick)
+  const evidencesRef = useRef(evidences)
+  const evidenceClickRef = useRef(onEvidenceClick)
   useEffect(() => {
     linkRef.current = onLinkClick
+    evidencesRef.current = evidences
+    evidenceClickRef.current = onEvidenceClick
   })
-  const [components] = useState(() => markdownComponents(linkRef))
+  const [components] = useState(() => markdownComponents(linkRef, evidencesRef, evidenceClickRef))
   return (
     <div className="ws-prose">
       <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={rehypePlugins} components={components}>

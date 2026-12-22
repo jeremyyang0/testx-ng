@@ -19,6 +19,7 @@ const AgentReleasesPage = lazy(() => import('@/features/system/agent-releases-pa
 const SettingsPage = lazy(() => import('@/features/system/settings-page'))
 const AiConfigPage = lazy(() => import('@/features/system/ai-config-page'))
 const AiWorkspacePage = lazy(() => import('@/features/ai/workspace-page'))
+const KnowledgePage = lazy(() => import('@/features/knowledge/page'))
 const UsersPage = lazy(() => import('@/features/system/users-page'))
 const RolesPage = lazy(() => import('@/features/system/roles-page'))
 
@@ -100,6 +101,14 @@ export default function App() {
           element={
             <Suspense fallback={<RouteFallback />}>
               <AiWorkspacePage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="/knowledge"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <KnowledgePage />
             </Suspense>
           }
         />

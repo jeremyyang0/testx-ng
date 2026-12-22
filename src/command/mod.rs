@@ -1,6 +1,7 @@
 pub mod forms;
 pub mod ops_assets;
 pub mod ops_core;
+pub mod ops_knowledge;
 pub mod reads;
 
 pub use forms::*;
@@ -55,6 +56,7 @@ pub fn domain_label(domain: &str) -> &'static str {
         "framework" => "测试框架",
         "machine" => "测试机器",
         "analytics" => "质量度量",
+        "knowledge" => "知识库",
         _ => "",
     }
 }
@@ -310,6 +312,8 @@ pub struct Deps {
     pub hci: Option<Arc<HCIService>>,
     pub credentials: Option<Arc<CredentialService>>,
     pub http_client: Option<reqwest::Client>,
+    pub ai_service_url: String,
+    pub ai_internal_token: String,
 }
 
 impl Deps {
@@ -344,6 +348,9 @@ impl Bus {
         }
         if deps.frameworks.is_some() {
             cmds.extend(ops_assets::framework_commands(&deps));
+        }
+        if !deps.ai_service_url.trim().is_empty() {
+            cmds.extend(ops_knowledge::knowledge_commands(&deps));
         }
         cmds.extend(reads::read_commands(&deps));
         Self::new(deps.rbac, cmds)
@@ -398,6 +405,10 @@ impl Bus {
         };
         if let Some(ref u) = cached_active_user {
             let p = cmd.meta().permission;
+            if p.path.starts_with("/api/v1/knowledge/") {
+                // 知识库写操作权限由 testx-ai 按 Space/KB 成员角色实时判定
+                return Ok(true);
+            }
             let ok = rbac
                 .enforce_api(u, &p.method, &p.path)
                 .await

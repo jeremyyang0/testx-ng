@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { History, Pencil, Play, Plus, RotateCcw, Trash2 } from 'lucide-react'
@@ -74,7 +74,15 @@ function TemplateHistory({ template, onNavigate }: { template: TaskTemplate; onN
   )
 }
 
-export default function TemplatesPage() {
+export function TemplatesPanel({
+  embedded = false,
+  createSignal = 0,
+  onViewTasks,
+}: {
+  embedded?: boolean
+  createSignal?: number
+  onViewTasks?: (template: TaskTemplate) => void
+}) {
   const qc = useQueryClient()
   const navigate = useNavigate()
   const { can } = useAuth()
@@ -97,6 +105,12 @@ export default function TemplatesPage() {
   const [runName, setRunName] = useState('')
   const [runDesc, setRunDesc] = useState('')
   const [historyTpl, setHistoryTpl] = useState<TaskTemplate | null>(null)
+
+  useEffect(() => {
+    if (createSignal > 0 && canCreate) {
+      setEditing(null)
+    }
+  }, [createSignal, canCreate])
 
   const { data: templates = [] } = useQuery({ queryKey: ['templates'], queryFn: api.listTemplates })
   const { data: projects = [] } = useQuery({ queryKey: ['projects'], queryFn: api.listProjects })
@@ -140,6 +154,7 @@ export default function TemplatesPage() {
       toast.success('模板已保存')
       setEditing(undefined)
       void qc.invalidateQueries({ queryKey: ['templates'] })
+      void qc.invalidateQueries({ queryKey: ['workbench-timeline'] })
     },
     onError: (e: Error) => toast.error(e.message),
   })
@@ -172,6 +187,7 @@ export default function TemplatesPage() {
     onSuccess: () => {
       toast.success('定时状态已更新')
       void qc.invalidateQueries({ queryKey: ['templates'] })
+      void qc.invalidateQueries({ queryKey: ['workbench-timeline'] })
     },
     onError: (e: Error) => toast.error(e.message),
   })
@@ -183,7 +199,9 @@ export default function TemplatesPage() {
       toast.success('执行请求已受理')
       setRunningTpl(null)
       void qc.invalidateQueries({ queryKey: ['tasks'] })
+      void qc.invalidateQueries({ queryKey: ['tasks-page'] })
       void qc.invalidateQueries({ queryKey: ['templates'] })
+      void qc.invalidateQueries({ queryKey: ['workbench-timeline'] })
       if (task?.id) navigate(`/test/execution/${task.id}`)
     },
     onError: (e: Error) => toast.error(e.message),
@@ -209,18 +227,8 @@ export default function TemplatesPage() {
 
   const getProject = (id: string) => projects.find((p) => p.id === id)
 
-  return (
-    <Page
-      title="任务模板"
-      actions={
-        canCreate && (
-          <Button onClick={() => setEditing(null)}>
-            <Plus data-icon="inline-start" />
-            新建模板
-          </Button>
-        )
-      }
-    >
+  const body = (
+    <>
       <div className="filters">
         <Input
           className="filter-control"
@@ -362,7 +370,10 @@ export default function TemplatesPage() {
                             <Play className="size-4" />
                           </IconButton>
                         )}
-                        <IconButton label="历史任务" onClick={() => setHistoryTpl(row)}>
+                        <IconButton
+                          label={onViewTasks ? '筛选该模板任务' : '历史任务'}
+                          onClick={() => (onViewTasks ? onViewTasks(row) : setHistoryTpl(row))}
+                        >
                           <History className="size-4" />
                         </IconButton>
                         {canUpdate && (
@@ -495,8 +506,36 @@ export default function TemplatesPage() {
           await api.deleteTemplate(deleting.id)
           toast.success('模板已删除')
           void qc.invalidateQueries({ queryKey: ['templates'] })
+          void qc.invalidateQueries({ queryKey: ['workbench-timeline'] })
         }}
       />
+    </>
+  )
+
+  if (embedded) return body
+
+  return (
+    <Page
+      title="任务模板"
+      actions={
+        canCreate && (
+          <Button onClick={() => setEditing(null)}>
+            <Plus data-icon="inline-start" />
+            新建模板
+          </Button>
+        )
+      }
+    >
+      {body}
     </Page>
+  )
+}
+
+export default function TemplatesPage() {
+  const navigate = useNavigate()
+  return (
+    <TemplatesPanel
+      onViewTasks={(tpl) => navigate(`/test/execution?template_id=${encodeURIComponent(tpl.id)}`)}
+    />
   )
 }

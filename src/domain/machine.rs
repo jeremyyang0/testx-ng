@@ -162,6 +162,9 @@ pub struct Machine {
     pub agent_update_status: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub latest_agent_version: String,
+    /// 目标机 PZAgent 是否已上报启用内置 RFB 远程桌面（聚合展示字段，不落库）
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub agent_rfb_available: bool,
 }
 
 impl Machine {

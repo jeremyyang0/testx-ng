@@ -6,6 +6,9 @@ import type {
   AgentReleaseCatalog,
   Allocation,
   AnalyticsOverview,
+  WorkbenchTimelineKind,
+  WorkbenchTimelineResponse,
+  WorkbenchTimelineWindow,
   AuthMe,
   BatchEditMachineResult,
   CasePageResponse,
@@ -32,6 +35,7 @@ import type {
   LogPageResponse,
   Machine,
   MachineConsoleSession,
+  MachineTerminalSession,
   ManagedUpgradeResult,
   NotificationWebhook,
   Project,
@@ -416,10 +420,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ force, reason }),
     }),
-  openMachineConsole: (code: string, body?: { auto_wake?: boolean; read_only?: boolean }) =>
+  openMachineConsole: (code: string, body?: { auto_wake?: boolean; read_only?: boolean; channel?: 'auto' | 'hci' | 'agent' }) =>
     request<MachineConsoleSession>(`/api/v1/machines/${encodeURIComponent(code)}/console`, {
       method: 'POST',
-      body: JSON.stringify({ auto_wake: body?.auto_wake ?? true, read_only: body?.read_only }),
+      body: JSON.stringify({
+        auto_wake: body?.auto_wake ?? true,
+        read_only: body?.read_only,
+        ...(body?.channel ? { channel: body.channel } : {}),
+      }),
     }),
   heartbeatMachineConsole: (
     code: string,
@@ -441,6 +449,19 @@ export const api = {
   closeMachineConsole: (code: string, sessionId: string) =>
     request<{ ok: boolean }>(
       `/api/v1/machines/${encodeURIComponent(code)}/console/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' },
+    ),
+  openMachineTerminal: (
+    code: string,
+    body?: { shell?: string; cwd?: string; cols?: number; rows?: number },
+  ) =>
+    request<MachineTerminalSession>(`/api/v1/machines/${encodeURIComponent(code)}/terminal`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  closeMachineTerminal: (code: string, sessionId: string) =>
+    request<{ ok: boolean }>(
+      `/api/v1/machines/${encodeURIComponent(code)}/terminal/${encodeURIComponent(sessionId)}`,
       { method: 'DELETE' },
     ),
 
@@ -492,6 +513,7 @@ export const api = {
     page?: number
     page_size?: number
     project_id?: string
+    template_id?: string
     status?: string
     failure_status?: string
     keyword?: string
@@ -501,6 +523,7 @@ export const api = {
     if (params.page) qs.set('page', String(params.page))
     if (params.page_size) qs.set('page_size', String(params.page_size))
     if (params.project_id && params.project_id !== '__all__') qs.set('project_id', params.project_id)
+    if (params.template_id && params.template_id !== '__all__') qs.set('template_id', params.template_id)
     if (params.status && params.status !== '__all__') qs.set('status', params.status)
     if (params.failure_status && params.failure_status !== '__all__') qs.set('failure_status', params.failure_status)
     if (params.keyword?.trim()) qs.set('keyword', params.keyword.trim())
@@ -518,6 +541,7 @@ export const api = {
   createTask: (body: {
     name: string
     description?: string
+    template_id?: string
     project_id: string
     parallelism?: number
     preferred_machine_code?: string
@@ -684,6 +708,20 @@ export const api = {
     const qs = new URLSearchParams({ days: String(days) })
     if (projectId) qs.set('project_id', projectId)
     return request<AnalyticsOverview>(`/api/v1/analytics/overview?${qs.toString()}`)
+  },
+  getWorkbenchTimeline: (params?: {
+    window?: WorkbenchTimelineWindow
+    project_id?: string
+    machine_code?: string
+    kind?: WorkbenchTimelineKind
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.window) qs.set('window', params.window)
+    if (params?.project_id && params.project_id !== '__all__') qs.set('project_id', params.project_id)
+    if (params?.machine_code && params.machine_code !== '__all__') qs.set('machine_code', params.machine_code)
+    if (params?.kind && params.kind !== 'all') qs.set('kind', params.kind)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<WorkbenchTimelineResponse>(`/api/v1/analytics/timeline${suffix}`)
   },
 
   // PZAgent Releases & Managed Self-Upgrade

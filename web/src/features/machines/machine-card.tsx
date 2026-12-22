@@ -18,10 +18,12 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
 import { StatusBadge } from '@/shared/status-badge'
+import { useConsoleTabs } from './console-tabs-context'
 import { MachineSystem } from './system-icon'
 import { ResourceSparklines } from './resource-sparkline'
 import {
   HCI_POWER_POLICY_LABELS,
+  canOpenMachineConsole,
   isHCIManaged,
   isManagedStopped,
   machineDisplayName,
@@ -66,9 +68,11 @@ export function MachineCard({
   projectNames: string[]
   actions: MachineCardActions
 }) {
+  const { openTab } = useConsoleTabs()
   const online = m.agent_status === 'online'
   const inMaint = m.execution_status === 'maintenance'
   const managed = isHCIManaged(m)
+  const canConsole = canOpenMachineConsole(m)
   const stopped = isManagedStopped(m)
   const primaryStatus = machinePrimaryStatusKey(m)
 
@@ -182,11 +186,17 @@ export function MachineCard({
         {/* 底部操作条 */}
         <div className="flex flex-wrap items-center justify-between gap-1 border-t pt-2">
           <div className="flex items-center gap-0.5">
-            {managed && actions.perms.console && (
-              <Button size="icon" variant="ghost" className="size-7" asChild title="打开远程控制台">
-                <a href={`/test/machines/${encodeURIComponent(m.machine_code)}/console`} target="_blank" rel="noreferrer">
-                  <MonitorPlay className="size-3.5 text-primary" />
-                </a>
+            {canConsole && actions.perms.console && (
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="size-7"
+                data-testid={`open-console-btn-${m.machine_code}`}
+                title={managed ? '在顶部标签页打开远程控制台' : '在顶部标签页打开远程控制台（Agent RFB）'}
+                onClick={() => openTab({ machineCode: m.machine_code, label: machineDisplayName(m) })}
+              >
+                <MonitorPlay className="size-3.5 text-primary" />
               </Button>
             )}
             {managed && stopped && actions.perms.powerOn && (
@@ -212,7 +222,16 @@ export function MachineCard({
               </Button>
             )}
             {actions.perms.debug && (
-              <Button size="icon" variant="ghost" className="size-7" disabled={!online} title="远程调试" onClick={actions.onOpenDebug}>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="size-7"
+                disabled={!online}
+                data-testid={`open-terminal-btn-${m.machine_code}`}
+                title="在顶部标签页打开交互式终端"
+                onClick={actions.onOpenDebug}
+              >
                 <Terminal className="size-3.5" />
               </Button>
             )}

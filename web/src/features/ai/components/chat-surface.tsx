@@ -6,23 +6,27 @@ import {
   useState,
   type ClipboardEvent as ReactClipboardEvent,
   type DragEvent as ReactDragEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowUp,
+  AtSign,
+  BookOpen,
   Camera,
   Check,
   ChevronDown,
   ChevronRight,
   Compass,
   Copy,
+  CornerDownRight,
   Download,
   FileText,
   Gauge,
   GitBranch,
-  Image as ImageIcon,
+  ListEnd,
   LoaderCircle,
   Maximize2,
   MessageSquarePlus,
@@ -31,11 +35,14 @@ import {
   Paperclip,
   Pencil,
   Plug,
+  Plus,
   Puzzle,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   Square,
+  Terminal,
+  Trash2,
   X,
   Zap,
 } from 'lucide-react'
@@ -73,6 +80,7 @@ import { SidebarTrigger } from '@/components/ui/sidebar'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 import { AiMarkIcon } from '@/shared/ai-icons'
+import { ImageLightboxDialog } from '@/shared/image-lightbox'
 import { describeWorkspaceTool, toolTitle } from '@/shared/tool-summary'
 import { aiApi, authBlobUrl, subscribeSessionEvents } from '../api'
 import { useWorkspaceShell } from '../dock-context'
@@ -95,16 +103,25 @@ import type {
   AiSessionRecord,
   AskUserRequestPayload,
   AttachmentRecord,
+  ContextMention,
   DataViewPayload,
   DisplayMessage,
   McpServerRecord,
   PermissionMode,
   ScreenshotCardPayload,
   SkillRecord,
+  UserContextTag,
+  UserMessageImage,
   UserWorkspacePrefs,
 } from '../types'
 import { ActionApprovalCard } from './action-approval-card'
 import { AskUserCard } from './ask-user-card'
+import {
+  ContextMentionChips,
+  ContextMentionPicker,
+  UserMessageContextTags,
+  type MentionCategory,
+} from './context-mention-picker'
 import { DataViewCard } from './data-view-card'
 import { MessageActions } from './message-actions'
 import {
@@ -117,6 +134,13 @@ import {
   type SkillLoadedInfo,
 } from './message-parts'
 import { McpDialog, SkillsDialog } from './skills-mcp-modals'
+import { buildKnowledgeScopePayload } from '@/features/knowledge/scope-picker'
+import type { KbEvidenceItem, KbScopeChip } from '@/features/knowledge/types'
+import {
+  DocumentSidePane,
+  DocumentViewerDialog,
+  type DocumentViewerTarget,
+} from '@/features/knowledge/viewer-dialog'
 import {
   SlashCommandMenu,
   buildSlashCommands,
@@ -157,15 +181,110 @@ function FollowOnSend({ signal }: { signal: number }) {
 }
 
 type RenderedBlock =
-  | { kind: 'user'; id: string; text: string; entryId?: string }
+  | {
+      kind: 'user'
+      id: string
+      text: string
+      entryId?: string
+      contextTags?: UserContextTag[]
+      images?: UserMessageImage[]
+    }
   | { kind: 'activity'; id: string; items: ActivityItem[]; pending?: boolean }
   | { kind: 'skill'; id: string; skill: SkillLoadedInfo }
   | { kind: 'action'; id: string; card: ActionCardPayload }
   | { kind: 'data_view'; id: string; data: DataViewPayload }
   | { kind: 'screenshot'; id: string; shot: ScreenshotCardPayload }
   | { kind: 'assistant'; id: string; text: string; entryId?: string; streaming?: boolean; isTurnEnd?: boolean }
-  | { kind: 'compaction'; id: string; text: string }
+  | { kind: 'compaction'; id: string; text: string; tokensBefore?: number }
   | { kind: 'status'; id: string; text: string; failed?: boolean }
+
+function CompactionSummaryCard({ text, tokensBefore }: { text: string; tokensBefore?: number }) {
+  const [expanded, setExpanded] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const cleanText = text.trim()
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(cleanText)
+      setCopied(true)
+      toast.success('已复制上下文压缩摘要')
+      window.setTimeout(() => setCopied(false), 1800)
+    } catch {
+      toast.error('复制失败')
+    }
+  }
+
+  return (
+    <div
+      data-testid="compaction-card"
+      className="my-1.5 overflow-hidden rounded-xl border border-dashed border-border/80 bg-muted/35 text-xs transition-colors"
+    >
+      <button
+        type="button"
+        data-testid="compaction-card-toggle"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/60"
+      >
+        <div className="flex min-w-0 items-center gap-1.5 font-medium text-foreground/85">
+          <Minimize2 className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="truncate">较早对话已压缩为上下文摘要</span>
+          {typeof tokensBefore === 'number' && tokensBefore > 0 && (
+            <span className="shrink-0 rounded-full bg-background/80 px-1.5 py-0.5 text-[10px] font-normal tabular-nums text-muted-foreground">
+              压缩前约 {tokensBefore.toLocaleString()} tokens
+            </span>
+          )}
+        </div>
+        <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-normal text-muted-foreground">
+          {expanded ? '收起' : '展开全文'}
+          <ChevronDown className={cn('size-3.5 transition-transform duration-150', expanded && 'rotate-180')} />
+        </span>
+      </button>
+
+      {!expanded ? (
+        cleanText ? (
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => setExpanded(true)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                setExpanded(true)
+              }
+            }}
+            className="cursor-pointer px-3.5 pb-2.5 text-muted-foreground transition-colors hover:text-foreground/80"
+          >
+            <p className="line-clamp-3 whitespace-pre-wrap leading-relaxed">{cleanText}</p>
+          </div>
+        ) : null
+      ) : (
+        <div
+          data-testid="compaction-card-content"
+          className="border-t border-dashed border-border/70 bg-background/50 px-3.5 py-3"
+        >
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-muted-foreground">
+              共 {cleanText.length.toLocaleString()} 字
+            </span>
+            <button
+              type="button"
+              data-testid="compaction-card-copy"
+              onClick={() => void handleCopy()}
+              className="inline-flex items-center gap-1 rounded-md border bg-background px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
+              {copied ? '已复制' : '复制摘要'}
+            </button>
+          </div>
+          <div className="max-h-[55vh] overflow-y-auto pr-1 text-xs leading-relaxed text-foreground/90">
+            <MarkdownMessage content={cleanText} />
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
 
 function extractAuditFromDetails(details: Record<string, unknown>): ActionAuditRecord | null {
   const raw = details.audit
@@ -222,11 +341,39 @@ function extractScreenshotFromDetails(details: Record<string, unknown>): Screens
   }
 }
 
+interface QueuedMessage {
+  id: number
+  text: string
+  kbScopeChips: KbScopeChip[]
+  contextMentions: ContextMention[]
+  attachments: AttachmentRecord[]
+  pageContext: Record<string, unknown> | null
+}
+
+interface PendingSteerItem {
+  id: string
+  text: string
+}
+
+interface LiveDeliveredSegment {
+  id: string
+  thinking: string
+  tools: ActivityItem[]
+  skills: SkillLoadedInfo[]
+  text: string
+  steeredUserText: string
+}
+
 function buildRenderedBlocks(
   messages: DisplayMessage[],
   live: {
     running: boolean
-    optimisticUser: string | null
+    optimisticUser: {
+      text: string
+      contextTags?: UserContextTag[]
+      images?: UserMessageImage[]
+    } | null
+    deliveredSegments: LiveDeliveredSegment[]
     thinking: string
     text: string
     tools: ActivityItem[]
@@ -276,7 +423,14 @@ function buildRenderedBlocks(
     const m = messages[i]
     if (m.role === 'user') {
       flushActivity(m.id)
-      blocks.push({ kind: 'user', id: m.id, text: m.text, entryId: m.id })
+      blocks.push({
+        kind: 'user',
+        id: m.id,
+        text: m.text,
+        entryId: m.id,
+        contextTags: m.context_tags,
+        images: m.images,
+      })
     } else if (m.role === 'tool') {
       const details = (m.details && typeof m.details === 'object' ? m.details : {}) as Record<string, unknown>
       const summary = describeWorkspaceTool(m.tool_name || 'tool')
@@ -349,7 +503,11 @@ function buildRenderedBlocks(
       blocks.push({ kind: 'status', id: m.id, text: m.text, failed: Boolean(m.is_error) })
     } else if (m.role === 'compaction') {
       flushActivity(m.id)
-      blocks.push({ kind: 'compaction', id: m.id, text: m.text })
+      const tokensBefore =
+        typeof m.data?.tokens_before === 'number' && Number.isFinite(m.data.tokens_before)
+          ? m.data.tokens_before
+          : undefined
+      blocks.push({ kind: 'compaction', id: m.id, text: m.text, tokensBefore })
     } else if (m.role === 'assistant') {
       if (pendingCards.length > 0) {
         flushActivity(`${m.id}-pre`)
@@ -403,11 +561,56 @@ function buildRenderedBlocks(
     }
   }
 
-  // 进行中的实时草稿块（包含当前轮刚生成的审批卡片、图表与截图）
+  // 进行中的实时草稿块（包含当前轮刚生成的审批卡片、图表、截图以及中途已送达的 steer 分段）
   if (live.running) {
     const lastHistUser = [...messages].reverse().find((m) => m.role === 'user')
-    if (live.optimisticUser && lastHistUser?.text !== live.optimisticUser) {
-      blocks.push({ kind: 'user', id: '__draft_user__', text: live.optimisticUser })
+    if (live.optimisticUser && lastHistUser?.text !== live.optimisticUser.text) {
+      blocks.push({
+        kind: 'user',
+        id: '__draft_user__',
+        text: live.optimisticUser.text,
+        contextTags: live.optimisticUser.contextTags,
+        images: live.optimisticUser.images,
+      })
+    }
+    for (const seg of live.deliveredSegments) {
+      const segItems: ActivityItem[] = []
+      if (seg.thinking) {
+        segItems.push({
+          id: `__draft_seg_think_${seg.id}__`,
+          role: 'thinking',
+          title: '思考过程',
+          text: seg.thinking,
+        })
+      }
+      segItems.push(...seg.tools.map((t) => ({ ...t, pending: false })))
+      if (segItems.length > 0) {
+        blocks.push({
+          kind: 'activity',
+          id: `__draft_seg_act_${seg.id}__`,
+          items: segItems,
+        })
+      }
+      for (let idx = 0; idx < seg.skills.length; idx += 1) {
+        blocks.push({
+          kind: 'skill',
+          id: `__draft_seg_skill_${seg.id}_${idx}__`,
+          skill: seg.skills[idx],
+        })
+      }
+      if (seg.text) {
+        blocks.push({
+          kind: 'assistant',
+          id: `__draft_seg_asst_${seg.id}__`,
+          text: seg.text,
+          streaming: false,
+        })
+      }
+      blocks.push({
+        kind: 'user',
+        id: `__draft_steer_user_${seg.id}__`,
+        text: seg.steeredUserText,
+      })
     }
     const liveItems: ActivityItem[] = []
     if (live.thinking) {
@@ -590,11 +793,27 @@ export function ChatSurface({
   const [sendTick, setSendTick] = useState(0)
   const [environmentOpen, setEnvironmentOpen] = useState<'skills' | 'mcp' | null>(null)
   const [previewImg, setPreviewImg] = useState<{ url: string; title: string } | null>(null)
+  const [kbScopeChips, setKbScopeChips] = useState<KbScopeChip[]>([])
+  const [contextMentions, setContextMentions] = useState<ContextMention[]>([])
+  const [scopePickerOpen, setScopePickerOpen] = useState(false)
+  const [mentionCategory, setMentionCategory] = useState<MentionCategory>('knowledge')
+  const [addMenuOpen, setAddMenuOpen] = useState(false)
+  const [liveEvidences, setLiveEvidences] = useState<Record<string, KbEvidenceItem>>({})
+  const [kbViewerTarget, setKbViewerTarget] = useState<DocumentViewerTarget | null>(null)
+  const [sidePaneRatio, setSidePaneRatio] = useState(42) // 右侧文档预览栏宽度百分比（28%~62%）
+  const splitContainerRef = useRef<HTMLDivElement>(null)
+  const [draggingSplit, setDraggingSplit] = useState(false)
 
-  // 流式瞬态状态
+  // 流式瞬态状态与待发送队列（复刻老版 TestX：运行中默认排队，单条可一键「引导」插话或删除）
   const [running, setRunning] = useState(false)
+  const [sending, setSending] = useState(false)
   const [stopping, setStopping] = useState(false)
-  const [optimisticUser, setOptimisticUser] = useState<string | null>(null)
+  const [optimisticUser, setOptimisticUser] = useState<{
+    text: string
+    contextTags?: UserContextTag[]
+    images?: UserMessageImage[]
+  } | null>(null)
+  const [liveDeliveredSegments, setLiveDeliveredSegments] = useState<LiveDeliveredSegment[]>([])
   const [streamThinking, setStreamThinking] = useState('')
   const [streamText, setStreamText] = useState('')
   const [liveTools, setLiveTools] = useState<ActivityItem[]>([])
@@ -603,8 +822,28 @@ export function ChatSurface({
   const [liveDataViews, setLiveDataViews] = useState<DataViewPayload[]>([])
   const [liveScreenshots, setLiveScreenshots] = useState<ScreenshotCardPayload[]>([])
   const [pendingAsks, setPendingAsks] = useState<AskUserRequestPayload[]>([])
-  const [queuedSteers, setQueuedSteers] = useState<string[]>([])
+  const [queuedSteers, setQueuedSteers] = useState<PendingSteerItem[]>([])
+  const [queue, setQueue] = useState<QueuedMessage[]>([])
+  // 用户手动停止回复或排队消息发送失败后暂停自动出队，避免意外触发后续消息
+  const [queuePaused, setQueuePaused] = useState(false)
+  const [steeringId, setSteeringId] = useState<number | null>(null)
   const [streamError, setStreamError] = useState<string | null>(null)
+  const queueSeqRef = useRef(0)
+  const sendingRef = useRef(false)
+  const sessionIdRef = useRef(sessionId)
+  const inputRef = useRef(input)
+  const streamThinkingRef = useRef(streamThinking)
+  const streamTextRef = useRef(streamText)
+  const liveToolsRef = useRef(liveTools)
+  const liveSkillsRef = useRef(liveSkills)
+  useEffect(() => {
+    sessionIdRef.current = sessionId
+    inputRef.current = input
+    streamThinkingRef.current = streamThinking
+    streamTextRef.current = streamText
+    liveToolsRef.current = liveTools
+    liveSkillsRef.current = liveSkills
+  })
 
   const detailQuery = useQuery({
     queryKey: ['ai-session-detail', sessionId],
@@ -617,7 +856,28 @@ export function ChatSurface({
 
   useEffect(() => {
     if (detailQuery.data) {
-      setRunning(detailQuery.data.running)
+      // 发送刚启动、prompt 请求仍在途时，避免旧的 detailQuery 回包把 running 误置回 false
+      if (!sendingRef.current) {
+        setRunning(detailQuery.data.running)
+      }
+      if (detailQuery.data.running && Array.isArray(detailQuery.data.pending_steers)) {
+        const serverSteers = detailQuery.data.pending_steers
+          .filter((s) => s && typeof s.text === 'string' && s.text.trim())
+          .map((s) => ({ id: s.entry_id || s.text, text: s.text }))
+        if (serverSteers.length > 0) {
+          setQueuedSteers((prev) => {
+            const seen = new Set(prev.map((x) => x.id))
+            const merged = [...prev]
+            for (const s of serverSteers) {
+              if (!seen.has(s.id)) {
+                seen.add(s.id)
+                merged.push(s)
+              }
+            }
+            return merged
+          })
+        }
+      }
       if (detailQuery.data.session.model_id) setModelId(detailQuery.data.session.model_id)
       if (detailQuery.data.session.thinking_level) setThinkingLevel(detailQuery.data.session.thinking_level)
       if (detailQuery.data.session.permission_mode) {
@@ -642,9 +902,12 @@ export function ChatSurface({
   }, [])
   useEffect(() => () => cancelAnimationFrame(holdFrame.current), [])
 
-  // 切换会话时重置瞬态流式状态并订阅 SSE
+  // 切换会话时重置瞬态流式状态、待发送队列并订阅 SSE
   useEffect(() => {
+    sendingRef.current = false
+    setSending(false)
     setOptimisticUser(null)
+    setLiveDeliveredSegments([])
     setStreamThinking('')
     setStreamText('')
     setLiveTools([])
@@ -652,8 +915,16 @@ export function ChatSurface({
     setLiveActions([])
     setLiveDataViews([])
     setLiveScreenshots([])
+    setLiveEvidences({})
+    setKbViewerTarget(null)
+    setKbScopeChips([])
+    setContextMentions([])
+    setScopePickerOpen(false)
     setPendingAsks([])
     setQueuedSteers([])
+    setQueue([])
+    setQueuePaused(false)
+    setSteeringId(null)
     setStreamError(null)
     if (!sessionId) return
 
@@ -749,24 +1020,73 @@ export function ChatSurface({
         case 'screenshot_captured':
           setLiveScreenshots((prev) => [...prev, data as ScreenshotCardPayload])
           break
+        case 'knowledge_evidences': {
+          const arr = Array.isArray(payload.evidences) ? (payload.evidences as KbEvidenceItem[]) : []
+          if (arr.length > 0) {
+            setLiveEvidences((prev) => {
+              const next = { ...prev }
+              for (const ev of arr) {
+                if (ev?.ref) next[ev.ref] = ev
+              }
+              return next
+            })
+          }
+          break
+        }
         case 'ui_request':
           setPendingAsks((prev) => [...prev, data as AskUserRequestPayload])
           break
         case 'ui_resolved':
           setPendingAsks((prev) => prev.filter((x) => x.request_id !== payload.request_id))
           break
-        case 'steer_enqueued':
-          if (typeof payload.text === 'string') {
-            setQueuedSteers((prev) => [...prev, payload.text as string])
+        case 'steer_enqueued': {
+          const text = typeof payload.text === 'string' ? payload.text.trim() : ''
+          const id = typeof payload.entry_id === 'string' && payload.entry_id ? payload.entry_id : `steer-${Date.now()}-${text}`
+          if (text) {
+            setQueuedSteers((prev) => (prev.some((x) => x.id === id) ? prev : [...prev, { id, text }]))
           }
           break
+        }
+        case 'steer_delivered': {
+          const text = typeof payload.text === 'string' ? payload.text.trim() : ''
+          const id = typeof payload.entry_id === 'string' && payload.entry_id ? payload.entry_id : ''
+          setQueuedSteers((prev) => {
+            if (id) {
+              const idx = prev.findIndex((x) => x.id === id)
+              if (idx >= 0) return [...prev.slice(0, idx), ...prev.slice(idx + 1)]
+            }
+            if (text) {
+              const idx = prev.findIndex((x) => x.text === text)
+              if (idx >= 0) return [...prev.slice(0, idx), ...prev.slice(idx + 1)]
+            }
+            return prev.slice(1)
+          })
+          if (text) {
+            const seg: LiveDeliveredSegment = {
+              id: id || `seg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              thinking: streamThinkingRef.current,
+              tools: liveToolsRef.current,
+              skills: liveSkillsRef.current,
+              text: streamTextRef.current,
+              steeredUserText: text,
+            }
+            setLiveDeliveredSegments((prev) => [...prev, seg])
+            setStreamThinking('')
+            setStreamText('')
+            setLiveTools([])
+            setLiveSkills([])
+            setSendTick((n) => n + 1)
+          }
+          break
+        }
         case 'action_updated':
           void qc.invalidateQueries({ queryKey: ['ai-session-detail', sessionId] })
           break
         case 'run_completed':
-        case 'aborted':
+        case 'aborted': {
           setRunning(false)
           setOptimisticUser(null)
+          setLiveDeliveredSegments([])
           setStreamThinking('')
           setStreamText('')
           setLiveTools([])
@@ -774,11 +1094,31 @@ export function ChatSurface({
           setLiveDataViews([])
           setLiveScreenshots([])
           setQueuedSteers([])
+          // 回合结束竞态窗口内落入但未被本轮消费的 steer 自动补回队首，确保绝不丢消息
+          if (ev === 'run_completed' && Array.isArray(payload.reclaimed_steer) && payload.reclaimed_steer.length > 0) {
+            const reclaimedItems: QueuedMessage[] = (payload.reclaimed_steer as unknown[])
+              .filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))
+              .map((t) => ({
+                id: ++queueSeqRef.current,
+                text: t.trim(),
+                kbScopeChips: [],
+                contextMentions: [],
+                attachments: [],
+                pageContext: null,
+              }))
+            if (reclaimedItems.length > 0) {
+              setQueue((prev) => [...reclaimedItems, ...prev])
+            }
+          }
           void qc.invalidateQueries({ queryKey: ['ai-session-detail', sessionId] })
           void qc.invalidateQueries({ queryKey: ['ai-bootstrap'] })
           break
+        }
         case 'run_error':
           setRunning(false)
+          setOptimisticUser(null)
+          setLiveDeliveredSegments([])
+          setQueuedSteers([])
           setStreamError(String(payload.message || '执行出错'))
           void qc.invalidateQueries({ queryKey: ['ai-session-detail', sessionId] })
           break
@@ -817,7 +1157,7 @@ export function ChatSurface({
 
   const handleUploadFiles = async (files: FileList | File[]) => {
     const arr = Array.from(files)
-    if (!arr.length || archived || running) return
+    if (!arr.length || archived) return
     setUploading(true)
     try {
       let sid = sessionId
@@ -834,10 +1174,141 @@ export function ChatSurface({
     }
   }
 
+  const sendNow = useCallback(
+    async (sid: string, item: Omit<QueuedMessage, 'id'> & { id?: number }, fromQueue: boolean) => {
+      const attIds = item.attachments.map((a) => a.id)
+      const optimisticImages: UserMessageImage[] = item.attachments
+        .filter((a) => a.kind === 'image')
+        .map((a, idx) => ({
+          index: idx,
+          mime_type: a.mime_type,
+          url: `/api/v1/ai/workspace/attachments/${encodeURIComponent(a.id)}/content`,
+          filename: a.filename,
+        }))
+      const kbScopePayload = buildKnowledgeScopePayload(item.kbScopeChips)
+      const mentionsPayload = item.contextMentions.length > 0 ? item.contextMentions : undefined
+      const optimisticTags: UserContextTag[] = [
+        ...item.kbScopeChips.map((c) => ({
+          kind: 'knowledge' as const,
+          id: c.id,
+          label: `${c.kind === 'space' ? '空间' : c.kind === 'kb' ? '知识库' : '文件'}：${c.label}`,
+        })),
+        ...item.contextMentions.map((m) => ({
+          kind: m.kind,
+          id: m.id,
+          label: m.label,
+          subtitle: m.subtitle,
+          route: m.route,
+        })),
+      ]
+      const finalText = item.text || '请分析我上传的附件'
+
+      sendingRef.current = true
+      setSending(true)
+      setOptimisticUser({
+        text: finalText,
+        contextTags: optimisticTags.length > 0 ? optimisticTags : undefined,
+        images: optimisticImages.length > 0 ? optimisticImages : undefined,
+      })
+      setLiveDeliveredSegments([])
+      setStreamThinking('')
+      setStreamText('')
+      setLiveTools([])
+      setLiveSkills([])
+      setStreamError(null)
+      setRunning(true)
+      setSendTick((n) => n + 1)
+
+      try {
+        await aiApi.prompt(sid, {
+          text: finalText,
+          attachment_ids: attIds,
+          page_context: item.pageContext ? { ...item.pageContext } : undefined,
+          knowledge_scope: kbScopePayload,
+          context_mentions: mentionsPayload,
+          model_id: effectiveModelId || undefined,
+          thinking_level: effectiveThinking,
+          permission_mode: permissionMode,
+        })
+        void qc.invalidateQueries({ queryKey: ['ai-bootstrap'] })
+      } catch (e) {
+        if (sessionIdRef.current !== sid) return
+        setRunning(false)
+        setOptimisticUser(null)
+        // 队列消息或含附件/引用的消息发送失败时退回队首并暂停自动出队，避免丢失上下文快照
+        if (
+          fromQueue ||
+          item.attachments.length > 0 ||
+          item.kbScopeChips.length > 0 ||
+          item.contextMentions.length > 0 ||
+          inputRef.current.trim()
+        ) {
+          const restored: QueuedMessage = {
+            id: item.id ?? ++queueSeqRef.current,
+            text: item.text,
+            kbScopeChips: item.kbScopeChips,
+            contextMentions: item.contextMentions,
+            attachments: item.attachments,
+            pageContext: item.pageContext,
+          }
+          setQueue((prev) => [restored, ...prev])
+          setQueuePaused(true)
+        } else {
+          setInput(item.text)
+        }
+        toast.error((e as Error).message)
+      } finally {
+        if (sessionIdRef.current === sid) {
+          sendingRef.current = false
+          setSending(false)
+        }
+      }
+    },
+    [effectiveModelId, effectiveThinking, permissionMode, qc, setInput],
+  )
+
+  const handleDirectSteer = useCallback(
+    async (text: string) => {
+      const trimmed = text.trim()
+      if (!trimmed || !sessionId || archived || sending) return
+      if (pendingAttachments.length > 0 || kbScopeChips.length > 0 || contextMentions.length > 0) {
+        toast.info('带知识范围、平台引用或附件的消息不能中途引导，请直接回车加入排队发送')
+        return
+      }
+      try {
+        const res = await aiApi.steer(sessionId, trimmed)
+        setInput('')
+        clearSessionDraft(sessionId)
+        setCursorPos(0)
+        if (res.steered !== false && res.ok) {
+          const id = res.entry_id || `steer-${Date.now()}-${trimmed}`
+          setQueuedSteers((prev) => (prev.some((x) => x.id === id) ? prev : [...prev, { id, text: trimmed }]))
+          toast.info('已引导，模型将在下一步读取')
+        } else {
+          await sendNow(
+            sessionId,
+            {
+              text: trimmed,
+              kbScopeChips: [],
+              contextMentions: [],
+              attachments: [],
+              pageContext: activePageContext ? { ...activePageContext } : null,
+            },
+            false,
+          )
+        }
+      } catch (e) {
+        toast.error((e as Error).message)
+      }
+    },
+    [sessionId, archived, sending, pendingAttachments, kbScopeChips, contextMentions, setInput, sendNow, activePageContext],
+  )
+
+  /** 回复进行中时消息自动进入待发送队列，当前轮结束后按顺序发送；也可在队列内一键点击「引导」插话。 */
   const handleSend = useCallback(
     async (overrideText?: string) => {
       const text = (overrideText ?? input).trim()
-      if ((!text && pendingAttachments.length === 0) || archived) return
+      if ((!text && pendingAttachments.length === 0) || archived || uploading) return
 
       let sid = sessionId
       if (!sid && onEnsureSession) {
@@ -850,18 +1321,13 @@ export function ChatSurface({
       }
       if (!sid) return
 
-      if (running) {
-        try {
-          await aiApi.steer(sid, text)
-          if (overrideText === undefined) {
-            setInput('')
-            clearSessionDraft(sid)
-          }
-          toast.info('已引导，模型将在下一步读取')
-        } catch (e) {
-          toast.error((e as Error).message)
-        }
-        return
+      const snapshot: QueuedMessage = {
+        id: ++queueSeqRef.current,
+        text,
+        kbScopeChips: [...kbScopeChips],
+        contextMentions: [...contextMentions],
+        attachments: [...pendingAttachments],
+        pageContext: activePageContext ? { ...activePageContext } : null,
       }
 
       if (overrideText === undefined) {
@@ -869,48 +1335,161 @@ export function ChatSurface({
         clearSessionDraft(sid)
         setCursorPos(0)
       }
-      const attIds = pendingAttachments.map((a) => a.id)
       setPendingAttachments([])
-      setOptimisticUser(text || '请分析我上传的附件')
-      setStreamThinking('')
-      setStreamText('')
-      setLiveTools([])
-      setLiveSkills([])
-      setStreamError(null)
-      setRunning(true)
-      setSendTick((n) => n + 1)
+      setKbScopeChips([])
+      setContextMentions([])
+      setScopePickerOpen(false)
 
-      try {
-        await aiApi.prompt(sid, {
-          text: text || '请分析我上传的附件',
-          attachment_ids: attIds,
-          page_context: activePageContext ? { ...activePageContext } : undefined,
-          model_id: effectiveModelId || undefined,
-          thinking_level: effectiveThinking,
-          permission_mode: permissionMode,
-        })
-        void qc.invalidateQueries({ queryKey: ['ai-bootstrap'] })
-      } catch (e) {
-        setRunning(false)
-        setOptimisticUser(null)
-        if (overrideText === undefined) setInput(text)
-        toast.error((e as Error).message)
+      // 空闲时主动发送视为恢复自动出队，已暂停的待发送消息先按顺序发出
+      if (!running && !sending) setQueuePaused(false)
+      if (running || sending || queue.length > 0) {
+        setQueue((prev) => [...prev, snapshot])
+        return
       }
+
+      await sendNow(sid, snapshot, false)
     },
     [
       input,
       pendingAttachments,
+      kbScopeChips,
+      contextMentions,
       archived,
+      uploading,
       sessionId,
       onEnsureSession,
       running,
+      sending,
+      queue.length,
       activePageContext,
-      effectiveModelId,
-      effectiveThinking,
-      permissionMode,
-      qc,
       setInput,
+      sendNow,
     ],
+  )
+
+  // 当前回复结束后自动按顺序发送队首排队消息（服务端已先将 running 置为 false 再推送 run_completed）
+  const queueHead = queue[0]
+  const canDrainQueue =
+    Boolean(queueHead) &&
+    !running &&
+    !sending &&
+    !queuePaused &&
+    Boolean(sessionId) &&
+    !archived &&
+    !detailQuery.isLoading
+  useEffect(() => {
+    if (!canDrainQueue || !queueHead || !sessionId) return
+    setQueue((prev) => prev.filter((item) => item.id !== queueHead.id))
+    void sendNow(sessionId, queueHead, true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canDrainQueue, queueHead])
+
+  const removeQueued = useCallback((id: number) => {
+    setQueue((prev) => prev.filter((item) => item.id !== id))
+  }, [])
+
+  /** 队列单条引导：运行中立即插入当前轮让模型下一步读取；空闲时直接作为新消息发出。 */
+  const handleSteerQueued = useCallback(
+    async (item: QueuedMessage) => {
+      if (!sessionId || steeringId !== null || sending || archived) return
+      const hasExtras =
+        item.attachments.length > 0 || item.kbScopeChips.length > 0 || item.contextMentions.length > 0
+      if (hasExtras && running) {
+        toast.info('带知识范围、平台引用或附件的消息不能中途引导，请等待当前回复结束后按顺序发送')
+        return
+      }
+      if (!running) {
+        removeQueued(item.id)
+        setQueuePaused(false)
+        await sendNow(sessionId, item, true)
+        return
+      }
+      setSteeringId(item.id)
+      try {
+        const res = await aiApi.steer(sessionId, item.text)
+        if (res.steered !== false && res.ok) {
+          removeQueued(item.id)
+          const id = res.entry_id || `steer-${Date.now()}-${item.id}`
+          setQueuedSteers((prev) => (prev.some((x) => x.id === id) ? prev : [...prev, { id, text: item.text }]))
+          toast.info('已引导，模型将在下一步读取')
+        } else {
+          // 回复刚好结束：无缝按新消息立即发出
+          removeQueued(item.id)
+          await sendNow(sessionId, item, true)
+        }
+      } catch (e) {
+        toast.error((e as Error).message)
+      } finally {
+        setSteeringId(null)
+      }
+    },
+    [sessionId, steeringId, sending, archived, running, removeQueued, sendNow],
+  )
+
+  const evidencesMap = useMemo(() => {
+    const map: Record<string, KbEvidenceItem> = {}
+    for (const m of detailQuery.data?.messages || []) {
+      if (m.role === 'tool' && m.details && Array.isArray(m.details.evidences)) {
+        for (const ev of m.details.evidences as KbEvidenceItem[]) {
+          if (ev?.ref) map[ev.ref] = ev
+        }
+      }
+    }
+    return { ...map, ...liveEvidences }
+  }, [detailQuery.data?.messages, liveEvidences])
+
+  const openKnowledgePreview = useCallback((next: Omit<DocumentViewerTarget, 'navigationSeq'>) => {
+    setKbViewerTarget((prev) => ({
+      ...next,
+      initialTab: next.initialTab ?? 'preview',
+      navigationSeq: (prev?.navigationSeq ?? 0) + 1,
+    }))
+  }, [])
+
+  const startSplitResize = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    const container = splitContainerRef.current
+    if (!container) return
+    setDraggingSplit(true)
+    const onMove = (ev: PointerEvent) => {
+      const rect = container.getBoundingClientRect()
+      if (rect.width <= 0) return
+      const rightPct = ((rect.right - ev.clientX) / rect.width) * 100
+      setSidePaneRatio(Math.min(62, Math.max(28, Math.round(rightPct * 10) / 10)))
+    }
+    const onUp = () => {
+      setDraggingSplit(false)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }, [])
+
+  const renderMarkdownBlock = (blockText: string, streaming?: boolean) => (
+    <MarkdownMessage
+      content={blockText}
+      streaming={streaming}
+      evidences={evidencesMap}
+      onEvidenceClick={(ev) =>
+        openKnowledgePreview({
+          docId: ev.doc_id,
+          chunkIndex: ev.chunk_index,
+          pageNo: ev.page_no,
+          charStart: ev.char_start,
+          charEnd: ev.char_end,
+          quote: ev.snippet,
+          headingPath: ev.heading_path,
+          evidenceRef: ev.ref,
+          initialTab: 'preview',
+          title: ev.file_name,
+        })
+      }
+      onLinkClick={(href) => {
+        if (href.startsWith('/')) navigate(href)
+        else window.open(href, '_blank', 'noopener,noreferrer')
+      }}
+    />
   )
 
   // 伴随面板快捷提问自动触发
@@ -923,6 +1502,7 @@ export function ChatSurface({
   const handleAbort = async () => {
     if (!sessionId || stopping) return
     setStopping(true)
+    if (queue.length > 0) setQueuePaused(true)
     try {
       const res = await aiApi.abort(sessionId)
       setRunning(false)
@@ -1096,6 +1676,7 @@ export function ChatSurface({
         {
           running,
           optimisticUser,
+          deliveredSegments: liveDeliveredSegments,
           thinking: streamThinking,
           text: streamText,
           tools: liveTools,
@@ -1113,6 +1694,7 @@ export function ChatSurface({
       messages,
       running,
       optimisticUser,
+      liveDeliveredSegments,
       streamThinking,
       streamText,
       liveTools,
@@ -1160,9 +1742,18 @@ export function ChatSurface({
     }
   }
 
+  const showRightPane = !isDock && Boolean(kbViewerTarget)
+
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col bg-background">
-      {/* 顶部栏：伴随 Dock 模式 vs 全屏智测模式 */}
+    <div
+      ref={splitContainerRef}
+      className={cn(
+        'relative flex h-full min-h-0 min-w-0 overflow-hidden bg-background',
+        draggingSplit && 'select-none',
+      )}
+    >
+      <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+        {/* 顶部栏：伴随 Dock 模式 vs 全屏智测模式 */}
       {isDock ? (
         <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b px-3" data-testid="dock-header">
           <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -1401,33 +1992,55 @@ export function ChatSurface({
                           {block.kind === 'status' ? (
                             <TurnStatus failed={Boolean(block.failed)} text={block.text} />
                           ) : block.kind === 'compaction' ? (
-                            <div className="my-1 rounded-xl border border-dashed bg-muted/40 px-3.5 py-2.5 text-xs text-muted-foreground">
-                              <div className="mb-1 flex items-center gap-1.5 font-medium text-foreground/80">
-                                <Minimize2 className="size-3.5" />
-                                <span>较早对话已压缩为上下文摘要</span>
-                              </div>
-                              <p className="line-clamp-4 whitespace-pre-wrap leading-relaxed">{block.text}</p>
-                            </div>
+                            <CompactionSummaryCard text={block.text} tokensBefore={block.tokensBefore} />
                           ) : block.kind === 'skill' ? (
                             <SkillLoadedMarker skill={block.skill} />
                           ) : block.kind === 'activity' ? (
                             <ActivityGroup items={block.items} pending={block.pending} />
                           ) : (
                             <>
+                              {block.kind === 'user' && (
+                                <UserMessageContextTags
+                                  tags={block.contextTags}
+                                  onNavigate={(route) => navigate(route)}
+                                />
+                              )}
+                              {block.kind === 'user' && block.images && block.images.length > 0 && (
+                                <div
+                                  className="mb-1.5 flex flex-wrap justify-end gap-2"
+                                  data-testid="user-message-images"
+                                >
+                                  {block.images.map((img, idx) => {
+                                    const imgUrl = authBlobUrl(img.url)
+                                    const imgTitle = img.filename || `上传图片 #${idx + 1}`
+                                    return (
+                                      <button
+                                        key={`${block.id}-img-${img.index}-${idx}`}
+                                        type="button"
+                                        title="点击查看大图"
+                                        data-testid="user-message-image-thumb"
+                                        onClick={() => setPreviewImg({ url: imgUrl, title: imgTitle })}
+                                        className="group overflow-hidden rounded-xl border bg-muted/20 shadow-xs transition-all hover:border-primary/40 hover:shadow-md"
+                                      >
+                                        <img
+                                          src={imgUrl}
+                                          alt={imgTitle}
+                                          loading="lazy"
+                                          decoding="async"
+                                          className="max-h-44 max-w-64 cursor-zoom-in object-contain"
+                                        />
+                                      </button>
+                                    )
+                                  })}
+                                </div>
+                              )}
                               <Bubble
                                 variant={block.kind === 'user' ? 'muted' : 'ghost'}
                                 className={cn(block.kind === 'user' && '*:data-[slot=bubble-content]:rounded-2xl')}
                               >
                                 <BubbleContent className="[overflow-wrap:anywhere]">
                                   {block.kind === 'assistant' ? (
-                                    <MarkdownMessage
-                                      content={block.text}
-                                      streaming={block.streaming}
-                                      onLinkClick={(href) => {
-                                        if (href.startsWith('/')) navigate(href)
-                                        else window.open(href, '_blank', 'noopener,noreferrer')
-                                      }}
-                                    />
+                                    renderMarkdownBlock(block.text, block.streaming)
                                   ) : (
                                     <div className="whitespace-pre-wrap break-words">{block.text}</div>
                                   )}
@@ -1546,7 +2159,7 @@ export function ChatSurface({
             onDragLeave={handleDragLeave}
             onDrop={handleDrop}
             className={cn(
-              'ws-composer overflow-hidden rounded-xl',
+              'ws-composer relative overflow-hidden rounded-xl',
               archived && 'opacity-60',
               fileDragOver && 'ring-2 ring-primary/40 ring-offset-2 ring-offset-background',
             )}
@@ -1557,27 +2170,207 @@ export function ChatSurface({
               </div>
             )}
 
-            {queuedSteers.length > 0 && (
-              <div className="bg-muted/70 px-3 py-1.5 text-xs text-muted-foreground">
-                已引导 {queuedSteers.length} 条，模型将在下一步读取
+            <ContextMentionPicker
+              open={scopePickerOpen && !slashOpen}
+              initialCategory={mentionCategory}
+              kbChips={kbScopeChips}
+              mentions={contextMentions}
+              onOpenChange={setScopePickerOpen}
+              onChangeKbChips={setKbScopeChips}
+              onChangeMentions={setContextMentions}
+              onReturnFocus={() => textareaRef.current?.focus()}
+              onPreviewDoc={(doc) =>
+                openKnowledgePreview({
+                  docId: doc.id,
+                  title: doc.file_name,
+                  initialTab: 'preview',
+                })
+              }
+            />
+
+            {(queuedSteers.length > 0 || queue.length > 0) && (
+              <div className="border-b bg-muted/60 text-xs" data-testid="workspace-activity">
+                {queuedSteers.length > 0 && (
+                  <div
+                    role="status"
+                    data-testid="workspace-steer-status"
+                    className="flex h-8 items-center gap-2 px-3 text-muted-foreground"
+                  >
+                    <CornerDownRight className="size-3.5 shrink-0 text-primary" />
+                    <span className="truncate">
+                      已引导 {queuedSteers.length} 条，模型将在下一步读取
+                      {queuedSteers[0]?.text ? `：${queuedSteers[0].text}` : ''}
+                    </span>
+                  </div>
+                )}
+                {queue.length > 0 && (
+                  <ol aria-label="待发送消息" data-testid="workspace-queue-list" className="py-1">
+                    {queue.map((item, index) => {
+                      const hasExtras =
+                        item.attachments.length > 0 ||
+                        item.kbScopeChips.length > 0 ||
+                        item.contextMentions.length > 0
+                      const refCount = item.kbScopeChips.length + item.contextMentions.length
+                      return (
+                        <li
+                          key={item.id}
+                          data-testid="workspace-queued-message"
+                          className="group flex h-8 items-center gap-2 pr-1.5 pl-3"
+                        >
+                          <ListEnd className="size-3.5 shrink-0 text-muted-foreground" />
+                          <span className="w-4 shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+                            {index + 1}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-foreground/90" title={item.text}>
+                            {item.text || '附件消息'}
+                          </span>
+                          {refCount > 0 && (
+                            <span className="shrink-0 rounded bg-background/70 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                              {refCount} 个引用
+                            </span>
+                          )}
+                          {item.attachments.length > 0 && (
+                            <span
+                              className="shrink-0 rounded bg-background/70 px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                              title={item.attachments.map((f) => f.filename).join('、')}
+                            >
+                              {item.attachments.length} 个附件
+                            </span>
+                          )}
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            data-testid="queued-steer-btn"
+                            className="h-6 gap-1 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+                            disabled={steeringId !== null || sending || archived || (running && hasExtras)}
+                            onClick={() => void handleSteerQueued(item)}
+                            aria-label={`${running ? '引导' : '立即发送'}：${item.text || '附件消息'}`}
+                            title={
+                              running
+                                ? hasExtras
+                                  ? '带知识范围、平台引用或附件的消息不能中途引导，将在当前回复结束后按顺序发送'
+                                  : '插入到当前回复，模型在下一步之前读取'
+                                : '立即发送'
+                            }
+                          >
+                            {steeringId === item.id ? (
+                              <LoaderCircle className="size-3.5 animate-spin" />
+                            ) : (
+                              <CornerDownRight className="size-3.5" />
+                            )}
+                            {running ? '引导' : '立即发送'}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            data-testid="queued-delete-btn"
+                            className="text-muted-foreground hover:text-destructive"
+                            disabled={steeringId === item.id}
+                            onClick={() => removeQueued(item.id)}
+                            aria-label={`删除：${item.text || '附件消息'}`}
+                            title="删除"
+                          >
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        </li>
+                      )
+                    })}
+                    {queuePaused && !running && (
+                      <li
+                        data-testid="workspace-queue-paused"
+                        className="flex h-7 items-center gap-2 pr-1.5 pl-3 text-muted-foreground"
+                      >
+                        <span className="flex-1">已暂停自动发送</span>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          data-testid="queue-resume-btn"
+                          className="h-6 px-1.5 text-xs font-normal text-primary hover:text-primary"
+                          onClick={() => setQueuePaused(false)}
+                        >
+                          继续发送
+                        </Button>
+                      </li>
+                    )}
+                  </ol>
+                )}
               </div>
             )}
 
+            <ContextMentionChips
+              kbChips={kbScopeChips}
+              mentions={contextMentions}
+              onRemoveKb={(kind, id) =>
+                setKbScopeChips((prev) => prev.filter((c) => !(c.kind === kind && c.id === id)))
+              }
+              onRemoveMention={(kind, id) =>
+                setContextMentions((prev) => prev.filter((m) => !(m.kind === kind && m.id === id)))
+              }
+              onPreviewDoc={(chip) =>
+                openKnowledgePreview({
+                  docId: chip.id,
+                  title: chip.label,
+                  initialTab: 'preview',
+                })
+              }
+            />
+
             {pendingAttachments.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 px-3 pt-2.5">
-                {pendingAttachments.map((att) => (
-                  <Badge key={att.id} variant="secondary" className="gap-1 pr-1 text-xs font-normal">
-                    {att.kind === 'image' ? <ImageIcon className="size-3" /> : <FileText className="size-3" />}
-                    <span className="max-w-36 truncate">{att.filename}</span>
-                    <button
-                      type="button"
-                      className="ml-0.5 rounded hover:bg-background"
-                      onClick={() => setPendingAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+              <div className="flex flex-wrap items-center gap-2 px-3 pt-2.5" data-testid="composer-pending-attachments">
+                {pendingAttachments.map((att) =>
+                  att.kind === 'image' ? (
+                    <div
+                      key={att.id}
+                      className="group relative size-14 shrink-0 overflow-hidden rounded-lg border bg-muted/30"
+                      title={att.filename}
                     >
-                      <X className="size-3" />
-                    </button>
-                  </Badge>
-                ))}
+                      <button
+                        type="button"
+                        aria-label={`预览 ${att.filename}`}
+                        className="block size-full cursor-zoom-in"
+                        onClick={() =>
+                          setPreviewImg({
+                            url: authBlobUrl(
+                              `/api/v1/ai/workspace/attachments/${encodeURIComponent(att.id)}/content`,
+                            ),
+                            title: att.filename,
+                          })
+                        }
+                      >
+                        <img
+                          src={authBlobUrl(
+                            `/api/v1/ai/workspace/attachments/${encodeURIComponent(att.id)}/content`,
+                          )}
+                          alt={att.filename}
+                          className="size-full object-cover"
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`移除 ${att.filename}`}
+                        className="absolute top-0.5 right-0.5 flex size-4 items-center justify-center rounded-full bg-background/85 text-foreground shadow-xs transition-colors hover:bg-destructive hover:text-destructive-foreground"
+                        onClick={() => setPendingAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                      >
+                        <X className="size-2.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <Badge key={att.id} variant="secondary" className="gap-1 pr-1 text-xs font-normal">
+                      <FileText className="size-3" />
+                      <span className="max-w-36 truncate">{att.filename}</span>
+                      <button
+                        type="button"
+                        className="ml-0.5 rounded hover:bg-background"
+                        onClick={() => setPendingAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </Badge>
+                  ),
+                )}
               </div>
             )}
 
@@ -1598,8 +2391,24 @@ export function ChatSurface({
                 value={input}
                 disabled={archived}
                 onChange={(e) => {
-                  setInput(e.target.value)
-                  setCursorPos(e.target.selectionStart)
+                  const value = e.target.value
+                  const sel = e.target.selectionStart ?? value.length
+                  // 与老版 TestX 对齐：输入独立 `@`（行首或空白/括号后，避免误触发邮箱）立即移除 `@` 并弹出三级联知识范围选择器
+                  const typedAt =
+                    !archived &&
+                    sel > 0 &&
+                    value[sel - 1] === '@' &&
+                    value.length === input.length + 1 &&
+                    (sel === 1 || /[\s\n([（【，。、]/.test(value[sel - 2]))
+                  if (typedAt) {
+                    const stripped = `${value.slice(0, sel - 1)}${value.slice(sel)}`
+                    setInput(stripped)
+                    setCursorPos(sel - 1)
+                    setScopePickerOpen(true)
+                  } else {
+                    setInput(value)
+                    setCursorPos(sel)
+                  }
                   setSlashDismissed(false)
                   setSlashIndex(0)
                 }}
@@ -1607,6 +2416,11 @@ export function ChatSurface({
                 onClick={(e) => setCursorPos(e.currentTarget.selectionStart)}
                 onSelect={(e) => setCursorPos(e.currentTarget.selectionStart)}
                 onKeyDown={(e) => {
+                  if (scopePickerOpen && e.key === 'Escape') {
+                    e.preventDefault()
+                    setScopePickerOpen(false)
+                    return
+                  }
                   if (slashOpen) {
                     if (e.key === 'ArrowDown') {
                       e.preventDefault()
@@ -1632,6 +2446,11 @@ export function ChatSurface({
                       }
                     }
                   }
+                  if (e.key === 'Enter' && e.altKey && !e.shiftKey && !e.nativeEvent.isComposing && running) {
+                    e.preventDefault()
+                    void handleDirectSteer(input)
+                    return
+                  }
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault()
                     void handleSend()
@@ -1641,8 +2460,8 @@ export function ChatSurface({
                   archived
                     ? '会话已归档，取消归档后才能继续'
                     : running
-                      ? '补充要求，立即引导模型调整方向…'
-                      : '想完成什么？输入 / 使用命令'
+                      ? '输入下一条消息排队发送（Alt+Enter 直接引导，或入队后点击「引导」）…'
+                      : '想完成什么？输入 @ 引用知识库/项目/任务/机器，输入 / 使用命令'
                 }
                 rows={1}
                 className="max-h-48 min-h-8 flex-1 resize-none rounded-none border-0 bg-transparent px-0 py-1 text-sm leading-6 shadow-none placeholder:text-muted-foreground/70 focus-visible:ring-0 disabled:bg-transparent disabled:opacity-100 md:text-sm dark:bg-transparent dark:disabled:bg-transparent"
@@ -1664,9 +2483,10 @@ export function ChatSurface({
                 <Button
                   type="button"
                   size="icon"
+                  data-testid="composer-send-btn"
                   className="ws-press size-8 rounded-lg p-0 disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
-                  aria-label={running ? '引导' : '发送'}
-                  title={running ? '插入引导指令' : '发送'}
+                  aria-label={running ? '加入排队' : '发送'}
+                  title={running ? '加入待发送队列（当前回复结束后自动发送，也可点「引导」立即插话）' : '发送'}
                   disabled={(!input.trim() && !pendingAttachments.length) || archived || uploading}
                   onClick={() => void handleSend()}
                 >
@@ -1675,50 +2495,160 @@ export function ChatSurface({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1 px-2 pb-1.5" data-testid="workspace-toolbar">
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                aria-label="上传附件"
-                title="上传附件（支持拖拽和粘贴）"
-                disabled={running || archived || uploading}
-                onClick={() => fileInputRef.current?.click()}
-                className={cn(COMPOSER_TOOL, 'shrink-0')}
-              >
-                {uploading ? <LoaderCircle className="size-3.5 animate-spin" /> : <Paperclip className="size-3.5" />}
-                <span>附件</span>
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                aria-label="配置 MCP"
-                onClick={() => setEnvironmentOpen('mcp')}
-                className={COMPOSER_TOOL}
-              >
-                <Plug className="size-3.5" />
-                <span>MCP</span>
-                {activeMcpCount > 0 && (
-                  <span className="font-mono text-[11px] tabular-nums text-muted-foreground">{activeMcpCount}</span>
-                )}
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                aria-label="配置技能"
-                onClick={() => setEnvironmentOpen('skills')}
-                className={COMPOSER_TOOL}
-              >
-                <Puzzle className="size-3.5" />
-                <span>Skills</span>
-                {activeSkills.length > 0 && (
-                  <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                    {activeSkills.length}
-                  </span>
-                )}
-              </Button>
+            <div className="flex items-center gap-1.5 px-2.5 pb-2" data-testid="workspace-toolbar">
+              {/* AGY 风格左下角圆形 + 号向上呼出上下文与工具菜单 */}
+              <DropdownMenu open={addMenuOpen} onOpenChange={setAddMenuOpen}>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label="添加上下文与工具"
+                    title="添加上下文、上传附件或配置 MCP / Skills"
+                    disabled={archived}
+                    data-testid="composer-add-menu-trigger"
+                    className={cn(
+                      'ws-press relative flex size-7 shrink-0 items-center justify-center rounded-full bg-muted/80 text-foreground/80 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50',
+                      addMenuOpen && 'bg-muted text-foreground',
+                    )}
+                  >
+                    {uploading ? (
+                      <LoaderCircle className="size-3.5 animate-spin" />
+                    ) : (
+                      <Plus className={cn('size-4 transition-transform duration-150', addMenuOpen && 'rotate-45')} />
+                    )}
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  side="top"
+                  align="start"
+                  sideOffset={10}
+                  onCloseAutoFocus={(e) => e.preventDefault()}
+                  className="w-60 rounded-2xl p-1.5 shadow-xl"
+                  data-testid="composer-add-menu"
+                >
+                  <DropdownMenuLabel className="px-2.5 py-1.5 text-xs font-medium text-muted-foreground">
+                    添加上下文
+                  </DropdownMenuLabel>
+
+                  <DropdownMenuItem
+                    disabled={archived || uploading}
+                    data-testid="composer-add-upload"
+                    className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px]"
+                    onSelect={() => {
+                      requestAnimationFrame(() => fileInputRef.current?.click())
+                    }}
+                  >
+                    <Paperclip className="size-4 shrink-0 text-foreground/75" />
+                    <span className="flex-1">上传文件</span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {pendingAttachments.length > 0 ? `已选 ${pendingAttachments.length}` : '拖拽/粘贴'}
+                    </span>
+                  </DropdownMenuItem>
+
+                  <DropdownMenuItem
+                    disabled={archived}
+                    data-testid="composer-add-mentions"
+                    className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px]"
+                    onSelect={() => {
+                      setMentionCategory('project')
+                      requestAnimationFrame(() => setScopePickerOpen(true))
+                    }}
+                  >
+                    <AtSign className="size-4 shrink-0 text-foreground/75" />
+                    <span className="flex-1">引用平台对象</span>
+                    <span
+                      className={cn(
+                        'text-[11px]',
+                        contextMentions.length > 0 ? 'font-medium text-primary' : 'text-muted-foreground',
+                      )}
+                    >
+                      {contextMentions.length > 0 ? `已选 ${contextMentions.length}` : '项目/任务/机器'}
+                    </span>
+                  </DropdownMenuItem>
+
+                  <DropdownMenuItem
+                    disabled={archived}
+                    data-testid="composer-add-kb"
+                    className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px]"
+                    onSelect={() => {
+                      setMentionCategory('knowledge')
+                      requestAnimationFrame(() => setScopePickerOpen(true))
+                    }}
+                  >
+                    <BookOpen className="size-4 shrink-0 text-foreground/75" />
+                    <span className="flex-1">知识库</span>
+                    <span
+                      className={cn(
+                        'text-[11px]',
+                        kbScopeChips.length > 0 ? 'font-medium text-primary' : 'text-muted-foreground',
+                      )}
+                    >
+                      {kbScopeChips.length > 0 ? `已选 ${kbScopeChips.length}` : '空间/文档'}
+                    </span>
+                  </DropdownMenuItem>
+
+                  <DropdownMenuItem
+                    disabled={running || archived}
+                    data-testid="composer-add-slash"
+                    className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px]"
+                    onSelect={() => {
+                      requestAnimationFrame(() => {
+                        const base = input
+                        const nextVal = !base.trim() ? '/' : base.endsWith(' ') || base.endsWith('\n') ? `${base}/` : `${base} /`
+                        setInput(nextVal)
+                        setCursorPos(nextVal.length)
+                        setSlashDismissed(false)
+                        setSlashIndex(0)
+                        requestAnimationFrame(() => {
+                          textareaRef.current?.focus()
+                          textareaRef.current?.setSelectionRange(nextVal.length, nextVal.length)
+                        })
+                      })
+                    }}
+                  >
+                    <Terminal className="size-4 shrink-0 text-foreground/75" />
+                    <span className="flex-1">快捷命令</span>
+                    <span className="font-mono text-[11px] text-muted-foreground">/</span>
+                  </DropdownMenuItem>
+
+                  <DropdownMenuSeparator className="my-1.5" />
+
+                  <DropdownMenuItem
+                    data-testid="composer-add-mcp"
+                    className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px]"
+                    onSelect={() => {
+                      requestAnimationFrame(() => setEnvironmentOpen('mcp'))
+                    }}
+                  >
+                    <Plug className="size-4 shrink-0 text-foreground/75" />
+                    <span className="flex-1">MCP 工具</span>
+                    {activeMcpCount > 0 ? (
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        已启用 {activeMcpCount}
+                      </span>
+                    ) : (
+                      <span className="text-xs font-medium text-primary">去配置</span>
+                    )}
+                  </DropdownMenuItem>
+
+                  <DropdownMenuItem
+                    data-testid="composer-add-skills"
+                    className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px]"
+                    onSelect={() => {
+                      requestAnimationFrame(() => setEnvironmentOpen('skills'))
+                    }}
+                  >
+                    <Puzzle className="size-4 shrink-0 text-foreground/75" />
+                    <span className="flex-1">业务技能</span>
+                    {activeSkills.length > 0 ? (
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        已启用 {activeSkills.length}
+                      </span>
+                    ) : (
+                      <span className="text-xs font-medium text-primary">去配置</span>
+                    )}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
 
               <div className="flex-1" />
 
@@ -1969,18 +2899,41 @@ export function ChatSurface({
           </div>
         </div>
       </div>
+      </div>
 
-      {/* 截图放大灯箱 */}
-      <Dialog open={Boolean(previewImg)} onOpenChange={(v) => !v && setPreviewImg(null)}>
-        <DialogContent className="max-w-4xl">
-          <DialogHeader>
-            <DialogTitle className="text-sm">{previewImg?.title}</DialogTitle>
-          </DialogHeader>
-          {previewImg && (
-            <img src={previewImg.url} alt={previewImg.title} className="max-h-[75vh] w-full rounded object-contain" />
-          )}
-        </DialogContent>
-      </Dialog>
+      {/* 右侧可拖拽证据与正文预览分栏（对齐老版 TestX，全屏对话启用） */}
+      {showRightPane && kbViewerTarget && (
+        <>
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整右侧文档预览宽度"
+            onPointerDown={startSplitResize}
+            className={cn(
+              'hidden w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-border/60 transition-colors hover:bg-primary/40 md:flex',
+              draggingSplit && 'bg-primary/60',
+            )}
+          >
+            <span className="h-8 w-0.5 rounded-full bg-muted-foreground/40" />
+          </div>
+          <div
+            className="h-full min-h-0 shrink-0 max-md:absolute max-md:inset-y-0 max-md:right-0 max-md:z-30 max-md:w-[min(92vw,42rem)] max-md:shadow-2xl"
+            style={{ width: `${sidePaneRatio}%` }}
+          >
+            <DocumentSidePane target={kbViewerTarget} onClose={() => setKbViewerTarget(null)} />
+          </div>
+        </>
+      )}
+
+      {/* 图片/截图近全屏缩放灯箱 */}
+      <ImageLightboxDialog
+        open={Boolean(previewImg)}
+        src={previewImg?.url ?? ''}
+        title={previewImg?.title}
+        downloadName={previewImg?.title}
+        testId="chat-image-lightbox"
+        onOpenChange={(v) => !v && setPreviewImg(null)}
+      />
 
       {/* 重命名会话弹窗（/rename 快捷命令与顶部菜单共用） */}
       <Dialog open={renameOpen} onOpenChange={setRenameOpen}>
@@ -2046,6 +2999,9 @@ export function ChatSurface({
           void qc.invalidateQueries({ queryKey: ['ai-bootstrap'] })
         }}
       />
+      {isDock && (
+        <DocumentViewerDialog target={kbViewerTarget} onClose={() => setKbViewerTarget(null)} />
+      )}
     </div>
   )
 }

@@ -126,6 +126,12 @@ pub struct CreateConsoleResult {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub console_type: String,
+    /// 当前会话使用的控制台通道：`hci`（超融合）或 `agent`（PZAgent 内置 RFB）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub channel: String,
+    /// 该机器当前支持的全部控制台通道列表（如 `["hci", "agent"]` 或 `["agent"]`）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_channels: Vec<String>,
     pub read_only: bool,
     pub auto_read_only: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1058,18 +1064,78 @@ impl HCIService {
         user_id: &str,
         auto_wake: bool,
         read_only: Option<bool>,
+        preferred_channel: Option<&str>,
+        agent_console: Option<crate::service::AgentConsoleMeta>,
     ) -> ServiceResult<CreateConsoleResult> {
         let mut m = self.repo.get_machine(machine_code).await?;
-        if !m.is_hci_managed() {
-            return Err(ServiceError::InvalidInput(
-                "该机器尚未绑定超融合虚拟机，无法打开远程控制台".to_string(),
-            ));
+
+        let hci_available = m.is_hci_managed();
+        let agent_online = m.agent_status == "online"
+            && !m.advertise_host.trim().is_empty()
+            && m.api_port > 0;
+        let agent_rfb_ok = agent_online
+            && agent_console
+                .as_ref()
+                .is_some_and(|meta| meta.rfb_available);
+
+        let mut available_channels = Vec::new();
+        if hci_available {
+            available_channels.push("hci".to_string());
         }
-        let cluster = self
-            .repo
-            .get_hci_cluster(&m.hci_cluster_id)
-            .await
-            .map_err(|_| ServiceError::InvalidInput("关联的超融合集群不存在".to_string()))?;
+        if agent_rfb_ok {
+            available_channels.push("agent".to_string());
+        }
+
+        let pref = preferred_channel
+            .unwrap_or("auto")
+            .trim()
+            .to_ascii_lowercase();
+        let use_agent = match pref.as_str() {
+            "agent" => {
+                if !agent_online {
+                    return Err(ServiceError::InvalidInput(
+                        "PZAgent 当前离线，无法建立内置 RFB 远程桌面连接".to_string(),
+                    ));
+                }
+                if !agent_rfb_ok {
+                    return Err(ServiceError::InvalidInput(
+                        "目标机 PZAgent 暂未启用内置 RFB 远程桌面（请升级 PZAgent 或开启 rfb_enabled）"
+                            .to_string(),
+                    ));
+                }
+                true
+            }
+            "hci" => {
+                if !hci_available {
+                    return Err(ServiceError::InvalidInput(
+                        "该机器尚未绑定超融合虚拟机，无法打开超融合控制台".to_string(),
+                    ));
+                }
+                false
+            }
+            "" | "auto" => {
+                if hci_available {
+                    false
+                } else if agent_rfb_ok {
+                    true
+                } else if agent_online {
+                    return Err(ServiceError::InvalidInput(
+                        "该机器未绑定超融合虚拟机，且目标机 PZAgent 暂不支持内置远程桌面（请升级 PZAgent）"
+                            .to_string(),
+                    ));
+                } else {
+                    return Err(ServiceError::InvalidInput(
+                        "该机器未绑定超融合虚拟机且 PZAgent 当前离线，无法打开远程控制台"
+                            .to_string(),
+                    ));
+                }
+            }
+            other => {
+                return Err(ServiceError::InvalidInput(format!(
+                    "不支持的控制台通道: {other}（可选 auto / hci / agent）"
+                )));
+            }
+        };
 
         let mut has_task_running = m.execution_status == "running"
             || m.execution_status == "preparing"
@@ -1082,6 +1148,48 @@ impl HCIService {
             }
         }
         let effective_ro = read_only.unwrap_or(has_task_running);
+
+        if use_agent {
+            let token = agent_console
+                .as_ref()
+                .map(|meta| meta.console_token.as_str())
+                .unwrap_or_default();
+            let sess = self
+                .console_proxy
+                .create_agent_session(&m, token, user_id, effective_ro)
+                .await
+                .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+
+            let power_state = if m.hci_power_state.trim().is_empty() {
+                domain::HCI_POWER_RUNNING.to_string()
+            } else {
+                m.hci_power_state.clone()
+            };
+
+            return Ok(CreateConsoleResult {
+                status: "ready".to_string(),
+                session_id: sess.session_id.clone(),
+                proxy_url: sess.ws_proxy_url(),
+                protocol: sess.protocol,
+                console_type: sess.console_type,
+                channel: "agent".to_string(),
+                available_channels,
+                read_only: sess.read_only,
+                auto_read_only: has_task_running,
+                is_mock: false,
+                machine_code: m.machine_code.clone(),
+                machine_name: m.display_name().to_string(),
+                power_state,
+                execution_status: m.execution_status,
+                ..Default::default()
+            });
+        }
+
+        let cluster = self
+            .repo
+            .get_hci_cluster(&m.hci_cluster_id)
+            .await
+            .map_err(|_| ServiceError::InvalidInput("关联的超融合集群不存在".to_string()))?;
 
         let cfg = self.decrypt_cluster_config(&cluster)?;
         let prov = build_provider(cfg)?;
@@ -1110,6 +1218,8 @@ impl HCIService {
             };
             return Ok(CreateConsoleResult {
                 status: "waking".to_string(),
+                channel: "hci".to_string(),
+                available_channels,
                 read_only: effective_ro,
                 auto_read_only: has_task_running,
                 machine_code: m.machine_code.clone(),
@@ -1124,6 +1234,8 @@ impl HCIService {
         if power_state == domain::HCI_POWER_STARTING {
             return Ok(CreateConsoleResult {
                 status: "waking".to_string(),
+                channel: "hci".to_string(),
+                available_channels,
                 read_only: effective_ro,
                 auto_read_only: has_task_running,
                 machine_code: m.machine_code.clone(),
@@ -1148,6 +1260,8 @@ impl HCIService {
             proxy_url: sess.entry_proxy_url(),
             protocol: sess.protocol,
             console_type: sess.console_type,
+            channel: "hci".to_string(),
+            available_channels,
             read_only: sess.read_only,
             auto_read_only: has_task_running,
             is_mock: sess.is_mock,

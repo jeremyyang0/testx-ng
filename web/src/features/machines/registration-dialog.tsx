@@ -74,11 +74,11 @@ export function MachineRegistrationDialog({
       ? `# PowerShell 终端执行：从平台下载并注册登录自启服务（保留交互桌面会话）
 New-Item -ItemType Directory -Force -Path "C:\\pzagent" | Out-Null
 Invoke-WebRequest -Uri "${fullDownloadUrl}" -OutFile "C:\\pzagent\\pzagent.exe"
-C:\\pzagent\\pzagent.exe service install --platform-url "${origin}" --api-port 19700 --start-now`
+C:\\pzagent\\pzagent.exe service install --platform-url "${origin}" --api-port 19700 --start`
       : `# Linux 终端执行：从平台下载并注册 systemd 服务（兼容 glibc 2.16+ / 麒麟 / UOS）
 curl -fsSL "${fullDownloadUrl}" -o /usr/local/bin/pzagent
 chmod +x /usr/local/bin/pzagent
-/usr/local/bin/pzagent service install --platform-url "${origin}" --api-port 19700 --start-now`
+/usr/local/bin/pzagent service install --platform-url "${origin}" --api-port 19700 --start`
 
   const copy = async (text: string, label: string) => {
     try {

@@ -36,6 +36,7 @@ const MENU_POLICY_ACTION: &str = "VIEW";
 /// 绝不放行 RBAC 管理、Git 凭据、Webhook 通知或测试机控制面敏感接口。
 const GUEST_READ_PATTERNS: &[(&str, &str)] = &[
     ("GET", "/api/v1/analytics/overview"),
+    ("GET", "/api/v1/analytics/timeline"),
     ("GET", "/api/v1/analytics/semantic/meta"),
     ("GET", "/api/v1/failure-analyses"),
     ("GET", "/api/v1/tasks"),
@@ -413,6 +414,19 @@ impl RBACService {
                 }
                 if enf.has_policy(vec![
                     rsub.clone(),
+                    "/api/v1/analytics/overview".to_string(),
+                    "GET".to_string(),
+                ]) {
+                    let _ = enf
+                        .add_policy(vec![
+                            rsub.clone(),
+                            "/api/v1/analytics/timeline".to_string(),
+                            "GET".to_string(),
+                        ])
+                        .await;
+                }
+                if enf.has_policy(vec![
+                    rsub.clone(),
                     "/api/v1/tasks/{task_id}/logs".to_string(),
                     "GET".to_string(),
                 ]) {
@@ -422,6 +436,23 @@ impl RBACService {
                     ] {
                         let _ = enf
                             .add_policy(vec![rsub.clone(), p.to_string(), "GET".to_string()])
+                            .await;
+                    }
+                }
+                if enf.has_policy(vec![
+                    rsub.clone(),
+                    "/api/v1/machines/{machine_code}/debug/commands".to_string(),
+                    "POST".to_string(),
+                ]) {
+                    for (method, path) in [
+                        ("POST", "/api/v1/machines/{machine_code}/terminal"),
+                        (
+                            "DELETE",
+                            "/api/v1/machines/{machine_code}/terminal/{session_id}",
+                        ),
+                    ] {
+                        let _ = enf
+                            .add_policy(vec![rsub.clone(), path.to_string(), method.to_string()])
                             .await;
                     }
                 }

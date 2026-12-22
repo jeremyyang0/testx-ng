@@ -411,7 +411,7 @@ impl Modify for SecurityAddon {
 #[openapi(
     info(
         title = "TestX NG Execution Core",
-        version = "1.3.0",
+        version = "1.4.0",
         description = "TestX 新一代中心化框架管理、平台原生 xrun 用例队列编排、生产运维基建、RBAC 权限治理与开放 HTTP 执行接入内核（Rust + Axum + utoipa）。"
     ),
     modifiers(&SecurityAddon)
@@ -449,6 +449,8 @@ pub async fn build_router(deps: Dependencies) -> Router {
             hci: deps.hci.clone(),
             credentials: deps.credentials.clone(),
             http_client: None,
+            ai_service_url: deps.ai_service_url.clone(),
+            ai_internal_token: deps.ai_internal_token.clone(),
         })
         .ok()
         .map(Arc::new),

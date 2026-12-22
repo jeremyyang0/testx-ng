@@ -177,12 +177,40 @@ export interface UsageSummary {
   recent: UsageLedgerEntry[]
 }
 
+export type ContextMentionKind = 'project' | 'task' | 'machine' | 'template' | 'framework' | 'hci_cluster'
+
+export interface ContextMention {
+  kind: ContextMentionKind
+  id: string
+  label: string
+  subtitle?: string
+  route?: string
+  meta?: Record<string, unknown>
+}
+
+export interface UserContextTag {
+  kind: ContextMentionKind | 'knowledge' | string
+  id?: string
+  label: string
+  subtitle?: string
+  route?: string
+}
+
+export interface UserMessageImage {
+  index: number
+  mime_type: string
+  url: string
+  filename?: string
+}
+
 export interface DisplayMessage {
   id: string
   role: 'user' | 'assistant' | 'tool' | 'platform_action' | 'compaction' | string
   text: string
   thinking?: string
   has_image?: boolean
+  images?: UserMessageImage[]
+  context_tags?: UserContextTag[]
   tool_name?: string
   is_error?: boolean
   tool_calls?: Array<{ id: string; name: string; arguments: unknown }>
@@ -399,6 +427,7 @@ export interface AskUserRequestPayload {
 export interface SessionDetailResponse {
   session: AiSessionRecord
   running: boolean
+  pending_steers?: Array<{ entry_id: string; text: string }>
   active_leaf_id: string | null
   messages: DisplayMessage[]
   tree: SessionTreeNode[]

@@ -5,6 +5,7 @@ use axum::http::{header, Response, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::any;
 use axum::{Extension, Json, Router};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -348,6 +349,9 @@ pub struct MachineConsoleCreateRequest {
     pub auto_wake: bool,
     #[serde(default)]
     pub read_only: Option<bool>,
+    /// 控制台通道选择：`auto`（默认，超融合优先，未绑定则自动走 Agent 内置 RFB）、`hci`、`agent`
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 impl Default for MachineConsoleCreateRequest {
@@ -355,6 +359,7 @@ impl Default for MachineConsoleCreateRequest {
         Self {
             auto_wake: true,
             read_only: None,
+            channel: None,
         }
     }
 }
@@ -1105,7 +1110,7 @@ async fn reboot_machine(
     post,
     path = "/api/v1/machines/{machine_code}/console",
     operation_id = "open-machine-console",
-    summary = "创建超融合虚拟机同源 noVNC 远程控制台会话（支持关机自动唤醒与观摩只读）",
+    summary = "创建同源远程桌面会话（支持超融合 noVNC 与 PZAgent 内置 RFB 双通道及观摩只读）",
     tag = "Machines",
     params(("machine_code" = String, Path, description = "机器码")),
     request_body = MachineConsoleCreateRequest,
@@ -1118,9 +1123,20 @@ async fn open_machine_console(
     OptJson(body): OptJson<MachineConsoleCreateRequest>,
 ) -> ApiResult<Json<CreateConsoleResult>> {
     let uid = current_user_id(&current_user_from_ext(cur));
+    let agent_meta = state
+        .bridge
+        .as_ref()
+        .and_then(|b| b.get_agent_console_meta(&machine_code));
     let res = state
         .hci()?
-        .open_machine_console(&machine_code, &uid, body.auto_wake, body.read_only)
+        .open_machine_console(
+            &machine_code,
+            &uid,
+            body.auto_wake,
+            body.read_only,
+            body.channel.as_deref(),
+            agent_meta,
+        )
         .await
         .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
     Ok(Json(res))
@@ -1173,6 +1189,135 @@ async fn heartbeat_machine_console(
     responses((status = 200, body = SimpleAck))
 )]
 async fn close_machine_console(
+    State(state): State<AppState>,
+    Path((_machine_code, session_id)): Path<(String, String)>,
+) -> ApiResult<Json<SimpleAck>> {
+    state
+        .hci()?
+        .console_proxy()
+        .close_session(&session_id)
+        .await;
+    Ok(Json(SimpleAck {
+        ok: true,
+        message: String::new(),
+    }))
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct MachineTerminalCreateRequest {
+    /// 指定 Shell（auto / powershell / cmd / pwsh / bash / sh）
+    #[serde(default)]
+    pub shell: Option<String>,
+    /// 初始工作目录（留空使用 PZAgent 默认工作区）
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// 初始列宽（20~500）
+    #[serde(default)]
+    pub cols: Option<u16>,
+    /// 初始行数（5~200）
+    #[serde(default)]
+    pub rows: Option<u16>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MachineTerminalSessionResponse {
+    pub session_id: String,
+    pub machine_code: String,
+    pub machine_name: String,
+    pub proxy_url: String,
+    pub protocol: String,
+    pub shell: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/machines/{machine_code}/terminal",
+    operation_id = "open-machine-terminal",
+    summary = "创建测试机交互式远程终端 WebSocket 代理会话（ConPTY / POSIX PTY / Win7 兼容）",
+    tag = "Machines",
+    params(("machine_code" = String, Path, description = "机器码")),
+    request_body = MachineTerminalCreateRequest,
+    responses((status = 200, body = MachineTerminalSessionResponse))
+)]
+async fn open_machine_terminal(
+    State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
+    Path(machine_code): Path<String>,
+    OptJson(body): OptJson<MachineTerminalCreateRequest>,
+) -> ApiResult<Json<MachineTerminalSessionResponse>> {
+    let uid = current_user_id(&current_user_from_ext(cur));
+    let bridge = state.bridge()?;
+    let m = bridge
+        .get_machine(&machine_code)
+        .await
+        .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
+    if m.agent_status != "online" || m.advertise_host.trim().is_empty() || m.api_port <= 0 {
+        return Err(ApiError::bad_request(
+            "目标机 PZAgent 当前离线或未上报有效控制面地址，无法开启交互式终端",
+        ));
+    }
+    let console_token = bridge
+        .get_agent_console_meta(&machine_code)
+        .map(|meta| meta.console_token)
+        .unwrap_or_default();
+    if console_token.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "目标机 PZAgent 暂未上报交互终端鉴权票据，请将 PZAgent 升级至 1.3.0 及以上版本",
+        ));
+    }
+    let requested_shell = body
+        .shell
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            if m.os_type.eq_ignore_ascii_case("linux") {
+                "bash".to_string()
+            } else {
+                "powershell".to_string()
+            }
+        });
+    let sess = state
+        .hci()?
+        .console_proxy()
+        .create_agent_terminal_session(
+            &m,
+            &console_token,
+            &uid,
+            Some(&requested_shell),
+            body.cwd.as_deref(),
+            body.cols,
+            body.rows,
+        )
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    Ok(Json(MachineTerminalSessionResponse {
+        session_id: sess.session_id.clone(),
+        machine_code: sess.machine_code.clone(),
+        machine_name: sess.machine_name.clone(),
+        proxy_url: sess.ws_proxy_url(),
+        protocol: sess.protocol.clone(),
+        shell: requested_shell,
+        expires_at: sess.expires_at,
+    }))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/machines/{machine_code}/terminal/{session_id}",
+    operation_id = "close-machine-terminal",
+    summary = "关闭测试机交互式远程终端会话并释放活跃保护锁",
+    tag = "Machines",
+    params(
+        ("machine_code" = String, Path, description = "机器码"),
+        ("session_id" = String, Path, description = "终端会话 ID")
+    ),
+    responses((status = 200, body = SimpleAck))
+)]
+async fn close_machine_terminal(
     State(state): State<AppState>,
     Path((_machine_code, session_id)): Path<(String, String)>,
 ) -> ApiResult<Json<SimpleAck>> {
@@ -1278,6 +1423,8 @@ pub fn openapi_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(open_machine_console))
         .routes(routes!(heartbeat_machine_console))
         .routes(routes!(close_machine_console))
+        .routes(routes!(open_machine_terminal))
+        .routes(routes!(close_machine_terminal))
 }
 
 // --- 同源控制台 HTTP + WebSocket 反向代理 ---

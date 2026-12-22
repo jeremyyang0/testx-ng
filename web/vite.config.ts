@@ -31,6 +31,7 @@ export default defineConfig(({ mode }) => {
         output: {
           manualChunks(id) {
             if (!id.includes('node_modules')) return undefined
+            if (id.includes('@novnc/novnc')) return 'vendor-vnc'
             if (id.includes('recharts') || id.includes('d3-')) return 'vendor-charts'
             if (id.includes('@tanstack/react-query')) return 'vendor-query'
             if (

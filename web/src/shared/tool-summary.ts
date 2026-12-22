@@ -143,6 +143,36 @@ export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSumm
       const id = str('attachment_id')
       return { icon: 'attachment', verb: '读取会话附件', ...(id ? { target: id.slice(0, 8), code: true } : {}) }
     }
+    case 'knowledge_catalog': {
+      const kb = str('kb_id') || str('space_id')
+      return { icon: 'knowledge', verb: '浏览知识库目录', ...(kb ? { target: kb.slice(0, 8), code: true } : {}) }
+    }
+    case 'knowledge_search': {
+      const q = str('query')
+      const mode = str('mode')
+      return {
+        icon: 'knowledge',
+        verb: '检索知识库',
+        ...(q ? { target: oneLine(q), full: q } : {}),
+        ...(mode && mode !== 'hybrid' ? { note: mode } : {}),
+      }
+    }
+    case 'knowledge_read_document': {
+      const doc = str('doc_id')
+      return {
+        icon: 'knowledge',
+        verb: '精读知识文档',
+        ...(doc ? { target: doc.slice(0, 8), code: true } : {}),
+      }
+    }
+    case 'knowledge_read_image': {
+      const idx = args?.asset_index
+      return {
+        icon: 'camera',
+        verb: '查看文档插图',
+        ...(idx !== undefined ? { target: `#${idx}` } : {}),
+      }
+    }
     default: {
       if (name.startsWith('mcp__') || name.includes('__')) {
         return { icon: 'mcp', verb: '调用 MCP 工具', target: name, code: true }

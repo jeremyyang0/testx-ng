@@ -10,6 +10,8 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 
+import { cn } from '@/lib/utils'
+
 function LevelIcon({ level }: { level: string }) {
   switch (level) {
     case 'critical':
@@ -22,7 +24,15 @@ function LevelIcon({ level }: { level: string }) {
   }
 }
 
-export function AlertsBell() {
+export function AlertsBell({
+  side = 'bottom',
+  align = 'end',
+  triggerClassName,
+}: {
+  side?: 'top' | 'right' | 'bottom' | 'left'
+  align?: 'start' | 'center' | 'end'
+  triggerClassName?: string
+} = {}) {
   const qc = useQueryClient()
   const { me, can } = useAuth()
   const [open, setOpen] = useState(false)
@@ -69,7 +79,13 @@ export function AlertsBell() {
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button variant="ghost" size="icon" className="relative size-8" aria-label="系统告警通知">
+        <Button
+          variant="ghost"
+          size="icon"
+          className={cn('relative size-8', triggerClassName)}
+          aria-label="系统告警通知"
+          title="系统告警通知"
+        >
           <Bell className="size-4" />
           {openCount > 0 && (
             <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-semibold text-destructive-foreground">
@@ -78,7 +94,7 @@ export function AlertsBell() {
           )}
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="end" className="w-[400px] p-0">
+      <PopoverContent side={side} align={align} sideOffset={8} className="w-[400px] p-0">
         <div className="flex items-center justify-between border-b px-3.5 py-2.5">
           <div className="flex items-center gap-2">
             <span className="text-sm font-semibold">系统告警</span>

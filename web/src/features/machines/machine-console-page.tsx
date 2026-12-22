@@ -2,9 +2,14 @@ import { useCallback, useEffect, useRef, useState, type SyntheticEvent } from 'r
 import { useParams } from 'react-router-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
+  ClipboardPaste,
+  ExternalLink,
   Eye,
   FolderOpen,
+  Keyboard,
   Lock,
+  Maximize2,
+  Minimize2,
   Monitor,
   PanelLeftClose,
   PanelLeftOpen,
@@ -16,20 +21,27 @@ import {
   Unlock,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, streamMachineDebugCommand } from '@/lib/api'
+import { api } from '@/lib/api'
 import { useAuth } from '@/app/auth'
 import { cn } from '@/lib/utils'
 import type { MachineConsoleSession } from '@/lib/types'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
-import { ShellSelect, defaultShellForScope, inferShellScopeFromOS, type ShellMode } from '@/shared/shell-select'
 import { StatusBadge } from '@/shared/status-badge'
-import { AnsiLog } from '@/features/execution/ansi-log'
+import { AgentVncCanvas, type AgentVncCanvasHandle } from './agent-vnc-canvas'
 import { MachineFilesPanel } from './machine-files-panel'
-import { machineDisplayName, machinePrimaryStatusKey } from './machine-utils'
+import { MachineTerminalView } from './machine-terminal-view'
+import type { ConsoleTabStatus } from './console-tabs-context'
+import { isHCIManaged, machineDisplayName, machinePrimaryStatusKey } from './machine-utils'
 
 type ConsoleRoWindow = Window & {
   __TESTX_CONSOLE_RO_MAP__?: Record<string, boolean>
@@ -55,22 +67,49 @@ function blockConsoleEvent(event: SyntheticEvent) {
   event.stopPropagation()
 }
 
-export default function MachineConsolePage() {
-  const { machineCode = '' } = useParams()
+export interface MachineConsoleViewProps {
+  machineCode: string
+  embedded?: boolean
+  active?: boolean
+  onStatusChange?: (meta: {
+    label?: string
+    status?: ConsoleTabStatus
+    channel?: 'hci' | 'agent'
+    readOnly?: boolean
+  }) => void
+  onClose?: () => void
+}
+
+export function MachineConsoleView({
+  machineCode,
+  embedded = false,
+  active = true,
+  onStatusChange,
+  onClose,
+}: MachineConsoleViewProps) {
   const { can } = useAuth()
   const canPowerOn = can('post/api/v1/machines/{machine_code}/power-on')
   const canPowerOff = can('post/api/v1/machines/{machine_code}/power-off')
   const canReboot = can('post/api/v1/machines/{machine_code}/reboot')
   const canFiles = can('get/api/v1/machines/{machine_code}/files/list')
-  const canDebug = can('post/api/v1/machines/{machine_code}/debug/commands')
+  const canDebug =
+    can('post/api/v1/machines/{machine_code}/terminal') ||
+    can('post/api/v1/machines/{machine_code}/debug/commands')
 
   const [session, setSession] = useState<MachineConsoleSession | null>(null)
+  const [channelPref, setChannelPref] = useState<'auto' | 'hci' | 'agent'>('auto')
   const [readOnly, setReadOnly] = useState(false)
+  const [scaleViewport, setScaleViewport] = useState(true)
+  const [clipboardOpen, setClipboardOpen] = useState(false)
+  const [clipboardText, setClipboardText] = useState('')
   const [errorMsg, setErrorMsg] = useState('')
   const [connecting, setConnecting] = useState(true)
+  const [vncConnState, setVncConnState] = useState<'connecting' | 'connected' | 'disconnected'>('connecting')
   const [refreshingDisplay, setRefreshingDisplay] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
+
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const vncRef = useRef<AgentVncCanvasHandle | null>(null)
   const sessionIdRef = useRef<string>('')
   const readOnlyRef = useRef<boolean>(false)
   const blankDetectedRef = useRef<boolean>(false)
@@ -102,6 +141,7 @@ export default function MachineConsolePage() {
         try {
           iframeRef.current?.focus()
           iframeRef.current?.contentWindow?.focus()
+          vncRef.current?.focus()
         } catch {
           // ignore
         }
@@ -109,12 +149,9 @@ export default function MachineConsolePage() {
     }
   }, [])
 
-  // 左侧快捷调试状态
-  const [cmdInput, setCmdInput] = useState('')
-  const [cmdCwd, setCmdCwd] = useState('')
-  const [cmdShell, setCmdShell] = useState<ShellMode>('auto')
-  const [cmdOut, setCmdOut] = useState('')
-  const [cmdRunning, setCmdRunning] = useState(false)
+  // 左侧抽屉标签状态（按需挂载交互式终端，避免仅看桌面时提前拉起 PTY）
+  const [drawerTab, setDrawerTab] = useState<'files' | 'debug'>('files')
+  const [drawerTerminalMounted, setDrawerTerminalMounted] = useState(false)
 
   const { data: machine } = useQuery({
     queryKey: ['machine-detail-console', machineCode],
@@ -123,37 +160,41 @@ export default function MachineConsolePage() {
     refetchInterval: 5000,
   })
 
-  useEffect(() => {
-    if (machine?.os_type) {
-      setCmdShell(defaultShellForScope(inferShellScopeFromOS(machine.os_type)))
-    }
-  }, [machine?.os_type])
-
-  const openConsole = useCallback(async () => {
-    if (!machineCode) return
-    setConnecting(true)
-    setErrorMsg('')
-    try {
-      const res = await api.openMachineConsole(machineCode, { auto_wake: true })
-      if (sessionIdRef.current && sessionIdRef.current !== res.session_id) {
-        setSharedConsoleReadOnly(sessionIdRef.current, null)
+  const openConsole = useCallback(
+    async (explicitChannel?: 'auto' | 'hci' | 'agent') => {
+      if (!machineCode) return
+      const targetChannel = explicitChannel ?? channelPref
+      setConnecting(true)
+      setVncConnState('connecting')
+      setErrorMsg('')
+      try {
+        const prevSid = sessionIdRef.current
+        const res = await api.openMachineConsole(machineCode, {
+          auto_wake: true,
+          channel: targetChannel,
+        })
+        if (prevSid && prevSid !== res.session_id) {
+          setSharedConsoleReadOnly(prevSid, null)
+          void api.closeMachineConsole(machineCode, prevSid).catch(() => {})
+        }
+        if (res.session_id) {
+          setSharedConsoleReadOnly(res.session_id, res.read_only)
+        }
+        sessionIdRef.current = res.session_id || ''
+        readOnlyRef.current = res.read_only
+        blankDetectedRef.current = false
+        autoWakeDoneRef.current = false
+        passiveRefreshDoneRef.current = false
+        setReadOnly(res.read_only)
+        setSession(res)
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : '打开控制台失败')
+      } finally {
+        setConnecting(false)
       }
-      if (res.session_id) {
-        setSharedConsoleReadOnly(res.session_id, res.read_only)
-      }
-      sessionIdRef.current = res.session_id || ''
-      readOnlyRef.current = res.read_only
-      blankDetectedRef.current = false
-      autoWakeDoneRef.current = false
-      passiveRefreshDoneRef.current = false
-      setReadOnly(res.read_only)
-      setSession(res)
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '打开控制台失败')
-    } finally {
-      setConnecting(false)
-    }
-  }, [machineCode])
+    },
+    [machineCode, channelPref],
+  )
 
   useEffect(() => {
     void openConsole()
@@ -185,7 +226,7 @@ export default function MachineConsolePage() {
     syncIframeReadOnly(readOnly, session.session_id)
   }, [session?.session_id, readOnly, syncIframeReadOnly])
 
-  // 监听代理页黑屏检测通知：交互模式自动轻触唤醒休眠显示器，观摩只读模式仅执行被动全帧刷新
+  // 监听超融合代理页黑屏检测通知：交互模式自动轻触唤醒休眠显示器，观摩只读模式仅执行被动全帧刷新
   useEffect(() => {
     const onMsg = (ev: MessageEvent) => {
       if (ev.origin !== window.location.origin || !ev.data || ev.data.type !== 'testx_console_blank_detected') {
@@ -247,6 +288,11 @@ export default function MachineConsolePage() {
     }
   }
 
+  const switchChannel = (nextChannel: 'hci' | 'agent') => {
+    setChannelPref(nextChannel)
+    void openConsole(nextChannel)
+  }
+
   const refreshDisplay = async () => {
     if (!session?.session_id) return
     setRefreshingDisplay(true)
@@ -263,6 +309,34 @@ export default function MachineConsolePage() {
     }
   }
 
+  const sendComboKey = (kind: 'cad' | 'win' | 'alt_tab') => {
+    if (readOnly) {
+      toast.warning('当前处于观摩只读模式，请先解锁接管')
+      return
+    }
+    if (kind === 'cad') {
+      vncRef.current?.sendCtrlAltDel()
+      toast.success('已发送 Ctrl+Alt+Del')
+    } else if (kind === 'win') {
+      vncRef.current?.sendKey(0xffeb, 'MetaLeft')
+    } else if (kind === 'alt_tab') {
+      vncRef.current?.sendKey(0xffe9, 'AltLeft', true)
+      vncRef.current?.sendKey(0xff09, 'Tab', true)
+      vncRef.current?.sendKey(0xff09, 'Tab', false)
+      vncRef.current?.sendKey(0xffe9, 'AltLeft', false)
+    }
+    vncRef.current?.focus()
+  }
+
+  const sendClipboardToRemote = () => {
+    if (!clipboardText) return
+    vncRef.current?.sendClipboard(clipboardText)
+    toast.success('已同步到目标机剪贴板')
+    setClipboardOpen(false)
+    setClipboardText('')
+    vncRef.current?.focus()
+  }
+
   const powerMutation = useMutation({
     mutationFn: (kind: 'on' | 'off' | 'force_off' | 'reboot' | 'force_reboot') => {
       if (kind === 'on') return api.powerOnMachine(machineCode)
@@ -275,34 +349,64 @@ export default function MachineConsolePage() {
     onError: (e: Error) => toast.error(e.message),
   })
 
-  const runQuickCmd = async () => {
-    if (!cmdInput.trim()) return
-    setCmdRunning(true)
-    setCmdOut((prev) => `${prev}$ ${cmdInput}\n`)
-    try {
-      await streamMachineDebugCommand(
-        machineCode,
-        { command: cmdInput, cwd: cmdCwd.trim() || undefined, shell: cmdShell, timeout_seconds: 120 },
-        (ev) => {
-          if (ev.type === 'stdout' || ev.type === 'stderr') setCmdOut((p) => p + String(ev.data || ''))
-          else if (ev.type === 'error') setCmdOut((p) => p + `[ERROR] ${String(ev.message || '')}\n`)
-          else if (ev.type === 'exit') setCmdOut((p) => p + `[EXIT ${String(ev.return_code)}]\n`)
-        },
-      )
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : '执行失败')
-    } finally {
-      setCmdRunning(false)
-    }
-  }
-
   const online = machine?.agent_status === 'online'
+  const isAgentRfb = session?.console_type === 'agent_rfb'
+  const isHciManagedMachine = machine ? isHCIManaged(machine) : session?.channel === 'hci'
+  const availableChannels = session?.available_channels || []
+  const hasDualChannel = availableChannels.includes('hci') && availableChannels.includes('agent')
   const displayName = machine ? machineDisplayName(machine) : session?.machine_name || machineCode
 
+  const onStatusChangeRef = useRef(onStatusChange)
+  useEffect(() => {
+    onStatusChangeRef.current = onStatusChange
+  }, [onStatusChange])
+
+  useEffect(() => {
+    if (!onStatusChangeRef.current) return
+    const nextStatus: ConsoleTabStatus = errorMsg
+      ? 'error'
+      : session?.status === 'waking'
+        ? 'waking'
+        : session?.status === 'ready'
+          ? isAgentRfb
+            ? vncConnState === 'connected'
+              ? 'ready'
+              : vncConnState === 'disconnected'
+                ? 'error'
+                : 'connecting'
+            : 'ready'
+          : 'connecting'
+    onStatusChangeRef.current({
+      label: displayName,
+      status: nextStatus,
+      channel: session?.channel === 'hci' || session?.channel === 'agent' ? session.channel : undefined,
+      readOnly,
+    })
+  }, [displayName, errorMsg, session?.status, session?.channel, isAgentRfb, vncConnState, readOnly])
+
+  useEffect(() => {
+    if (!embedded || !active || readOnly || session?.status !== 'ready') return
+    const raf = window.requestAnimationFrame(() => {
+      try {
+        vncRef.current?.focus()
+        iframeRef.current?.focus()
+        iframeRef.current?.contentWindow?.focus()
+      } catch {
+        // ignore
+      }
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [embedded, active, readOnly, session?.status])
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
+    <div
+      className={cn(
+        'flex flex-col overflow-hidden bg-zinc-950 text-zinc-100',
+        embedded ? 'h-full w-full min-h-0' : 'h-screen w-screen',
+      )}
+    >
       {/* 顶部控制栏 */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-3 text-xs">
+      <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-3 text-xs">
         <div className="flex min-w-0 items-center gap-2">
           {(canFiles || canDebug) && (
             <Button
@@ -318,6 +422,14 @@ export default function MachineConsolePage() {
           <span className="truncate font-semibold">{displayName}</span>
           <span className="hidden font-mono text-[11px] text-zinc-400 sm:inline">{machineCode}</span>
           {machine && <StatusBadge value={machinePrimaryStatusKey(machine)} />}
+          {session?.status === 'ready' && (
+            <Badge
+              variant="outline"
+              className="border-zinc-700 bg-zinc-800/80 text-[10px] text-zinc-200"
+            >
+              {isAgentRfb ? 'Agent RFB' : '超融合'}
+            </Badge>
+          )}
           {readOnly ? (
             <Badge className="gap-1 bg-amber-600/20 text-amber-300 hover:bg-amber-600/30">
               <Eye className="size-3" /> 观摩只读
@@ -330,6 +442,33 @@ export default function MachineConsolePage() {
         </div>
 
         <div className="flex items-center gap-1.5">
+          {hasDualChannel && (
+            <div className="mr-1 flex items-center rounded-md border border-zinc-700 bg-zinc-950 p-0.5">
+              <button
+                type="button"
+                className={cn(
+                  'rounded px-2 py-0.5 text-[11px] transition-colors',
+                  !isAgentRfb ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-zinc-200',
+                )}
+                onClick={() => switchChannel('hci')}
+                disabled={connecting || !isAgentRfb}
+              >
+                超融合
+              </button>
+              <button
+                type="button"
+                className={cn(
+                  'rounded px-2 py-0.5 text-[11px] transition-colors',
+                  isAgentRfb ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-zinc-200',
+                )}
+                onClick={() => switchChannel('agent')}
+                disabled={connecting || isAgentRfb}
+              >
+                Agent RFB
+              </button>
+            </div>
+          )}
+
           {readOnly ? (
             <Button size="sm" variant="secondary" className="h-7 text-xs" onClick={() => void toggleReadOnly(false)}>
               <Unlock className="mr-1 size-3.5" /> 解锁接管
@@ -345,7 +484,71 @@ export default function MachineConsolePage() {
             </Button>
           )}
 
-          {canPowerOn && (
+          {isAgentRfb && session?.status === 'ready' && (
+            <>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs text-zinc-200 hover:bg-zinc-800 hover:text-white"
+                title={scaleViewport ? '切换为 1:1 原始像素' : '切换为自适应窗口缩放'}
+                onClick={() => setScaleViewport((v) => !v)}
+              >
+                {scaleViewport ? <Maximize2 className="mr-1 size-3.5" /> : <Minimize2 className="mr-1 size-3.5" />}
+                {scaleViewport ? '适应窗口' : '1:1'}
+              </Button>
+
+              {!readOnly && (
+                <>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 px-2 text-xs text-zinc-200 hover:bg-zinc-800 hover:text-white"
+                        title="发送常用组合键"
+                      >
+                        <Keyboard className="mr-1 size-3.5" /> 组合键
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem onClick={() => sendComboKey('win')}>Win 键</DropdownMenuItem>
+                      <DropdownMenuItem onClick={() => sendComboKey('alt_tab')}>Alt + Tab</DropdownMenuItem>
+                      <DropdownMenuItem onClick={() => sendComboKey('cad')}>Ctrl + Alt + Del</DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+
+                  <Popover open={clipboardOpen} onOpenChange={setClipboardOpen}>
+                    <PopoverTrigger asChild>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 px-2 text-xs text-zinc-200 hover:bg-zinc-800 hover:text-white"
+                        title="发送文本到远端剪贴板"
+                      >
+                        <ClipboardPaste className="mr-1 size-3.5" /> 剪贴板
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent align="end" className="w-80 space-y-2 p-3">
+                      <Textarea
+                        rows={4}
+                        value={clipboardText}
+                        onChange={(e) => setClipboardText(e.target.value)}
+                        placeholder="输入要发送到目标机剪贴板的文本..."
+                        className="font-mono text-xs"
+                      />
+                      <div className="flex justify-end">
+                        <Button size="sm" onClick={sendClipboardToRemote} disabled={!clipboardText}>
+                          发送到远端
+                        </Button>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                </>
+              )}
+            </>
+          )}
+
+          {isHciManagedMachine && canPowerOn && (
             <Button
               size="sm"
               variant="ghost"
@@ -356,7 +559,7 @@ export default function MachineConsolePage() {
               <Power className="mr-1 size-3.5" /> 开机
             </Button>
           )}
-          {canReboot && (
+          {isHciManagedMachine && canReboot && (
             <Button
               size="sm"
               variant="ghost"
@@ -367,7 +570,7 @@ export default function MachineConsolePage() {
               <RotateCw className="mr-1 size-3.5" /> 重启
             </Button>
           )}
-          {canPowerOff && (
+          {isHciManagedMachine && canPowerOff && (
             <>
               <Button
                 size="sm"
@@ -412,14 +615,36 @@ export default function MachineConsolePage() {
           >
             <RefreshCw className={`size-3.5 ${connecting ? 'animate-spin' : ''}`} />
           </Button>
+          {embedded && (
+            <Button
+              size="icon"
+              variant="ghost"
+              className="size-7 text-zinc-300 hover:bg-zinc-800 hover:text-white"
+              title="在新浏览器窗口打开"
+              aria-label="在新浏览器窗口打开"
+              onClick={() =>
+                window.open(`/test/machines/${encodeURIComponent(machineCode)}/console`, '_blank', 'noopener,noreferrer')
+              }
+            >
+              <ExternalLink className="size-3.5" />
+            </Button>
+          )}
         </div>
       </header>
 
-      {/* 主体：左侧可折叠工具栏 + 右侧全屏 noVNC iframe */}
-      <div className="flex flex-1 overflow-hidden">
+      {/* 主体：左侧可折叠工具栏 + 右侧全屏远程桌面 */}
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {sidebarOpen && (
-          <aside className="flex w-96 shrink-0 flex-col border-r border-zinc-800 bg-background text-foreground">
-            <Tabs defaultValue={canFiles ? 'files' : 'debug'} className="flex h-full flex-col">
+          <aside className="flex w-[420px] shrink-0 flex-col border-r border-zinc-800 bg-background text-foreground">
+            <Tabs
+              value={canFiles && drawerTab === 'files' ? 'files' : canDebug ? 'debug' : 'files'}
+              onValueChange={(v) => {
+                const next = v === 'debug' ? 'debug' : 'files'
+                setDrawerTab(next)
+                if (next === 'debug') setDrawerTerminalMounted(true)
+              }}
+              className="flex h-full flex-col"
+            >
               <TabsList className="m-2 grid grid-cols-2">
                 {canFiles && (
                   <TabsTrigger value="files" className="gap-1 text-xs">
@@ -428,7 +653,7 @@ export default function MachineConsolePage() {
                 )}
                 {canDebug && (
                   <TabsTrigger value="debug" className="gap-1 text-xs">
-                    <Terminal className="size-3.5" /> 快捷调试
+                    <Terminal className="size-3.5" /> 交互终端
                   </TabsTrigger>
                 )}
               </TabsList>
@@ -444,45 +669,26 @@ export default function MachineConsolePage() {
               )}
 
               {canDebug && (
-                <TabsContent value="debug" className="mt-0 flex flex-1 flex-col gap-2 overflow-hidden px-2.5 pb-2.5">
+                <TabsContent
+                  value="debug"
+                  forceMount
+                  className={cn(
+                    'mt-0 flex-1 flex-col overflow-hidden px-2.5 pb-2.5',
+                    (!canFiles || drawerTab === 'debug') ? 'flex' : 'hidden',
+                  )}
+                >
                   {online ? (
-                    <>
-                      <div className="flex items-center gap-1.5">
-                        <ShellSelect
-                          scope={inferShellScopeFromOS(machine?.os_type)}
-                          value={cmdShell}
-                          onChange={setCmdShell}
-                          className="h-8"
-                        />
-                        <Input
-                          value={cmdCwd}
-                          onChange={(e) => setCmdCwd(e.target.value)}
-                          placeholder="工作目录"
-                          className="h-8 flex-1 font-mono text-xs"
-                        />
-                        <Button size="sm" className="h-8" onClick={() => void runQuickCmd()} disabled={cmdRunning}>
-                          执行
-                        </Button>
-                      </div>
-                      <Textarea
-                        rows={2}
-                        value={cmdInput}
-                        onChange={(e) => setCmdInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                            e.preventDefault()
-                            void runQuickCmd()
-                          }
-                        }}
-                        placeholder="输入调试命令..."
-                        className="min-h-[52px] font-mono text-xs"
+                    drawerTerminalMounted || !canFiles ? (
+                      <MachineTerminalView
+                        machineCode={machineCode}
+                        machineLabel={displayName}
+                        osType={machine?.os_type}
+                        compact
+                        active={active && sidebarOpen && (!canFiles || drawerTab === 'debug')}
                       />
-                      <div className="flex-1 overflow-auto rounded-md border bg-zinc-950 p-2 font-mono text-[11px] text-zinc-100">
-                        {cmdOut ? <AnsiLog content={cmdOut} /> : <span className="text-zinc-500">等待输入命令...</span>}
-                      </div>
-                    </>
+                    ) : null
                   ) : (
-                    <div className="py-12 text-center text-xs text-muted-foreground">等待 PZAgent 上线后可执行命令</div>
+                    <div className="py-12 text-center text-xs text-muted-foreground">等待 PZAgent 上线后可打开交互终端</div>
                   )}
                 </TabsContent>
               )}
@@ -490,13 +696,25 @@ export default function MachineConsolePage() {
           </aside>
         )}
 
-        <div className="relative flex flex-1 items-center justify-center bg-black">
+        <div className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden bg-black">
           {errorMsg ? (
             <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-900 p-6 text-center text-sm">
               <div className="text-red-400">{errorMsg}</div>
-              <Button size="sm" onClick={() => void openConsole()}>
-                重试连接
-              </Button>
+              <div className="flex items-center justify-center gap-2">
+                <Button size="sm" onClick={() => void openConsole()}>
+                  重试连接
+                </Button>
+                {embedded && onClose && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
+                    onClick={onClose}
+                  >
+                    关闭标签
+                  </Button>
+                )}
+              </div>
             </div>
           ) : session?.status === 'waking' ? (
             <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900 px-8 py-6 text-center text-sm">
@@ -504,6 +722,16 @@ export default function MachineConsolePage() {
               <div className="font-medium">{session.message || '正在自动唤醒虚拟机...'}</div>
               <div className="text-xs text-zinc-400">开机就绪后将自动加载 noVNC 远程桌面</div>
             </div>
+          ) : session?.proxy_url && isAgentRfb ? (
+            <AgentVncCanvas
+              ref={vncRef}
+              key={session.session_id}
+              wsPath={session.proxy_url}
+              readOnly={readOnly}
+              scaleViewport={scaleViewport}
+              onReconnect={() => void openConsole()}
+              onStatusChange={setVncConnState}
+            />
           ) : session?.proxy_url ? (
             <>
               <iframe
@@ -517,7 +745,7 @@ export default function MachineConsolePage() {
                 className={cn('h-full w-full border-0', readOnly && 'pointer-events-none')}
                 allow="clipboard-read; clipboard-write; fullscreen"
               />
-              {/* 观摩只读双保险遮罩（配合代理页 JS 拦截） */}
+              {/* 观摩只读双保险遮罩（配合代理页 JS 与服务端协议过滤） */}
               {readOnly && (
                 <div
                   className="absolute inset-0 z-10 cursor-not-allowed select-none bg-transparent"
@@ -540,4 +768,9 @@ export default function MachineConsolePage() {
       </div>
     </div>
   )
+}
+
+export default function MachineConsolePage() {
+  const { machineCode = '' } = useParams()
+  return <MachineConsoleView machineCode={machineCode} />
 }

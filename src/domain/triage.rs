@@ -129,3 +129,77 @@ pub fn task_needs_failure_triage(t: &Task) -> bool {
     }
     t.failed_cases > 0 || t.error_cases > 0
 }
+
+/// 工作台甘特图看板上的单条时间轴条目（覆盖最近执行的测试任务、定时模板计划与机器自动化运维操作）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct WorkbenchTimelineItem {
+    #[serde(default)]
+    pub id: String,
+    /// `task` | `scheduled` | `machine_op`
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subtitle: String,
+    /// 统一视觉状态：`running` | `queued` | `passed` | `failed` | `cancelled` | `planned` | `op_running` | `op_ok` | `op_failed`
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub raw_status: String,
+    #[serde(default)]
+    pub start_at: DateTime<Utc>,
+    #[serde(default)]
+    pub end_at: DateTime<Utc>,
+    #[serde(default)]
+    pub is_ongoing: bool,
+    #[serde(default)]
+    pub is_point: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub machine_codes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine_label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trigger_label: String,
+    #[serde(default)]
+    pub progress: i32,
+    #[serde(default)]
+    pub passed_cases: i32,
+    #[serde(default)]
+    pub failed_cases: i32,
+    #[serde(default)]
+    pub total_cases: i32,
+}
+
+/// 工作台甘特图看板分类汇总计数。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct WorkbenchTimelineCounts {
+    pub total: usize,
+    pub tasks: usize,
+    pub running: usize,
+    pub scheduled_upcoming: usize,
+    pub machine_ops: usize,
+    pub failed: usize,
+}
+
+/// 工作台甘特图时间轴响应。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct WorkbenchTimelineResponse {
+    pub now: DateTime<Utc>,
+    pub window_start: DateTime<Utc>,
+    pub window_end: DateTime<Utc>,
+    pub window: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub items: Vec<WorkbenchTimelineItem>,
+    pub counts: WorkbenchTimelineCounts,
+}

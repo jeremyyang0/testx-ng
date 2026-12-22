@@ -1,0 +1,658 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { useVirtualizer } from '@tanstack/react-virtual'
+import { BookOpen, ChevronRight, Eye, FolderKanban, LoaderCircle, Search, X } from 'lucide-react'
+import { toast } from 'sonner'
+import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
+import { Input } from '@/components/ui/input'
+import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
+import { cn } from '@/lib/utils'
+import { formatFileSize, knowledgeApi } from './api'
+import { FileIcon, FolderIcon } from './file-icon'
+import { buildScopeFileTree, filterScopeFileTree, flattenScopeFiles } from './scope-tree'
+import type { KbDocumentRecord, KbScopeChip, KbTreeBaseNode, KbTreeSpaceNode } from './types'
+
+const SCOPE_LIMITS: Record<KbScopeChip['kind'], number> = {
+  space: 20,
+  kb: 20,
+  doc: 50,
+}
+
+const SCOPE_LIMIT_LABEL: Record<KbScopeChip['kind'], string> = {
+  space: '空间',
+  kb: '知识库',
+  doc: '文件',
+}
+
+const SCOPE_PREFIX: Record<KbScopeChip['kind'], string> = {
+  space: '空间',
+  kb: '知识库',
+  doc: '文件',
+}
+
+const ROW_HEIGHT = 34
+
+export function buildKnowledgeScopePayload(chips: KbScopeChip[]): Record<string, unknown> | undefined {
+  if (!chips.length) return undefined
+  const space_ids = chips.filter((c) => c.kind === 'space').map((c) => c.id)
+  const kb_ids = chips.filter((c) => c.kind === 'kb').map((c) => c.id)
+  const doc_ids = chips.filter((c) => c.kind === 'doc').map((c) => c.id)
+  return {
+    ...(space_ids.length ? { space_ids } : {}),
+    ...(kb_ids.length ? { kb_ids } : {}),
+    ...(doc_ids.length ? { doc_ids } : {}),
+    labels: chips.map((c) => `${SCOPE_PREFIX[c.kind]}：${c.label}`),
+  }
+}
+
+function toggleScopeChip(selected: KbScopeChip[], chip: KbScopeChip): KbScopeChip[] {
+  const exists = selected.some((c) => c.kind === chip.kind && c.id === chip.id)
+  if (exists) {
+    return selected.filter((c) => !(c.kind === chip.kind && c.id === chip.id))
+  }
+  const sameKindCount = selected.filter((c) => c.kind === chip.kind).length
+  const limit = SCOPE_LIMITS[chip.kind]
+  if (sameKindCount >= limit) {
+    toast.warning(`最多选择 ${limit} 个${SCOPE_LIMIT_LABEL[chip.kind]}`)
+    return selected
+  }
+  return [...selected, chip]
+}
+
+function ScopePanel({
+  title,
+  search,
+  onSearch,
+  placeholder,
+  onClose,
+  className,
+  footer,
+  testId,
+  children,
+}: {
+  title: string
+  search: string
+  onSearch: (value: string) => void
+  placeholder: string
+  onClose?: () => void
+  className?: string
+  footer?: ReactNode
+  testId?: string
+  children: ReactNode
+}) {
+  return (
+    <section
+      aria-label={title}
+      data-testid={testId}
+      className={cn(
+        'flex h-80 shrink-0 flex-col overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-lg',
+        className,
+      )}
+    >
+      <div className="flex items-center gap-1 border-b px-2.5 py-2">
+        <span className="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground" title={title}>
+          {title}
+        </span>
+        {onClose && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            className="size-5 text-muted-foreground"
+            aria-label={`关闭${title}`}
+            onClick={onClose}
+          >
+            <X className="size-3.5" />
+          </Button>
+        )}
+      </div>
+      <div className="border-b p-2">
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={search}
+            onChange={(e) => onSearch(e.target.value)}
+            placeholder={placeholder}
+            aria-label={placeholder}
+            className="h-7 pl-7 text-xs"
+          />
+        </div>
+      </div>
+      <div className="min-h-0 flex-1">{children}</div>
+      {footer}
+    </section>
+  )
+}
+
+/** 选项行：左侧复选框多选，不关闭弹层；右侧箭头展开下级卡片。 */
+function ScopeOption({
+  checked,
+  active,
+  icon,
+  label,
+  title,
+  count,
+  onToggle,
+  onExpand,
+  expandLabel,
+  extra,
+}: {
+  checked: boolean
+  active?: boolean
+  icon: ReactNode
+  label: string
+  title?: string
+  count?: string
+  onToggle: () => void
+  onExpand?: () => void
+  expandLabel?: string
+  extra?: ReactNode
+}) {
+  return (
+    <div
+      className={cn(
+        'group flex h-8 items-center gap-1 rounded-md pr-1 pl-2 text-xs transition-colors hover:bg-accent',
+        active && 'bg-accent/80 font-medium',
+      )}
+    >
+      <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-1">
+        <Checkbox checked={checked} onCheckedChange={() => onToggle()} aria-label={label} />
+        {icon}
+        <span className="min-w-0 flex-1 truncate" title={title || label}>
+          {label}
+        </span>
+      </label>
+      {count && <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{count}</span>}
+      {extra}
+      {onExpand && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+          aria-label={expandLabel || `展开 ${label}`}
+          onClick={onExpand}
+        >
+          <ChevronRight className="size-3.5" />
+        </Button>
+      )}
+    </div>
+  )
+}
+
+function ScopeList<T>({
+  items,
+  itemKey,
+  empty,
+  render,
+}: {
+  items: readonly T[]
+  itemKey: (item: T) => string
+  empty: string
+  render: (item: T) => ReactNode
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const virtualizer = useVirtualizer({
+    count: items.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => ROW_HEIGHT,
+    overscan: 8,
+    getItemKey: (index) => itemKey(items[index]),
+  })
+
+  if (!items.length) {
+    return <p className="px-3 py-8 text-center text-xs text-muted-foreground">{empty}</p>
+  }
+  return (
+    <div ref={scrollRef} className="h-full overflow-auto p-1">
+      <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+        {virtualizer.getVirtualItems().map((row) => (
+          <div
+            key={row.key}
+            className="absolute inset-x-0 top-0"
+            style={{ transform: `translateY(${row.start}px)` }}
+          >
+            {render(items[row.index])}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function FilePanel({
+  kb,
+  selectedDocIds,
+  onToggleDoc,
+  onPreviewDoc,
+  onClose,
+}: {
+  kb: KbTreeBaseNode
+  selectedDocIds: ReadonlySet<string>
+  onToggleDoc: (doc: KbDocumentRecord) => void
+  onPreviewDoc?: (doc: KbDocumentRecord) => void
+  onClose: () => void
+}) {
+  const [search, setSearch] = useState('')
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
+  const docsQ = useQuery({
+    queryKey: ['kb-picker-docs', kb.id],
+    queryFn: () => knowledgeApi.listDocuments(kb.id),
+    staleTime: 15_000,
+  })
+  const tree = useMemo(() => buildScopeFileTree(docsQ.data ?? []), [docsQ.data])
+  const filtered = useMemo(() => filterScopeFileTree(tree, search), [tree, search])
+  const rows = useMemo(
+    () => flattenScopeFiles(filtered, expanded, Boolean(search.trim())),
+    [filtered, expanded, search],
+  )
+
+  const toggleFolder = (key: string) =>
+    setExpanded((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+
+  return (
+    <ScopePanel
+      title={`${kb.name} · 文件`}
+      search={search}
+      onSearch={setSearch}
+      placeholder="搜索文件或路径"
+      onClose={onClose}
+      className="w-80"
+      testId="knowledge-scope-files-panel"
+    >
+      {docsQ.isPending ? (
+        <div className="flex h-full items-center justify-center gap-1.5 text-xs text-muted-foreground">
+          <LoaderCircle className="size-3.5 animate-spin" />
+          加载文件…
+        </div>
+      ) : docsQ.isError ? (
+        <p className="px-3 py-8 text-center text-xs text-destructive">
+          {(docsQ.error as Error)?.message || '加载文件失败'}
+        </p>
+      ) : (
+        <ScopeList
+          items={rows}
+          itemKey={(row) => row.key}
+          empty={search.trim() ? '没有匹配的文件' : '暂无文件'}
+          render={(row) => {
+            if (row.kind === 'folder') {
+              const isOpen = Boolean(search.trim()) || expanded.has(row.key)
+              return (
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  className="flex h-8 w-full items-center gap-1.5 rounded-md pr-2 text-left text-xs hover:bg-accent"
+                  style={{ paddingLeft: 8 + row.depth * 14 }}
+                  onClick={() => toggleFolder(row.key)}
+                >
+                  <ChevronRight
+                    className={cn(
+                      'size-3.5 shrink-0 text-muted-foreground transition-transform',
+                      isOpen && 'rotate-90',
+                    )}
+                  />
+                  <FolderIcon name={row.folder.name} open={isOpen} className="size-4 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate" title={row.folder.path}>
+                    {row.folder.name}
+                  </span>
+                  <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                    {row.folder.fileCount}
+                  </span>
+                </button>
+              )
+            }
+            const doc = row.doc
+            const checked = selectedDocIds.has(doc.id)
+            const pathTip = `${doc.relative_path || doc.file_name} (${formatFileSize(doc.file_size)})`
+            return (
+              <div
+                className="group flex h-8 items-center gap-1 rounded-md pr-1 text-xs hover:bg-accent"
+                style={{ paddingLeft: 8 + row.depth * 14 }}
+              >
+                <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 py-1">
+                  <Checkbox
+                    checked={checked}
+                    onCheckedChange={() => onToggleDoc(doc)}
+                    aria-label={doc.file_name}
+                  />
+                  <FileIcon fileName={doc.file_name} fileExt={doc.file_ext} className="size-4 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate" title={pathTip}>
+                    {doc.file_name}
+                  </span>
+                </label>
+                {onPreviewDoc && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    className="size-6 shrink-0 text-muted-foreground opacity-65 transition-opacity group-hover:opacity-100 hover:bg-background hover:text-primary"
+                    title={`预览 ${doc.file_name}`}
+                    aria-label={`预览 ${doc.file_name}`}
+                    data-testid={`scope-preview-doc-${doc.id}`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onPreviewDoc(doc)
+                    }}
+                  >
+                    <Eye className="size-3.5" />
+                  </Button>
+                )}
+              </div>
+            )
+          }}
+        />
+      )}
+    </ScopePanel>
+  )
+}
+
+export function KnowledgeScopeCards({
+  selected,
+  onChange,
+  onClose,
+  onPreviewDoc,
+  embedded = false,
+}: {
+  selected: KbScopeChip[]
+  onChange: (next: KbScopeChip[]) => void
+  onClose: () => void
+  onPreviewDoc?: (doc: KbDocumentRecord) => void
+  embedded?: boolean
+}) {
+  const treeQ = useQuery({
+    queryKey: ['kb-tree-picker'],
+    queryFn: knowledgeApi.getTree,
+    staleTime: 15_000,
+  })
+  const spaces: KbTreeSpaceNode[] = treeQ.data ?? []
+  const [spaceSearch, setSpaceSearch] = useState('')
+  const [kbSearch, setKbSearch] = useState('')
+  const [activeSpaceId, setActiveSpaceId] = useState<string | null>(null)
+  const [activeKbId, setActiveKbId] = useState<string | null>(null)
+
+  const selectedSpaces = useMemo(
+    () => new Set(selected.filter((c) => c.kind === 'space').map((c) => c.id)),
+    [selected],
+  )
+  const selectedKbs = useMemo(
+    () => new Set(selected.filter((c) => c.kind === 'kb').map((c) => c.id)),
+    [selected],
+  )
+  const selectedDocs = useMemo(
+    () => new Set(selected.filter((c) => c.kind === 'doc').map((c) => c.id)),
+    [selected],
+  )
+
+  const filteredSpaces = useMemo(() => {
+    const q = spaceSearch.trim().toLowerCase()
+    return q ? spaces.filter((s) => s.name.toLowerCase().includes(q)) : spaces
+  }, [spaces, spaceSearch])
+
+  const activeSpace = spaces.find((s) => s.id === activeSpaceId) ?? null
+  const filteredKbs = useMemo(() => {
+    const list = activeSpace?.bases ?? []
+    const q = kbSearch.trim().toLowerCase()
+    return q ? list.filter((b) => b.name.toLowerCase().includes(q)) : list
+  }, [activeSpace, kbSearch])
+  const activeKb = activeSpace?.bases.find((b) => b.id === activeKbId) ?? null
+
+  const openSpace = (spaceId: string) => {
+    setActiveSpaceId((cur) => (cur === spaceId ? null : spaceId))
+    setActiveKbId(null)
+    setKbSearch('')
+  }
+
+  return (
+    <div className={cn('flex items-end gap-2', !embedded && 'overflow-x-auto pb-0.5')}>
+      <ScopePanel
+        title="空间"
+        search={spaceSearch}
+        onSearch={setSpaceSearch}
+        placeholder="搜索空间"
+        className="w-60"
+        testId="knowledge-scope-spaces-panel"
+        footer={
+          embedded ? undefined : (
+            <div className="flex items-center justify-between gap-2 border-t px-2.5 py-1.5 text-xs">
+              <span className="text-muted-foreground">
+                {selected.length ? `已选 ${selected.length} 项` : '点击 > 展开下级'}
+              </span>
+              <div className="flex items-center gap-1">
+                {selected.length > 0 && (
+                  <Button type="button" variant="ghost" size="xs" onClick={() => onChange([])}>
+                    清空
+                  </Button>
+                )}
+                <Button type="button" size="xs" onClick={onClose}>
+                  完成
+                </Button>
+              </div>
+            </div>
+          )
+        }
+      >
+        {treeQ.isPending ? (
+          <div className="flex h-full items-center justify-center gap-1.5 text-xs text-muted-foreground">
+            <LoaderCircle className="size-3.5 animate-spin" />
+            加载知识库…
+          </div>
+        ) : treeQ.isError ? (
+          <p className="px-3 py-8 text-center text-xs text-destructive">
+            {(treeQ.error as Error)?.message || '加载失败'}
+          </p>
+        ) : (
+          <ScopeList
+            items={filteredSpaces}
+            itemKey={(s) => s.id}
+            empty={spaceSearch.trim() ? '没有匹配的空间' : '暂无可见空间'}
+            render={(space) => (
+              <ScopeOption
+                checked={selectedSpaces.has(space.id)}
+                active={activeSpace?.id === space.id}
+                icon={<FolderKanban className="size-3.5 shrink-0 text-primary/80" />}
+                label={space.name}
+                count={`${space.bases.length} 个库`}
+                onToggle={() =>
+                  onChange(toggleScopeChip(selected, { kind: 'space', id: space.id, label: space.name }))
+                }
+                onExpand={() => openSpace(space.id)}
+                expandLabel={`展开 ${space.name} 的知识库`}
+              />
+            )}
+          />
+        )}
+      </ScopePanel>
+
+      {activeSpace && (
+        <ScopePanel
+          title={`${activeSpace.name} · 知识库`}
+          search={kbSearch}
+          onSearch={setKbSearch}
+          placeholder="搜索知识库"
+          onClose={() => {
+            setActiveSpaceId(null)
+            setActiveKbId(null)
+          }}
+          className="w-60"
+          testId="knowledge-scope-bases-panel"
+        >
+          <ScopeList
+            items={filteredKbs}
+            itemKey={(kb) => kb.id}
+            empty={kbSearch.trim() ? '没有匹配的知识库' : '暂无知识库'}
+            render={(kb) => (
+              <ScopeOption
+                checked={selectedKbs.has(kb.id)}
+                active={activeKb?.id === kb.id}
+                icon={<BookOpen className="size-3.5 shrink-0 text-primary/80" />}
+                label={kb.name}
+                count={`${kb.doc_count} 个文件`}
+                onToggle={() =>
+                  onChange(
+                    toggleScopeChip(selected, {
+                      kind: 'kb',
+                      id: kb.id,
+                      label: kb.name,
+                      sublabel: activeSpace.name,
+                    }),
+                  )
+                }
+                onExpand={
+                  kb.doc_count > 0
+                    ? () => setActiveKbId((cur) => (cur === kb.id ? null : kb.id))
+                    : undefined
+                }
+                expandLabel={`展开 ${kb.name} 的文件`}
+              />
+            )}
+          />
+        </ScopePanel>
+      )}
+
+      {activeKb && (
+        <FilePanel
+          key={activeKb.id}
+          kb={activeKb}
+          selectedDocIds={selectedDocs}
+          onToggleDoc={(doc) =>
+            onChange(
+              toggleScopeChip(selected, {
+                kind: 'doc',
+                id: doc.id,
+                label: doc.file_name,
+                sublabel: activeKb.name,
+                fileExt: doc.file_ext,
+              }),
+            )
+          }
+          onPreviewDoc={onPreviewDoc}
+          onClose={() => setActiveKbId(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+/**
+ * 与老版 TestX 对齐的 `@` 三级联知识范围选择器（空间 → 知识库 → 文件目录树），
+ * 支持每个文件展示官方 VS Code 文件图标，并可直接点击预览图标打开文档预览弹窗。
+ */
+export function KnowledgeScopePicker({
+  open,
+  selected,
+  onOpenChange,
+  onChange,
+  onReturnFocus,
+  onPreviewDoc,
+}: {
+  open: boolean
+  selected: KbScopeChip[]
+  onOpenChange: (open: boolean) => void
+  onChange: (next: KbScopeChip[]) => void
+  onReturnFocus?: () => void
+  onPreviewDoc?: (doc: KbDocumentRecord) => void
+}) {
+  const close = () => {
+    onOpenChange(false)
+    requestAnimationFrame(() => onReturnFocus?.())
+  }
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        onOpenChange(next)
+        if (!next) requestAnimationFrame(() => onReturnFocus?.())
+      }}
+    >
+      <PopoverAnchor className="pointer-events-none absolute inset-x-0 top-0 h-0" />
+      <PopoverContent
+        side="top"
+        align="start"
+        sideOffset={8}
+        data-testid="knowledge-scope-picker"
+        onCloseAutoFocus={(e) => e.preventDefault()}
+        className="w-auto max-w-[calc(100vw-2rem)] border-0 bg-transparent p-0 shadow-none ring-0"
+      >
+        {open && (
+          <KnowledgeScopeCards
+            selected={selected}
+            onChange={onChange}
+            onClose={close}
+            onPreviewDoc={(doc) => {
+              onOpenChange(false)
+              onPreviewDoc?.(doc)
+            }}
+          />
+        )}
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+/** 输入框上方已选知识范围标签条（与老版 TestX 对齐：空间 / 知识库 / 文件，文件支持点击直接预览）。 */
+export function KnowledgeScopeChips({
+  chips,
+  onRemove,
+  onPreviewDoc,
+}: {
+  chips: KbScopeChip[]
+  onRemove: (kind: KbScopeChip['kind'], id: string) => void
+  onPreviewDoc?: (chip: KbScopeChip) => void
+}) {
+  if (!chips.length) return null
+  return (
+    <div
+      className="flex flex-wrap items-center gap-1.5 px-3 pt-2"
+      aria-label="已选知识范围"
+      data-testid="knowledge-scope-chips"
+    >
+      {chips.map((chip) => {
+        const displayText = `${SCOPE_PREFIX[chip.kind]}：${chip.label}`
+        return (
+          <span
+            key={`${chip.kind}:${chip.id}`}
+            data-testid="knowledge-scope-chip"
+            className="inline-flex max-w-full items-center gap-1.5 rounded-md border bg-muted/70 py-0.5 pr-1 pl-2 text-xs text-foreground/90"
+          >
+            {chip.kind === 'space' ? (
+              <FolderKanban className="size-3.5 shrink-0 text-primary/80" />
+            ) : chip.kind === 'kb' ? (
+              <BookOpen className="size-3.5 shrink-0 text-primary/80" />
+            ) : (
+              <FileIcon fileName={chip.label} fileExt={chip.fileExt} className="size-3.5 shrink-0" />
+            )}
+            {chip.kind === 'doc' && onPreviewDoc ? (
+              <button
+                type="button"
+                className="max-w-52 truncate text-left hover:text-primary hover:underline"
+                title={`点击预览 ${chip.label}`}
+                onClick={() => onPreviewDoc(chip)}
+              >
+                {displayText}
+              </button>
+            ) : (
+              <span className="max-w-52 truncate" title={displayText}>
+                {displayText}
+              </span>
+            )}
+            <button
+              type="button"
+              aria-label={`移除 ${displayText}`}
+              className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+              onClick={() => onRemove(chip.kind, chip.id)}
+            >
+              <X className="size-3" />
+            </button>
+          </span>
+        )
+      })}
+    </div>
+  )
+}

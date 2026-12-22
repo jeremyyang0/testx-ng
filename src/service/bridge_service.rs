@@ -18,6 +18,13 @@ use crate::store::Store;
 
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
+/// 目标机 PZAgent 上报的内置 RFB 控制台运行时元数据（仅存内存，严禁暴露给前端或落明文库）。
+#[derive(Debug, Clone, Default)]
+pub struct AgentConsoleMeta {
+    pub rfb_available: bool,
+    pub console_token: String,
+}
+
 /// BridgeService 负责项目/任务基础操作、机器注册心跳与 PZAgent 生命周期接收（含平台原生 xrun 租约回收）。
 pub struct BridgeService {
     repo: Arc<dyn Store>,
@@ -27,6 +34,7 @@ pub struct BridgeService {
     hci_wake: RwLock<Option<WakeFn>>,
     hci_clone: RwLock<Option<Arc<CloneService>>>,
     log_streams: RwLock<HashMap<String, broadcast::Sender<domain::LogBatch>>>,
+    agent_console_meta: RwLock<HashMap<String, AgentConsoleMeta>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,7 +133,46 @@ impl BridgeService {
             hci_wake: RwLock::new(None),
             hci_clone: RwLock::new(None),
             log_streams: RwLock::new(HashMap::new()),
+            agent_console_meta: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// 记录 PZAgent 通过注册/心跳同步的内置 RFB 可用性与鉴权票据（仅存于服务端内存）。
+    pub fn update_agent_console_meta(
+        &self,
+        machine_code: &str,
+        rfb_available: bool,
+        console_token: &str,
+    ) {
+        let code = machine_code.trim();
+        if code.is_empty() {
+            return;
+        }
+        let mut map = self.agent_console_meta.write().unwrap();
+        if !rfb_available {
+            map.insert(
+                code.to_string(),
+                AgentConsoleMeta {
+                    rfb_available: false,
+                    console_token: String::new(),
+                },
+            );
+            return;
+        }
+        let token = console_token.trim();
+        let entry = map.entry(code.to_string()).or_default();
+        entry.rfb_available = true;
+        if !token.is_empty() {
+            entry.console_token = token.to_string();
+        }
+    }
+
+    pub fn get_agent_console_meta(&self, machine_code: &str) -> Option<AgentConsoleMeta> {
+        self.agent_console_meta
+            .read()
+            .unwrap()
+            .get(machine_code.trim())
+            .cloned()
     }
 
     /// 订阅指定任务的实时日志广播通道（用于 SSE 毫秒级直推）。
@@ -612,6 +659,7 @@ impl BridgeService {
             .await
             .ok()
             .flatten();
+        let console_meta = self.agent_console_meta.read().unwrap().clone();
 
         let out = list
             .into_iter()
@@ -629,6 +677,12 @@ impl BridgeService {
                 m.agent_arch_norm = upd.normalized_arch;
                 m.agent_update_status = upd.update_state;
                 m.latest_agent_version = upd.target_version;
+                m.agent_rfb_available = m.agent_status == "online"
+                    && !m.advertise_host.trim().is_empty()
+                    && m.api_port > 0
+                    && console_meta
+                        .get(&m.machine_code)
+                        .is_some_and(|meta| meta.rfb_available);
                 m
             })
             .collect();

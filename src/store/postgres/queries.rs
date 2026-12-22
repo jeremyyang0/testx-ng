@@ -79,6 +79,11 @@ fn push_task_filters<'a>(qb: &mut QueryBuilder<'a, Postgres>, query: &'a domain:
         qb.push(" AND t.project_id = ");
         qb.push_bind(pid);
     }
+    let tid = query.template_id.trim();
+    if !tid.is_empty() && tid != "__all__" {
+        qb.push(" AND t.template_id = ");
+        qb.push_bind(tid);
+    }
     let st = query.status.trim();
     if !st.is_empty() && st != "__all__" {
         qb.push(" AND t.status = ");

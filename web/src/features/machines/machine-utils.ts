@@ -20,6 +20,10 @@ export function isHCIManaged(m: Machine): boolean {
   return Boolean(m.hci_cluster_id && m.hci_vm_id)
 }
 
+export function canOpenMachineConsole(m: Machine): boolean {
+  return isHCIManaged(m) || (m.agent_status === 'online' && Boolean(m.agent_rfb_available))
+}
+
 export function isManagedStopped(m: Machine): boolean {
   return isHCIManaged(m) && m.hci_power_state === 'stopped' && m.agent_status !== 'online'
 }

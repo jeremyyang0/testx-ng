@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { LoaderCircle, Plus, RefreshCw, X } from 'lucide-react'
+import { BookmarkPlus, LoaderCircle, Plus, RefreshCw, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import type {
@@ -14,6 +14,7 @@ import type {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -40,6 +41,7 @@ import {
 export interface RunnerFormSubmitPayload {
   name: string
   description: string
+  template_id?: string
   project_id: string
   branch: string
   parallelism: number
@@ -114,6 +116,8 @@ export function RunnerForm({
   machines,
   templates = [],
   submitting = false,
+  canSaveTemplate = false,
+  onSaveAsTemplate,
   onCancel,
   onSubmit,
 }: {
@@ -124,12 +128,24 @@ export function RunnerForm({
   machines: Machine[]
   templates?: TaskTemplate[]
   submitting?: boolean
+  canSaveTemplate?: boolean
+  onSaveAsTemplate?: (payload: RunnerFormSubmitPayload) => Promise<TaskTemplate | void>
   onCancel: () => void
   onSubmit: (payload: RunnerFormSubmitPayload) => Promise<void> | void
 }) {
   const isTemplate = mode === 'template'
   const queryClient = useQueryClient()
   const [activeTab, setActiveTab] = useState<'basic' | 'execution' | 'schedule'>('basic')
+
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>('')
+  const [saveTplOpen, setSaveTplOpen] = useState(false)
+  const [saveTplName, setSaveTplName] = useState('')
+  const [saveTplDesc, setSaveTplDesc] = useState('')
+  const [saveTplScheduleType, setSaveTplScheduleType] = useState<TemplateScheduleType>('none')
+  const [saveTplInterval, setSaveTplInterval] = useState(60)
+  const [saveTplCronExpr, setSaveTplCronExpr] = useState('0 2 * * *')
+  const [saveTplCronEnabled, setSaveTplCronEnabled] = useState(false)
+  const [savingTpl, setSavingTpl] = useState(false)
 
   const [name, setName] = useState(initial?.name || '')
   const [description, setDescription] = useState(initial?.description || '')
@@ -304,8 +320,13 @@ export function RunnerForm({
   }
 
   const applyTemplate = (tplId: string) => {
+    if (tplId === '__none__') {
+      setSelectedTemplateId('')
+      return
+    }
     const tpl = templates.find((t) => t.id === tplId)
     if (!tpl) return
+    setSelectedTemplateId(tpl.id)
     setName(`${tpl.name} (${new Date().toLocaleTimeString('zh-CN', { hour12: false })})`)
     setDescription(tpl.description || '')
     setProjectId(tpl.project_id)
@@ -326,6 +347,101 @@ export function RunnerForm({
     setExtraCLIArgs(tpl.extra_cli_args || '')
     setFwParams(resolveInitialParams(tpl, projects, frameworks))
     toast.success(`已载入模板「${tpl.name}」`)
+  }
+
+  const buildPayload = (overrides?: Partial<RunnerFormSubmitPayload>): RunnerFormSubmitPayload => {
+    const compactedParams = compactFrameworkParams(selectedFramework?.params, fwParams)
+    if (requireScreen) {
+      compactedParams.require_screen = true
+    }
+    return {
+      name: name.trim(),
+      description: description.trim(),
+      template_id: !isTemplate && selectedTemplateId ? selectedTemplateId : undefined,
+      project_id: projectId,
+      branch: branch.trim(),
+      parallelism: canDistributed ? Math.max(1, parallelism) : 1,
+      preferred_machine_code: preferredMachine.trim(),
+      target_os_types: selectedOS,
+      require_screen: requireScreen,
+      timeout_seconds: Math.max(0, Number(timeoutSeconds) || 0),
+      priority: Math.min(10, Math.max(1, Math.trunc(Number(priority) || 1))),
+      params: compactedParams,
+      extra_cli_args: extraCLIArgs.trim(),
+      setup_script: setupScript.trim(),
+      setup_shell: setupShell === 'auto' ? '' : setupShell,
+      setup_env: envEntriesToRecord(setupEnv),
+      teardown_script: teardownScript.trim(),
+      teardown_shell: teardownShell === 'auto' ? '' : teardownShell,
+      teardown_env: envEntriesToRecord(teardownEnv),
+      schedule_type: isTemplate ? scheduleType : 'none',
+      interval_minutes: isTemplate && scheduleType === 'interval' ? Math.max(1, intervalMinutes) : 0,
+      cron_expr: isTemplate && scheduleType === 'cron' ? cronExpr.trim() : '',
+      cron_enabled: isTemplate && scheduleType !== 'none' ? cronEnabled : false,
+      ...overrides,
+    }
+  }
+
+  const openSaveAsTemplate = () => {
+    if (!projectId) {
+      setActiveTab('basic')
+      toast.error('请先选择所属项目再保存为模板')
+      return
+    }
+    const missingErr = validateFrameworkParams(selectedFramework?.params, fwParams)
+    if (missingErr) {
+      setActiveTab('execution')
+      toast.error(missingErr)
+      return
+    }
+    const stripped = name.trim().replace(/\s*\(\d{2}:\d{2}(:\d{2})?\)\s*$/, '')
+    setSaveTplName(stripped || `${selectedProject?.name || '测试'} 执行模板`)
+    setSaveTplDesc(description.trim())
+    setSaveTplScheduleType('none')
+    setSaveTplInterval(60)
+    setSaveTplCronExpr('0 2 * * *')
+    setSaveTplCronEnabled(false)
+    setSaveTplOpen(true)
+  }
+
+  const confirmSaveAsTemplate = async () => {
+    if (!onSaveAsTemplate) return
+    if (!saveTplName.trim()) {
+      toast.error('请填写模板名称')
+      return
+    }
+    if (saveTplCronEnabled && saveTplScheduleType === 'none') {
+      toast.error('启用定时前请选择触发方式')
+      return
+    }
+    if (saveTplScheduleType === 'interval' && (!Number.isInteger(saveTplInterval) || saveTplInterval < 1)) {
+      toast.error('间隔分钟必须为 >= 1 的整数')
+      return
+    }
+    if (saveTplScheduleType === 'cron' && saveTplCronExpr.trim().split(/\s+/).length !== 5) {
+      toast.error('请输入标准 5 段 Cron 表达式（分 时 日 月 周）')
+      return
+    }
+    setSavingTpl(true)
+    try {
+      const created = await onSaveAsTemplate(
+        buildPayload({
+          name: saveTplName.trim(),
+          description: saveTplDesc.trim(),
+          template_id: undefined,
+          schedule_type: saveTplScheduleType,
+          interval_minutes: saveTplScheduleType === 'interval' ? Math.max(1, saveTplInterval) : 0,
+          cron_expr: saveTplScheduleType === 'cron' ? saveTplCronExpr.trim() : '',
+          cron_enabled: saveTplScheduleType !== 'none' ? saveTplCronEnabled : false,
+        }),
+      )
+      if (created?.id) {
+        setSelectedTemplateId(created.id)
+      }
+      setSaveTplOpen(false)
+    } finally {
+      setSavingTpl(false)
+    }
   }
 
   const handleSave = async () => {
@@ -363,35 +479,7 @@ export function RunnerForm({
       }
     }
 
-    const compactedParams = compactFrameworkParams(selectedFramework?.params, fwParams)
-    if (requireScreen) {
-      compactedParams.require_screen = true
-    }
-
-    await onSubmit({
-      name: name.trim(),
-      description: description.trim(),
-      project_id: projectId,
-      branch: branch.trim(),
-      parallelism: canDistributed ? Math.max(1, parallelism) : 1,
-      preferred_machine_code: preferredMachine.trim(),
-      target_os_types: selectedOS,
-      require_screen: requireScreen,
-      timeout_seconds: Math.max(0, Number(timeoutSeconds) || 0),
-      priority: Math.min(10, Math.max(1, Math.trunc(Number(priority) || 1))),
-      params: compactedParams,
-      extra_cli_args: extraCLIArgs.trim(),
-      setup_script: setupScript.trim(),
-      setup_shell: setupShell === 'auto' ? '' : setupShell,
-      setup_env: envEntriesToRecord(setupEnv),
-      teardown_script: teardownScript.trim(),
-      teardown_shell: teardownShell === 'auto' ? '' : teardownShell,
-      teardown_env: envEntriesToRecord(teardownEnv),
-      schedule_type: isTemplate ? scheduleType : 'none',
-      interval_minutes: isTemplate && scheduleType === 'interval' ? Math.max(1, intervalMinutes) : 0,
-      cron_expr: isTemplate && scheduleType === 'cron' ? cronExpr.trim() : '',
-      cron_enabled: isTemplate && scheduleType !== 'none' ? cronEnabled : false,
-    })
+    await onSubmit(buildPayload())
   }
 
   return (
@@ -409,21 +497,42 @@ export function RunnerForm({
 
         {/* Tab 1: 基本信息 */}
         <TabsContent value="basic" className="mt-3 flex-1 space-y-4 overflow-y-auto pr-1">
-          {!isTemplate && templates.length > 0 && (
-            <div className="space-y-1.5">
-              <Label>快速载入模板（可选）</Label>
-              <Select onValueChange={applyTemplate}>
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="选择一个已有执行模板自动填充..." />
-                </SelectTrigger>
-                <SelectContent>
-                  {templates.map((tpl) => (
-                    <SelectItem key={tpl.id} value={tpl.id}>
-                      {tpl.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+          {!isTemplate && (
+            <div className="space-y-1.5 rounded-lg border bg-muted/25 p-3" data-testid="runner-template-picker">
+              <div className="flex items-center justify-between gap-2">
+                <Label className="inline-flex items-center gap-1.5 text-xs font-medium">
+                  从模板加载（可选）
+                  <HelpTip content="选择模板后会自动填充项目、机器、框架参数与脚本配置，并在创建任务时关联该模板，便于后续按模板筛选执行记录。" />
+                </Label>
+                {selectedTemplateId && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTemplateId('')}
+                    className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+                  >
+                    取消模板关联
+                  </button>
+                )}
+              </div>
+              {templates.length > 0 ? (
+                <Select value={selectedTemplateId || '__none__'} onValueChange={applyTemplate}>
+                  <SelectTrigger className="w-full bg-background" data-testid="runner-template-select">
+                    <SelectValue placeholder="选择一个已有执行模板自动填充..." />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none__">不使用模板（空白配置）</SelectItem>
+                    {templates.map((tpl) => (
+                      <SelectItem key={tpl.id} value={tpl.id}>
+                        {tpl.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  暂无已有模板，填写下方配置后可点击底部「保存为模板」以便复用。
+                </p>
+              )}
             </div>
           )}
 
@@ -836,14 +945,125 @@ export function RunnerForm({
         )}
       </Tabs>
 
-      <div className="mt-4 flex justify-end gap-2 border-t pt-3">
-        <Button type="button" variant="outline" onClick={onCancel}>
-          取消
-        </Button>
-        <Button type="button" onClick={() => void handleSave()} disabled={submitting}>
-          {submitting ? '提交中...' : isTemplate ? '保存模板' : '创建任务'}
-        </Button>
+      <div className="mt-4 flex items-center justify-between gap-2 border-t pt-3">
+        <div>
+          {!isTemplate && canSaveTemplate && onSaveAsTemplate && (
+            <Button
+              type="button"
+              variant="outline"
+              data-testid="runner-save-as-template-btn"
+              onClick={openSaveAsTemplate}
+              disabled={submitting || savingTpl}
+            >
+              <BookmarkPlus className="mr-1.5 size-4" />
+              保存为模板
+            </Button>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <Button type="button" variant="outline" onClick={onCancel}>
+            取消
+          </Button>
+          <Button type="button" onClick={() => void handleSave()} disabled={submitting}>
+            {submitting ? '提交中...' : isTemplate ? '保存模板' : '创建任务'}
+          </Button>
+        </div>
       </div>
+
+      <Dialog open={saveTplOpen} onOpenChange={setSaveTplOpen}>
+        <DialogContent className="sm:max-w-md" data-testid="save-as-template-dialog">
+          <DialogHeader>
+            <DialogTitle>保存为任务模板</DialogTitle>
+            <DialogDescription className="text-xs">
+              将当前项目、机器拓扑、框架参数及前后置脚本保存为可复用模板，并自动关联本次执行。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-1">
+            <div className="space-y-1.5">
+              <Label>
+                模板名称 <span className="text-destructive">*</span>
+              </Label>
+              <Input
+                value={saveTplName}
+                onChange={(e) => setSaveTplName(e.target.value)}
+                placeholder="例如：核心回归-每日凌晨"
+                data-testid="save-tpl-name-input"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label>模板描述（可选）</Label>
+              <Textarea
+                rows={2}
+                value={saveTplDesc}
+                onChange={(e) => setSaveTplDesc(e.target.value)}
+                placeholder="补充模板适用场景或回归范围"
+                className="text-xs"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label>定时触发（可选）</Label>
+              <Select
+                value={saveTplScheduleType}
+                onValueChange={(v) => {
+                  const next = v as TemplateScheduleType
+                  setSaveTplScheduleType(next)
+                  if (next === 'none') setSaveTplCronEnabled(false)
+                }}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">手动触发</SelectItem>
+                  <SelectItem value="interval">固定间隔（分钟）</SelectItem>
+                  <SelectItem value="cron">Cron 表达式（5 段）</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            {saveTplScheduleType === 'interval' && (
+              <div className="space-y-1.5">
+                <Label>间隔分钟</Label>
+                <Input
+                  type="number"
+                  min={1}
+                  value={saveTplInterval}
+                  onChange={(e) => setSaveTplInterval(Math.max(1, Number(e.target.value) || 1))}
+                />
+              </div>
+            )}
+            {saveTplScheduleType === 'cron' && (
+              <div className="space-y-1.5">
+                <Label>Cron 表达式</Label>
+                <Input
+                  value={saveTplCronExpr}
+                  onChange={(e) => setSaveTplCronExpr(e.target.value)}
+                  placeholder="0 2 * * *"
+                  className="font-mono"
+                />
+              </div>
+            )}
+            {saveTplScheduleType !== 'none' && (
+              <div className="flex items-center justify-between rounded-lg border px-3 py-2">
+                <span className="text-xs font-medium">保存后立即启用定时调度</span>
+                <Switch checked={saveTplCronEnabled} onCheckedChange={setSaveTplCronEnabled} />
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setSaveTplOpen(false)}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              data-testid="save-tpl-confirm-btn"
+              disabled={savingTpl}
+              onClick={() => void confirmSaveAsTemplate()}
+            >
+              {savingTpl ? '保存中...' : '确认保存模板'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <EnvPopupDialog
         open={Boolean(envTarget)}

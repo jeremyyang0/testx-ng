@@ -144,6 +144,8 @@ async fn main() {
         hci: Some(Arc::clone(&hci_svc)),
         credentials: Some(Arc::clone(&cred_svc)),
         http_client: None,
+        ai_service_url: cfg.ai_service_url.clone(),
+        ai_internal_token: cfg.ai_internal_token.clone(),
     }) {
         Ok(b) => Arc::new(b),
         Err(err) => {

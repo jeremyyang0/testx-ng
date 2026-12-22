@@ -20,7 +20,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { HelpTip } from '@/shared/help-tip'
 import { StatusBadge } from '@/shared/status-badge'
-import { HCI_POWER_STATE_LABELS, isHCIManaged, machineDisplayName } from './machine-utils'
+import { useConsoleTabs } from './console-tabs-context'
+import { HCI_POWER_STATE_LABELS, canOpenMachineConsole, isHCIManaged, machineDisplayName } from './machine-utils'
 
 export function MachineDetailDrawer({
   machine,
@@ -33,6 +34,7 @@ export function MachineDetailDrawer({
 }) {
   const qc = useQueryClient()
   const { can } = useAuth()
+  const { openTab } = useConsoleTabs()
   const canEdit = can('put/api/v1/machines/{machine_code}')
   const canBindHCI = can('put/api/v1/machines/{machine_code}/hci-binding')
   const canPowerOn = can('post/api/v1/machines/{machine_code}/power-on')
@@ -232,6 +234,25 @@ export function MachineDetailDrawer({
                   <span className="text-muted-foreground">MAC 地址：</span>
                   <span className="font-mono">{(machine.mac_addresses || []).join(', ') || machine.mac_address || '-'}</span>
                 </div>
+                {canConsole && canOpenMachineConsole(machine) && (
+                  <div className="col-span-2 flex items-center justify-between border-t pt-2">
+                    <span className="text-muted-foreground">
+                      远程桌面：{isHCIManaged(machine) ? '超融合 / Agent RFB' : 'PZAgent 内置 RFB'}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-xs"
+                      onClick={() => {
+                        openTab({ machineCode: machine.machine_code, label: machineDisplayName(machine) })
+                        onClose()
+                      }}
+                    >
+                      <MonitorPlay className="mr-1 size-3.5" /> 打开远程控制台
+                    </Button>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-3">
@@ -312,14 +333,16 @@ export function MachineDetailDrawer({
                   )}
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
                     {canConsole && (
-                      <Button size="sm" variant="default" asChild>
-                        <a
-                          href={`/test/machines/${encodeURIComponent(machine.machine_code)}/console`}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          <MonitorPlay className="mr-1 size-3.5" /> 远程控制台
-                        </a>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        onClick={() => {
+                          openTab({ machineCode: machine.machine_code, label: machineDisplayName(machine) })
+                          onClose()
+                        }}
+                      >
+                        <MonitorPlay className="mr-1 size-3.5" /> 远程控制台
                       </Button>
                     )}
                     {canPowerOn && (

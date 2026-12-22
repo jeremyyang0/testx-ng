@@ -78,6 +78,8 @@ async fn test_registry_security_and_uniqueness_invariants() {
         hci: None,
         credentials: None,
         http_client: None,
+        ai_service_url: "http://127.0.0.1:8091".to_string(),
+        ai_internal_token: "test-tok".to_string(),
     })
     .expect("Bus::new_registry");
 
@@ -302,6 +304,7 @@ async fn test_machine_exec_command_against_fake_pzagent() {
         hci: None,
         credentials: None,
         http_client: Some(fake_agent.client.clone()),
+        ..Default::default()
     })
     .expect("Bus::new_registry");
 

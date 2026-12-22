@@ -43,6 +43,10 @@ pub struct MachineRegisterRequest {
     pub mac_address: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mac_addresses: Vec<String>,
+    #[serde(default)]
+    pub rfb_available: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub console_token: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -82,6 +86,10 @@ pub struct MachineHeartbeatRequest {
     pub mac_addresses: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub resources: domain::MachineResources,
+    #[serde(default)]
+    pub rfb_available: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub console_token: String,
     #[serde(default)]
     pub timestamp: Option<DateTime<Utc>>,
 }
@@ -394,8 +402,10 @@ async fn register_machine(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<MachineRegisterRequest>,
 ) -> ApiResult<Json<MachineRegisterResponse>> {
-    let m = state
-        .bridge()?
+    let rfb_available = body.rfb_available;
+    let console_token = body.console_token;
+    let bridge = state.bridge()?;
+    let m = bridge
         .register_machine(domain::Machine {
             machine_code: body.machine_code,
             protocol_version: body.protocol_version,
@@ -414,6 +424,7 @@ async fn register_machine(
         })
         .await
         .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
+    bridge.update_agent_console_meta(&m.machine_code, rfb_available, &console_token);
     Ok(Json(MachineRegisterResponse {
         machine_code: m.machine_code,
         config_version: 1,
@@ -434,8 +445,10 @@ async fn machine_heartbeat(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<MachineHeartbeatRequest>,
 ) -> ApiResult<Json<MachineHeartbeatResponse>> {
-    let (_, cancel_ids) = state
-        .bridge()?
+    let rfb_available = body.rfb_available;
+    let console_token = body.console_token;
+    let bridge = state.bridge()?;
+    let (m, cancel_ids) = bridge
         .machine_heartbeat(domain::Machine {
             machine_code: body.machine_code,
             protocol_version: body.protocol_version,
@@ -456,6 +469,7 @@ async fn machine_heartbeat(
         })
         .await
         .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
+    bridge.update_agent_console_meta(&m.machine_code, rfb_available, &console_token);
     Ok(Json(MachineHeartbeatResponse {
         ok: true,
         cancel_execution_ids: cancel_ids,

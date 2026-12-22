@@ -33,8 +33,8 @@ pub use allure_server::{aggregate_shards_to_allure_server, AllureServerOutcome};
 pub use analytics_service::AnalyticsService;
 pub use auth_service::{AuthClaims, AuthService};
 pub use bridge_service::{
-    BatchEditMachinesInput, BatchEditResultItem, BridgeService, CreateTaskInput, LifecycleInput,
-    UpdateMachineInput,
+    AgentConsoleMeta, BatchEditMachinesInput, BatchEditResultItem, BridgeService, CreateTaskInput,
+    LifecycleInput, UpdateMachineInput,
 };
 pub use credential_service::{inject_credentials_into_repo_url, CredentialService};
 pub use dispatcher::{build_bridge_execution_payload, Dispatcher};

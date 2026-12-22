@@ -348,6 +348,7 @@ pub struct TaskPageQuery {
     pub page: usize,
     pub page_size: usize,
     pub project_id: String,
+    pub template_id: String,
     pub status: String,
     pub failure_status: String,
     pub keyword: String,

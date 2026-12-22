@@ -217,6 +217,10 @@ pub trait Store: Send + Sync + 'static {
     async fn get_allocation(&self, id: &str) -> StoreResult<domain::Allocation>;
     async fn update_allocation(&self, alloc: domain::Allocation) -> StoreResult<()>;
     async fn list_allocations_by_task(&self, task_id: &str) -> StoreResult<Vec<domain::Allocation>>;
+    async fn list_allocations_by_tasks(
+        &self,
+        task_ids: &[String],
+    ) -> StoreResult<Vec<domain::Allocation>>;
     async fn list_active_allocations(&self) -> StoreResult<Vec<domain::Allocation>>;
 
     // Tasks, Cases & Platform-Native xrun Queue

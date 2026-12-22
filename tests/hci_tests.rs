@@ -304,7 +304,7 @@ async fn test_console_proxy_html_rewrite_and_readonly_guard() {
 
     // 任务运行中打开控制台 -> 默认自动进入观摩只读模式，并写入 120s 活跃保护锁
     let res = hci_svc
-        .open_machine_console("m-run", "user-1", true, None)
+        .open_machine_console("m-run", "user-1", true, None, None, None)
         .await
         .expect("open_machine_console");
     assert_eq!(res.status, "ready");

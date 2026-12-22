@@ -961,6 +961,26 @@ impl Store for PostgresStore {
         rows.iter().map(scan_allocation_row).collect()
     }
 
+    async fn list_allocations_by_tasks(
+        &self,
+        task_ids: &[String],
+    ) -> StoreResult<Vec<domain::Allocation>> {
+        if task_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT id, task_id, machine_code, role, status, agent_url, batches_completed, failure_reason, allocated_at, joined_at, released_at
+            FROM task_machine_allocations WHERE task_id = ANY($1) ORDER BY allocated_at ASC
+            "#,
+        )
+        .bind(task_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        rows.iter().map(scan_allocation_row).collect()
+    }
+
     async fn list_active_allocations(&self) -> StoreResult<Vec<domain::Allocation>> {
         let rows = sqlx::query(
             r#"

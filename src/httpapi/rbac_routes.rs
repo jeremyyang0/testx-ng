@@ -61,10 +61,11 @@ pub async fn auth_middleware(
 
     let is_self_auth_api = p == "/api/v1/auth/profile"
         || p == "/api/v1/auth/password"
+        || p == "/api/v1/auth/users/search"
         || p == "/api/v1/machines/favorites"
         || (p.starts_with("/api/v1/machines/") && p.ends_with("/favorite"));
     let is_command_bus_api = p == "/api/v1/commands" || p.starts_with("/api/v1/commands/");
-    let is_ai_api = p.starts_with("/api/v1/ai/");
+    let is_ai_api = p.starts_with("/api/v1/ai/") || p.starts_with("/api/v1/knowledge/");
 
     // 1. 携带 Token 时：无论是否开启 TESTX_AUTH_ENABLED，均严格校验 JWT 与 Casbin 策略
     if !token.is_empty() {
@@ -152,6 +153,7 @@ pub fn collect_managed_apis(openapi: &OpenApi) -> Vec<domain::APIRoute> {
         if !p.starts_with("/api/v1/")
             || p.starts_with("/api/v1/auth/")
             || p.starts_with("/api/v1/ai/")
+            || p.starts_with("/api/v1/knowledge/")
             || p.starts_with("/api/v1/open/")
             || p.starts_with("/api/v1/agent/")
             || p.starts_with("/api/v1/machines/console-proxy/")
@@ -607,12 +609,67 @@ async fn auth_change_password(
     }))
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UserCandidateItem {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub is_superuser: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UserCandidateSearchResponse {
+    pub items: Vec<UserCandidateItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserSearchQuery {
+    #[serde(default)]
+    keyword: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/users/search",
+    operation_id = "auth-search-users",
+    summary = "按关键字检索活跃用户精简列表（供知识库成员授权使用）",
+    tag = "Auth",
+    responses((status = 200, body = UserCandidateSearchResponse))
+)]
+async fn auth_search_users(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<UserSearchQuery>,
+) -> ApiResult<Json<UserCandidateSearchResponse>> {
+    let rbac = state.rbac()?;
+    let kw = q.keyword.trim().to_ascii_lowercase();
+    let users = rbac.list_users().await.map_err(map_rbac_error)?;
+    let items: Vec<UserCandidateItem> = users
+        .into_iter()
+        .filter(|u| u.is_active)
+        .filter(|u| {
+            kw.is_empty()
+                || u.username.to_ascii_lowercase().contains(&kw)
+                || u.display_name.to_ascii_lowercase().contains(&kw)
+                || u.id.to_ascii_lowercase().contains(&kw)
+        })
+        .take(50)
+        .map(|u| UserCandidateItem {
+            id: u.id,
+            username: u.username,
+            display_name: u.display_name,
+            is_superuser: u.is_superuser,
+        })
+        .collect();
+    Ok(Json(UserCandidateSearchResponse { items }))
+}
+
 pub fn auth_openapi_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(auth_login))
         .routes(routes!(auth_me))
         .routes(routes!(auth_update_profile))
         .routes(routes!(auth_change_password))
+        .routes(routes!(auth_search_users))
 }
 
 // --- RBAC Management Routes (/api/v1/rbac/*) ---

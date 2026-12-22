@@ -124,6 +124,41 @@ async fn list_failure_analyses(
     Ok(Json(FailureTriageListResponse { items }))
 }
 
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct WorkbenchTimelineQuery {
+    /// 时间窗口：`6h` | `today`（默认） | `24h` | `7d`
+    #[serde(default)]
+    pub window: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub machine_code: String,
+    /// 条目类型筛选：`all`（默认）| `task` | `scheduled` | `machine_op`
+    #[serde(default)]
+    pub kind: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/analytics/timeline",
+    operation_id = "get-workbench-timeline",
+    summary = "查询工作台甘特图时间轴（按时间顺序聚合最近执行的测试任务、定时任务计划与机器自动化调度）",
+    tag = "Analytics",
+    params(WorkbenchTimelineQuery),
+    responses((status = 200, body = domain::WorkbenchTimelineResponse))
+)]
+async fn get_workbench_timeline(
+    State(state): State<AppState>,
+    Query(q): Query<WorkbenchTimelineQuery>,
+) -> ApiResult<Json<domain::WorkbenchTimelineResponse>> {
+    let data = state
+        .analytics()?
+        .timeline(&q.window, &q.project_id, &q.machine_code, &q.kind)
+        .await
+        .map_err(|e| ApiError::internal(format!("计算工作台时间轴失败: {e}")))?;
+    Ok(Json(data))
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/analytics/overview",
@@ -195,6 +230,7 @@ pub fn openapi_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(get_task_failure_analysis, upsert_task_failure_analysis))
         .routes(routes!(list_failure_analyses))
         .routes(routes!(get_analytics_overview))
+        .routes(routes!(get_workbench_timeline))
         .routes(routes!(get_semantic_analytics_meta))
         .routes(routes!(run_semantic_analytics_query))
 }

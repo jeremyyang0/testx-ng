@@ -403,3 +403,117 @@ pub fn match_cron5<Tz: TimeZone>(expr: &str, t: DateTime<Tz>) -> Result<bool, St
     let floored = truncate_to_minute(t);
     cron.is_time_matching(&floored).map_err(|e| e.to_string())
 }
+
+/// 枚举启用定时的模板在 `[range_start, range_end]` 窗口内的所有计划触发时间点（上限 `max_count` 条），
+/// 供工作台甘特图看板按时间顺序展示未来计划与机器定时调度。
+#[allow(clippy::too_many_arguments)]
+pub fn enumerate_schedule_occurrences<Tz: TimeZone>(
+    schedule_type: &str,
+    cron_expr: &str,
+    interval_minutes: i32,
+    enabled: bool,
+    next_run_at: Option<DateTime<Utc>>,
+    last_triggered_at: Option<DateTime<Utc>>,
+    range_start: DateTime<Tz>,
+    range_end: DateTime<Tz>,
+    max_count: usize,
+) -> Vec<DateTime<Utc>> {
+    if !enabled || max_count == 0 {
+        return Vec::new();
+    }
+    let start_utc = range_start.with_timezone(&Utc);
+    let end_utc = range_end.with_timezone(&Utc);
+    if end_utc <= start_utc {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    match normalize_schedule_type(schedule_type, cron_expr, interval_minutes).as_str() {
+        "cron" => {
+            let Ok(cron) = parse_cron5(cron_expr) else {
+                return out;
+            };
+            // 从 range_start 前 1 分钟开始搜索，使恰好落在 range_start 分钟的触发点也能被命中
+            let mut cursor = truncate_to_minute(range_start.clone()) - ChronoDuration::minutes(1);
+            for _ in 0..max_count {
+                let Ok(next_dt) = cron.find_next_occurrence(&cursor, false) else {
+                    break;
+                };
+                let next_utc = next_dt.with_timezone(&Utc);
+                if next_utc > end_utc {
+                    break;
+                }
+                if next_utc >= start_utc {
+                    out.push(next_utc);
+                }
+                cursor = next_dt;
+            }
+        }
+        "interval" => {
+            if interval_minutes < 1 {
+                return out;
+            }
+            let step = ChronoDuration::minutes(interval_minutes as i64);
+            let mut cursor = if let Some(n) = next_run_at {
+                n
+            } else if let Some(last) = last_triggered_at {
+                last + step
+            } else {
+                start_utc + step
+            };
+            if cursor < start_utc {
+                let missed = (start_utc - cursor).num_seconds();
+                let step_secs = step.num_seconds().max(60);
+                let hops = (missed + step_secs - 1) / step_secs;
+                cursor += ChronoDuration::seconds(hops * step_secs);
+            }
+            while cursor <= end_utc && out.len() < max_count {
+                if cursor >= start_utc {
+                    out.push(cursor);
+                }
+                cursor += step;
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enumerate_cron_and_interval_occurrences_within_window() {
+        let start = Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
+        let cron_hits = enumerate_schedule_occurrences(
+            "cron",
+            "0 */3 * * *",
+            0,
+            true,
+            None,
+            None,
+            start,
+            end,
+            10,
+        );
+        // 00:00, 03:00, 06:00, 09:00, 12:00 => 5 hits
+        assert_eq!(cron_hits.len(), 5);
+        assert_eq!(cron_hits[0], start);
+        assert_eq!(cron_hits[4], end);
+
+        let interval_hits = enumerate_schedule_occurrences(
+            "interval",
+            "",
+            120,
+            true,
+            Some(Utc.with_ymd_and_hms(2026, 12, 20, 1, 30, 0).unwrap()),
+            None,
+            start,
+            end,
+            10,
+        );
+        // 01:30, 03:30, 05:30, 07:30, 09:30, 11:30 => 6 hits
+        assert_eq!(interval_hits.len(), 6);
+    }
+}

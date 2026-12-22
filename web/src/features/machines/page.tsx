@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowUpCircle,
@@ -22,7 +22,7 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, formatTime, streamMachineDebugCommand } from '@/lib/api'
+import { api, formatTime } from '@/lib/api'
 import { useAuth } from '@/app/auth'
 import type { Machine } from '@/lib/types'
 import { Badge } from '@/components/ui/badge'
@@ -34,17 +34,8 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { Textarea } from '@/components/ui/textarea'
 import { HelpTip } from '@/shared/help-tip'
-import {
-  ShellSelect,
-  defaultShellForScope,
-  inferShellScopeFromOS,
-  shellBadgeLabel,
-  type ShellMode,
-} from '@/shared/shell-select'
 import { StatusBadge } from '@/shared/status-badge'
-import { AnsiLog } from '@/features/execution/ansi-log'
 import { MachineSystem } from './system-icon'
 import { ResourceSparklines } from './resource-sparkline'
 import { MachineCard, type CardDensity } from './machine-card'
@@ -55,8 +46,10 @@ import { BatchDebugSheet } from './batch-debug-sheet'
 import { BatchUpgradeSheet } from './batch-upgrade-sheet'
 import { MachineUpgradeDialog } from './machine-upgrade-dialog'
 import { MachineRegistrationDialog } from './registration-dialog'
+import { useConsoleTabs } from './console-tabs-context'
 import {
   HCI_POWER_POLICY_LABELS,
+  canOpenMachineConsole,
   computeMachineSummary,
   isHCIManaged,
   isMachineAttention,
@@ -98,9 +91,12 @@ function loadSavedView(): ViewMode {
 export default function MachinesPage() {
   const qc = useQueryClient()
   const { me, can } = useAuth()
+  const { openTab, openTerminalTab } = useConsoleTabs()
   const perms = {
     maint: can('post/api/v1/machines/{machine_code}/maintenance'),
-    debug: can('post/api/v1/machines/{machine_code}/debug/commands'),
+    debug:
+      can('post/api/v1/machines/{machine_code}/terminal') ||
+      can('post/api/v1/machines/{machine_code}/debug/commands'),
     files: can('get/api/v1/machines/{machine_code}/files/list'),
     update:
       can('post/api/v1/machines/{machine_code}/upgrade') ||
@@ -150,15 +146,6 @@ export default function MachinesPage() {
   const [batchUpgradeOpen, setBatchUpgradeOpen] = useState(false)
   const [batchUpgradeMode, setBatchUpgradeMode] = useState<'updatable' | 'selected'>('updatable')
   const [powerOffTarget, setPowerOffTarget] = useState<Machine | null>(null)
-
-  // 单机远程调试状态
-  const [terminalMachine, setTerminalMachine] = useState<Machine | null>(null)
-  const [cmdInput, setCmdInput] = useState('')
-  const [cmdCwd, setCmdCwd] = useState('')
-  const [cmdShell, setCmdShell] = useState<ShellMode>('auto')
-  const [terminalOut, setTerminalOut] = useState('')
-  const [runningCmdId, setRunningCmdId] = useState('')
-  const abortRef = useRef<AbortController | null>(null)
 
   // 单机原子升级目标
   const [updateMachine, setUpdateMachine] = useState<Machine | null>(null)
@@ -340,39 +327,6 @@ export default function MachinesPage() {
     toast.success(`批量操作完成：成功 ${ok} 台${fail > 0 ? `，失败/跳过 ${fail} 台` : ''}`)
     if (kind === 'delete') setSelectedCodes([])
     void qc.invalidateQueries({ queryKey: ['machines'] })
-  }
-
-  const runDebugCommand = async () => {
-    if (!terminalMachine || !cmdInput.trim()) return
-    const ctrl = new AbortController()
-    abortRef.current = ctrl
-    setRunningCmdId('pending')
-    setTerminalOut((prev) => `${prev}[${shellBadgeLabel(cmdShell)}]$ ${cmdInput}\n`)
-    try {
-      await streamMachineDebugCommand(
-        terminalMachine.machine_code,
-        { command: cmdInput, cwd: cmdCwd.trim() || undefined, shell: cmdShell, timeout_seconds: 120 },
-        (ev) => {
-          if (ev.type === 'started' && typeof ev.execution_id === 'string') setRunningCmdId(ev.execution_id)
-          else if (ev.type === 'stdout' || ev.type === 'stderr') setTerminalOut((prev) => prev + String(ev.data || ''))
-          else if (ev.type === 'error') setTerminalOut((prev) => prev + `[ERROR] ${String(ev.message || '')}\n`)
-          else if (ev.type === 'exit') setTerminalOut((prev) => prev + `[EXIT code=${String(ev.return_code)}]\n`)
-        },
-        ctrl.signal,
-      )
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '命令执行中断')
-    } finally {
-      setRunningCmdId('')
-      abortRef.current = null
-    }
-  }
-
-  const cancelDebug = async () => {
-    if (terminalMachine && runningCmdId && runningCmdId !== 'pending') {
-      await api.cancelDebugCommand(terminalMachine.machine_code, runningCmdId).catch(() => {})
-    }
-    abortRef.current?.abort()
   }
 
   const kpiItems: Array<{ key: QuickFilter; label: string; count: number; accent?: string }> = [
@@ -711,15 +665,17 @@ export default function MachinesPage() {
                       <TableCell className="text-xs text-muted-foreground">{formatTime(m.last_heartbeat_at)}</TableCell>
                       <TableCell className="text-right">
                         <div className="flex items-center justify-end gap-0.5">
-                          {managed && perms.console && (
-                            <Button size="icon" variant="ghost" className="size-7" asChild title="远程控制台">
-                              <a
-                                href={`/test/machines/${encodeURIComponent(m.machine_code)}/console`}
-                                target="_blank"
-                                rel="noreferrer"
-                              >
-                                <MonitorPlay className="size-4 text-primary" />
-                              </a>
+                          {canOpenMachineConsole(m) && perms.console && (
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              className="size-7"
+                              data-testid={`open-console-btn-${m.machine_code}`}
+                              title={managed ? '在顶部标签页打开远程控制台' : '在顶部标签页打开远程控制台（Agent RFB）'}
+                              onClick={() => openTab({ machineCode: m.machine_code, label: machineDisplayName(m) })}
+                            >
+                              <MonitorPlay className="size-4 text-primary" />
                             </Button>
                           )}
                           {managed && stopped && perms.powerOn && (
@@ -758,17 +714,20 @@ export default function MachinesPage() {
                           )}
                           {perms.debug && (
                             <Button
+                              type="button"
                               size="icon"
                               variant="ghost"
                               className="size-7"
                               disabled={!online}
-                              title="远程调试"
-                              onClick={() => {
-                                setTerminalMachine(m)
-                                setCmdShell(defaultShellForScope(inferShellScopeFromOS(m.os_type)))
-                                setTerminalOut('')
-                                setCmdInput('')
-                              }}
+                              data-testid={`open-terminal-btn-${m.machine_code}`}
+                              title="在顶部标签页打开交互式终端"
+                              onClick={() =>
+                                openTerminalTab({
+                                  machineCode: m.machine_code,
+                                  label: machineDisplayName(m),
+                                  osType: m.os_type,
+                                })
+                              }
                             >
                               <Terminal className="size-4" />
                             </Button>
@@ -863,12 +822,12 @@ export default function MachinesPage() {
                 onToggleFavorite: () => favoriteMutation.mutate({ code: m.machine_code, fav: Boolean(m.is_favorite) }),
                 onOpenDetail: () => setDetailMachine(m),
                 onToggleMaint: () => maintMutation.mutate({ code: m.machine_code, enabled: m.execution_status !== 'maintenance' }),
-                onOpenDebug: () => {
-                  setTerminalMachine(m)
-                  setCmdShell(defaultShellForScope(inferShellScopeFromOS(m.os_type)))
-                  setTerminalOut('')
-                  setCmdInput('')
-                },
+                onOpenDebug: () =>
+                  openTerminalTab({
+                    machineCode: m.machine_code,
+                    label: machineDisplayName(m),
+                    osType: m.os_type,
+                  }),
                 onOpenFiles: () => setFilesMachine(m),
                 onOpenUpdate: () => setUpdateMachine(m),
                 onPowerOn: () => powerOnMutation.mutate(m.machine_code),
@@ -933,60 +892,6 @@ export default function MachinesPage() {
 
       {/* 机器详情与超融合绑定抽屉 */}
       <MachineDetailDrawer machine={detailMachine} projects={projects} onClose={() => setDetailMachine(null)} />
-
-      {/* 远程命令调试 Sheet */}
-      <Sheet open={Boolean(terminalMachine)} onOpenChange={(v) => !v && setTerminalMachine(null)}>
-        <SheetContent className="flex w-full flex-col sm:max-w-2xl data-[side=right]:sm:max-w-2xl">
-          <SheetHeader>
-            <SheetTitle className="flex items-center gap-1.5">
-              远程命令调试 · {terminalMachine ? machineDisplayName(terminalMachine) : ''}
-              <HelpTip content="直连测试机流式 NDJSON 调试接口，与测试执行槽位相互独立，互不阻塞。" />
-            </SheetTitle>
-          </SheetHeader>
-          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
-            <div className="flex flex-wrap items-center gap-2">
-              <ShellSelect
-                scope={inferShellScopeFromOS(terminalMachine?.os_type)}
-                value={cmdShell}
-                onChange={setCmdShell}
-                ariaLabel="远程调试命令行模式"
-                className="h-8"
-              />
-              <Input
-                value={cmdCwd}
-                onChange={(e) => setCmdCwd(e.target.value)}
-                placeholder="工作目录（默认 Agent workspace）"
-                className="h-8 flex-1 font-mono text-xs"
-              />
-              {runningCmdId ? (
-                <Button variant="destructive" size="sm" onClick={cancelDebug}>
-                  中止
-                </Button>
-              ) : (
-                <Button size="sm" onClick={runDebugCommand}>
-                  执行
-                </Button>
-              )}
-            </div>
-            <Textarea
-              rows={2}
-              value={cmdInput}
-              onChange={(e) => setCmdInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault()
-                  void runDebugCommand()
-                }
-              }}
-              placeholder="输入命令（Enter 执行，Shift+Enter 换行）"
-              className="min-h-[56px] font-mono text-xs"
-            />
-            <div className="log-viewer flex-1 overflow-auto rounded-lg border bg-zinc-950 p-3 font-mono text-xs text-zinc-100">
-              {terminalOut ? <AnsiLog content={terminalOut} /> : <span className="text-zinc-500">等待输入命令...</span>}
-            </div>
-          </div>
-        </SheetContent>
-      </Sheet>
 
       {/* 远程文件服务 Sheet */}
       <Sheet open={Boolean(filesMachine)} onOpenChange={(v) => !v && setFilesMachine(null)}>

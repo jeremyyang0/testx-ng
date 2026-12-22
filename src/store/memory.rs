@@ -799,6 +799,25 @@ impl Store for MemoryStore {
         Ok(out)
     }
 
+    async fn list_allocations_by_tasks(
+        &self,
+        task_ids: &[String],
+    ) -> StoreResult<Vec<domain::Allocation>> {
+        if task_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let id_set: HashSet<&str> = task_ids.iter().map(String::as_str).collect();
+        let st = self.state.read().unwrap();
+        let mut out: Vec<domain::Allocation> = st
+            .allocations
+            .values()
+            .filter(|a| id_set.contains(a.task_id.as_str()))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.allocated_at.cmp(&b.allocated_at));
+        Ok(out)
+    }
+
     async fn list_active_allocations(&self) -> StoreResult<Vec<domain::Allocation>> {
         let st = self.state.read().unwrap();
         Ok(st
@@ -870,6 +889,7 @@ impl Store for MemoryStore {
         let page = query.page.max(1);
         let page_size = query.page_size.clamp(1, 200);
         let pid = query.project_id.trim();
+        let tid = query.template_id.trim();
         let status_f = query.status.trim();
         let fs = query.failure_status.trim();
         let kw = query.keyword.trim().to_ascii_lowercase();
@@ -885,6 +905,9 @@ impl Store for MemoryStore {
             .values()
             .filter(|t| {
                 if !pid.is_empty() && pid != "__all__" && t.project_id != pid {
+                    return false;
+                }
+                if !tid.is_empty() && tid != "__all__" && t.template_id != tid {
                     return false;
                 }
                 if !status_f.is_empty() && status_f != "__all__" && t.status != status_f {

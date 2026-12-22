@@ -35,7 +35,8 @@ import {
 } from '@/features/execution/ansi-log'
 import { TaskActions, isTerminalTask, unhandledFailure } from '@/features/execution/actions'
 import { FailureAnalysisForm } from '@/features/failures/analysis-form'
-import { isHCIManaged, machineDisplayName } from '@/features/machines/machine-utils'
+import { useConsoleTabs } from '@/features/machines/console-tabs-context'
+import { canOpenMachineConsole, machineDisplayName } from '@/features/machines/machine-utils'
 
 const INITIAL_LOG_TAIL_BATCHES = 200
 const LOG_HISTORY_PAGE_BATCHES = 200
@@ -56,6 +57,7 @@ export default function ExecutionDetailPage() {
   const qc = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
   const { can } = useAuth()
+  const { openTab } = useConsoleTabs()
   const canRetry = can('post/api/v1/tasks/{task_id}/retry')
   const canConsole = can('post/api/v1/machines/{machine_code}/console')
 
@@ -849,21 +851,16 @@ export default function ExecutionDetailPage() {
                               <span className="font-mono">
                                 {m ? `${machineDisplayName(m)} (${a.machine_code})` : a.machine_code}
                               </span>
-                              {m && isHCIManaged(m) && canConsole && (
+                              {m && canOpenMachineConsole(m) && canConsole && (
                                 <Button
+                                  type="button"
                                   size="icon"
                                   variant="ghost"
                                   className="size-6"
-                                  asChild
-                                  title="打开远程控制台（运行中默认观摩只读）"
+                                  title="在顶部标签页打开远程控制台（运行中默认观摩只读）"
+                                  onClick={() => openTab({ machineCode: a.machine_code, label: machineDisplayName(m) })}
                                 >
-                                  <a
-                                    href={`/test/machines/${encodeURIComponent(a.machine_code)}/console`}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                  >
-                                    <MonitorPlay className="size-3.5 text-primary" />
-                                  </a>
+                                  <MonitorPlay className="size-3.5 text-primary" />
                                 </Button>
                               )}
                             </div>

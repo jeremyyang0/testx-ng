@@ -12,7 +12,6 @@ import {
   FolderPlus,
   MessageSquarePlus,
   MoreHorizontal,
-  PanelLeft,
   Pencil,
   Plus,
   Search,
@@ -55,6 +54,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarMenuSub,
+  useSidebar,
 } from '@/components/ui/sidebar'
 import { cn } from '@/lib/utils'
 import { AiMarkIcon } from '@/shared/ai-icons'
@@ -622,8 +622,8 @@ export default function AiWorkspacePage() {
   const qc = useQueryClient()
   const status = useAiStatus()
 
+  const { open: railOpen, openMobile, setOpenMobile } = useSidebar()
   const [showArchived, setShowArchived] = useState(false)
-  const [mobileRailOpen, setMobileRailOpen] = useState(false)
   const [creating, setCreating] = useState(false)
 
   const bootstrapQ = useQuery({
@@ -723,25 +723,14 @@ export default function AiWorkspacePage() {
     )
   }
 
-  const mobileTrigger = (
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-sm"
-      className="md:hidden"
-      aria-label="打开会话列表"
-      onClick={() => setMobileRailOpen(true)}
-    >
-      <PanelLeft className="size-4" />
-    </Button>
-  )
-
   return (
     <div className="flex h-full min-h-0 overflow-hidden" data-testid="agent-workspace">
       <aside
         aria-label="智测会话导航"
         data-testid="agent-session-rail"
-        className="hidden h-full w-60 shrink-0 flex-col border-r bg-sidebar/55 md:flex"
+        data-collapsed={!railOpen}
+        style={railOpen ? { width: '15rem' } : undefined}
+        className="tx-secondary-panel hidden h-full shrink-0 flex-col overflow-hidden md:flex"
       >
         <AgentSessionsRail
           activeId={sessionId}
@@ -754,8 +743,8 @@ export default function AiWorkspacePage() {
         />
       </aside>
 
-      <Sheet open={mobileRailOpen} onOpenChange={setMobileRailOpen}>
-        <SheetContent side="left" className="w-72 bg-sidebar p-0">
+      <Sheet open={openMobile} onOpenChange={setOpenMobile}>
+        <SheetContent side="left" className="w-72 bg-[var(--secondary-bg)] p-0">
           <SheetHeader className="sr-only">
             <SheetTitle>智测会话导航</SheetTitle>
             <SheetDescription>会话列表与分组管理</SheetDescription>
@@ -769,7 +758,7 @@ export default function AiWorkspacePage() {
               onToggleArchived={() => setShowArchived((v) => !v)}
               onCreateSession={createNewSession}
               onRefresh={refresh}
-              onNavigate={() => setMobileRailOpen(false)}
+              onNavigate={() => setOpenMobile(false)}
             />
           </div>
         </SheetContent>
@@ -792,7 +781,6 @@ export default function AiWorkspacePage() {
             defaultModelId={boot?.prefs.preferred_model_id || boot?.agent.default_model_id}
             defaultThinking={boot?.agent.thinking_level || 'medium'}
             defaultPermissionMode={boot?.agent.default_permission_mode || 'request_review'}
-            mobileSessionsTrigger={mobileTrigger}
             onCreateNewSession={() => createNewSession()}
             onRefreshBootstrap={refresh}
           />

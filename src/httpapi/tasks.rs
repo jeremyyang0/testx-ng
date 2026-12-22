@@ -32,6 +32,8 @@ pub struct CreateTaskRequest {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub template_id: String,
     pub project_id: String,
     #[serde(default = "default_one_i32")]
     pub parallelism: i32,
@@ -86,6 +88,8 @@ pub struct TaskListQuery {
     pub page_size: Option<usize>,
     #[serde(default)]
     pub project_id: String,
+    #[serde(default)]
+    pub template_id: String,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -241,6 +245,7 @@ async fn list_tasks(
     let use_paged = q.page.is_some()
         || q.page_size.is_some()
         || !q.project_id.trim().is_empty()
+        || !q.template_id.trim().is_empty()
         || !q.status.trim().is_empty()
         || !q.failure_status.trim().is_empty()
         || !q.keyword.trim().is_empty()
@@ -252,6 +257,7 @@ async fn list_tasks(
                 page: q.page.unwrap_or(1).max(1),
                 page_size: q.page_size.unwrap_or(20).clamp(1, 200),
                 project_id: q.project_id,
+                template_id: q.template_id,
                 status: q.status,
                 failure_status: q.failure_status,
                 keyword: q.keyword,

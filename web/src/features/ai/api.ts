@@ -5,6 +5,7 @@ import type {
   AiSessionRecord,
   AiStatus,
   AttachmentRecord,
+  ContextMention,
   McpServerRecord,
   ProviderPreset,
   SessionDetailResponse,
@@ -81,6 +82,8 @@ export const aiApi = {
       text: string
       attachment_ids?: string[]
       page_context?: Record<string, unknown>
+      knowledge_scope?: Record<string, unknown>
+      context_mentions?: ContextMention[]
       model_id?: string
       thinking_level?: string
       permission_mode?: string
@@ -91,7 +94,7 @@ export const aiApi = {
       { method: 'POST', body: JSON.stringify(body) },
     ),
   steer: (sessionId: string, text: string) =>
-    request<{ ok: boolean; entry_id: string }>(
+    request<{ ok: boolean; steered?: boolean; entry_id?: string; reason?: string }>(
       `/api/v1/ai/workspace/sessions/${encodeURIComponent(sessionId)}/steer`,
       { method: 'POST', body: JSON.stringify({ text }) },
     ),

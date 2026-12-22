@@ -177,6 +177,7 @@ async fn test_semantic_analytics_action_audits_machine_commands_and_ai_proxy() {
             hci: None,
             credentials: None,
             http_client: Some(fake_agent.client.clone()),
+            ..Default::default()
         })
         .unwrap(),
     );
