@@ -121,9 +121,9 @@ function DocumentViewerCore({
   const doc = detailQ.data?.item
   const kbId = doc?.kb_id || ''
 
-  // 拉取同知识库文档列表（复用于相对链接跨文档跳转与同库相对图片加载，走 React Query 共享缓存）
+  // 拉取同知识库文档列表（复用于相对链接跨文档跳转与同库相对图片加载，独立子键避免与分页/目录汇总冲突）
   const kbDocsQ = useQuery({
-    queryKey: ['kb-base-docs', kbId],
+    queryKey: ['kb-base-docs', kbId, 'all'],
     queryFn: () => knowledgeApi.listDocuments(kbId),
     enabled: Boolean(kbId),
     staleTime: 30_000,

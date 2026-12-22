@@ -1,5 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  startTransition,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type FormEvent,
+} from 'react'
+import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowLeft,
   ArrowRightLeft,
@@ -7,11 +17,12 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   Clock,
   Database,
   Eye,
   FileText,
-  FolderOpen,
   FolderPlus,
   FolderTree,
   List,
@@ -44,7 +55,6 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
-import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field'
@@ -53,23 +63,26 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { useSidebar } from '@/components/ui/sidebar'
 import { Switch } from '@/components/ui/switch'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { aiApi } from '@/features/ai/api'
 import { cn } from '@/lib/utils'
-import { formatFileSize, knowledgeApi } from './api'
+import { knowledgeApi } from './api'
 import { CHUNK_STRATEGIES, ChunkStrategyFields, DEFAULT_SEPARATORS } from './chunk-strategy-fields'
+import { VirtualizedDocumentTable, type DocTableTreeRow, type TableFolderMeta } from './doc-table'
 import { KnowledgeExplorerTree, type ExplorerSelection } from './explorer-tree'
-import { FileIcon, FolderIcon } from './file-icon'
+import { FileIcon } from './file-icon'
 import { MemberEditor } from './member-editor'
+import { buildScopeFileTree, flattenScopeFiles } from './scope-tree'
 import {
-  buildScopeFileTree,
-  collectAllFolderKeys,
-  collectFolderDocIds,
-  filterScopeFileTree,
-  flattenScopeFiles,
-} from './scope-tree'
+  buildFolderTreeFromSummary,
+  getActiveFolderPaths,
+  KB_DOC_PAGE_SIZE,
+  KB_DOC_PAGE_SIZES,
+  useFolderDocsMap,
+  useKbFolderSummary,
+  type LazyFolderTreeNode,
+} from './use-kb-docs'
 import type {
   KbBaseConfig,
   KbBaseView,
@@ -529,7 +542,7 @@ export default function KnowledgePage() {
               setSelected({ kind: 'kb', id: selected.kbId, spaceId: selected.spaceId })
             }
             onActiveDocChange={(nextDocId) => {
-              const cachedDocs = qc.getQueryData<KbDocumentRecord[]>(['kb-base-docs', selected.kbId]) || []
+              const cachedDocs = qc.getQueryData<KbDocumentRecord[]>(['kb-base-docs', selected.kbId, 'all']) || []
               const matched = cachedDocs.find((d) => d.id === nextDocId)
               expandKeys(
                 `space:${selected.spaceId}`,
@@ -987,26 +1000,24 @@ function BaseDetailPane({
     queryKey: ['kb-base-detail', kbId],
     queryFn: () => knowledgeApi.getBase(kbId),
   })
-  const docsQ = useQuery({
-    queryKey: ['kb-base-docs', kbId],
-    queryFn: () => knowledgeApi.listDocuments(kbId),
-    refetchInterval: (q) => {
-      const list = q.state.data || []
-      return list.some((d) => ['pending', 'processing', 'finalizing'].includes(d.parse_status))
-        ? 2500
-        : false
-    },
-  })
+  const foldersQ = useKbFolderSummary(kbId, true)
   const membersQ = useQuery({
     queryKey: ['kb-base-members', kbId],
     queryFn: () => knowledgeApi.listBaseMembers(kbId),
   })
 
   const [docFilter, setDocFilter] = useState('')
+  const deferredDocFilter = useDeferredValue(docFilter)
+  const trimmedDocFilter = deferredDocFilter.trim()
   const [viewMode, setViewMode] = useState<'tree' | 'list'>('tree')
+  const [listLoadMode, setListLoadMode] = useState<'scroll' | 'page'>('scroll')
+  const [pageSize, setPageSize] = useState<number>(KB_DOC_PAGE_SIZE)
+  const [page, setPage] = useState(1)
+  const [pageInput, setPageInput] = useState('1')
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set())
   const [autoExpandedKb, setAutoExpandedKb] = useState<string | null>(null)
-  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([])
+  const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(() => new Set())
+  const selectedFolderFallbackRef = useRef<Map<string, string>>(new Map())
   const [uploading, setUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(null)
   const [dragOver, setDragOver] = useState(false)
@@ -1026,14 +1037,30 @@ function BaseDetailPane({
   const [moveSpaceTarget, setMoveSpaceTarget] = useState('')
 
   const base = baseQ.data
-  const docs = docsQ.data || []
   const canEdit = base?.effective_role === 'admin'
+  const activeCount = foldersQ.data?.active_count ?? 0
+  const kbTotal = foldersQ.data?.kb_total ?? base?.doc_count ?? 0
+  const folderTree = useMemo(() => buildFolderTreeFromSummary(foldersQ.data), [foldersQ.data])
+  const hasFolders = folderTree.folderCount > 0
+  const isTreeMode = hasFolders && viewMode === 'tree'
 
   useEffect(() => {
-    setSelectedDocIds([])
+    setSelectedDocIds(new Set())
+    selectedFolderFallbackRef.current = new Map()
     setExpandedFolders(new Set())
     setAutoExpandedKb(null)
+    setPage(1)
+    setPageInput('1')
   }, [kbId])
+
+  useEffect(() => {
+    setPage(1)
+    setPageInput('1')
+  }, [trimmedDocFilter, pageSize, listLoadMode])
+
+  useEffect(() => {
+    setPageInput(String(page))
+  }, [page])
 
   useEffect(() => {
     if (!base) return
@@ -1056,41 +1083,395 @@ function BaseDetailPane({
     setMoveSpaceTarget(base.space_id)
   }, [base])
 
-  const filteredDocs = useMemo(() => {
-    const q = docFilter.trim().toLowerCase()
-    if (!q) return docs
-    return docs.filter(
-      (d) =>
-        d.file_name.toLowerCase().includes(q) ||
-        d.relative_path.toLowerCase().includes(q) ||
-        d.parse_status.toLowerCase().includes(q),
-    )
-  }, [docs, docFilter])
-
-  const docTree = useMemo(() => buildScopeFileTree(docs), [docs])
-  const hasFolders = docTree.folders.length > 0
-  // 首次进入含目录的知识库时默认展开顶层目录，直观呈现文件夹层级
+  // 首次进入含少量顶层目录（≤3）的知识库时默认展开顶层目录；目录较多时保持折叠避免并发请求风暴
   useEffect(() => {
-    if (autoExpandedKb === kbId || !docTree.folders.length) return
-    setExpandedFolders(new Set(docTree.folders.map((f) => `folder:${f.path}`)))
+    if (autoExpandedKb === kbId || !folderTree.rootFolders.length) return
+    if (folderTree.rootFolders.length <= 3) {
+      setExpandedFolders(new Set(folderTree.rootFolders.map((f) => `folder:${f.path}`)))
+    }
     setAutoExpandedKb(kbId)
-  }, [kbId, autoExpandedKb, docTree.folders])
-  const filteredDocTree = useMemo(
-    () => filterScopeFileTree(docTree, docFilter),
-    [docTree, docFilter],
-  )
-  const visibleTreeRows = useMemo(
-    () => flattenScopeFiles(filteredDocTree, expandedFolders, Boolean(docFilter.trim())),
-    [filteredDocTree, expandedFolders, docFilter],
-  )
-  const toggleFolderKey = (key: string) => {
+  }, [kbId, autoExpandedKb, folderTree.rootFolders])
+
+  // ---- 平铺：滚动加载 ----
+  const flatInfQ = useInfiniteQuery({
+    queryKey: ['kb-base-docs', kbId, 'list-inf', trimmedDocFilter, pageSize],
+    initialPageParam: 1,
+    queryFn: ({ pageParam }) =>
+      knowledgeApi.listDocumentsPage(kbId, {
+        page: pageParam,
+        pageSize,
+        q: trimmedDocFilter || undefined,
+      }),
+    getNextPageParam: (last) => (last.has_more ? last.page + 1 : undefined),
+    enabled: !isTreeMode && listLoadMode === 'scroll' && !foldersQ.isPending,
+    staleTime: 15_000,
+    refetchInterval: activeCount > 0 ? 3500 : false,
+  })
+
+  // ---- 平铺：分页翻页 ----
+  const flatPageQ = useQuery({
+    queryKey: ['kb-base-docs', kbId, 'list-page', page, pageSize, trimmedDocFilter],
+    queryFn: () =>
+      knowledgeApi.listDocumentsPage(kbId, {
+        page,
+        pageSize,
+        q: trimmedDocFilter || undefined,
+      }),
+    enabled: !isTreeMode && listLoadMode === 'page' && !foldersQ.isPending,
+    placeholderData: keepPreviousData,
+    staleTime: 15_000,
+    refetchInterval: activeCount > 0 ? 3500 : false,
+  })
+
+  // ---- 目录树搜索态：服务端过滤 + 滚动加载 ----
+  const searchTreeInfQ = useInfiniteQuery({
+    queryKey: ['kb-base-docs', kbId, 'search-tree', trimmedDocFilter, pageSize],
+    initialPageParam: 1,
+    queryFn: ({ pageParam }) =>
+      knowledgeApi.listDocumentsPage(kbId, {
+        page: pageParam,
+        pageSize,
+        q: trimmedDocFilter,
+      }),
+    getNextPageParam: (last) => (last.has_more ? last.page + 1 : undefined),
+    enabled: isTreeMode && Boolean(trimmedDocFilter),
+    staleTime: 15_000,
+    refetchInterval: activeCount > 0 ? 3500 : false,
+  })
+
+  // ---- 目录树非搜索态：按目录懒加载 + 目录内分批滚动加载 ----
+  const folderRequests = useMemo(() => {
+    if (!isTreeMode || trimmedDocFilter || !foldersQ.data) return []
+    const reqs: Array<{ kbId: string; folderPath: string }> = []
+    if (foldersQ.data.root_count > 0) {
+      reqs.push({ kbId, folderPath: '' })
+    }
+    const sortedExpanded = Array.from(expandedFolders)
+      .filter((k) => k.startsWith('folder:'))
+      .map((k) => k.slice('folder:'.length))
+      .filter((p) => {
+        const node = folderTree.nodeByPath.get(p)
+        return Boolean(node && node.directCount > 0)
+      })
+      .sort()
+    for (const p of sortedExpanded) {
+      reqs.push({ kbId, folderPath: p })
+    }
+    return reqs
+  }, [isTreeMode, trimmedDocFilter, foldersQ.data, expandedFolders, folderTree, kbId])
+
+  const activePollTargets = useMemo(() => {
+    if (!folderRequests.length || !foldersQ.data) return []
+    const activeSet = new Set(getActiveFolderPaths(foldersQ.data))
+    if (!activeSet.size) return []
+    return folderRequests.filter((r) => activeSet.has(r.folderPath))
+  }, [folderRequests, foldersQ.data])
+
+  const folderLoader = useFolderDocsMap(folderRequests, pageSize, activePollTargets)
+
+  const flatDocs = useMemo(() => {
+    if (isTreeMode) return []
+    if (listLoadMode === 'page') return flatPageQ.data?.items ?? []
+    const pages = flatInfQ.data?.pages
+    if (!pages?.length) return []
+    const seen = new Set<string>()
+    const out: KbDocumentRecord[] = []
+    for (const pg of pages) {
+      for (const item of pg.items) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id)
+          out.push(item)
+        }
+      }
+    }
+    return out
+  }, [isTreeMode, listLoadMode, flatPageQ.data, flatInfQ.data])
+
+  const flatTotal =
+    listLoadMode === 'page'
+      ? (flatPageQ.data?.total ?? 0)
+      : (flatInfQ.data?.pages[flatInfQ.data.pages.length - 1]?.total ?? kbTotal)
+  const totalPages = Math.max(1, Math.ceil(flatTotal / pageSize))
+  const safePage = Math.min(page, totalPages)
+
+  const searchMatchedDocs = useMemo(() => {
+    const pages = searchTreeInfQ.data?.pages
+    if (!pages?.length) return []
+    const seen = new Set<string>()
+    const out: KbDocumentRecord[] = []
+    for (const pg of pages) {
+      for (const item of pg.items) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id)
+          out.push(item)
+        }
+      }
+    }
+    return out
+  }, [searchTreeInfQ.data])
+  const searchTotal =
+    searchTreeInfQ.data?.pages[searchTreeInfQ.data.pages.length - 1]?.total ?? 0
+
+  const visibleTreeRows = useMemo<DocTableTreeRow[]>(() => {
+    if (!isTreeMode) return []
+    if (trimmedDocFilter) {
+      const matchedTree = buildScopeFileTree(searchMatchedDocs)
+      return flattenScopeFiles(matchedTree, new Set(), true).map((row) =>
+        row.kind === 'folder'
+          ? {
+              kind: 'folder',
+              key: row.key,
+              depth: row.depth,
+              folder: { path: row.folder.path, name: row.folder.name, fileCount: row.folder.fileCount },
+            }
+          : { kind: 'doc', key: row.key, depth: row.depth, doc: row.doc },
+      )
+    }
+
+    const out: DocTableTreeRow[] = []
+    const walkFolderDocs = (folderPath: string, depth: number) => {
+      const st = folderLoader.getState(kbId, folderPath)
+      if (!st || (st.loading && !st.loaded)) {
+        out.push({
+          kind: 'message',
+          key: `msg:${folderPath}:loading`,
+          depth,
+          folderPath,
+          text: '加载文件…',
+          loading: true,
+        })
+        return
+      }
+      if (st.error && !st.loaded) {
+        out.push({
+          kind: 'message',
+          key: `msg:${folderPath}:error`,
+          depth,
+          folderPath,
+          text: `加载失败：${st.error}`,
+          error: true,
+        })
+        return
+      }
+      for (let i = 0; i < st.items.length; i += 1) {
+        const doc = st.items[i]
+        out.push({ kind: 'doc', key: `doc:${doc.id}`, depth, doc })
+      }
+      if (st.hasMore) {
+        out.push({
+          kind: 'load-more',
+          key: `more:${folderPath}`,
+          depth,
+          folderPath,
+          loaded: st.items.length,
+          total: st.total,
+          loading: st.loadingMore,
+          error: st.error,
+        })
+      }
+    }
+
+    const walk = (nodes: LazyFolderTreeNode[], depth: number) => {
+      for (const node of nodes) {
+        const key = `folder:${node.path}`
+        out.push({
+          kind: 'folder',
+          key,
+          depth,
+          folder: {
+            path: node.path,
+            name: node.name,
+            fileCount: node.fileCount,
+            directCount: node.directCount,
+          },
+        })
+        if (expandedFolders.has(key)) {
+          if (node.children.length) walk(node.children, depth + 1)
+          if (node.directCount > 0) walkFolderDocs(node.path, depth + 1)
+        }
+      }
+    }
+
+    walk(folderTree.rootFolders, 0)
+    if ((foldersQ.data?.root_count ?? 0) > 0) {
+      walkFolderDocs('', 0)
+    }
+    return out
+  }, [isTreeMode, trimmedDocFilter, searchMatchedDocs, folderTree, expandedFolders, folderLoader, kbId, foldersQ.data])
+
+  const docFolderById = useMemo(() => {
+    const map = new Map<string, string>()
+    const add = (doc: KbDocumentRecord) => {
+      const normalized = (doc.relative_path || doc.file_name).replaceAll('\\', '/')
+      const idx = normalized.lastIndexOf('/')
+      map.set(doc.id, idx >= 0 ? normalized.slice(0, idx) : '')
+    }
+    if (isTreeMode) {
+      for (const r of visibleTreeRows) {
+        if (r.kind === 'doc') add(r.doc)
+      }
+    } else {
+      for (const d of flatDocs) add(d)
+    }
+    return map
+  }, [isTreeMode, visibleTreeRows, flatDocs])
+
+  const selectedCountByFolder = useMemo(() => {
+    if (!isTreeMode || selectedDocIds.size === 0) return new Map<string, number>()
+    const counts = new Map<string, number>()
+    for (const id of selectedDocIds) {
+      const fp = docFolderById.get(id) ?? selectedFolderFallbackRef.current.get(id)
+      if (!fp) continue
+      const parts = fp.split('/').filter(Boolean)
+      let prefix = ''
+      for (let d = 0; d < parts.length; d += 1) {
+        prefix = d === 0 ? parts[d] : `${prefix}/${parts[d]}`
+        counts.set(prefix, (counts.get(prefix) ?? 0) + 1)
+      }
+    }
+    return counts
+  }, [isTreeMode, selectedDocIds, docFolderById])
+
+  const toggleFolderKey = useCallback((key: string) => {
     setExpandedFolders((prev) => {
       const next = new Set(prev)
       if (next.has(key)) next.delete(key)
       else next.add(key)
       return next
     })
-  }
+  }, [])
+  const toggleDocSelect = useCallback((id: string, checked: boolean) => {
+    setSelectedDocIds((prev) => {
+      if (checked === prev.has(id)) return prev
+      const next = new Set(prev)
+      if (checked) next.add(id)
+      else {
+        next.delete(id)
+        selectedFolderFallbackRef.current.delete(id)
+      }
+      return next
+    })
+  }, [])
+  const toggleFolderSelect = useCallback(
+    (folder: TableFolderMeta, checked: boolean) => {
+      void (async () => {
+        try {
+          const res = await knowledgeApi.listDocumentIds(kbId, {
+            folder: folder.path,
+            recursive: true,
+            q: trimmedDocFilter || undefined,
+          })
+          if (res.truncated) {
+            toast.warning(`目录文件超过 20,000 篇，本次仅勾选前 ${res.ids.length} 篇`)
+          }
+          setSelectedDocIds((prev) => {
+            const next = new Set(prev)
+            if (checked) {
+              for (const id of res.ids) {
+                next.add(id)
+                if (!selectedFolderFallbackRef.current.has(id)) {
+                  selectedFolderFallbackRef.current.set(id, folder.path)
+                }
+              }
+            } else {
+              for (const id of res.ids) {
+                next.delete(id)
+                selectedFolderFallbackRef.current.delete(id)
+              }
+            }
+            return next
+          })
+        } catch (err) {
+          toast.error((err as Error).message || '读取目录文档列表失败')
+        }
+      })()
+    },
+    [kbId, trimmedDocFilter],
+  )
+  const toggleAllVisible = useCallback(
+    (checked: boolean) => {
+      const ids = isTreeMode
+        ? visibleTreeRows.filter((r): r is Extract<DocTableTreeRow, { kind: 'doc' }> => r.kind === 'doc').map((r) => r.doc.id)
+        : flatDocs.map((d) => d.id)
+      if (!checked) {
+        setSelectedDocIds((prev) => {
+          const next = new Set(prev)
+          for (const id of ids) {
+            next.delete(id)
+            selectedFolderFallbackRef.current.delete(id)
+          }
+          return next
+        })
+      } else {
+        setSelectedDocIds((prev) => {
+          const next = new Set(prev)
+          for (const id of ids) next.add(id)
+          return next
+        })
+      }
+    },
+    [isTreeMode, visibleTreeRows, flatDocs],
+  )
+  const handleLoadMoreFolder = useCallback(
+    (folderPath: string) => {
+      folderLoader.loadMore(kbId, folderPath)
+    },
+    [folderLoader, kbId],
+  )
+  const handleRetryFolder = useCallback(
+    (folderPath: string) => {
+      folderLoader.retry(kbId, folderPath)
+    },
+    [folderLoader, kbId],
+  )
+  const handleLoadMoreFlat = useCallback(() => {
+    if (isTreeMode) {
+      if (trimmedDocFilter && searchTreeInfQ.hasNextPage && !searchTreeInfQ.isFetchingNextPage) {
+        void searchTreeInfQ.fetchNextPage()
+      }
+      return
+    }
+    if (listLoadMode === 'scroll' && flatInfQ.hasNextPage && !flatInfQ.isFetchingNextPage) {
+      void flatInfQ.fetchNextPage()
+    }
+  }, [isTreeMode, trimmedDocFilter, searchTreeInfQ, listLoadMode, flatInfQ])
+  const handleStopSingleDoc = useCallback(
+    (docId: string) => {
+      void (async () => {
+        await knowledgeApi.stopDocuments([docId])
+        toast.info('已停止解析')
+        void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
+      })()
+    },
+    [qc, kbId],
+  )
+  const handleReparseSingleDoc = useCallback(
+    (docId: string) => {
+      void (async () => {
+        await knowledgeApi.reparseDocument(docId)
+        toast.success('已重新排队解析')
+        void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
+      })()
+    },
+    [qc, kbId],
+  )
+  const handleDeleteSingleDoc = useCallback(
+    (docId: string) => {
+      void (async () => {
+        await knowledgeApi.deleteDocument(docId)
+        toast.success('文档已删除')
+        setSelectedDocIds((prev) => {
+          if (!prev.has(docId)) return prev
+          const next = new Set(prev)
+          next.delete(docId)
+          return next
+        })
+        void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
+        onUpdated()
+      })()
+    },
+    [qc, kbId, onUpdated],
+  )
 
   const allOtherBases = useMemo(
     () =>
@@ -1185,13 +1566,13 @@ function BaseDetailPane({
         summary_model_id: cfgSum,
         config: cfgObj,
       })
-      if (rebuildAfter && docs.length > 0) {
+      if (rebuildAfter && kbTotal > 0) {
         const res = await knowledgeApi.rebuildBase(kbId)
         toast.success(`知识库配置已保存，${res.message}`)
         void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
       } else {
         toast.success(
-          chunkingChanged && docs.length > 0
+          chunkingChanged && kbTotal > 0
             ? '知识库配置已保存（已有文档需重建索引后生效）'
             : '知识库配置已保存',
         )
@@ -1207,7 +1588,7 @@ function BaseDetailPane({
 
   const handleSaveBaseConfig = async (e: FormEvent) => {
     e.preventDefault()
-    await saveBaseConfig(chunkingChanged && docs.length > 0)
+    await saveBaseConfig(chunkingChanged && kbTotal > 0)
   }
 
   if (baseQ.isPending || !base) {
@@ -1222,10 +1603,6 @@ function BaseDetailPane({
   const embeddingModels = models.filter((m) => m.is_enabled && m.model_type === 'embedding')
   const chatModels = models.filter((m) => m.is_enabled && m.model_type === 'chat')
   const vlmModels = chatModels.filter((m) => m.supports_images)
-
-  const toggleDocSelect = (id: string, checked: boolean) => {
-    setSelectedDocIds((prev) => (checked ? [...new Set([...prev, id])] : prev.filter((x) => x !== id)))
-  }
 
   return (
     <div
@@ -1314,7 +1691,7 @@ function BaseDetailPane({
       <Tabs defaultValue="docs" className="flex min-h-0 flex-1 flex-col overflow-hidden px-5 pt-3">
         <TabsList className="w-fit">
           <TabsTrigger value="docs" className="gap-1.5 text-xs">
-            <FileText className="size-3.5" /> 文档管理 ({docs.length})
+            <FileText className="size-3.5" /> 文档管理 ({kbTotal})
           </TabsTrigger>
           <TabsTrigger value="config" className="gap-1.5 text-xs">
             <Settings2 className="size-3.5" /> 知识库配置
@@ -1338,16 +1715,16 @@ function BaseDetailPane({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {canEdit && selectedDocIds.length > 0 && (
+              {canEdit && selectedDocIds.size > 0 && (
                 <>
                   <Badge variant="secondary" className="text-xs">
-                    已选 {selectedDocIds.length} 篇
+                    已选 {selectedDocIds.size} 篇
                   </Badge>
                   <Button
                     size="xs"
                     variant="outline"
                     onClick={async () => {
-                      const res = await knowledgeApi.stopDocuments(selectedDocIds)
+                      const res = await knowledgeApi.stopDocuments(Array.from(selectedDocIds))
                       toast.success(`已停止 ${res.stopped} 个解析任务`)
                       void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
                     }}
@@ -1363,11 +1740,12 @@ function BaseDetailPane({
                     size="xs"
                     variant="destructive"
                     onClick={async () => {
-                      for (const id of selectedDocIds) {
+                      const ids = Array.from(selectedDocIds)
+                      for (const id of ids) {
                         await knowledgeApi.deleteDocument(id)
                       }
-                      toast.success(`已删除 ${selectedDocIds.length} 篇文档`)
-                      setSelectedDocIds([])
+                      toast.success(`已删除 ${ids.length} 篇文档`)
+                      setSelectedDocIds(new Set())
                       void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
                       onUpdated()
                     }}
@@ -1380,37 +1758,50 @@ function BaseDetailPane({
                 <div className="flex items-center rounded-md border p-0.5 text-xs">
                   <button
                     type="button"
+                    data-testid="kb-view-mode-tree"
                     className={cn(
                       'inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors',
                       viewMode === 'tree'
                         ? 'bg-primary text-primary-foreground'
                         : 'text-muted-foreground hover:text-foreground',
                     )}
-                    onClick={() => setViewMode('tree')}
+                    onClick={() => startTransition(() => setViewMode('tree'))}
                   >
                     <FolderTree className="size-3" /> 目录树
                   </button>
                   <button
                     type="button"
+                    data-testid="kb-view-mode-list"
                     className={cn(
                       'inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors',
                       viewMode === 'list'
                         ? 'bg-primary text-primary-foreground'
                         : 'text-muted-foreground hover:text-foreground',
                     )}
-                    onClick={() => setViewMode('list')}
+                    onClick={() => startTransition(() => setViewMode('list'))}
                   >
                     <List className="size-3" /> 平铺
                   </button>
                 </div>
               )}
-              {hasFolders && viewMode === 'tree' && !docFilter.trim() && (
+              {hasFolders && viewMode === 'tree' && !trimmedDocFilter && (
                 <Button
                   size="xs"
                   variant="ghost"
                   onClick={() => {
-                    const all = collectAllFolderKeys(docTree)
-                    setExpandedFolders((prev) => (prev.size >= all.length ? new Set() : new Set(all)))
+                    startTransition(() => {
+                      const allPaths = Array.from(folderTree.nodeByPath.keys()).map((p) => `folder:${p}`)
+                      if (expandedFolders.size > 0 && expandedFolders.size >= Math.min(allPaths.length, 40)) {
+                        setExpandedFolders(new Set())
+                        return
+                      }
+                      if (allPaths.length > 40) {
+                        setExpandedFolders(new Set(folderTree.rootFolders.map((f) => `folder:${f.path}`)))
+                        toast.info(`目录较多（${allPaths.length} 个），已优先展开顶层目录`)
+                      } else {
+                        setExpandedFolders(new Set(allPaths))
+                      }
+                    })
                   }}
                 >
                   {expandedFolders.size > 0 ? '全部折叠' : '全部展开'}
@@ -1426,317 +1817,220 @@ function BaseDetailPane({
             </div>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-auto rounded-xl border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  {canEdit && (
-                    <TableHead className="w-9">
-                      <Checkbox
-                        checked={filteredDocs.length > 0 && selectedDocIds.length === filteredDocs.length}
-                        onCheckedChange={(v) =>
-                          setSelectedDocIds(v ? filteredDocs.map((d) => d.id) : [])
-                        }
-                      />
-                    </TableHead>
-                  )}
-                  <TableHead>文档路径</TableHead>
-                  <TableHead className="w-36">解析状态</TableHead>
-                  <TableHead className="w-24 text-right">分块 / 图</TableHead>
-                  <TableHead className="w-24 text-right">大小</TableHead>
-                  <TableHead className="w-40 text-right">操作</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {docsQ.isPending ? (
-                  <TableRow>
-                    <TableCell colSpan={canEdit ? 6 : 5} className="py-12 text-center text-xs text-muted-foreground">
-                      <LoaderCircle className="mr-1.5 inline size-4 animate-spin" /> 加载文档…
-                    </TableCell>
-                  </TableRow>
-                ) : filteredDocs.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={canEdit ? 6 : 5} className="py-14 text-center">
-                      <div className="flex flex-col items-center gap-2 text-xs text-muted-foreground">
-                        <FolderOpen className="size-8 opacity-40" />
-                        <p>
-                          暂无文档。支持拖拽或上传 PDF / DOCX / XLSX / PPTX / Markdown / TXT / CSV / 图片等格式。
-                        </p>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                ) : hasFolders && viewMode === 'tree' ? (
-                  visibleTreeRows.length === 0 ? (
-                    <TableRow>
-                      <TableCell colSpan={canEdit ? 6 : 5} className="py-12 text-center text-xs text-muted-foreground">
-                        没有匹配的目录或文件
-                      </TableCell>
-                    </TableRow>
-                  ) : (
-                    visibleTreeRows.map((row) => {
-                      if (row.kind === 'folder') {
-                        const isOpen = Boolean(docFilter.trim()) || expandedFolders.has(row.key)
-                        const folderIds = collectFolderDocIds(row.folder)
-                        const selectedInFolder = folderIds.filter((id) => selectedDocIds.includes(id)).length
-                        const folderChecked: boolean | 'indeterminate' =
-                          folderIds.length > 0 && selectedInFolder === folderIds.length
-                            ? true
-                            : selectedInFolder > 0
-                              ? 'indeterminate'
-                              : false
-                        return (
-                          <TableRow key={row.key} className="bg-muted/20 hover:bg-muted/40">
-                            {canEdit && (
-                              <TableCell>
-                                <Checkbox
-                                  checked={folderChecked}
-                                  aria-label={`选择目录 ${row.folder.name}`}
-                                  onCheckedChange={(v) => {
-                                    if (v) {
-                                      setSelectedDocIds((prev) => [...new Set([...prev, ...folderIds])])
-                                    } else {
-                                      const removeSet = new Set(folderIds)
-                                      setSelectedDocIds((prev) => prev.filter((id) => !removeSet.has(id)))
-                                    }
-                                  }}
-                                />
-                              </TableCell>
-                            )}
-                            <TableCell colSpan={5}>
-                              <button
-                                type="button"
-                                className="flex w-full items-center gap-1.5 text-left text-xs font-medium"
-                                style={{ paddingLeft: row.depth * 18 }}
-                                onClick={() => toggleFolderKey(row.key)}
-                              >
-                                <ChevronRight
-                                  className={cn(
-                                    'size-3.5 shrink-0 text-muted-foreground transition-transform',
-                                    isOpen && 'rotate-90',
-                                  )}
-                                />
-                                <FolderIcon name={row.folder.name} open={isOpen} className="size-4 shrink-0" />
-                                <span className="truncate" title={row.folder.path}>
-                                  {row.folder.name}
-                                </span>
-                                <Badge variant="secondary" className="ml-1 font-mono text-[10px] font-normal">
-                                  {row.folder.fileCount}
-                                </Badge>
-                              </button>
-                            </TableCell>
-                          </TableRow>
-                        )
-                      }
-                      const d = row.doc
-                      const isRunning = ['pending', 'processing', 'finalizing'].includes(d.parse_status)
-                      return (
-                        <TableRow key={d.id}>
-                          {canEdit && (
-                            <TableCell>
-                              <Checkbox
-                                checked={selectedDocIds.includes(d.id)}
-                                onCheckedChange={(v) => toggleDocSelect(d.id, Boolean(v))}
-                              />
-                            </TableCell>
-                          )}
-                          <TableCell>
-                            <button
-                              type="button"
-                              className="flex max-w-md items-start gap-2 text-left hover:text-primary"
-                              style={{ paddingLeft: row.depth * 18 }}
-                              onClick={() => onOpenDoc(d)}
-                            >
-                              <FileIcon
-                                fileName={d.file_name}
-                                fileExt={d.file_ext}
-                                className="mt-0.5 size-4 shrink-0"
-                              />
-                              <span className="flex min-w-0 flex-col">
-                                <span className="truncate text-xs font-medium" title={d.relative_path || d.file_name}>
-                                  {d.file_name}
-                                </span>
-                                {d.error_message ? (
-                                  <span className="line-clamp-1 text-[11px] text-destructive" title={d.error_message}>
-                                    {d.error_message}
-                                  </span>
-                                ) : d.summary ? (
-                                  <span className="line-clamp-1 text-[11px] text-muted-foreground">{d.summary}</span>
-                                ) : null}
-                              </span>
-                            </button>
-                          </TableCell>
-                          <TableCell>{statusBadge(d)}</TableCell>
-                          <TableCell className="text-right font-mono text-xs text-muted-foreground">
-                            {d.chunk_count} / {d.image_count}
-                          </TableCell>
-                          <TableCell className="text-right font-mono text-xs text-muted-foreground">
-                            {formatFileSize(d.file_size)}
-                          </TableCell>
-                          <TableCell className="text-right">
-                            <div className="flex items-center justify-end gap-1">
-                              <Button
-                                size="icon-xs"
-                                variant="ghost"
-                                title="预览与分块编辑"
-                                onClick={() => onOpenDoc(d)}
-                              >
-                                <Eye className="size-3.5" />
-                              </Button>
-                              {canEdit && isRunning && (
-                                <Button
-                                  size="icon-xs"
-                                  variant="ghost"
-                                  title="停止解析"
-                                  onClick={async () => {
-                                    await knowledgeApi.stopDocuments([d.id])
-                                    toast.info('已停止解析')
-                                    void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
-                                  }}
-                                >
-                                  <Square className="size-3" />
-                                </Button>
-                              )}
-                              {canEdit && !isRunning && (
-                                <Button
-                                  size="icon-xs"
-                                  variant="ghost"
-                                  title="重新解析"
-                                  onClick={async () => {
-                                    await knowledgeApi.reparseDocument(d.id)
-                                    toast.success('已重新排队解析')
-                                    void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
-                                  }}
-                                >
-                                  <RotateCcw className="size-3.5" />
-                                </Button>
-                              )}
-                              {canEdit && (
-                                <Button
-                                  size="icon-xs"
-                                  variant="ghost"
-                                  className="text-destructive hover:text-destructive"
-                                  title="删除文档"
-                                  onClick={async () => {
-                                    await knowledgeApi.deleteDocument(d.id)
-                                    toast.success('文档已删除')
-                                    void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
-                                    onUpdated()
-                                  }}
-                                >
-                                  <Trash2 className="size-3.5" />
-                                </Button>
-                              )}
-                            </div>
-                          </TableCell>
-                        </TableRow>
-                      )
-                    })
-                  )
+          <VirtualizedDocumentTable
+            resetKey={
+              isTreeMode
+                ? `${kbId}:tree:${trimmedDocFilter}`
+                : listLoadMode === 'page'
+                  ? `${kbId}:list:page:${safePage}:${pageSize}:${trimmedDocFilter}`
+                  : `${kbId}:list:scroll:${trimmedDocFilter}:${pageSize}`
+            }
+            canEdit={canEdit}
+            isPending={
+              foldersQ.isPending ||
+              (isTreeMode
+                ? Boolean(trimmedDocFilter) && searchTreeInfQ.isPending
+                : listLoadMode === 'page'
+                  ? flatPageQ.isPending
+                  : flatInfQ.isPending)
+            }
+            isTreeMode={isTreeMode}
+            hasFilter={Boolean(trimmedDocFilter)}
+            emptyText={trimmedDocFilter ? '没有匹配的目录或文件' : undefined}
+            flatDocs={flatDocs}
+            visibleTreeRows={visibleTreeRows}
+            expandedFolders={expandedFolders}
+            selectedDocIds={selectedDocIds}
+            selectedCountByFolder={selectedCountByFolder}
+            hasMoreList={
+              isTreeMode
+                ? Boolean(trimmedDocFilter && searchTreeInfQ.hasNextPage)
+                : listLoadMode === 'scroll' && Boolean(flatInfQ.hasNextPage)
+            }
+            loadingMoreList={
+              isTreeMode
+                ? Boolean(trimmedDocFilter && searchTreeInfQ.isFetchingNextPage)
+                : listLoadMode === 'scroll' && Boolean(flatInfQ.isFetchingNextPage)
+            }
+            loadMoreListError={
+              isTreeMode
+                ? searchTreeInfQ.isFetchNextPageError
+                  ? ((searchTreeInfQ.error as Error)?.message || '加载失败')
+                  : undefined
+                : listLoadMode === 'scroll' && flatInfQ.isFetchNextPageError
+                  ? ((flatInfQ.error as Error)?.message || '加载失败')
+                  : undefined
+            }
+            totalListCount={isTreeMode ? searchTotal : flatTotal}
+            statusBadge={statusBadge}
+            onToggleAllVisible={toggleAllVisible}
+            onToggleFolderOpen={toggleFolderKey}
+            onToggleFolderSelect={toggleFolderSelect}
+            onToggleDocSelect={toggleDocSelect}
+            onLoadMoreList={handleLoadMoreFlat}
+            onLoadMoreFolder={handleLoadMoreFolder}
+            onRetryFolder={handleRetryFolder}
+            onOpenDoc={onOpenDoc}
+            onStopDoc={handleStopSingleDoc}
+            onReparseDoc={handleReparseSingleDoc}
+            onDeleteDoc={handleDeleteSingleDoc}
+          />
+
+          {/* 底部状态与分页/滚动加载控制栏 */}
+          <div
+            data-testid="kb-doc-pagination-bar"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground"
+          >
+            <div className="flex flex-wrap items-center gap-2 tabular-nums">
+              {isTreeMode ? (
+                trimmedDocFilter ? (
+                  <span>
+                    匹配 {searchTotal} 篇 · 已加载 {searchMatchedDocs.length} 篇
+                  </span>
                 ) : (
-                  filteredDocs.map((d) => {
-                    const isRunning = ['pending', 'processing', 'finalizing'].includes(d.parse_status)
-                    return (
-                      <TableRow key={d.id}>
-                        {canEdit && (
-                          <TableCell>
-                            <Checkbox
-                              checked={selectedDocIds.includes(d.id)}
-                              onCheckedChange={(v) => toggleDocSelect(d.id, Boolean(v))}
-                            />
-                          </TableCell>
-                        )}
-                        <TableCell>
-                          <button
-                            type="button"
-                            className="flex max-w-md items-start gap-2 text-left hover:text-primary"
-                            onClick={() => onOpenDoc(d)}
-                          >
-                            <FileIcon
-                              fileName={d.file_name}
-                              fileExt={d.file_ext}
-                              className="mt-0.5 size-4 shrink-0"
-                            />
-                            <span className="flex min-w-0 flex-col">
-                              <span className="truncate text-xs font-medium">{d.relative_path || d.file_name}</span>
-                              {d.error_message ? (
-                                <span className="line-clamp-1 text-[11px] text-destructive" title={d.error_message}>
-                                  {d.error_message}
-                                </span>
-                              ) : d.summary ? (
-                                <span className="line-clamp-1 text-[11px] text-muted-foreground">{d.summary}</span>
-                              ) : null}
-                            </span>
-                          </button>
-                        </TableCell>
-                        <TableCell>{statusBadge(d)}</TableCell>
-                        <TableCell className="text-right font-mono text-xs text-muted-foreground">
-                          {d.chunk_count} / {d.image_count}
-                        </TableCell>
-                        <TableCell className="text-right font-mono text-xs text-muted-foreground">
-                          {formatFileSize(d.file_size)}
-                        </TableCell>
-                        <TableCell className="text-right">
-                          <div className="flex items-center justify-end gap-1">
-                            <Button
-                              size="icon-xs"
-                              variant="ghost"
-                              title="预览与分块编辑"
-                              onClick={() => onOpenDoc(d)}
-                            >
-                              <Eye className="size-3.5" />
-                            </Button>
-                            {canEdit && isRunning && (
-                              <Button
-                                size="icon-xs"
-                                variant="ghost"
-                                title="停止解析"
-                                onClick={async () => {
-                                  await knowledgeApi.stopDocuments([d.id])
-                                  toast.info('已停止解析')
-                                  void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
-                                }}
-                              >
-                                <Square className="size-3" />
-                              </Button>
-                            )}
-                            {canEdit && !isRunning && (
-                              <Button
-                                size="icon-xs"
-                                variant="ghost"
-                                title="重新解析"
-                                onClick={async () => {
-                                  await knowledgeApi.reparseDocument(d.id)
-                                  toast.success('已重新排队解析')
-                                  void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
-                                }}
-                              >
-                                <RotateCcw className="size-3.5" />
-                              </Button>
-                            )}
-                            {canEdit && (
-                              <Button
-                                size="icon-xs"
-                                variant="ghost"
-                                className="text-destructive hover:text-destructive"
-                                title="删除文档"
-                                onClick={async () => {
-                                  await knowledgeApi.deleteDocument(d.id)
-                                  toast.success('文档已删除')
-                                  void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
-                                  onUpdated()
-                                }}
-                              >
-                                <Trash2 className="size-3.5" />
-                              </Button>
-                            )}
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    )
-                  })
-                )}
-              </TableBody>
-            </Table>
+                  <span>
+                    共 {kbTotal} 篇 · {folderTree.folderCount} 个目录（展开按目录懒加载，每批 {pageSize} 篇）
+                  </span>
+                )
+              ) : listLoadMode === 'scroll' ? (
+                <span>
+                  已加载 {flatDocs.length} / {flatTotal} 篇
+                  {!flatInfQ.hasNextPage && flatTotal > 0 ? ' · 已全部加载' : ''}
+                </span>
+              ) : (
+                <span>
+                  共 {flatTotal} 篇 · 第 {safePage} / {totalPages} 页
+                </span>
+              )}
+              {activeCount > 0 && (
+                <Badge variant="secondary" className="gap-1 font-normal text-[11px]">
+                  <LoaderCircle className="size-3 animate-spin" /> {activeCount} 篇解析中
+                </Badge>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {!isTreeMode && (
+                <div className="flex items-center rounded-md border bg-background p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    data-testid="kb-list-mode-scroll"
+                    className={cn(
+                      'rounded px-2 py-0.5 transition-colors',
+                      listLoadMode === 'scroll'
+                        ? 'bg-primary text-primary-foreground'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                    onClick={() => startTransition(() => setListLoadMode('scroll'))}
+                  >
+                    滚动加载
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="kb-list-mode-page"
+                    className={cn(
+                      'rounded px-2 py-0.5 transition-colors',
+                      listLoadMode === 'page'
+                        ? 'bg-primary text-primary-foreground'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                    onClick={() => startTransition(() => setListLoadMode('page'))}
+                  >
+                    分页
+                  </button>
+                </div>
+              )}
+
+              <select
+                data-testid="kb-page-size-select"
+                aria-label="每页或每批加载数量"
+                value={pageSize}
+                onChange={(e) => setPageSize(Number(e.target.value))}
+                className="h-7 rounded-md border bg-background px-2 text-xs text-foreground outline-none focus:ring-1 focus:ring-ring"
+              >
+                {KB_DOC_PAGE_SIZES.map((sz) => (
+                  <option key={sz} value={sz}>
+                    {sz} 条/{isTreeMode || listLoadMode === 'scroll' ? '批' : '页'}
+                  </option>
+                ))}
+              </select>
+
+              {!isTreeMode && listLoadMode === 'scroll' && flatInfQ.hasNextPage && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  data-testid="kb-load-more-btn"
+                  disabled={flatInfQ.isFetchingNextPage}
+                  onClick={handleLoadMoreFlat}
+                >
+                  {flatInfQ.isFetchingNextPage && <LoaderCircle className="size-3 animate-spin" />}
+                  加载更多
+                </Button>
+              )}
+
+              {!isTreeMode && listLoadMode === 'page' && (
+                <div className="flex items-center gap-1">
+                  <Button
+                    size="icon-xs"
+                    variant="outline"
+                    aria-label="首页"
+                    disabled={safePage <= 1 || flatPageQ.isFetching}
+                    onClick={() => setPage(1)}
+                  >
+                    <ChevronsLeft className="size-3.5" />
+                  </Button>
+                  <Button
+                    size="icon-xs"
+                    variant="outline"
+                    data-testid="kb-page-prev"
+                    aria-label="上一页"
+                    disabled={safePage <= 1 || flatPageQ.isFetching}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  >
+                    <ChevronLeft className="size-3.5" />
+                  </Button>
+                  <Input
+                    data-testid="kb-page-input"
+                    aria-label="跳转页码"
+                    value={pageInput}
+                    onChange={(e) => setPageInput(e.target.value.replace(/[^\d]/g, ''))}
+                    onBlur={() => {
+                      const n = Number(pageInput)
+                      if (Number.isFinite(n) && n >= 1) setPage(Math.min(totalPages, Math.floor(n)))
+                      else setPageInput(String(safePage))
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        const n = Number(pageInput)
+                        if (Number.isFinite(n) && n >= 1) setPage(Math.min(totalPages, Math.floor(n)))
+                        else setPageInput(String(safePage))
+                      }
+                    }}
+                    className="h-7 w-12 px-1.5 text-center font-mono text-xs tabular-nums"
+                  />
+                  <span className="px-0.5 font-mono text-[11px] tabular-nums">/ {totalPages}</span>
+                  <Button
+                    size="icon-xs"
+                    variant="outline"
+                    data-testid="kb-page-next"
+                    aria-label="下一页"
+                    disabled={safePage >= totalPages || flatPageQ.isFetching}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  >
+                    <ChevronRight className="size-3.5" />
+                  </Button>
+                  <Button
+                    size="icon-xs"
+                    variant="outline"
+                    aria-label="末页"
+                    disabled={safePage >= totalPages || flatPageQ.isFetching}
+                    onClick={() => setPage(totalPages)}
+                  >
+                    <ChevronsRight className="size-3.5" />
+                  </Button>
+                </div>
+              )}
+            </div>
           </div>
         </TabsContent>
 
@@ -1851,15 +2145,15 @@ function BaseDetailPane({
                   </label>
                 </div>
 
-                {chunkingChanged && docs.length > 0 && (
+                {chunkingChanged && kbTotal > 0 && (
                   <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
-                    分块策略或切分参数已修改，库内已有 {docs.length} 篇文档需要重建索引才会按新策略重新切分。
+                    分块策略或切分参数已修改，库内已有 {kbTotal} 篇文档需要重建索引才会按新策略重新切分。
                   </p>
                 )}
 
                 {canEdit && (
                   <div className="flex justify-end gap-2">
-                    {chunkingChanged && docs.length > 0 && (
+                    {chunkingChanged && kbTotal > 0 && (
                       <Button
                         type="button"
                         variant="outline"
@@ -1871,7 +2165,7 @@ function BaseDetailPane({
                     )}
                     <Button type="submit" disabled={savingCfg} data-testid="kb-save-config-btn">
                       {savingCfg ? <LoaderCircle className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
-                      {chunkingChanged && docs.length > 0 ? '保存并重建索引' : '保存配置'}
+                      {chunkingChanged && kbTotal > 0 ? '保存并重建索引' : '保存配置'}
                     </Button>
                   </div>
                 )}
@@ -2007,7 +2301,7 @@ function BaseDetailPane({
       <Dialog open={moveDocsOpen} onOpenChange={setMoveDocsOpen}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>移动 {selectedDocIds.length} 篇文档至其他知识库</DialogTitle>
+            <DialogTitle>移动 {selectedDocIds.size} 篇文档至其他知识库</DialogTitle>
             <DialogDescription>若目标知识库绑定的嵌入模型与当前库不同，移动后将自动触发后台重建向量。</DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-4">
@@ -2031,14 +2325,14 @@ function BaseDetailPane({
                 disabled={!moveTargetKbId}
                 onClick={async () => {
                   try {
-                    const res = await knowledgeApi.moveDocuments(selectedDocIds, moveTargetKbId)
+                    const res = await knowledgeApi.moveDocuments(Array.from(selectedDocIds), moveTargetKbId)
                     toast.success(
                       res.reindexing
                         ? `已移动 ${res.moved} 篇文档，后台正在按目标库嵌入模型重建向量`
                         : `已移动 ${res.moved} 篇文档`,
                     )
                     setMoveDocsOpen(false)
-                    setSelectedDocIds([])
+                    setSelectedDocIds(new Set())
                     void qc.invalidateQueries({ queryKey: ['kb-base-docs', kbId] })
                     onUpdated()
                   } catch (e) {

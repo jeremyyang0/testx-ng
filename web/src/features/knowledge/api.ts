@@ -8,7 +8,9 @@ import type {
   KbContentSlice,
   KbDefaultConfig,
   KbDocumentDetailResponse,
+  KbDocumentPage,
   KbDocumentRecord,
+  KbFolderSummary,
   KbMemberRecord,
   KbPlatformSettings,
   KbRole,
@@ -191,6 +193,46 @@ export const knowledgeApi = {
     request<{ items: KbDocumentRecord[] }>(
       `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/documents`,
     ).then((r) => r.items || []),
+  listDocumentsPage: (
+    kbId: string,
+    opts?: {
+      page?: number
+      pageSize?: number
+      q?: string
+      status?: string
+      folder?: string
+      recursive?: boolean
+    },
+  ) => {
+    const params = new URLSearchParams()
+    params.set('page', String(opts?.page ?? 1))
+    params.set('page_size', String(opts?.pageSize ?? 100))
+    if (opts?.q?.trim()) params.set('q', opts.q.trim())
+    if (opts?.status?.trim()) params.set('status', opts.status.trim())
+    if (opts?.folder !== undefined) params.set('folder', opts.folder)
+    if (opts?.recursive) params.set('recursive', 'true')
+    return request<KbDocumentPage>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/documents?${params.toString()}`,
+    )
+  },
+  listDocumentFolders: (kbId: string) =>
+    request<KbFolderSummary & { ok: boolean }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/documents/folders`,
+    ),
+  listDocumentIds: (
+    kbId: string,
+    opts?: { q?: string; status?: string; folder?: string; recursive?: boolean },
+  ) => {
+    const params = new URLSearchParams()
+    if (opts?.q?.trim()) params.set('q', opts.q.trim())
+    if (opts?.status?.trim()) params.set('status', opts.status.trim())
+    if (opts?.folder !== undefined) params.set('folder', opts.folder)
+    if (opts?.recursive) params.set('recursive', 'true')
+    const qs = params.toString()
+    return request<{ ok: boolean; ids: string[]; total: number; truncated: boolean }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/documents/ids${qs ? `?${qs}` : ''}`,
+    )
+  },
   uploadDocument: (kbId: string, file: File, relativePath?: string, overwrite = false) => {
     const fd = new FormData()
     if (relativePath) fd.append('relative_path', relativePath)

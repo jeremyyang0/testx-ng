@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { memo, useSyncExternalStore } from 'react'
 import { File as FallbackFile, Folder as FallbackFolder, FolderOpen as FallbackFolderOpen } from 'lucide-react'
 import { getIconForFile, getIconForFolder, getIconForOpenFolder } from 'vscode-icons-js'
 import { cn } from '@/lib/utils'
@@ -18,6 +18,10 @@ interface IconifyBundle {
 
 let cachedBundle: IconifyBundle | null = null
 let bundlePromise: Promise<IconifyBundle> | null = null
+const bundleSubscribers = new Set<() => void>()
+const MAX_SLUG_CACHE_SIZE = 4096
+const fileSlugCache = new Map<string, string>()
+const folderSlugCache = new Map<string, string>()
 
 function loadVscodeIconsBundle(): Promise<IconifyBundle> {
   if (cachedBundle) return Promise.resolve(cachedBundle)
@@ -26,10 +30,32 @@ function loadVscodeIconsBundle(): Promise<IconifyBundle> {
     bundlePromise = import('@iconify-json/vscode-icons/icons.json').then((mod) => {
       const data = ((mod as { default?: IconifyBundle }).default ?? mod) as IconifyBundle
       cachedBundle = data
+      for (const listener of bundleSubscribers) listener()
+      bundleSubscribers.clear()
       return data
     })
   }
   return bundlePromise
+}
+
+function subscribeVscodeIconsBundle(listener: () => void): () => void {
+  if (cachedBundle) return () => {}
+  bundleSubscribers.add(listener)
+  void loadVscodeIconsBundle()
+  return () => {
+    bundleSubscribers.delete(listener)
+  }
+}
+
+function getVscodeIconsBundleSnapshot(): IconifyBundle | null {
+  return cachedBundle
+}
+
+function setBoundedCache(cache: Map<string, string>, key: string, value: string) {
+  if (cache.size >= MAX_SLUG_CACHE_SIZE) {
+    cache.clear()
+  }
+  cache.set(key, value)
 }
 
 // 针对常见文档/数据/电子书格式优先使用更清晰的 VS Code Icons v2 彩色图标
@@ -115,34 +141,42 @@ function normalizeIconSlug(raw: string | undefined, fallback: string): string {
 function resolveFileIconSlug(fileName?: string, fileExt?: string): string {
   const cleanName = (fileName || '').split(/[\\/]/).pop()?.trim() || ''
   const lowerName = cleanName.toLowerCase()
-  if (lowerName === 'dockerfile' || lowerName.startsWith('dockerfile.')) {
-    return 'file-type-docker2'
-  }
   const derivedExt = (
     fileExt ||
     (cleanName.includes('.') ? cleanName.split('.').pop() || '' : '')
   )
     .replace(/^\./, '')
     .toLowerCase()
+  if (lowerName === 'dockerfile' || lowerName.startsWith('dockerfile.')) {
+    return 'file-type-docker2'
+  }
   if (derivedExt && EXT_PREFERRED_SLUG[derivedExt]) {
     return EXT_PREFERRED_SLUG[derivedExt]
   }
+  const cacheKey = `${lowerName}\0${derivedExt}`
+  const hit = fileSlugCache.get(cacheKey)
+  if (hit) return hit
   const probe = cleanName || (derivedExt ? `file.${derivedExt}` : '')
+  let slug = 'default-file'
   if (probe) {
     const raw = getIconForFile(probe)
-    const slug = normalizeIconSlug(raw, 'default-file')
-    if (slug !== 'default-file') return slug
+    const normalized = normalizeIconSlug(raw, 'default-file')
+    if (normalized !== 'default-file') slug = normalized
   }
-  return 'default-file'
+  setBoundedCache(fileSlugCache, cacheKey, slug)
+  return slug
 }
 
 function resolveFolderIconSlug(folderName?: string, open = false): string {
   const clean = (folderName || '').split(/[\\/]/).filter(Boolean).pop()?.trim() || ''
-  if (clean) {
-    const raw = open ? getIconForOpenFolder(clean) : getIconForFolder(clean)
-    return normalizeIconSlug(raw, open ? 'default-folder-opened' : 'default-folder')
-  }
-  return open ? 'default-folder-opened' : 'default-folder'
+  if (!clean) return open ? 'default-folder-opened' : 'default-folder'
+  const cacheKey = `${open ? '1' : '0'}\0${clean.toLowerCase()}`
+  const hit = folderSlugCache.get(cacheKey)
+  if (hit) return hit
+  const raw = open ? getIconForOpenFolder(clean) : getIconForFolder(clean)
+  const slug = normalizeIconSlug(raw, open ? 'default-folder-opened' : 'default-folder')
+  setBoundedCache(folderSlugCache, cacheKey, slug)
+  return slug
 }
 
 function lookupIconEntry(bundle: IconifyBundle, slug: string, fallbackSlug: string): IconifyEntry | null {
@@ -161,24 +195,17 @@ function lookupIconEntry(bundle: IconifyBundle, slug: string, fallbackSlug: stri
 }
 
 function useVscodeIconsBundle(): IconifyBundle | null {
-  const [bundle, setBundle] = useState<IconifyBundle | null>(cachedBundle)
-  useEffect(() => {
-    if (bundle) return
-    let alive = true
-    void loadVscodeIconsBundle().then((loaded) => {
-      if (alive) setBundle(loaded)
-    })
-    return () => {
-      alive = false
-    }
-  }, [bundle])
-  return bundle
+  return useSyncExternalStore(
+    subscribeVscodeIconsBundle,
+    getVscodeIconsBundleSnapshot,
+    getVscodeIconsBundleSnapshot,
+  )
 }
 
 /**
  * 官方 VS Code 文件图标（基于 vscode-icons-js 映射 + @iconify-json/vscode-icons 离线 SVG 矢量渲染）。
  */
-export function FileIcon({
+export const FileIcon = memo(function FileIcon({
   fileName,
   fileExt,
   className,
@@ -206,12 +233,12 @@ export function FileIcon({
       dangerouslySetInnerHTML={{ __html: entry.body }}
     />
   )
-}
+})
 
 /**
  * 官方 VS Code 文件夹图标（支持折叠/展开态及常见语义目录图标如 docs/src/tests/images）。
  */
-export function FolderIcon({
+export const FolderIcon = memo(function FolderIcon({
   name,
   open = false,
   className,
@@ -241,4 +268,4 @@ export function FolderIcon({
       dangerouslySetInnerHTML={{ __html: entry.body }}
     />
   )
-}
+})

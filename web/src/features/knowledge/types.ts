@@ -148,6 +148,34 @@ export interface KbDocumentRecord {
   updated_at: string
 }
 
+export interface KbDocumentPage {
+  items: KbDocumentRecord[]
+  total: number
+  kb_total: number
+  active_count: number
+  has_folders: boolean
+  page: number
+  page_size: number
+  has_more: boolean
+}
+
+export interface KbFolderNodeSummary {
+  path: string
+  name: string
+  parent_path: string
+  direct_count: number
+  file_count: number
+  active_count: number
+}
+
+export interface KbFolderSummary {
+  kb_total: number
+  root_count: number
+  root_active_count: number
+  active_count: number
+  folders: KbFolderNodeSummary[]
+}
+
 export interface KbDocumentAsset {
   id: string
   doc_id: string

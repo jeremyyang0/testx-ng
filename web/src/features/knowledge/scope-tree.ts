@@ -20,9 +20,31 @@ export type ScopeFileRow<T extends DocPathNode = KbDocumentRecord> =
   | { kind: 'doc'; key: string; depth: number; doc: T }
 
 const collator = new Intl.Collator('zh-CN')
+const treeCache = new WeakMap<readonly DocPathNode[], ScopeFileTree<DocPathNode>>()
+const searchTextCache = new WeakMap<
+  DocPathNode,
+  { fileName: string; relativePath: string }
+>()
 
-/** 将知识库文档的 relative_path 构造成虚拟目录树（根目录普通文件直列在根级）。 */
+function getDocSearchText(doc: DocPathNode): { fileName: string; relativePath: string } {
+  let cached = searchTextCache.get(doc)
+  if (!cached) {
+    cached = {
+      fileName: doc.file_name.toLowerCase(),
+      relativePath: (doc.relative_path || '').toLowerCase(),
+    }
+    searchTextCache.set(doc, cached)
+  }
+  return cached
+}
+
+/** 将知识库文档的 relative_path 构造成虚拟目录树（按数组引用 WeakMap 缓存，避免多视图/展开收起重复排序）。 */
 export function buildScopeFileTree<T extends DocPathNode>(documents: readonly T[]): ScopeFileTree<T> {
+  const cached = treeCache.get(documents)
+  if (cached) {
+    return cached as ScopeFileTree<T>
+  }
+
   const root: ScopeFileFolder<T> = { name: '', path: '', folders: [], docs: [], fileCount: 0 }
   const folderMap = new Map<string, ScopeFileFolder<T>>()
 
@@ -65,7 +87,9 @@ export function buildScopeFileTree<T extends DocPathNode>(documents: readonly T[
   }
 
   finalize(root)
-  return { folders: root.folders, docs: root.docs }
+  const result = { folders: root.folders, docs: root.docs }
+  treeCache.set(documents, result)
+  return result
 }
 
 /** 按关键词过滤目录树：目录名或文件名/路径命中时保留对应祖先路径与子树。 */
@@ -76,6 +100,11 @@ export function filterScopeFileTree<T extends DocPathNode>(
   const q = keyword.trim().toLowerCase()
   if (!q) return tree
 
+  const docMatches = (doc: T) => {
+    const cached = getDocSearchText(doc)
+    return cached.fileName.includes(q) || cached.relativePath.includes(q)
+  }
+
   const filterFolder = (folder: ScopeFileFolder<T>): ScopeFileFolder<T> | null => {
     if (folder.name.toLowerCase().includes(q) || folder.path.toLowerCase().includes(q)) {
       return folder
@@ -83,9 +112,7 @@ export function filterScopeFileTree<T extends DocPathNode>(
     const folders = folder.folders
       .map(filterFolder)
       .filter((item): item is ScopeFileFolder<T> => item !== null)
-    const docs = folder.docs.filter((doc) =>
-      `${doc.file_name} ${doc.relative_path || ''}`.toLowerCase().includes(q),
-    )
+    const docs = folder.docs.filter(docMatches)
     if (!folders.length && !docs.length) return null
     const fileCount = docs.length + folders.reduce((sum, item) => sum + item.fileCount, 0)
     return { ...folder, folders, docs, fileCount }
@@ -95,9 +122,7 @@ export function filterScopeFileTree<T extends DocPathNode>(
     folders: tree.folders
       .map(filterFolder)
       .filter((item): item is ScopeFileFolder<T> => item !== null),
-    docs: tree.docs.filter((doc) =>
-      `${doc.file_name} ${doc.relative_path || ''}`.toLowerCase().includes(q),
-    ),
+    docs: tree.docs.filter(docMatches),
   }
 }
 
@@ -146,4 +171,28 @@ export function collectFolderDocIds<T extends DocPathNode>(folder: ScopeFileFold
   }
   walk(folder)
   return ids
+}
+
+const EMPTY_FOLDER_COUNTS: ReadonlyMap<string, number> = new Map()
+
+/** 单次遍历统计每个目录路径下已选中的文档数量（替代每行 O(N²) 重复扫描）。 */
+export function countSelectedByFolder<T extends DocPathNode>(
+  documents: readonly T[],
+  selectedIds: ReadonlySet<string>,
+): ReadonlyMap<string, number> {
+  if (!selectedIds.size || !documents.length) return EMPTY_FOLDER_COUNTS
+  const counts = new Map<string, number>()
+  for (let i = 0; i < documents.length; i += 1) {
+    const doc = documents[i]
+    if (!selectedIds.has(doc.id)) continue
+    const normalized = (doc.relative_path || doc.file_name).replaceAll('\\', '/')
+    const parts = normalized.split('/').filter(Boolean)
+    if (parts.length <= 1) continue
+    let prefix = ''
+    for (let d = 0; d < parts.length - 1; d += 1) {
+      prefix = d === 0 ? parts[d] : `${prefix}/${parts[d]}`
+      counts.set(prefix, (counts.get(prefix) ?? 0) + 1)
+    }
+  }
+  return counts
 }

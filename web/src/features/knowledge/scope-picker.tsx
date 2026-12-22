@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { BookOpen, ChevronRight, Eye, FolderKanban, LoaderCircle, Search, X } from 'lucide-react'
 import { toast } from 'sonner'
@@ -10,7 +10,15 @@ import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { cn } from '@/lib/utils'
 import { formatFileSize, knowledgeApi } from './api'
 import { FileIcon, FolderIcon } from './file-icon'
-import { buildScopeFileTree, filterScopeFileTree, flattenScopeFiles } from './scope-tree'
+import { buildScopeFileTree, flattenScopeFiles } from './scope-tree'
+import {
+  buildFolderTreeFromSummary,
+  getActiveFolderPaths,
+  KB_DOC_PAGE_SIZE,
+  useFolderDocsMap,
+  useKbFolderSummary,
+  type LazyFolderTreeNode,
+} from './use-kb-docs'
 import type { KbDocumentRecord, KbScopeChip, KbTreeBaseNode, KbTreeSpaceNode } from './types'
 
 const SCOPE_LIMITS: Record<KbScopeChip['kind'], number> = {
@@ -186,11 +194,15 @@ function ScopeList<T>({
   itemKey,
   empty,
   render,
+  onEndReached,
+  onVisibleRange,
 }: {
   items: readonly T[]
   itemKey: (item: T) => string
   empty: string
   render: (item: T) => ReactNode
+  onEndReached?: () => void
+  onVisibleRange?: (startIndex: number, endIndex: number) => void
 }) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const virtualizer = useVirtualizer({
@@ -200,6 +212,17 @@ function ScopeList<T>({
     overscan: 8,
     getItemKey: (index) => itemKey(items[index]),
   })
+  const virtualItems = virtualizer.getVirtualItems()
+
+  useEffect(() => {
+    if (!virtualItems.length) return
+    const first = virtualItems[0].index
+    const last = virtualItems[virtualItems.length - 1].index
+    onVisibleRange?.(first, last)
+    if (onEndReached && last >= items.length - 8) {
+      onEndReached()
+    }
+  }, [virtualItems, items.length, onEndReached, onVisibleRange])
 
   if (!items.length) {
     return <p className="px-3 py-8 text-center text-xs text-muted-foreground">{empty}</p>
@@ -207,7 +230,7 @@ function ScopeList<T>({
   return (
     <div ref={scrollRef} className="h-full overflow-auto p-1">
       <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
-        {virtualizer.getVirtualItems().map((row) => (
+        {virtualItems.map((row) => (
           <div
             key={row.key}
             className="absolute inset-x-0 top-0"
@@ -220,6 +243,12 @@ function ScopeList<T>({
     </div>
   )
 }
+
+type PickerRow =
+  | { kind: 'folder'; key: string; depth: number; path: string; name: string; fileCount: number }
+  | { kind: 'doc'; key: string; depth: number; doc: KbDocumentRecord }
+  | { kind: 'load-more'; key: string; depth: number; folderPath: string; loaded: number; total: number; loading: boolean; error?: string }
+  | { kind: 'message'; key: string; depth: number; text: string; loading?: boolean; error?: boolean }
 
 function FilePanel({
   kb,
@@ -235,18 +264,115 @@ function FilePanel({
   onClose: () => void
 }) {
   const [search, setSearch] = useState('')
+  const deferredSearch = useDeferredValue(search)
+  const trimmedSearch = deferredSearch.trim()
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
-  const docsQ = useQuery({
-    queryKey: ['kb-picker-docs', kb.id],
-    queryFn: () => knowledgeApi.listDocuments(kb.id),
+
+  const foldersQ = useKbFolderSummary(kb.id, !trimmedSearch)
+  const folderTree = useMemo(() => buildFolderTreeFromSummary(foldersQ.data), [foldersQ.data])
+
+  const folderRequests = useMemo(() => {
+    if (trimmedSearch || !foldersQ.data) return []
+    const reqs: Array<{ kbId: string; folderPath: string }> = []
+    if (foldersQ.data.root_count > 0) reqs.push({ kbId: kb.id, folderPath: '' })
+    const openPaths = Array.from(expanded)
+      .filter((k) => k.startsWith('folder:'))
+      .map((k) => k.slice('folder:'.length))
+      .filter((p) => {
+        const node = folderTree.nodeByPath.get(p)
+        return Boolean(node && node.directCount > 0)
+      })
+      .sort()
+    for (const p of openPaths) reqs.push({ kbId: kb.id, folderPath: p })
+    return reqs
+  }, [trimmedSearch, foldersQ.data, expanded, folderTree, kb.id])
+
+  const activePollTargets = useMemo(() => {
+    if (!folderRequests.length || !foldersQ.data) return []
+    const activeSet = new Set(getActiveFolderPaths(foldersQ.data))
+    if (!activeSet.size) return []
+    return folderRequests.filter((r) => activeSet.has(r.folderPath))
+  }, [folderRequests, foldersQ.data])
+
+  const folderLoader = useFolderDocsMap(folderRequests, KB_DOC_PAGE_SIZE, activePollTargets)
+
+  const searchInfQ = useInfiniteQuery({
+    queryKey: ['kb-base-docs', kb.id, 'picker-search', trimmedSearch],
+    initialPageParam: 1,
+    queryFn: ({ pageParam }) =>
+      knowledgeApi.listDocumentsPage(kb.id, { page: pageParam, pageSize: KB_DOC_PAGE_SIZE, q: trimmedSearch }),
+    getNextPageParam: (last) => (last.has_more ? last.page + 1 : undefined),
+    enabled: Boolean(trimmedSearch),
     staleTime: 15_000,
   })
-  const tree = useMemo(() => buildScopeFileTree(docsQ.data ?? []), [docsQ.data])
-  const filtered = useMemo(() => filterScopeFileTree(tree, search), [tree, search])
-  const rows = useMemo(
-    () => flattenScopeFiles(filtered, expanded, Boolean(search.trim())),
-    [filtered, expanded, search],
-  )
+
+  const searchDocs = useMemo(() => {
+    const pages = searchInfQ.data?.pages
+    if (!pages?.length) return []
+    const seen = new Set<string>()
+    const out: KbDocumentRecord[] = []
+    for (const pg of pages) {
+      for (const item of pg.items) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id)
+          out.push(item)
+        }
+      }
+    }
+    return out
+  }, [searchInfQ.data])
+
+  const rows = useMemo<PickerRow[]>(() => {
+    if (trimmedSearch) {
+      const matched = buildScopeFileTree(searchDocs)
+      return flattenScopeFiles(matched, new Set(), true).map((row) =>
+        row.kind === 'folder'
+          ? { kind: 'folder', key: row.key, depth: row.depth, path: row.folder.path, name: row.folder.name, fileCount: row.folder.fileCount }
+          : { kind: 'doc', key: row.key, depth: row.depth, doc: row.doc },
+      )
+    }
+
+    const out: PickerRow[] = []
+    const appendFolderDocs = (folderPath: string, depth: number) => {
+      const st = folderLoader.getState(kb.id, folderPath)
+      if (!st || (st.loading && !st.loaded)) {
+        out.push({ kind: 'message', key: `msg:${folderPath}:loading`, depth, text: '加载文件…', loading: true })
+        return
+      }
+      if (st.error && !st.loaded) {
+        out.push({ kind: 'message', key: `msg:${folderPath}:error`, depth, text: st.error || '加载失败', error: true })
+        return
+      }
+      for (const doc of st.items) {
+        out.push({ kind: 'doc', key: `doc:${doc.id}`, depth, doc })
+      }
+      if (st.hasMore) {
+        out.push({
+          kind: 'load-more',
+          key: `more:${folderPath}`,
+          depth,
+          folderPath,
+          loaded: st.items.length,
+          total: st.total,
+          loading: st.loadingMore,
+          error: st.error,
+        })
+      }
+    }
+    const walk = (nodes: LazyFolderTreeNode[], depth: number) => {
+      for (const n of nodes) {
+        const key = `folder:${n.path}`
+        out.push({ kind: 'folder', key, depth, path: n.path, name: n.name, fileCount: n.fileCount })
+        if (expanded.has(key)) {
+          if (n.children.length) walk(n.children, depth + 1)
+          if (n.directCount > 0) appendFolderDocs(n.path, depth + 1)
+        }
+      }
+    }
+    walk(folderTree.rootFolders, 0)
+    if ((foldersQ.data?.root_count ?? 0) > 0) appendFolderDocs('', 0)
+    return out
+  }, [trimmedSearch, searchDocs, folderTree, expanded, folderLoader, kb.id, foldersQ.data])
 
   const toggleFolder = (key: string) =>
     setExpanded((prev) => {
@@ -255,6 +381,12 @@ function FilePanel({
       else next.add(key)
       return next
     })
+
+  const isPending = trimmedSearch ? searchInfQ.isPending : foldersQ.isPending
+  const isError = trimmedSearch ? searchInfQ.isError : foldersQ.isError
+  const errorMsg = trimmedSearch
+    ? (searchInfQ.error as Error)?.message
+    : (foldersQ.error as Error)?.message
 
   return (
     <ScopePanel
@@ -266,23 +398,37 @@ function FilePanel({
       className="w-80"
       testId="knowledge-scope-files-panel"
     >
-      {docsQ.isPending ? (
+      {isPending ? (
         <div className="flex h-full items-center justify-center gap-1.5 text-xs text-muted-foreground">
           <LoaderCircle className="size-3.5 animate-spin" />
           加载文件…
         </div>
-      ) : docsQ.isError ? (
+      ) : isError ? (
         <p className="px-3 py-8 text-center text-xs text-destructive">
-          {(docsQ.error as Error)?.message || '加载文件失败'}
+          {errorMsg || '加载文件失败'}
         </p>
       ) : (
         <ScopeList
           items={rows}
           itemKey={(row) => row.key}
-          empty={search.trim() ? '没有匹配的文件' : '暂无文件'}
+          empty={trimmedSearch ? '没有匹配的文件' : '暂无文件'}
+          onEndReached={
+            trimmedSearch && searchInfQ.hasNextPage && !searchInfQ.isFetchingNextPage
+              ? () => void searchInfQ.fetchNextPage()
+              : undefined
+          }
+          onVisibleRange={(start, end) => {
+            if (trimmedSearch) return
+            for (let i = start; i <= end; i += 1) {
+              const row = rows[i]
+              if (row?.kind === 'load-more' && !row.loading && !row.error) {
+                folderLoader.loadMore(kb.id, row.folderPath)
+              }
+            }
+          }}
           render={(row) => {
             if (row.kind === 'folder') {
-              const isOpen = Boolean(search.trim()) || expanded.has(row.key)
+              const isOpen = Boolean(trimmedSearch) || expanded.has(row.key)
               return (
                 <button
                   type="button"
@@ -297,14 +443,50 @@ function FilePanel({
                       isOpen && 'rotate-90',
                     )}
                   />
-                  <FolderIcon name={row.folder.name} open={isOpen} className="size-4 shrink-0" />
-                  <span className="min-w-0 flex-1 truncate" title={row.folder.path}>
-                    {row.folder.name}
+                  <FolderIcon name={row.name} open={isOpen} className="size-4 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate" title={row.path}>
+                    {row.name}
                   </span>
                   <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                    {row.folder.fileCount}
+                    {row.fileCount}
                   </span>
                 </button>
+              )
+            }
+            if (row.kind === 'load-more') {
+              return (
+                <button
+                  type="button"
+                  className={cn(
+                    'flex h-8 w-full items-center gap-1.5 rounded-md pr-2 text-left text-[11px] hover:bg-accent',
+                    row.error ? 'text-destructive' : 'text-primary',
+                  )}
+                  style={{ paddingLeft: 18 + row.depth * 14 }}
+                  onClick={() => folderLoader.loadMore(kb.id, row.folderPath)}
+                >
+                  {row.loading && <LoaderCircle className="size-3 shrink-0 animate-spin" />}
+                  <span className="truncate">
+                    {row.error
+                      ? '加载失败，点击重试'
+                      : row.loading
+                        ? `加载中… (${row.loaded}/${row.total})`
+                        : `加载更多 (${row.loaded}/${row.total})`}
+                  </span>
+                </button>
+              )
+            }
+            if (row.kind === 'message') {
+              return (
+                <div
+                  className={cn(
+                    'flex h-8 items-center gap-1.5 pr-2 text-[11px] text-muted-foreground',
+                    row.error && 'text-destructive',
+                  )}
+                  style={{ paddingLeft: 18 + row.depth * 14 }}
+                >
+                  {row.loading && <LoaderCircle className="size-3 shrink-0 animate-spin" />}
+                  <span className="truncate">{row.text}</span>
+                </div>
               )
             }
             const doc = row.doc
