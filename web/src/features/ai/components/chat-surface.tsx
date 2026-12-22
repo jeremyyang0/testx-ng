@@ -123,6 +123,19 @@ import {
   type MentionCategory,
 } from './context-mention-picker'
 import { DataViewCard } from './data-view-card'
+import {
+  appendLiveDataView,
+  appendLiveScreenshot,
+  appendLiveSkill,
+  appendLiveSteerUser,
+  appendLiveText,
+  appendLiveThinking,
+  closeLiveTurn,
+  finishLiveTool,
+  startLiveTool,
+  upsertLiveAction,
+  type LiveStreamBlock,
+} from './live-stream'
 import { MessageActions } from './message-actions'
 import {
   ActivityGroup,
@@ -355,15 +368,6 @@ interface PendingSteerItem {
   text: string
 }
 
-interface LiveDeliveredSegment {
-  id: string
-  thinking: string
-  tools: ActivityItem[]
-  skills: SkillLoadedInfo[]
-  text: string
-  steeredUserText: string
-}
-
 function buildRenderedBlocks(
   messages: DisplayMessage[],
   live: {
@@ -373,14 +377,8 @@ function buildRenderedBlocks(
       contextTags?: UserContextTag[]
       images?: UserMessageImage[]
     } | null
-    deliveredSegments: LiveDeliveredSegment[]
-    thinking: string
-    text: string
-    tools: ActivityItem[]
-    skills: SkillLoadedInfo[]
+    blocks: LiveStreamBlock[]
     actions: ActionCardPayload[]
-    dataViews: DataViewPayload[]
-    screenshots: ScreenshotCardPayload[]
   },
   persisted: {
     audits: ActionAuditRecord[]
@@ -561,7 +559,7 @@ function buildRenderedBlocks(
     }
   }
 
-  // 进行中的实时草稿块（包含当前轮刚生成的审批卡片、图表、截图以及中途已送达的 steer 分段）
+  // 进行中的实时流式块：严格按 SSE 事件到达时间顺序渲染（思考 / 工具调用 / 技能 / 卡片 / 正文 / 中途引导）
   if (live.running) {
     const lastHistUser = [...messages].reverse().find((m) => m.role === 'user')
     if (live.optimisticUser && lastHistUser?.text !== live.optimisticUser.text) {
@@ -573,97 +571,66 @@ function buildRenderedBlocks(
         images: live.optimisticUser.images,
       })
     }
-    for (const seg of live.deliveredSegments) {
-      const segItems: ActivityItem[] = []
-      if (seg.thinking) {
-        segItems.push({
-          id: `__draft_seg_think_${seg.id}__`,
-          role: 'thinking',
-          title: '思考过程',
-          text: seg.thinking,
-        })
-      }
-      segItems.push(...seg.tools.map((t) => ({ ...t, pending: false })))
-      if (segItems.length > 0) {
-        blocks.push({
-          kind: 'activity',
-          id: `__draft_seg_act_${seg.id}__`,
-          items: segItems,
-        })
-      }
-      for (let idx = 0; idx < seg.skills.length; idx += 1) {
-        blocks.push({
-          kind: 'skill',
-          id: `__draft_seg_skill_${seg.id}_${idx}__`,
-          skill: seg.skills[idx],
-        })
-      }
-      if (seg.text) {
-        blocks.push({
-          kind: 'assistant',
-          id: `__draft_seg_asst_${seg.id}__`,
-          text: seg.text,
-          streaming: false,
-        })
-      }
-      blocks.push({
-        kind: 'user',
-        id: `__draft_steer_user_${seg.id}__`,
-        text: seg.steeredUserText,
-      })
-    }
-    const liveItems: ActivityItem[] = []
-    if (live.thinking) {
-      liveItems.push({
-        id: '__draft_think__',
-        role: 'thinking',
-        title: '思考过程',
-        text: live.thinking,
-        pending: !live.text && live.tools.length === 0,
-      })
-    }
-    liveItems.push(...live.tools)
-    if (
-      liveItems.length > 0 ||
-      (!live.text && live.skills.length === 0 && live.actions.length === 0 && live.dataViews.length === 0)
-    ) {
+    if (live.blocks.length === 0) {
       blocks.push({
         kind: 'activity',
         id: '__draft_activity__',
-        items: liveItems,
-        pending: !live.text,
+        items: [],
+        pending: true,
       })
-    }
-    for (let idx = 0; idx < live.skills.length; idx += 1) {
-      blocks.push({
-        kind: 'skill',
-        id: `__draft_skill_${idx}__`,
-        skill: live.skills[idx],
-      })
-    }
-    for (const card of live.actions) {
-      if (!card?.audit?.id || placedAuditIds.has(card.audit.id)) continue
-      placedAuditIds.add(card.audit.id)
-      blocks.push({ kind: 'action', id: `action-${card.audit.id}`, card })
-    }
-    for (const shot of live.screenshots) {
-      const key = shot.attachment_id || shot.machine_code
-      if (placedShotKeys.has(key)) continue
-      placedShotKeys.add(key)
-      blocks.push({ kind: 'screenshot', id: `__draft_shot_${key}`, shot })
-    }
-    for (const dv of live.dataViews) {
-      if (!dv?.id || placedDataViewIds.has(dv.id)) continue
-      placedDataViewIds.add(dv.id)
-      blocks.push({ kind: 'data_view', id: `dv-${dv.id}`, data: dv })
-    }
-    if (live.text) {
-      blocks.push({
-        kind: 'assistant',
-        id: '__draft_assistant__',
-        text: live.text,
-        streaming: true,
-      })
+    } else {
+      for (let i = 0; i < live.blocks.length; i += 1) {
+        const blk = live.blocks[i]
+        const isTail = i === live.blocks.length - 1
+        switch (blk.kind) {
+          case 'activity': {
+            const hasPendingItem = blk.items.some((x) => x.pending)
+            blocks.push({
+              kind: 'activity',
+              id: blk.id,
+              items: blk.items,
+              pending: hasPendingItem || isTail,
+            })
+            break
+          }
+          case 'skill':
+            blocks.push({ kind: 'skill', id: blk.id, skill: blk.skill })
+            break
+          case 'action': {
+            if (placedAuditIds.has(blk.auditId)) break
+            placedAuditIds.add(blk.auditId)
+            const latestCard = liveActionsById.get(blk.auditId) ?? blk.card
+            const latestAudit = auditsById.get(blk.auditId) ?? latestCard.audit
+            blocks.push({
+              kind: 'action',
+              id: blk.id,
+              card: { ...latestCard, audit: latestAudit },
+            })
+            break
+          }
+          case 'screenshot':
+            if (placedShotKeys.has(blk.shotKey)) break
+            placedShotKeys.add(blk.shotKey)
+            blocks.push({ kind: 'screenshot', id: blk.id, shot: blk.shot })
+            break
+          case 'data_view':
+            if (placedDataViewIds.has(blk.data.id)) break
+            placedDataViewIds.add(blk.data.id)
+            blocks.push({ kind: 'data_view', id: blk.id, data: blk.data })
+            break
+          case 'assistant':
+            blocks.push({
+              kind: 'assistant',
+              id: blk.id,
+              text: blk.text,
+              streaming: isTail,
+            })
+            break
+          case 'user':
+            blocks.push({ kind: 'user', id: blk.id, text: blk.text })
+            break
+        }
+      }
     }
   }
 
@@ -813,14 +780,8 @@ export function ChatSurface({
     contextTags?: UserContextTag[]
     images?: UserMessageImage[]
   } | null>(null)
-  const [liveDeliveredSegments, setLiveDeliveredSegments] = useState<LiveDeliveredSegment[]>([])
-  const [streamThinking, setStreamThinking] = useState('')
-  const [streamText, setStreamText] = useState('')
-  const [liveTools, setLiveTools] = useState<ActivityItem[]>([])
-  const [liveSkills, setLiveSkills] = useState<SkillLoadedInfo[]>([])
+  const [liveBlocks, setLiveBlocks] = useState<LiveStreamBlock[]>([])
   const [liveActions, setLiveActions] = useState<ActionCardPayload[]>([])
-  const [liveDataViews, setLiveDataViews] = useState<DataViewPayload[]>([])
-  const [liveScreenshots, setLiveScreenshots] = useState<ScreenshotCardPayload[]>([])
   const [pendingAsks, setPendingAsks] = useState<AskUserRequestPayload[]>([])
   const [queuedSteers, setQueuedSteers] = useState<PendingSteerItem[]>([])
   const [queue, setQueue] = useState<QueuedMessage[]>([])
@@ -829,20 +790,13 @@ export function ChatSurface({
   const [steeringId, setSteeringId] = useState<number | null>(null)
   const [streamError, setStreamError] = useState<string | null>(null)
   const queueSeqRef = useRef(0)
+  const liveBlockSeqRef = useRef(0)
   const sendingRef = useRef(false)
   const sessionIdRef = useRef(sessionId)
   const inputRef = useRef(input)
-  const streamThinkingRef = useRef(streamThinking)
-  const streamTextRef = useRef(streamText)
-  const liveToolsRef = useRef(liveTools)
-  const liveSkillsRef = useRef(liveSkills)
   useEffect(() => {
     sessionIdRef.current = sessionId
     inputRef.current = input
-    streamThinkingRef.current = streamThinking
-    streamTextRef.current = streamText
-    liveToolsRef.current = liveTools
-    liveSkillsRef.current = liveSkills
   })
 
   const detailQuery = useQuery({
@@ -907,14 +861,8 @@ export function ChatSurface({
     sendingRef.current = false
     setSending(false)
     setOptimisticUser(null)
-    setLiveDeliveredSegments([])
-    setStreamThinking('')
-    setStreamText('')
-    setLiveTools([])
-    setLiveSkills([])
+    setLiveBlocks([])
     setLiveActions([])
-    setLiveDataViews([])
-    setLiveScreenshots([])
     setLiveEvidences({})
     setKbViewerTarget(null)
     setKbScopeChips([])
@@ -928,6 +876,8 @@ export function ChatSurface({
     setStreamError(null)
     if (!sessionId) return
 
+    const nextLiveId = (prefix: string) => `__draft_${prefix}_${++liveBlockSeqRef.current}__`
+
     const unsub = subscribeSessionEvents(sessionId, 0, (ev, data) => {
       const payload = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
       switch (ev) {
@@ -935,56 +885,58 @@ export function ChatSurface({
         case 'turn_start':
           setRunning(true)
           setStreamError(null)
+          setLiveBlocks((prev) => closeLiveTurn(prev))
           break
-        case 'thinking_delta':
-          setStreamThinking((prev) => prev + String(payload.delta || ''))
+        case 'turn_end':
+          setLiveBlocks((prev) => closeLiveTurn(prev))
           break
-        case 'text_delta':
-          setStreamText((prev) => prev + String(payload.delta || ''))
+        case 'thinking_delta': {
+          const delta = String(payload.delta || '')
+          if (delta) setLiveBlocks((prev) => appendLiveThinking(prev, delta, nextLiveId))
           break
+        }
+        case 'text_delta': {
+          const delta = String(payload.delta || '')
+          if (delta) setLiveBlocks((prev) => appendLiveText(prev, delta, nextLiveId))
+          break
+        }
         case 'tool_start': {
           const toolName = String(payload.tool_name || 'tool')
           const summary = describeWorkspaceTool(toolName, payload.args ?? payload.arguments)
-          const id = String(payload.tool_call_id || `live-tool-${Date.now()}-${Math.random()}`)
-          setLiveTools((prev) => [
-            ...prev,
-            {
-              id,
-              role: 'tool',
-              title: toolTitle(summary, 'running'),
-              text: '',
-              pending: true,
-              tool: { ...summary, state: 'running' },
-            },
-          ])
+          const id = String(payload.tool_call_id || nextLiveId('tool'))
+          setLiveBlocks((prev) =>
+            startLiveTool(
+              prev,
+              {
+                id,
+                role: 'tool',
+                title: toolTitle(summary, 'running'),
+                text: '',
+                pending: true,
+                tool: { ...summary, state: 'running' },
+              },
+              nextLiveId,
+            ),
+          )
           break
         }
         case 'tool_end': {
           const toolName = String(payload.tool_name || 'tool')
           const callId = payload.tool_call_id ? String(payload.tool_call_id) : null
           const isErr = Boolean(payload.is_error)
-          setLiveTools((prev) => {
-            const idx = callId
-              ? prev.findIndex((t) => t.id === callId)
-              : [...prev].reverse().findIndex((t) => t.pending)
-            const targetIdx = callId ? idx : idx === -1 ? -1 : prev.length - 1 - idx
-            if (targetIdx === -1) return prev
-            // load_skill 成功时由独立 SkillLoadedMarker 胶囊呈现，避免工具列表重复展示
-            if (toolName === 'load_skill' && !isErr) {
-              return [...prev.slice(0, targetIdx), ...prev.slice(targetIdx + 1)]
-            }
-            const cur = prev[targetIdx]
-            const summary = cur.tool ?? describeWorkspaceTool(toolName)
-            const nextState = isErr ? 'failed' : 'done'
-            const updated: ActivityItem = {
-              ...cur,
-              pending: false,
-              title: toolTitle(summary, nextState),
-              text: typeof payload.preview === 'string' ? payload.preview : cur.text,
-              tool: { ...summary, state: nextState },
-            }
-            return [...prev.slice(0, targetIdx), updated, ...prev.slice(targetIdx + 1)]
-          })
+          setLiveBlocks((prev) =>
+            finishLiveTool(prev, callId, toolName, isErr, (cur) => {
+              const summary = cur.tool ?? describeWorkspaceTool(toolName)
+              const nextState = isErr ? 'failed' : 'done'
+              return {
+                ...cur,
+                pending: false,
+                title: toolTitle(summary, nextState),
+                text: typeof payload.preview === 'string' ? payload.preview : cur.text,
+                tool: { ...summary, state: nextState },
+              }
+            }),
+          )
           break
         }
         case 'skill_loaded': {
@@ -997,28 +949,29 @@ export function ChatSurface({
             typeof payload.description === 'string' && payload.description.trim()
               ? payload.description.trim()
               : undefined
-          setLiveSkills((prev) => {
-            if (prev.some((s) => s.name === skillName && s.file === skillFile)) return prev
-            return [...prev, { name: skillName, file: skillFile, description: skillDesc }]
-          })
+          setLiveBlocks((prev) =>
+            appendLiveSkill(prev, { name: skillName, file: skillFile, description: skillDesc }, nextLiveId),
+          )
           break
         }
-        case 'action_card':
+        case 'action_card': {
+          const card = data as ActionCardPayload
           setLiveActions((prev) => {
-            const card = data as ActionCardPayload
             const idx = prev.findIndex((x) => x.audit.id === card.audit.id)
             if (idx >= 0) return [...prev.slice(0, idx), card, ...prev.slice(idx + 1)]
             return [...prev, card]
           })
+          setLiveBlocks((prev) => upsertLiveAction(prev, card))
           break
+        }
         case 'session_compacted':
           void qc.invalidateQueries({ queryKey: ['ai-session-detail', sessionId] })
           break
         case 'data_view':
-          setLiveDataViews((prev) => [...prev, data as DataViewPayload])
+          setLiveBlocks((prev) => appendLiveDataView(prev, data as DataViewPayload))
           break
         case 'screenshot_captured':
-          setLiveScreenshots((prev) => [...prev, data as ScreenshotCardPayload])
+          setLiveBlocks((prev) => appendLiveScreenshot(prev, data as ScreenshotCardPayload))
           break
         case 'knowledge_evidences': {
           const arr = Array.isArray(payload.evidences) ? (payload.evidences as KbEvidenceItem[]) : []
@@ -1062,19 +1015,9 @@ export function ChatSurface({
             return prev.slice(1)
           })
           if (text) {
-            const seg: LiveDeliveredSegment = {
-              id: id || `seg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              thinking: streamThinkingRef.current,
-              tools: liveToolsRef.current,
-              skills: liveSkillsRef.current,
-              text: streamTextRef.current,
-              steeredUserText: text,
-            }
-            setLiveDeliveredSegments((prev) => [...prev, seg])
-            setStreamThinking('')
-            setStreamText('')
-            setLiveTools([])
-            setLiveSkills([])
+            setLiveBlocks((prev) =>
+              appendLiveSteerUser(prev, id ? `__draft_steer_user_${id}__` : nextLiveId('steer_user'), text),
+            )
             setSendTick((n) => n + 1)
           }
           break
@@ -1086,13 +1029,7 @@ export function ChatSurface({
         case 'aborted': {
           setRunning(false)
           setOptimisticUser(null)
-          setLiveDeliveredSegments([])
-          setStreamThinking('')
-          setStreamText('')
-          setLiveTools([])
-          setLiveSkills([])
-          setLiveDataViews([])
-          setLiveScreenshots([])
+          setLiveBlocks([])
           setQueuedSteers([])
           // 回合结束竞态窗口内落入但未被本轮消费的 steer 自动补回队首，确保绝不丢消息
           if (ev === 'run_completed' && Array.isArray(payload.reclaimed_steer) && payload.reclaimed_steer.length > 0) {
@@ -1117,7 +1054,7 @@ export function ChatSurface({
         case 'run_error':
           setRunning(false)
           setOptimisticUser(null)
-          setLiveDeliveredSegments([])
+          setLiveBlocks([])
           setQueuedSteers([])
           setStreamError(String(payload.message || '执行出错'))
           void qc.invalidateQueries({ queryKey: ['ai-session-detail', sessionId] })
@@ -1210,11 +1147,7 @@ export function ChatSurface({
         contextTags: optimisticTags.length > 0 ? optimisticTags : undefined,
         images: optimisticImages.length > 0 ? optimisticImages : undefined,
       })
-      setLiveDeliveredSegments([])
-      setStreamThinking('')
-      setStreamText('')
-      setLiveTools([])
-      setLiveSkills([])
+      setLiveBlocks([])
       setStreamError(null)
       setRunning(true)
       setSendTick((n) => n + 1)
@@ -1676,35 +1609,15 @@ export function ChatSurface({
         {
           running,
           optimisticUser,
-          deliveredSegments: liveDeliveredSegments,
-          thinking: streamThinking,
-          text: streamText,
-          tools: liveTools,
-          skills: liveSkills,
+          blocks: liveBlocks,
           actions: liveActions,
-          dataViews: liveDataViews,
-          screenshots: liveScreenshots,
         },
         {
           audits: persistedAudits,
           cards: persistedCards,
         },
       ),
-    [
-      messages,
-      running,
-      optimisticUser,
-      liveDeliveredSegments,
-      streamThinking,
-      streamText,
-      liveTools,
-      liveSkills,
-      liveActions,
-      liveDataViews,
-      liveScreenshots,
-      persistedAudits,
-      persistedCards,
-    ],
+    [messages, running, optimisticUser, liveBlocks, liveActions, persistedAudits, persistedCards],
   )
 
   const hasFileTransfer = (dt: DataTransfer) => Array.from(dt.types || []).includes('Files')
