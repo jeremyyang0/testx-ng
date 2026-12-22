@@ -1,5 +1,5 @@
 use chrono::{Duration as ChronoDuration, Local, TimeZone, Utc};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -152,7 +152,7 @@ impl AnalyticsService {
         Ok(overview)
     }
 
-    /// 聚合工作台甘特图时间轴：按时间顺序合并最近执行的测试任务、定时模板计划与机器自动化运维操作。
+    /// 聚合工作台甘特图时间轴：按时间顺序合并最近执行的测试任务与定时模板计划（不含超融合机器调度运维记录）。
     pub async fn timeline(
         &self,
         window_raw: &str,
@@ -458,178 +458,6 @@ impl AnalyticsService {
                         machine_codes: mcodes.clone(),
                         machine_label: machine_label.clone(),
                         trigger_label: trigger_label.clone(),
-                        progress: 0,
-                        passed_cases: 0,
-                        failed_cases: 0,
-                        total_cases: 0,
-                    });
-                }
-            }
-        }
-
-        // 3. 机器自动化调度 / 超融合电源与动态克隆运维任务
-        if project_filter.is_empty() {
-            let clusters = self.repo.list_hci_clusters().await.unwrap_or_default();
-            let mut seen_op_ids: HashSet<String> = HashSet::new();
-            for cluster in clusters {
-                let power_ops = self
-                    .repo
-                    .list_hci_power_operations(&cluster.id, 60)
-                    .await
-                    .unwrap_or_default();
-                for op in power_ops {
-                    if !seen_op_ids.insert(format!("p:{}", op.id)) {
-                        continue;
-                    }
-                    if !machine_filter.is_empty() && op.machine_code != machine_filter {
-                        continue;
-                    }
-                    let is_active = domain::is_active_hci_operation_status(&op.status);
-                    let start_at = op.started_at.unwrap_or(op.created_at);
-                    let end_at = op.completed_at.unwrap_or_else(|| {
-                        if is_active {
-                            now.max(start_at)
-                        } else {
-                            op.updated_at.max(start_at)
-                        }
-                    });
-                    if !is_active && (end_at < window_start || start_at > window_end) {
-                        continue;
-                    }
-                    let mlabel = machine_name_map
-                        .get(&op.machine_code)
-                        .cloned()
-                        .unwrap_or_else(|| op.machine_code.clone());
-                    let action_cn = match op.action.as_str() {
-                        "power_on" | "start" => "自动开机",
-                        "power_off" | "stop" | "shutdown" => "电源关机",
-                        "reboot" | "restart" => "机器重启",
-                        other => other,
-                    };
-                    let trigger_cn = match op.trigger_source.as_str() {
-                        "auto_demand" | "task_demand" => "按需调度",
-                        "idle_reclaim" | "auto_idle" => "空闲回收",
-                        "warm_standby" => "热备维持",
-                        "manual" => "手动触发",
-                        other if !other.is_empty() => other,
-                        _ => "机器运维",
-                    };
-                    let state = if is_active {
-                        "op_running"
-                    } else if matches!(op.status.as_str(), "succeeded" | "completed") {
-                        "op_ok"
-                    } else {
-                        "op_failed"
-                    };
-                    all_items.push(domain::WorkbenchTimelineItem {
-                        id: format!("hci-power:{}", op.id),
-                        kind: "machine_op".to_string(),
-                        title: format!("{action_cn} · {mlabel}"),
-                        subtitle: if op.reason.is_empty() {
-                            format!("{} · {}", cluster.name, trigger_cn)
-                        } else {
-                            op.reason.clone()
-                        },
-                        state: state.to_string(),
-                        raw_status: op.status.clone(),
-                        start_at,
-                        end_at,
-                        is_ongoing: is_active,
-                        is_point: false,
-                        project_id: String::new(),
-                        project_name: String::new(),
-                        template_id: String::new(),
-                        template_name: String::new(),
-                        task_id: op.trigger_task_id.clone(),
-                        machine_codes: if op.machine_code.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![op.machine_code.clone()]
-                        },
-                        machine_label: mlabel,
-                        trigger_label: trigger_cn.to_string(),
-                        progress: 0,
-                        passed_cases: 0,
-                        failed_cases: 0,
-                        total_cases: 0,
-                    });
-                }
-
-                let clone_ops = self
-                    .repo
-                    .list_hci_clone_operations(&cluster.id, 60)
-                    .await
-                    .unwrap_or_default();
-                for op in clone_ops {
-                    if !seen_op_ids.insert(format!("c:{}", op.id)) {
-                        continue;
-                    }
-                    let mcode = op.claimed_machine_code.trim();
-                    if !machine_filter.is_empty() && mcode != machine_filter {
-                        continue;
-                    }
-                    let is_active = domain::is_active_hci_clone_status(&op.status);
-                    let start_at = op.started_at.unwrap_or(op.created_at);
-                    let end_at = op.completed_at.unwrap_or_else(|| {
-                        if is_active {
-                            now.max(start_at)
-                        } else {
-                            op.updated_at.max(start_at)
-                        }
-                    });
-                    if !is_active && (end_at < window_start || start_at > window_end) {
-                        continue;
-                    }
-                    let target_label = if !mcode.is_empty() {
-                        machine_name_map
-                            .get(mcode)
-                            .cloned()
-                            .unwrap_or_else(|| mcode.to_string())
-                    } else if !op.target_vm_name.is_empty() {
-                        op.target_vm_name.clone()
-                    } else {
-                        cluster.name.clone()
-                    };
-                    let action_cn = match op.action.as_str() {
-                        "clone" => "动态克隆",
-                        "resize" => "规格改配",
-                        "delete" => "空闲销毁",
-                        other => other,
-                    };
-                    let state = if is_active {
-                        "op_running"
-                    } else if matches!(op.status.as_str(), "succeeded" | "completed") {
-                        "op_ok"
-                    } else {
-                        "op_failed"
-                    };
-                    all_items.push(domain::WorkbenchTimelineItem {
-                        id: format!("hci-clone:{}", op.id),
-                        kind: "machine_op".to_string(),
-                        title: format!("{action_cn} · {target_label}"),
-                        subtitle: if op.reason.is_empty() {
-                            cluster.name.clone()
-                        } else {
-                            op.reason.clone()
-                        },
-                        state: state.to_string(),
-                        raw_status: op.status.clone(),
-                        start_at,
-                        end_at,
-                        is_ongoing: is_active,
-                        is_point: false,
-                        project_id: String::new(),
-                        project_name: String::new(),
-                        template_id: String::new(),
-                        template_name: String::new(),
-                        task_id: op.trigger_task_id.clone(),
-                        machine_codes: if mcode.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![mcode.to_string()]
-                        },
-                        machine_label: target_label,
-                        trigger_label: format!("超融合 · {}", op.trigger_source),
                         progress: 0,
                         passed_cases: 0,
                         failed_cases: 0,

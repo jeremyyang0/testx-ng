@@ -133,7 +133,7 @@ pub struct WorkbenchTimelineQuery {
     pub project_id: String,
     #[serde(default)]
     pub machine_code: String,
-    /// 条目类型筛选：`all`（默认）| `task` | `scheduled` | `machine_op`
+    /// 条目类型筛选：`all`（默认）| `task` | `scheduled`
     #[serde(default)]
     pub kind: String,
 }
@@ -142,7 +142,7 @@ pub struct WorkbenchTimelineQuery {
     get,
     path = "/api/v1/analytics/timeline",
     operation_id = "get-workbench-timeline",
-    summary = "查询工作台甘特图时间轴（按时间顺序聚合最近执行的测试任务、定时任务计划与机器自动化调度）",
+    summary = "查询工作台甘特图时间轴（按时间顺序聚合最近执行的测试任务与定时任务计划）",
     tag = "Analytics",
     params(WorkbenchTimelineQuery),
     responses((status = 200, body = domain::WorkbenchTimelineResponse))

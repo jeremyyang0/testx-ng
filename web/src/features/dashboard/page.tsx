@@ -131,7 +131,7 @@ export default function DashboardPage() {
         </Card>
       </div>
 
-      {/* 工作台重点项：类甘特图时间轴看板（最近执行测试任务 + 定时调度 + 机器运维按时间顺序展示） */}
+      {/* 工作台重点项：类甘特图时间轴看板（最近执行测试任务 + 定时调度按时间顺序展示） */}
       <WorkbenchGanttBoard machines={machines} />
 
       {/* 次级区：近 14 天趋势 + 测试机实时状态 + 不稳定用例 */}

@@ -10,7 +10,6 @@ import {
   Monitor,
   Plus,
   RefreshCw,
-  ServerCog,
 } from 'lucide-react'
 import { api } from '@/lib/api'
 import type {
@@ -41,7 +40,6 @@ const KIND_OPTIONS: Array<{ value: WorkbenchTimelineKind; label: string }> = [
   { value: 'all', label: '全部' },
   { value: 'task', label: '测试任务' },
   { value: 'scheduled', label: '定时任务' },
-  { value: 'machine_op', label: '机器调度' },
 ]
 
 const STATE_LABEL: Record<string, string> = {
@@ -130,7 +128,6 @@ function barClasses(state: string): string {
 
 function KindIcon({ kind, className }: { kind: string; className?: string }) {
   if (kind === 'scheduled') return <Clock className={cn('size-3.5 text-violet-600 dark:text-violet-400', className)} />
-  if (kind === 'machine_op') return <ServerCog className={cn('size-3.5 text-teal-600 dark:text-teal-400', className)} />
   return <ClipboardList className={cn('size-3.5 text-blue-600 dark:text-blue-400', className)} />
 }
 
@@ -354,7 +351,7 @@ export function WorkbenchGanttBoard({ machines = [] }: { machines?: Machine[] })
             <div className="flex flex-wrap items-center gap-2">
               <CalendarClock className="size-4 text-primary" />
               <CardTitle className="text-base">任务与定时甘特图看板</CardTitle>
-              <HelpTip content="按时间顺序集中展示窗口内最近执行的测试任务、启用定时的计划任务与机器自动化调度操作；支持切换「按时间顺序」与「按机器泳道」视角，点击任意时间条直达详情。" />
+              <HelpTip content="按时间顺序集中展示窗口内最近执行的测试任务与启用定时的计划任务；支持切换「按时间顺序」与「按机器泳道」视角，点击任意时间条直达详情。" />
               {counts && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                   {counts.running > 0 && (
@@ -371,11 +368,6 @@ export function WorkbenchGanttBoard({ machines = [] }: { machines?: Machine[] })
                   >
                     待触发定时 {counts.scheduled_upcoming}
                   </Badge>
-                  {counts.machine_ops > 0 && (
-                    <Badge variant="outline" className="h-5 font-normal tabular-nums text-teal-700 dark:text-teal-300">
-                      机器调度 {counts.machine_ops}
-                    </Badge>
-                  )}
                 </div>
               )}
             </div>
@@ -713,13 +705,10 @@ export function WorkbenchGanttBoard({ machines = [] }: { machines?: Machine[] })
                 <i className="size-2.5 rounded-xs border border-dashed border-violet-500 bg-violet-500/20" /> 待触发定时
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <i className="size-2.5 rounded-xs bg-teal-500" /> 机器调度
-              </span>
-              <span className="inline-flex items-center gap-1.5">
                 <i className="h-3 w-0.5 bg-rose-500" /> 当前时间线
               </span>
             </div>
-            <span className="text-[11px]">点击时间条可直达任务详情、任务模板或测试机池</span>
+            <span className="text-[11px]">点击时间条可直达任务详情或任务模板</span>
           </div>
         </CardContent>
       </Card>
