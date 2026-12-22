@@ -62,7 +62,6 @@ export default function ProjectsPage() {
   const [automationCoverage, setAutomationCoverage] = useState(0)
   const [supportDistributed, setSupportDistributed] = useState(false)
   const [requireFailureHandling, setRequireFailureHandling] = useState(true)
-  const [machineCodes, setMachineCodes] = useState('')
   const [gitCredentialId, setGitCredentialId] = useState('none')
 
   const frameworkDisplayMap = useMemo(
@@ -102,7 +101,6 @@ export default function ProjectsPage() {
       setAutomationCoverage(Number(row.automation_coverage || 0))
       setSupportDistributed(Boolean(row.support_distributed))
       setRequireFailureHandling(row.require_failure_handling !== false)
-      setMachineCodes((row.machine_codes || []).join(', '))
       setGitCredentialId(row.git_credential_id || 'none')
     } else {
       setName('')
@@ -113,7 +111,6 @@ export default function ProjectsPage() {
       setAutomationCoverage(0)
       setSupportDistributed(false)
       setRequireFailureHandling(true)
-      setMachineCodes('')
       setGitCredentialId('none')
     }
     setEditorOpen(true)
@@ -134,10 +131,6 @@ export default function ProjectsPage() {
         automation_coverage: Math.min(100, Math.max(0, Number(automationCoverage) || 0)),
         support_distributed: fwCanDist && supportDistributed,
         require_failure_handling: requireFailureHandling,
-        machine_codes: machineCodes
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean),
         git_credential_id: gitCredentialId === 'none' ? undefined : gitCredentialId,
       }
       return editing ? api.updateProject(editing.id, payload) : api.createProject(payload)
@@ -474,38 +467,24 @@ export default function ProjectsPage() {
             <Switch checked={requireFailureHandling} onCheckedChange={setRequireFailureHandling} />
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <Label className="inline-flex items-center gap-1">
-                绑定机器池
-                <HelpTip content="填写允许运行本项目的机器码（英文逗号分隔）；未关联任何项目的测试机不会承接测试任务，也可在「测试机器」页面双向勾选关联。" />
-              </Label>
-              <Input
-                value={machineCodes}
-                onChange={(e) => setMachineCodes(e.target.value)}
-                placeholder="输入机器码，英文逗号分隔"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="inline-flex items-center gap-1">
-                Git 凭据
-                <HelpTip content="可显式绑定一条加密 Git 凭据；不绑定时按仓库域名自动匹配。" />
-              </Label>
-              <Select value={gitCredentialId} onValueChange={setGitCredentialId}>
-                <SelectTrigger className="w-full">
-                  <SelectValue placeholder="自动匹配" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">按域名自动匹配</SelectItem>
-                  {credentials.map((c) => (
-                    <SelectItem key={c.id} value={c.id}>
-                      {c.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+          <div className="space-y-1.5">
+            <Label className="inline-flex items-center gap-1">
+              Git 凭据
+              <HelpTip content="可显式绑定一条加密 Git 凭据；不绑定时按仓库域名自动匹配。" />
+            </Label>
+            <Select value={gitCredentialId} onValueChange={setGitCredentialId}>
+              <SelectTrigger className="w-full">
+                <SelectValue placeholder="自动匹配" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">按域名自动匹配</SelectItem>
+                {credentials.map((c) => (
+                  <SelectItem key={c.id} value={c.id}>
+                    {c.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
 
           <div className="flex justify-end gap-2 pt-2">

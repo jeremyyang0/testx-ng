@@ -32,8 +32,8 @@ pub struct ProjectPayload {
     pub automation_coverage: f64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub execution_spec_override: domain::ExecutionSpec,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub machine_codes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_codes: Option<Vec<String>>,
     #[serde(default)]
     pub git_credential_id: String,
 }
@@ -81,7 +81,7 @@ async fn create_project(
     put,
     path = "/api/v1/projects/{id}",
     operation_id = "update-project",
-    summary = "更新项目配置、绑定机器池、Git 凭据与执行配方覆写",
+    summary = "更新项目配置、Git 凭据与执行配方覆写（未传 machine_codes 时保留机器配置侧已绑定的机器池）",
     tag = "Projects",
     params(("id" = String, Path, description = "项目 ID")),
     request_body = ProjectPayload,

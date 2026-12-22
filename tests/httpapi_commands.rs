@@ -558,4 +558,23 @@ async fn test_http_retry_modes_and_strict_machine_options() {
         )
         .await;
     assert_eq!(retry_failed_resp.status().as_u16(), 403);
+
+    // 3. 更新项目时不传 machine_codes，必须保留机器配置侧已绑定的机器池（不误清空 m-bound）
+    let upd_proj_resp = ts
+        .req(
+            Method::PUT,
+            &format!("/api/v1/projects/{proj_id}"),
+            Some(&admin_token),
+            Some(&json!({
+                "name": "strict-http-proj-renamed",
+                "description": "updated without machine_codes",
+                "framework_name": "bare-http",
+                "support_distributed": false
+            })),
+        )
+        .await;
+    assert_eq!(upd_proj_resp.status().as_u16(), 200);
+    let upd_proj: Value = upd_proj_resp.json().await.unwrap();
+    assert_eq!(upd_proj["name"], "strict-http-proj-renamed");
+    assert_eq!(upd_proj["machine_codes"], json!(["m-bound"]));
 }

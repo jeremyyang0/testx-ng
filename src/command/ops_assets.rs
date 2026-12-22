@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::command::ops_core::{collect_machine_options, shell_mode_options};
+use crate::command::ops_core::shell_mode_options;
 use crate::command::{
     bool_val, clamp_int, f_area, f_choice, f_num, f_readonly, f_switch, f_text, int_val,
     map_service_error, opt, or_str, parse_bool_string, parse_number, raw_str_val, require_fields,
@@ -73,17 +73,7 @@ async fn project_base_fields(deps: &Deps, ex: Option<&domain::Project>) -> CmdRe
             }
         }
     }
-    let mach_opts = if let Some(ref bridge) = deps.bridge {
-        bridge
-            .list_machines()
-            .await
-            .map(|ms| collect_machine_options(&ms, &[], ""))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    let (name_def, desc_def, repo_def, types_def, mach_def, dist_def, fail_def, cov_def) =
+    let (name_def, desc_def, repo_def, types_def, dist_def, fail_def, cov_def) =
         if let Some(e) = ex {
             if !e.framework_name.is_empty() {
                 def_fw = e.framework_name.clone();
@@ -93,13 +83,12 @@ async fn project_base_fields(deps: &Deps, ex: Option<&domain::Project>) -> CmdRe
                 Some(json!(e.description)),
                 Some(json!(e.repository)),
                 Some(json!(e.project_types)),
-                Some(json!(e.machine_codes)),
                 e.support_distributed,
                 e.require_failure_handling,
                 e.automation_coverage,
             )
         } else {
-            (None, None, None, None, None, false, true, 0.0)
+            (None, None, None, None, false, true, 0.0)
         };
 
     Ok(vec![
@@ -137,16 +126,6 @@ async fn project_base_fields(deps: &Deps, ex: Option<&domain::Project>) -> CmdRe
             },
             fw_opts,
             "项目强绑定的测试框架，新建任务与任务模板自动沿用",
-        ),
-        f_choice(
-            "machine_codes",
-            "绑定测试机池",
-            WIDGET_MULTISELECT,
-            "运行设置",
-            false,
-            mach_def,
-            mach_opts,
-            "仅已关联该项目的测试机才会承接任务；未配置项目的测试机不会被分配任务",
         ),
         f_switch("support_distributed", "支持分布式运行", "运行设置", dist_def, ""),
         f_switch(
@@ -220,6 +199,9 @@ async fn save_project(
     p: &JsonMap,
     is_update: bool,
 ) -> CmdResult<CommandResult> {
+    let has_explicit_machine_codes = p
+        .get("machine_codes")
+        .is_some_and(|v| !v.is_null());
     let mut val = Value::Object(p.clone());
     val.as_object_mut()
         .unwrap()
@@ -229,6 +211,13 @@ async fn save_project(
         .map_err(|e| CommandError::new(422, format!("项目参数格式错误: {e}")))?;
     proj.id = id.to_string();
     let bridge = deps.bridge.as_ref().unwrap();
+    if is_update && !has_explicit_machine_codes {
+        let existing = bridge
+            .get_project(id)
+            .await
+            .map_err(|e| map_service_error(e, "项目不存在", ""))?;
+        proj.machine_codes = existing.machine_codes;
+    }
     let saved = if is_update {
         bridge.update_project(proj).await
     } else {
@@ -264,7 +253,7 @@ impl Command for ProjectCreateCmd {
             id: "project.create".into(),
             domain: "project".into(),
             label: "新建项目".into(),
-            summary: "创建自动化测试项目，绑定测试框架、代码仓库、测试机池与分布式设置".into(),
+            summary: "创建自动化测试项目，绑定测试框架、代码仓库与分布式设置（机器关联请在测试机配置中绑定）".into(),
             keywords: ["项目", "新建项目", "创建项目", "project"]
                 .into_iter()
                 .map(String::from)
@@ -311,7 +300,7 @@ impl Command for ProjectUpdateCmd {
             id: "project.update".into(),
             domain: "project".into(),
             label: "编辑项目".into(),
-            summary: "修改项目名称、代码仓库、绑定的测试框架、机器池及分布式设置".into(),
+            summary: "修改项目名称、代码仓库、绑定的测试框架及分布式设置（保留已在机器配置中绑定的机器池）".into(),
             keywords: ["编辑项目", "修改项目", "更新项目", "改仓库", "切换框架"]
                 .into_iter()
                 .map(String::from)
