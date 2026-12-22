@@ -8,6 +8,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::domain;
+use crate::hci::CloneService;
 use crate::service::{
     is_safe_http_url, Dispatcher, NotifierService, ReportArchiveMeta, ReportStorage,
     ReportUploadOptions, ServiceError, ServiceResult, TokenService,
@@ -20,6 +21,7 @@ pub struct OpenRunService {
     tokens: Arc<TokenService>,
     dispatcher: RwLock<Option<Arc<Dispatcher>>>,
     notifier: RwLock<Option<Arc<NotifierService>>>,
+    hci_clone: RwLock<Option<Arc<CloneService>>>,
     reports: RwLock<Option<Arc<dyn ReportStorage>>>,
 }
 
@@ -84,6 +86,7 @@ impl OpenRunService {
             tokens,
             dispatcher: RwLock::new(None),
             notifier: RwLock::new(None),
+            hci_clone: RwLock::new(None),
             reports: RwLock::new(None),
         }
     }
@@ -94,6 +97,10 @@ impl OpenRunService {
 
     pub fn set_notifier(&self, n: Arc<NotifierService>) {
         *self.notifier.write().unwrap() = Some(n);
+    }
+
+    pub fn set_hci_clone(&self, cs: Arc<CloneService>) {
+        *self.hci_clone.write().unwrap() = Some(cs);
     }
 
     pub fn set_report_storage(&self, r: Arc<dyn ReportStorage>) {
@@ -297,6 +304,16 @@ impl OpenRunService {
         let status = task.status.clone();
         self.repo.update_task(task.clone()).await?;
         let _ = self.tokens.revoke_task(&task_id, "task_terminal").await;
+        let hci_clone = self.hci_clone.read().unwrap().clone();
+        if let Some(cs) = hci_clone {
+            let destroy_claimed = domain::is_aborted_task_status(&task.status);
+            let reason = if !task.error_message.trim().is_empty() {
+                task.error_message.trim().to_string()
+            } else {
+                format!("任务状态变更为 {}", task.status)
+            };
+            cs.on_task_stopped(&task.id, destroy_claimed, &reason).await;
+        }
         let notifier = self.notifier.read().unwrap().clone();
         if let Some(n) = notifier {
             n.notify_task_terminal(task).await;

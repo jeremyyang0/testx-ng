@@ -256,6 +256,15 @@ export interface BatchEditMachineResult {
   error?: string
 }
 
+export interface BatchDeleteMachineResult {
+  machine_code: string
+  name?: string
+  advertise_host?: string
+  ok: boolean
+  hci_deleted?: boolean
+  error?: string
+}
+
 export interface Task {
   id: string
   name: string
@@ -282,6 +291,12 @@ export interface Task {
   branch?: string
   params?: Record<string, unknown>
   extra_cli_args?: string
+  template_pre_clone_script?: string
+  template_pre_clone_shell?: string
+  template_pre_clone_status?: string
+  template_pre_clone_done?: boolean
+  template_pre_clone_executed_at?: string
+  template_pre_clone_output?: string
   setup_script?: string
   setup_shell?: string
   setup_env?: Record<string, string>
@@ -422,6 +437,8 @@ export interface TaskTemplate {
   timeout_seconds: number
   params?: Record<string, unknown>
   extra_cli_args?: string
+  template_pre_clone_script?: string
+  template_pre_clone_shell?: string
   setup_script?: string
   setup_shell?: string
   setup_env?: Record<string, string>

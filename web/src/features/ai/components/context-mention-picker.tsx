@@ -370,8 +370,10 @@ function PlatformEntityPanel({
       })
       return sorted.map((m) => {
         const online = m.agent_status === 'online'
+        const deleting = m.execution_status === 'deleting'
         const busy = m.execution_status === 'busy' || Boolean(m.current_task_id)
         const displayLabel = m.name && m.name !== m.machine_code ? `${m.name} (${m.machine_code})` : m.machine_code
+        const statusText = deleting ? '删除中' : online ? (busy ? '执行中' : '在线') : '离线'
         const secondaryParts = [
           m.os_type || m.agent_os_family,
           m.advertise_host || m.hostname,
@@ -382,7 +384,7 @@ function PlatformEntityPanel({
             kind: 'machine',
             id: m.machine_code,
             label: displayLabel,
-            subtitle: online ? (busy ? '执行中' : '在线') : '离线',
+            subtitle: statusText,
             route: '/test/machines',
             meta: {
               machine_code: m.machine_code,
@@ -398,10 +400,10 @@ function PlatformEntityPanel({
           },
           searchText:
             `${m.machine_code} ${m.name || ''} ${m.hostname || ''} ${m.advertise_host || ''} ${m.os_type || ''} ${m.description || ''}`.toLowerCase(),
-          statusDot: online ? (busy ? 'blue' : 'green') : 'gray',
-          statusLabel: online ? (busy ? '执行中' : '在线') : '离线',
+          statusDot: deleting ? 'red' : online ? (busy ? 'blue' : 'green') : 'gray',
+          statusLabel: statusText,
           secondary: secondaryParts.join(' · ') || m.machine_code,
-          tooltip: `${displayLabel}\n编号: ${m.machine_code}\n状态: ${online ? '在线' : '离线'} / ${m.execution_status}\n地址: ${m.advertise_host || m.hostname || '-'} (${m.os_type || '-'})`,
+          tooltip: `${displayLabel}\n编号: ${m.machine_code}\n状态: ${deleting ? '删除中' : online ? '在线' : '离线'} / ${m.execution_status}\n地址: ${m.advertise_host || m.hostname || '-'} (${m.os_type || '-'})`,
         }
       })
     }

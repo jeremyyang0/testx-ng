@@ -547,23 +547,24 @@ export function BatchActionView({
                 <span className="text-[11px] text-muted-foreground">未列出的字段保留各对象原值</span>
               </div>
               {!locked && inactivePatchFields.length > 0 && (
-                <select
-                  aria-label="追加修改字段"
+                <Select
                   value=""
-                  className="h-7 rounded-md border bg-background px-2 text-xs text-foreground"
-                  onChange={(event) => {
-                    const key = event.target.value
+                  onValueChange={(key) => {
                     if (!key) return
                     setActivePatchKeys((prev) => (prev.includes(key) ? prev : [...prev, key]))
                   }}
                 >
-                  <option value="">+ 追加修改字段…</option>
-                  {inactivePatchFields.map((field) => (
-                    <option key={field.key} value={field.key}>
-                      {field.label}
-                    </option>
-                  ))}
-                </select>
+                  <SelectTrigger aria-label="追加修改字段" size="sm" className="h-7 bg-background text-xs">
+                    <SelectValue placeholder="+ 追加修改字段…" />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    {inactivePatchFields.map((field) => (
+                      <SelectItem key={field.key} value={field.key} className="text-xs">
+                        {field.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               )}
             </div>
 

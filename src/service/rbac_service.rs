@@ -456,6 +456,19 @@ impl RBACService {
                             .await;
                     }
                 }
+                if enf.has_policy(vec![
+                    rsub.clone(),
+                    "/api/v1/machines/{machine_code}".to_string(),
+                    "DELETE".to_string(),
+                ]) {
+                    let _ = enf
+                        .add_policy(vec![
+                            rsub.clone(),
+                            "/api/v1/machines/batch-delete".to_string(),
+                            "POST".to_string(),
+                        ])
+                        .await;
+                }
             }
         }
 
@@ -1086,6 +1099,7 @@ fn is_tester_default_api(a: &domain::APIRoute) -> bool {
         || a.path.ends_with("/hci-spec")
         || a.path.ends_with("/hci-clone")
         || (a.method.eq_ignore_ascii_case("DELETE") && a.path == "/api/v1/machines/{machine_code}")
+        || (a.method.eq_ignore_ascii_case("POST") && a.path == "/api/v1/machines/batch-delete")
     {
         return false;
     }

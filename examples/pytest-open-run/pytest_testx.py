@@ -154,6 +154,7 @@ class _TestXPlugin:
         self._pending_buffer: List[Dict[str, Any]] = []
         self._seen_terminal: Dict[str, str] = {}
         self._counts = {"passed": 0, "failed": 0, "error": 0, "skipped": 0}
+        self._collection_errors: List[str] = []
 
     def _flush(self) -> None:
         if not self._pending_buffer:
@@ -162,10 +163,26 @@ class _TestXPlugin:
         self._pending_buffer = []
         self.client.upsert_cases(chunk, batch_id=self.batch_id)
 
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        if report.failed:
+            detail = str(getattr(report, "longreprtext", "") or report.longrepr).strip()
+            tail = detail.splitlines()[-1].strip() if detail else "collection error"
+            self._collection_errors.append(f"{report.nodeid}: {tail}"[:500])
+
     def pytest_collection_finish(self, session: pytest.Session) -> None:
+        has_collect_error = bool(self._collection_errors) or getattr(session, "testsfailed", 0) > 0
         if self.collect_mode:
+            if has_collect_error:
+                err_count = len(self._collection_errors) or int(getattr(session, "testsfailed", 0))
+                print(
+                    f"[pytest_testx] 检测到 {err_count} 个用例收集错误，放弃注册用例队列并中止任务。",
+                    file=sys.stderr,
+                )
+                return
             items = [{"case_key": item.nodeid, "display_name": item.name} for item in session.items]
             self.client.register_cases(items)
+            return
+        if has_collect_error:
             return
         # 单机非批次模式下预登记 pending 用例，前端可立即展示总用例数与进度条。
         if not self.batch_id and session.items:

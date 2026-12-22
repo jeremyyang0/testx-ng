@@ -24,6 +24,7 @@ export const statusLabels: Record<string, string> = {
   idle: '空闲',
   busy: '忙碌',
   maintenance: '维护中',
+  deleting: '删除中',
   powered_off_managed: '已关机待唤醒',
   starting: '开机中',
   stopping: '关机中',
@@ -31,6 +32,7 @@ export const statusLabels: Record<string, string> = {
   suspended: '已挂起',
   graceful_stopping: '优雅关机中',
   waiting_ready: '等待就绪',
+  preparing_template: '模板机预执行',
   cloning: '克隆中',
   configuring: '配置中',
   booting: '启动中',
@@ -62,7 +64,7 @@ export const statusLabels: Record<string, string> = {
 
 function resolveTone(key: string): 'success' | 'danger' | 'warning' | 'info' | 'neutral' {
   if (['completed', 'passed', 'success', 'succeeded', 'idle', 'online', 'handled', 'resolved'].includes(key)) return 'success'
-  if (['failed', 'error', 'timeout', 'critical'].includes(key)) return 'danger'
+  if (['failed', 'error', 'timeout', 'critical', 'deleting'].includes(key)) return 'danger'
   if (
     [
       'queued',
@@ -74,6 +76,7 @@ function resolveTone(key: string): 'success' | 'danger' | 'warning' | 'info' | '
       'busy',
       'starting',
       'waiting_ready',
+      'preparing_template',
       'cloning',
       'configuring',
       'booting',

@@ -6,7 +6,7 @@ use std::time::Duration;
 use utoipa::ToSchema;
 
 use crate::domain::FrameworkSnapshot;
-use crate::serde_helpers::{deserialize_null_default, is_zero_i32, is_zero_i64};
+use crate::serde_helpers::{deserialize_null_default, is_false, is_zero_i32, is_zero_i64};
 
 /// 选中重跑的目标用例。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -93,6 +93,18 @@ pub struct Task {
     pub params: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub extra_cli_args: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template_pre_clone_script: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template_pre_clone_shell: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template_pre_clone_status: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub template_pre_clone_done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_pre_clone_executed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template_pre_clone_output: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub setup_script: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

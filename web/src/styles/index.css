@@ -49,45 +49,43 @@
 }
 
 :root {
-  /* 全站统一暖纸 / 微明度分层质感（原 .agent-mode 风格铺开至全站） */
+  /* 全站统一 Vercel × Claude 暖纸融合视觉令牌（详见 NG/testx/DESIGN.md） */
   --background: #fcfcfb;
-  --foreground: oklch(0.18 0.004 60);
+  --foreground: #1c1b19;
   --card: #ffffff;
-  --card-foreground: oklch(0.18 0.004 60);
+  --card-foreground: #1c1b19;
   --popover: #ffffff;
-  --popover-foreground: oklch(0.18 0.004 60);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
+  --popover-foreground: #1c1b19;
+  --primary: #1c1b19;
+  --primary-foreground: #fcfcfb;
   --secondary: #f2f2f0;
-  --secondary-foreground: oklch(0.205 0 0);
+  --secondary-foreground: #1c1b19;
   --muted: #f2f2f0;
-  --muted-foreground: oklch(0.52 0.004 60);
+  --muted-foreground: #706d67;
   --accent: #efefec;
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0 0 0 / 7%);
-  --input: oklch(0 0 0 / 10%);
-  --ring: oklch(0.708 0 0);
-  --chart-1: oklch(0.87 0 0);
-  --chart-2: oklch(0.556 0 0);
-  --chart-3: oklch(0.439 0 0);
-  --chart-4: oklch(0.371 0 0);
-  --chart-5: oklch(0.269 0 0);
-  --radius: 0.625rem;
+  --accent-foreground: #1c1b19;
+  --destructive: #dc2626;
+  --border: rgba(28, 27, 25, 0.08);
+  --input: rgba(28, 27, 25, 0.14);
+  --ring: rgba(28, 27, 25, 0.28);
+  --ai-accent: #d97757;
+  --ai-accent-soft: rgba(217, 119, 87, 0.11);
+  --shadow-card: 0 1px 2px rgba(28, 27, 25, 0.03);
+  --radius: 0.5rem;
   --sidebar: #f5f5f3;
-  --sidebar-foreground: oklch(0.18 0.004 60);
-  --sidebar-primary: oklch(0.205 0 0);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-foreground: #1c1b19;
+  --sidebar-primary: #1c1b19;
+  --sidebar-primary-foreground: #fcfcfb;
   --sidebar-accent: #ebebe8;
-  --sidebar-accent-foreground: oklch(0.18 0.004 60);
-  --sidebar-border: oklch(0 0 0 / 6%);
-  --sidebar-ring: oklch(0.708 0 0);
+  --sidebar-accent-foreground: #1c1b19;
+  --sidebar-border: rgba(28, 27, 25, 0.07);
+  --sidebar-ring: rgba(28, 27, 25, 0.28);
   --rail-bg: #ecece8;
-  --secondary-bg: #f6f6f4;
+  --secondary-bg: #f5f5f3;
   --ws-surface: #ffffff;
-  --ws-ring: oklch(0 0 0 / 7%);
-  --ws-ring-strong: oklch(0 0 0 / 16%);
-  --ws-ring-soft: oklch(0 0 0 / 4%);
+  --ws-ring: rgba(28, 27, 25, 0.08);
+  --ws-ring-strong: rgba(28, 27, 25, 0.16);
+  --ws-ring-soft: rgba(28, 27, 25, 0.04);
   --ws-ease: cubic-bezier(0.215, 0.61, 0.355, 1);
   /* 伴随智测页面宠物“小测”陶瓷质感配色 */
   --pet-ceramic-hi: #ffffff;
@@ -103,48 +101,46 @@
 }
 
 .dark {
-  --background: #151515;
-  --foreground: oklch(0.95 0.004 80);
-  --card: #1a1a19;
-  --card-foreground: oklch(0.95 0.004 80);
-  --popover: #1e1e1c;
-  --popover-foreground: oklch(0.95 0.004 80);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: #20201e;
-  --secondary-foreground: oklch(0.95 0.004 80);
-  --muted: #20201e;
-  --muted-foreground: oklch(0.68 0.004 80);
-  --accent: #232321;
-  --accent-foreground: oklch(0.95 0.004 80);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 7%);
-  --input: oklch(1 0 0 / 12%);
-  --ring: oklch(0.556 0 0);
-  --chart-1: oklch(0.87 0 0);
-  --chart-2: oklch(0.556 0 0);
-  --chart-3: oklch(0.439 0 0);
-  --chart-4: oklch(0.371 0 0);
-  --chart-5: oklch(0.269 0 0);
-  --sidebar: #0b0b0a;
-  --sidebar-foreground: oklch(0.95 0.004 80);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: #1a1a19;
-  --sidebar-accent-foreground: oklch(0.95 0.004 80);
-  --sidebar-border: oklch(1 0 0 / 6%);
-  --sidebar-ring: oklch(0.556 0 0);
-  --rail-bg: #0a0a09;
-  --secondary-bg: #111110;
-  --ws-surface: #1a1a19;
-  --ws-ring: oklch(1 0 0 / 7%);
-  --ws-ring-strong: oklch(1 0 0 / 18%);
-  --ws-ring-soft: oklch(1 0 0 / 5%);
-  --font-weight-normal: 360;
-  --font-weight-medium: 460;
-  --font-weight-semibold: 560;
+  --background: #151514;
+  --foreground: #f2f1ed;
+  --card: #1c1c1a;
+  --card-foreground: #f2f1ed;
+  --popover: #21211e;
+  --popover-foreground: #f2f1ed;
+  --primary: #f2f1ed;
+  --primary-foreground: #151514;
+  --secondary: #232320;
+  --secondary-foreground: #f2f1ed;
+  --muted: #232320;
+  --muted-foreground: #8a8881;
+  --accent: #282825;
+  --accent-foreground: #f2f1ed;
+  --destructive: #f87171;
+  --border: rgba(255, 252, 245, 0.09);
+  --input: rgba(255, 252, 245, 0.15);
+  --ring: rgba(255, 252, 245, 0.28);
+  --ai-accent: #e28464;
+  --ai-accent-soft: rgba(226, 132, 100, 0.15);
+  --shadow-card: none;
+  --sidebar: #181816;
+  --sidebar-foreground: #f2f1ed;
+  --sidebar-primary: #f2f1ed;
+  --sidebar-primary-foreground: #151514;
+  --sidebar-accent: #252522;
+  --sidebar-accent-foreground: #f2f1ed;
+  --sidebar-border: rgba(255, 252, 245, 0.08);
+  --sidebar-ring: rgba(255, 252, 245, 0.28);
+  --rail-bg: #10100f;
+  --secondary-bg: #181816;
+  --ws-surface: #1c1c1a;
+  --ws-ring: rgba(255, 252, 245, 0.09);
+  --ws-ring-strong: rgba(255, 252, 245, 0.18);
+  --ws-ring-soft: rgba(255, 252, 245, 0.05);
+  --font-weight-normal: 380;
+  --font-weight-medium: 480;
+  --font-weight-semibold: 580;
   --font-weight-bold: 660;
-  font-weight: 360;
+  font-weight: 380;
   --pet-ceramic-hi: #353533;
   --pet-ceramic-mid: #272725;
   --pet-ceramic-lo: #1d1d1b;
@@ -152,9 +148,9 @@
   --pet-visor-hi: #111110;
   --pet-visor-lo: #080807;
   --pet-eye: #fdebd0;
-  --pet-orb: #e48b6d;
+  --pet-orb: #e28464;
   --pet-orb-hi: #fac6b2;
-  --pet-cheek: rgba(228, 139, 109, 0.34);
+  --pet-cheek: rgba(226, 132, 100, 0.34);
 }
 
 @layer base {
@@ -170,12 +166,13 @@
 }
 
 @theme inline {
-  --font-sans: 'Geist Variable', 'Microsoft YaHei', 'PingFang SC', sans-serif;
-  --radius-xl: 0.5rem;
-  --radius-2xl: 0.5rem;
+  --font-sans: 'Geist Variable', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --radius-xl: 0.625rem;
+  --radius-2xl: 0.75rem;
   --color-success: var(--success);
   --color-warning: var(--warning);
   --color-info: var(--info);
+  --color-ai-accent: var(--ai-accent);
 }
 
 :root {
@@ -201,24 +198,23 @@
   --code-definition: #e6edf3;
 }
 :root {
-  --radius: 0.5rem;
   --chart-1: #2563eb;
-  --chart-2: #059669;
-  --chart-3: #d97706;
-  --chart-4: #e11d48;
+  --chart-2: #15803d;
+  --chart-3: #b45309;
+  --chart-4: #dc2626;
   --chart-5: #0891b2;
   --success: #15803d;
-  --warning: #a16207;
-  --info: #2563eb;
+  --warning: #b45309;
+  --info: #1d4ed8;
 }
 .dark {
   --chart-1: #60a5fa;
-  --chart-2: #34d399;
+  --chart-2: #4ade80;
   --chart-3: #fbbf24;
-  --chart-4: #fb7185;
+  --chart-4: #f87171;
   --chart-5: #22d3ee;
   --success: #4ade80;
-  --warning: #facc15;
+  --warning: #fbbf24;
   --info: #60a5fa;
 }
 html,
@@ -510,21 +506,25 @@ html:has(.page-fill) {
 }
 .table-scroll {
   overflow-x: auto;
+  background: var(--card);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 10px;
+  box-shadow: var(--shadow-card);
 }
 .table-scroll [data-slot='table-container'] {
   overflow: visible;
 }
 .table-scroll th {
   background: var(--muted);
-  height: 40px;
-  padding: 8px 14px;
-  font-size: 12px;
+  height: 36px;
+  padding: 6px 14px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--muted-foreground);
 }
 .table-scroll td {
-  height: 48px;
-  padding: 8px 14px;
+  height: 44px;
+  padding: 6px 14px;
 }
 .table-text {
   display: block;
@@ -539,32 +539,38 @@ html:has(.page-fill) {
   flex-wrap: wrap;
   align-items: center;
   gap: 12px;
-  padding: 16px 0 0;
+  padding: 14px 0 0;
   font-size: 12px;
 }
 .status-badge {
-  font-size: 12px;
-  border-color: transparent;
+  font-size: 11.5px;
+  font-weight: 500;
+  border-radius: 999px;
 }
 .status-success {
   color: var(--success);
   background: color-mix(in srgb, var(--success) 10%, transparent);
+  border-color: color-mix(in srgb, var(--success) 24%, transparent);
 }
 .status-danger {
   color: var(--destructive);
   background: color-mix(in srgb, var(--destructive) 10%, transparent);
+  border-color: color-mix(in srgb, var(--destructive) 24%, transparent);
 }
 .status-warning {
   color: var(--warning);
-  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  background: color-mix(in srgb, var(--warning) 11%, transparent);
+  border-color: color-mix(in srgb, var(--warning) 26%, transparent);
 }
 .status-info {
   color: var(--info);
   background: color-mix(in srgb, var(--info) 10%, transparent);
+  border-color: color-mix(in srgb, var(--info) 24%, transparent);
 }
 .status-neutral {
   color: var(--muted-foreground);
   background: var(--muted);
+  border-color: var(--border);
 }
 .editor-sheet {
   width: min(760px, 100vw);

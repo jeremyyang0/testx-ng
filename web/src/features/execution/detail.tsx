@@ -891,6 +891,46 @@ export default function ExecutionDetailPage() {
             </div>
           )}
 
+          {task.template_pre_clone_script && (
+            <div className="space-y-2" data-testid="task-detail-template-pre-clone">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-medium">模板机执行</h2>
+                {task.template_pre_clone_shell && (
+                  <Badge variant="outline" className="font-mono text-xs">
+                    {shellBadgeLabel(task.template_pre_clone_shell)}
+                  </Badge>
+                )}
+                {task.template_pre_clone_status === 'succeeded' || task.template_pre_clone_done ? (
+                  <StatusBadge value="succeeded" />
+                ) : task.template_pre_clone_status === 'failed' ? (
+                  <StatusBadge value="failed" />
+                ) : task.template_pre_clone_status === 'running' ? (
+                  <StatusBadge value="preparing_template" />
+                ) : (
+                  <Badge variant="secondary" className="text-xs font-normal">
+                    {isTerminal ? '未触发（无需克隆）' : '待触发（仅克隆前执行 1 次）'}
+                  </Badge>
+                )}
+                {task.template_pre_clone_executed_at && (
+                  <span className="text-xs text-muted-foreground">
+                    执行时间：{formatTime(task.template_pre_clone_executed_at)}
+                  </span>
+                )}
+              </div>
+              <pre className="whitespace-pre-wrap break-all rounded-md border bg-muted/40 p-3 font-mono text-xs">
+                {task.template_pre_clone_script}
+              </pre>
+              {task.template_pre_clone_output && (
+                <div className="space-y-1">
+                  <div className="text-xs text-muted-foreground">模板机执行输出</div>
+                  <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-md border bg-muted/20 p-3 font-mono text-xs">
+                    {task.template_pre_clone_output}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+
           {task.setup_script && (
             <div className="space-y-2">
               <div className="flex items-center gap-2">

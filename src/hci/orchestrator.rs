@@ -253,6 +253,51 @@ impl Orchestrator {
         }
     }
 
+    /// 写回超融合侧变更前重读最新机器快照，保留 Agent 实时心跳与执行态字段，防止慢速 HCI 接口回写覆盖最新心跳。
+    async fn upsert_machine_preserving_agent(
+        &self,
+        mut target: domain::Machine,
+        force_offline: bool,
+    ) -> Result<domain::Machine> {
+        if let Ok(fresh) = self.repo.get_machine(&target.machine_code).await {
+            if fresh.last_heartbeat_at > target.last_heartbeat_at {
+                target.last_heartbeat_at = fresh.last_heartbeat_at;
+            }
+            if fresh.agent_sync_version > target.agent_sync_version {
+                target.agent_sync_version = fresh.agent_sync_version;
+            }
+            if !fresh.agent_instance_id.is_empty() {
+                target.agent_instance_id = fresh.agent_instance_id;
+            }
+            if !fresh.agent_version.is_empty() {
+                target.agent_version = fresh.agent_version;
+            }
+            if !fresh.advertise_host.is_empty() {
+                target.advertise_host = fresh.advertise_host;
+            }
+            if fresh.api_port > 0 {
+                target.api_port = fresh.api_port;
+            }
+            if !fresh.mac_addresses.is_empty() {
+                target.mac_address = fresh.mac_address;
+                target.mac_addresses = fresh.mac_addresses;
+            }
+            target.screen_available = fresh.screen_available;
+            target.screen_reason = fresh.screen_reason;
+            target.resources = fresh.resources;
+            target.resource_history = fresh.resource_history;
+            if !force_offline {
+                target.agent_status = fresh.agent_status;
+                target.execution_status = fresh.execution_status;
+                target.current_execution_id = fresh.current_execution_id;
+                target.current_task_id = fresh.current_task_id;
+            } else if fresh.execution_status == "deleting" {
+                target.execution_status = "deleting".into();
+            }
+        }
+        Ok(self.repo.upsert_machine(target).await?)
+    }
+
     pub async fn sync_cluster(
         &self,
         cluster_id: &str,
@@ -374,7 +419,7 @@ impl Orchestrator {
                             m.hci_power_state = domain::HCI_POWER_UNKNOWN.into();
                             m.hci_last_error = defer_msg.into();
                             m.hci_power_updated_at = Some(now);
-                            let _ = self.repo.upsert_machine(m.clone()).await;
+                            let _ = self.upsert_machine_preserving_agent(m.clone(), false).await;
                             res.missing_vm_codes.push(m.machine_code.clone());
                             let mut payload = BTreeMap::new();
                             payload.insert("cluster_id".into(), json!(cluster.id));
@@ -498,7 +543,7 @@ impl Orchestrator {
                 if m.agent_status != "offline" {
                     m.agent_status = "offline".into();
                 }
-                if m.execution_status != "maintenance" {
+                if !matches!(m.execution_status.as_str(), "maintenance" | "deleting") {
                     m.execution_status = "unknown".into();
                 }
             } else if vm.power_state == domain::HCI_POWER_RUNNING {
@@ -510,7 +555,10 @@ impl Orchestrator {
                     m.hci_idle_since = Some(now);
                 }
             }
-            let _ = self.repo.upsert_machine(m.clone()).await;
+            let force_offline = vm.power_state == domain::HCI_POWER_STOPPED;
+            let _ = self
+                .upsert_machine_preserving_agent(m.clone(), force_offline)
+                .await;
             res.updated_machines += 1;
         }
 
@@ -688,11 +736,16 @@ impl Orchestrator {
                     if m.agent_status != "offline" {
                         m.agent_status = "offline".into();
                     }
-                    if m.execution_status != "maintenance" {
+                    if !matches!(m.execution_status.as_str(), "maintenance" | "deleting") {
                         m.execution_status = "unknown".into();
                     }
                 }
-                if self.repo.upsert_machine(m.clone()).await.is_ok() {
+                let force_offline = vm.power_state == domain::HCI_POWER_STOPPED;
+                if self
+                    .upsert_machine_preserving_agent(m.clone(), force_offline)
+                    .await
+                    .is_ok()
+                {
                     bound_vm_ids.insert(vm.vm_id.clone(), m.machine_code.clone());
                     res.auto_bound.push(SyncBoundItem {
                         machine_code: m.machine_code.clone(),
@@ -767,6 +820,38 @@ impl Orchestrator {
         for a in &active_allocs {
             busy_machines.insert(a.machine_code.clone());
             *active_count_by_task.entry(a.task_id.clone()).or_insert(0) += 1;
+        }
+        // 正在执行「模板机预命令」或克隆中的源模板机受保护，禁止巡检触发自动关机、驱逐或重复开机
+        let preparing_source_vm_ids: HashSet<String> = self
+            .repo
+            .list_active_hci_clone_operations()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|op| {
+                op.cluster_id == cluster.id
+                    && op.action == "clone"
+                    && matches!(
+                        op.status.as_str(),
+                        "pending" | "preparing_template" | "cloning"
+                    )
+                    && !op.source_vm_id.is_empty()
+            })
+            .map(|op| op.source_vm_id)
+            .collect();
+        // 正在删除中的机器同样受保护，禁止巡检触发自动开机、关机或驱逐
+        for m in &machines {
+            if m.execution_status == "deleting" {
+                busy_machines.insert(m.machine_code.clone());
+            }
+        }
+        if !preparing_source_vm_ids.is_empty() {
+            for m in &machines {
+                if m.hci_cluster_id == cluster.id && preparing_source_vm_ids.contains(&m.hci_vm_id)
+                {
+                    busy_machines.insert(m.machine_code.clone());
+                }
+            }
         }
 
         let mut active_op_by_machine: HashMap<String, domain::HCIPowerOperation> =
@@ -880,6 +965,7 @@ impl Orchestrator {
                 }
                 if planned_boot_codes.contains(&m.machine_code)
                     || active_op_by_machine.contains_key(&m.machine_code)
+                    || busy_machines.contains(&m.machine_code)
                     || m.hci_power_state != domain::HCI_POWER_STOPPED
                 {
                     continue;
@@ -1220,7 +1306,7 @@ impl Orchestrator {
                         m.hci_boot_failures = 0;
                         m.hci_backoff_until = None;
                         m.hci_last_error.clear();
-                        let _ = self.repo.upsert_machine(m.clone()).await;
+                        let _ = self.upsert_machine_preserving_agent(m.clone(), false).await;
                         self.resolve_alert(&format!("hci:boot_timeout:{}", m.machine_code))
                             .await;
                         self.notify_dispatcher();
@@ -1240,7 +1326,7 @@ impl Orchestrator {
                         m.hci_backoff_until = Some(now + ChronoDuration::minutes(backoff_min));
                         m.hci_last_error = err_msg;
                         let disp = m.display_name().to_string();
-                        let _ = self.repo.upsert_machine(m.clone()).await;
+                        let _ = self.upsert_machine_preserving_agent(m.clone(), false).await;
 
                         let mut payload = BTreeMap::new();
                         payload.insert("cluster_id".into(), json!(cluster.id));
@@ -1355,7 +1441,7 @@ impl Orchestrator {
             m.hci_boot_failures = 0;
             m.hci_backoff_until = None;
             m.hci_last_error.clear();
-            let _ = self.repo.upsert_machine(m.clone()).await;
+            let _ = self.upsert_machine_preserving_agent(m.clone(), false).await;
         }
 
         self.dispatch_power_action_locked(m, action, "manual", "", reason, user_id)
@@ -1427,7 +1513,7 @@ impl Orchestrator {
                 op.completed_at = Some(fail_at);
                 let _ = self.repo.update_hci_power_operation(op).await;
                 m.hci_last_error = err.to_string();
-                let _ = self.repo.upsert_machine(m).await;
+                let _ = self.upsert_machine_preserving_agent(m, false).await;
                 return Err(err);
             }
         };
@@ -1462,7 +1548,7 @@ impl Orchestrator {
                     if m.agent_status != "offline" {
                         m.agent_status = "offline".into();
                     }
-                    if m.execution_status != "maintenance" {
+                    if !matches!(m.execution_status.as_str(), "maintenance" | "deleting") {
                         m.execution_status = "unknown".into();
                     }
                 } else {
@@ -1480,7 +1566,7 @@ impl Orchestrator {
                     if m.agent_status != "offline" {
                         m.agent_status = "offline".into();
                     }
-                    if m.execution_status != "maintenance" {
+                    if !matches!(m.execution_status.as_str(), "maintenance" | "deleting") {
                         m.execution_status = "unknown".into();
                     }
                 } else {
@@ -1497,7 +1583,11 @@ impl Orchestrator {
             _ => {}
         }
         m.hci_power_updated_at = Some(done_at);
-        let _ = self.repo.upsert_machine(m).await;
+        let force_offline = matches!(action, "power_off" | "force_power_off")
+            && m.hci_power_state == domain::HCI_POWER_STOPPED;
+        let _ = self
+            .upsert_machine_preserving_agent(m, force_offline)
+            .await;
         let _ = self.repo.update_hci_power_operation(op.clone()).await;
         Ok(op)
     }
@@ -1545,7 +1635,7 @@ fn is_auto_shutdown_protected(
     {
         return true;
     }
-    if m.execution_status == "maintenance" {
+    if matches!(m.execution_status.as_str(), "maintenance" | "deleting") {
         return true;
     }
     if m.agent_status == "online" && m.execution_status != "idle" {

@@ -22,7 +22,7 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { HelpTip } from '@/shared/help-tip'
-import { defaultShellForScope, inferShellScopeFromOS, type ShellMode } from '@/shared/shell-select'
+import { ShellSelect, defaultShellForScope, inferShellScopeFromOS, type ShellMode } from '@/shared/shell-select'
 import {
   countValidEnv,
   EnvPopupDialog,
@@ -52,6 +52,8 @@ export interface RunnerFormSubmitPayload {
   priority: number
   params: Record<string, unknown>
   extra_cli_args: string
+  template_pre_clone_script: string
+  template_pre_clone_shell: string
   setup_script: string
   setup_shell: string
   setup_env?: Record<string, string>
@@ -71,6 +73,7 @@ function isMachineIdle(m: Machine): boolean {
 }
 
 function machineStatusLabel(m: Machine): string {
+  if (m.execution_status === 'deleting') return '删除中'
   if (m.hci_cluster_id && m.hci_vm_id && m.hci_power_state === 'stopped' && m.agent_status !== 'online') {
     return '已关机待唤醒'
   }
@@ -162,6 +165,10 @@ export function RunnerForm({
   )
   const [timeoutSeconds, setTimeoutSeconds] = useState(initial?.timeout_seconds ?? 3600)
   const [priority, setPriority] = useState(1)
+  const [templatePreCloneScript, setTemplatePreCloneScript] = useState(initial?.template_pre_clone_script || '')
+  const [templatePreCloneShell, setTemplatePreCloneShell] = useState<ShellMode>(
+    (initial?.template_pre_clone_shell as ShellMode) || 'auto',
+  )
   const [setupScript, setSetupScript] = useState(initial?.setup_script || '')
   const [setupShell, setSetupShell] = useState<ShellMode>((initial?.setup_shell as ShellMode) || 'auto')
   const [setupEnv, setSetupEnv] = useState<EnvEntry[]>(() => recordToEnvEntries(initial?.setup_env))
@@ -338,6 +345,8 @@ export function RunnerForm({
     setSelectedOS(tpl.target_os_types || [])
     setRequireScreen(Boolean(tpl.require_screen || tpl.params?.require_screen))
     setTimeoutSeconds(tpl.timeout_seconds ?? 3600)
+    setTemplatePreCloneScript(tpl.template_pre_clone_script || '')
+    setTemplatePreCloneShell((tpl.template_pre_clone_shell as ShellMode) || 'auto')
     setSetupScript(tpl.setup_script || '')
     setSetupShell((tpl.setup_shell as ShellMode) || 'auto')
     setSetupEnv(recordToEnvEntries(tpl.setup_env))
@@ -368,6 +377,8 @@ export function RunnerForm({
       priority: Math.min(10, Math.max(1, Math.trunc(Number(priority) || 1))),
       params: compactedParams,
       extra_cli_args: extraCLIArgs.trim(),
+      template_pre_clone_script: templatePreCloneScript.trim(),
+      template_pre_clone_shell: templatePreCloneShell === 'auto' ? '' : templatePreCloneShell,
       setup_script: setupScript.trim(),
       setup_shell: setupShell === 'auto' ? '' : setupShell,
       setup_env: envEntriesToRecord(setupEnv),
@@ -703,7 +714,11 @@ export function RunnerForm({
                 <SelectContent>
                   <SelectItem value="__auto__">留空自动随机选择</SelectItem>
                   {matchingMachines.map((m) => (
-                    <SelectItem key={m.machine_code} value={m.machine_code}>
+                    <SelectItem
+                      key={m.machine_code}
+                      value={m.machine_code}
+                      disabled={m.execution_status === 'deleting'}
+                    >
                       {m.hostname || m.machine_code} ({m.os_type} · {machineStatusLabel(m)})
                     </SelectItem>
                   ))}
@@ -827,6 +842,32 @@ export function RunnerForm({
               </span>
               <Switch checked={requireScreen} onCheckedChange={setRequireScreen} />
             </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label className="inline-flex items-center gap-1.5 text-sm font-medium">
+                模板机执行
+                <HelpTip content="仅在任务需要从超融合模板自动克隆机器时生效：克隆前先拉起模板机执行该命令并关机后再克隆（同任务仅生效一次，支持 {{params.*}}）；不需要克隆机器时自动忽略。" />
+              </Label>
+              <ShellSelect
+                value={
+                  templatePreCloneShell === 'auto'
+                    ? defaultShellForScope(inferShellScopeFromOS(selectedOS))
+                    : templatePreCloneShell
+                }
+                scope={inferShellScopeFromOS(selectedOS)}
+                onChange={setTemplatePreCloneShell}
+              />
+            </div>
+            <Textarea
+              rows={2}
+              value={templatePreCloneScript}
+              onChange={(e) => setTemplatePreCloneScript(e.target.value)}
+              data-testid="runner-template-pre-clone-input"
+              placeholder={'可选，仅克隆机器前在模板机执行 1 次并关机再克隆，例如：\ngit pull && update-env.bat'}
+              className="font-mono text-xs"
+            />
           </div>
 
           <ScriptWithEnvField

@@ -11,7 +11,8 @@ use crate::store::{StoreError, StoreResult};
 const TEMPLATE_SELECT_COLUMNS: &str = r#"
 	id, name, description, project_id, branch, parallelism, preferred_machine_code,
 	target_os_types, require_screen, timeout_seconds,
-	params, extra_cli_args, setup_script, setup_shell, setup_env, teardown_script, teardown_shell, teardown_env,
+	params, extra_cli_args, template_pre_clone_script, template_pre_clone_shell,
+	setup_script, setup_shell, setup_env, teardown_script, teardown_shell, teardown_env,
 	schedule_type, cron_expr, interval_minutes, cron_enabled, last_triggered_at, next_run_at,
 	created_at, updated_at
 "#;
@@ -83,6 +84,14 @@ fn scan_template(row: &PgRow) -> StoreResult<domain::TaskTemplate> {
         params: decode_json(row.try_get("params").map_err(map_pg_err)?),
         extra_cli_args: row
             .try_get::<Option<String>, _>("extra_cli_args")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
+        template_pre_clone_script: row
+            .try_get::<Option<String>, _>("template_pre_clone_script")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
+        template_pre_clone_shell: row
+            .try_get::<Option<String>, _>("template_pre_clone_shell")
             .map_err(map_pg_err)?
             .unwrap_or_default(),
         setup_script: row
@@ -378,10 +387,11 @@ impl PostgresStore {
             INSERT INTO task_templates (
                 id, name, description, project_id, branch, parallelism, preferred_machine_code,
                 target_os_types, require_screen, timeout_seconds,
-                params, extra_cli_args, setup_script, setup_shell, setup_env, teardown_script, teardown_shell, teardown_env,
+                params, extra_cli_args, template_pre_clone_script, template_pre_clone_shell,
+                setup_script, setup_shell, setup_env, teardown_script, teardown_shell, teardown_env,
                 schedule_type, cron_expr, interval_minutes, cron_enabled, last_triggered_at, next_run_at
             )
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
             RETURNING created_at, updated_at
             "#,
         )
@@ -397,6 +407,8 @@ impl PostgresStore {
         .bind(tpl.timeout_seconds)
         .bind(Json(to_json_value(&tpl.params)))
         .bind(&tpl.extra_cli_args)
+        .bind(&tpl.template_pre_clone_script)
+        .bind(&tpl.template_pre_clone_shell)
         .bind(&tpl.setup_script)
         .bind(&tpl.setup_shell)
         .bind(Json(to_json_value(&tpl.setup_env)))
@@ -426,10 +438,11 @@ impl PostgresStore {
             UPDATE task_templates
             SET name = $2, description = $3, project_id = $4, branch = $5, parallelism = $6,
                 preferred_machine_code = $7, target_os_types = $8, require_screen = $9, timeout_seconds = $10,
-                params = $11, extra_cli_args = $12, setup_script = $13, setup_shell = $14, setup_env = $15,
-                teardown_script = $16, teardown_shell = $17, teardown_env = $18,
-                schedule_type = $19, cron_expr = $20, interval_minutes = $21, cron_enabled = $22,
-                last_triggered_at = $23, next_run_at = $24, updated_at = NOW()
+                params = $11, extra_cli_args = $12, template_pre_clone_script = $13, template_pre_clone_shell = $14,
+                setup_script = $15, setup_shell = $16, setup_env = $17,
+                teardown_script = $18, teardown_shell = $19, teardown_env = $20,
+                schedule_type = $21, cron_expr = $22, interval_minutes = $23, cron_enabled = $24,
+                last_triggered_at = $25, next_run_at = $26, updated_at = NOW()
             WHERE id = $1
             RETURNING created_at, updated_at
             "#,
@@ -446,6 +459,8 @@ impl PostgresStore {
         .bind(tpl.timeout_seconds)
         .bind(Json(to_json_value(&tpl.params)))
         .bind(&tpl.extra_cli_args)
+        .bind(&tpl.template_pre_clone_script)
+        .bind(&tpl.template_pre_clone_shell)
         .bind(&tpl.setup_script)
         .bind(&tpl.setup_shell)
         .bind(Json(to_json_value(&tpl.setup_env)))

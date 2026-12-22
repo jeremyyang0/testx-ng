@@ -10,6 +10,7 @@ import type {
   WorkbenchTimelineResponse,
   WorkbenchTimelineWindow,
   AuthMe,
+  BatchDeleteMachineResult,
   BatchEditMachineResult,
   CasePageResponse,
   CaseResult,
@@ -217,6 +218,11 @@ export const api = {
   ) => request<Machine>(`/api/v1/machines/${encodeURIComponent(code)}`, { method: 'PUT', body: JSON.stringify(body) }),
   deleteMachine: (code: string) =>
     request<{ ok: boolean; message?: string }>(`/api/v1/machines/${encodeURIComponent(code)}`, { method: 'DELETE' }),
+  batchDeleteMachines: (machine_codes: string[]) =>
+    request<{ items: BatchDeleteMachineResult[] }>('/api/v1/machines/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ machine_codes }),
+    }).then((r) => r.items || []),
   listMachineTasks: (code: string, limit = 30) =>
     request<{ items: Task[] }>(`/api/v1/machines/${encodeURIComponent(code)}/tasks?limit=${limit}`).then(
       (r) => r.items || [],
@@ -549,6 +555,8 @@ export const api = {
     branch?: string
     params?: Record<string, unknown>
     extra_cli_args?: string
+    template_pre_clone_script?: string
+    template_pre_clone_shell?: string
     setup_script?: string
     setup_shell?: string
     setup_env?: Record<string, string>

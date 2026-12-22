@@ -40,7 +40,12 @@ export function machineDisplayName(m: Machine): string {
   return m.name?.trim() || m.hostname?.trim() || m.hci_vm_name?.trim() || m.machine_code
 }
 
+export function isMachineDeleting(m: Machine): boolean {
+  return m.execution_status === 'deleting'
+}
+
 export function machinePrimaryStatusKey(m: Machine): string {
+  if (isMachineDeleting(m)) return 'deleting'
   if (isManagedPoweringOn(m)) return 'starting'
   if (isManagedPoweringOff(m)) return 'stopping'
   if (isManagedStopped(m)) return 'powered_off_managed'
@@ -50,6 +55,7 @@ export function machinePrimaryStatusKey(m: Machine): string {
 
 export function isMachineAvailable(m: Machine): boolean {
   return (
+    !isMachineDeleting(m) &&
     m.agent_status === 'online' &&
     m.execution_status === 'idle' &&
     !['stopping', 'stopped'].includes(String(m.hci_power_state || ''))
@@ -62,6 +68,7 @@ export function isMachineBusy(m: Machine): boolean {
 
 export function isMachineAttention(m: Machine): boolean {
   return (
+    isMachineDeleting(m) ||
     m.execution_status === 'maintenance' ||
     isManagedPoweringOn(m) ||
     isManagedPoweringOff(m) ||
@@ -71,10 +78,11 @@ export function isMachineAttention(m: Machine): boolean {
 }
 
 export function isMachineUpdatable(m: Machine): boolean {
-  return m.agent_update_status === 'update_available'
+  return !isMachineDeleting(m) && m.agent_update_status === 'update_available'
 }
 
 export function agentOperationReason(m: Machine): string | null {
+  if (isMachineDeleting(m)) return '机器正在删除中'
   if (isManagedStopped(m)) return '虚拟机已关机'
   if (isManagedPoweringOn(m)) return '虚拟机正在开机'
   if (isManagedPoweringOff(m)) return '虚拟机正在关机'
@@ -111,8 +119,10 @@ export function computeMachineSummary(list: Machine[]): MachineSummaryCounts {
   for (const m of list) {
     if (m.is_favorite) s.favorites++
     if (isHCIManaged(m)) s.hciManaged++
-    if (isManagedStopped(m)) s.poweredOffManaged++
-    else if (m.agent_status !== 'online' && !isManagedPoweringOn(m)) s.offline++
+    if (!isMachineDeleting(m)) {
+      if (isManagedStopped(m)) s.poweredOffManaged++
+      else if (m.agent_status !== 'online' && !isManagedPoweringOn(m)) s.offline++
+    }
     if (isMachineAvailable(m)) s.available++
     if (isMachineBusy(m)) s.busy++
     if (isMachineAttention(m)) s.attention++
@@ -128,7 +138,7 @@ export function machineStatusRank(m: Machine): number {
   if (isMachineAvailable(m)) return 0
   if (isMachineBusy(m)) return 1
   if (m.execution_status === 'maintenance') return 2
-  if (isManagedPoweringOn(m) || isManagedPoweringOff(m)) return 3
+  if (isMachineDeleting(m) || isManagedPoweringOn(m) || isManagedPoweringOff(m)) return 3
   if (isManagedStopped(m)) return 4
   return 5
 }

@@ -114,6 +114,8 @@ pub(crate) const TASK_SELECT_COLUMNS: &str = r#"
 	id, name, description, template_id, project_id, framework_name, framework_snapshot, status, queue_state,
 	result, progress, summary, error_message, result_url, framework_finalized,
 	execution_mode, parallelism, preferred_machine_code, target_os_types, branch, params, extra_cli_args,
+	template_pre_clone_script, template_pre_clone_shell, template_pre_clone_status,
+	template_pre_clone_done, template_pre_clone_executed_at, template_pre_clone_output,
 	setup_script, setup_shell, setup_env, teardown_script, teardown_shell, teardown_env,
 	retry_targets, coordinator_info, timeout_seconds, priority, total_cases, passed_cases, failed_cases, error_cases, skipped_cases,
 	started_at, completed_at, created_at, updated_at
@@ -345,6 +347,29 @@ pub(crate) fn scan_task_row(row: &PgRow) -> StoreResult<domain::Task> {
         params: decode_json(row.try_get("params").map_err(map_pg_err)?),
         extra_cli_args: row
             .try_get::<Option<String>, _>("extra_cli_args")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
+        template_pre_clone_script: row
+            .try_get::<Option<String>, _>("template_pre_clone_script")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
+        template_pre_clone_shell: row
+            .try_get::<Option<String>, _>("template_pre_clone_shell")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
+        template_pre_clone_status: row
+            .try_get::<Option<String>, _>("template_pre_clone_status")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
+        template_pre_clone_done: row
+            .try_get::<Option<bool>, _>("template_pre_clone_done")
+            .map_err(map_pg_err)?
+            .unwrap_or(false),
+        template_pre_clone_executed_at: row
+            .try_get("template_pre_clone_executed_at")
+            .map_err(map_pg_err)?,
+        template_pre_clone_output: row
+            .try_get::<Option<String>, _>("template_pre_clone_output")
             .map_err(map_pg_err)?
             .unwrap_or_default(),
         setup_script: row
@@ -599,7 +624,7 @@ impl Store for PostgresStore {
                 screen_reason = EXCLUDED.screen_reason,
                 resources = EXCLUDED.resources,
                 resource_history = EXCLUDED.resource_history,
-                last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+                last_heartbeat_at = GREATEST(machines.last_heartbeat_at, EXCLUDED.last_heartbeat_at),
                 hci_cluster_id = EXCLUDED.hci_cluster_id,
                 hci_vm_id = EXCLUDED.hci_vm_id,
                 hci_vm_name = EXCLUDED.hci_vm_name,
@@ -835,6 +860,13 @@ impl Store for PostgresStore {
         self.pg_list_hci_clone_operations(cluster_id, limit).await
     }
 
+    async fn list_hci_clone_operations_by_task(
+        &self,
+        task_id: &str,
+    ) -> StoreResult<Vec<domain::HCICloneOperation>> {
+        self.pg_list_hci_clone_operations_by_task(task_id).await
+    }
+
     async fn list_active_hci_clone_operations(
         &self,
     ) -> StoreResult<Vec<domain::HCICloneOperation>> {
@@ -1003,9 +1035,10 @@ impl Store for PostgresStore {
                 id, name, description, template_id, project_id, framework_name, framework_snapshot, status, queue_state,
                 result, progress, summary, error_message, result_url, framework_finalized,
                 execution_mode, parallelism, preferred_machine_code, target_os_types, branch, params, extra_cli_args,
+                template_pre_clone_script, template_pre_clone_shell,
                 setup_script, setup_shell, setup_env, teardown_script, teardown_shell, teardown_env,
                 retry_targets, coordinator_info, timeout_seconds, priority
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34)
             RETURNING created_at, updated_at
             "#,
         )
@@ -1031,6 +1064,8 @@ impl Store for PostgresStore {
         .bind(&task.branch)
         .bind(Json(to_json_value(&task.params)))
         .bind(&task.extra_cli_args)
+        .bind(&task.template_pre_clone_script)
+        .bind(&task.template_pre_clone_shell)
         .bind(&task.setup_script)
         .bind(&task.setup_shell)
         .bind(Json(to_json_value(&task.setup_env)))
@@ -1088,6 +1123,39 @@ impl Store for PostgresStore {
         .bind(task.skipped_cases)
         .bind(task.started_at)
         .bind(task.completed_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn update_task_template_pre_clone(
+        &self,
+        task_id: &str,
+        status: &str,
+        done: bool,
+        executed_at: Option<DateTime<Utc>>,
+        output: &str,
+    ) -> StoreResult<()> {
+        let res = sqlx::query(
+            r#"
+            UPDATE tasks
+            SET template_pre_clone_status = $2,
+                template_pre_clone_done = (template_pre_clone_done OR $3),
+                template_pre_clone_executed_at = COALESCE($4, template_pre_clone_executed_at),
+                template_pre_clone_output = $5,
+                updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(task_id)
+        .bind(status)
+        .bind(done)
+        .bind(executed_at)
+        .bind(output)
         .execute(&self.pool)
         .await
         .map_err(map_pg_err)?;

@@ -754,3 +754,1551 @@ async fn test_sangfor_scp_provider_ec2_probe_groups_capacity_and_console() {
     let cs = prov.get_console("vm-1").await.expect("get_console");
     assert!(cs.url.contains("vnc_auto.html"), "unexpected console: {cs:?}");
 }
+
+#[tokio::test]
+async fn test_hci_template_pre_clone_exec_once_per_task_and_failure_safety() {
+    reset_mock_clusters();
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let alerts = Arc::new(AlertService::new(Arc::clone(&repo)));
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "test-secret",
+        Some(Arc::clone(&alerts)),
+        Duration::from_secs(10),
+    ));
+
+    let base_url = "mock://pre-clone-test";
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "mock-pre-clone".to_string(),
+            provider_type: domain::HCI_PROVIDER_MOCK.to_string(),
+            base_url: base_url.to_string(),
+            provider_options: Some(common::btree_from_json(json!({
+                "mock_total_vcpu": 32,
+                "mock_total_memory_mb": 65536
+            }))),
+            auto_schedule_enabled: Some(true),
+            min_free_vcpu_reserve: Some(0),
+            min_free_memory_mb_reserve: Some(0),
+            boot_timeout_seconds: Some(30),
+            graceful_shutdown_timeout_seconds: Some(15),
+            ..Default::default()
+        })
+        .await
+        .expect("create_cluster");
+
+    // 清理默认 Mock VM，仅保留一台已关机的源模板虚拟机 vm-tpl-kylin
+    for id in [
+        "vm-win10-01",
+        "vm-win10-02",
+        "vm-win10-03",
+        "vm-win10-04",
+        "vm-kylin-01",
+        "vm-kylin-02",
+        "vm-kylin-03",
+        "vm-kylin-04",
+    ] {
+        delete_mock_vm(base_url, id);
+    }
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-tpl-kylin".into(),
+            name: "kylin-tpl-src".into(),
+            power_state: domain::HCI_POWER_STOPPED.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            ip_addresses: vec!["127.0.0.1".into()],
+            mac_addresses: vec!["52:54:00:aa:bb:01".into()],
+            hostname: "kylin-tpl-src".into(),
+            os_family: "麒麟(x86)".into(),
+            host_name: "hci-host-01".into(),
+            group_id: "grp-autotest".into(),
+            group_name: "自动化测试".into(),
+            tags: BTreeMap::new(),
+        },
+    );
+
+    // 启动模拟模板机 PZAgent HTTP 服务（真实路径 /api/v1/agent/health + /api/v1/agent/debug/commands）
+    #[derive(Clone)]
+    struct MockAgentState {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+        health_hits: Arc<Mutex<usize>>,
+        cluster_base_url: String,
+        repo: Arc<dyn Store>,
+    }
+    let recorded_calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let health_hits: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let agent_state = MockAgentState {
+        calls: Arc::clone(&recorded_calls),
+        health_hits: Arc::clone(&health_hits),
+        cluster_base_url: base_url.to_string(),
+        repo: Arc::clone(&repo),
+    };
+    let mock_agent_app = Router::new()
+        .route(
+            "/api/v1/agent/health",
+            get(|State(st): State<MockAgentState>| async move {
+                *st.health_hits.lock().unwrap() += 1;
+                StatusCode::OK
+            }),
+        )
+        .route(
+            "/api/v1/agent/debug/commands",
+            post(
+                |State(st): State<MockAgentState>, Json(body): Json<serde_json::Value>| async move {
+                    let cmd = body
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let shell = body
+                        .get("shell")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    // 断言调用模板机命令时，源模板机已拉起运行且尚未克隆出新 VM
+                    let prov = testx::hci::build_provider(ClusterConfig {
+                        cluster: domain::HCICluster {
+                            id: "probe".into(),
+                            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+                            base_url: st.cluster_base_url.clone(),
+                            ..Default::default()
+                        },
+                        plain_auth_secret: String::new(),
+                        extra_headers: BTreeMap::new(),
+                    })
+                    .unwrap();
+                    let src_vm = prov.get_vm("vm-tpl-kylin").await.unwrap();
+                    assert_eq!(
+                        src_vm.power_state,
+                        domain::HCI_POWER_RUNNING,
+                        "template source VM must be running when pre-clone command executes"
+                    );
+                    let active_ops = st
+                        .repo
+                        .list_active_hci_clone_operations()
+                        .await
+                        .unwrap_or_default();
+                    assert!(
+                        active_ops.iter().any(|op| op.status == "preparing_template"),
+                        "clone op status should be preparing_template during pre-clone exec"
+                    );
+
+                    st.calls.lock().unwrap().push((cmd.clone(), shell));
+                    if cmd.contains("FAIL_NOW") {
+                        let ndjson = format!(
+                            "{}\n{}\n{}\n{}\n",
+                            json!({"type":"started","execution_id":"exec-fail"}),
+                            json!({"type":"stderr","data":"simulated error: boom\n"}),
+                            json!({"type":"exit","return_code":1,"duration_ms":12}),
+                            json!({"type":"done","timed_out":false,"killed":false})
+                        );
+                        return (StatusCode::OK, ndjson);
+                    }
+                    let ndjson = format!(
+                        "{}\n{}\n{}\n{}\n",
+                        json!({"type":"started","execution_id":"exec-ok"}),
+                        json!({"type":"stdout","data": format!("executed: {cmd}\n")}),
+                        json!({"type":"exit","return_code":0,"duration_ms":25}),
+                        json!({"type":"done","timed_out":false,"killed":false})
+                    );
+                    (StatusCode::OK, ndjson)
+                },
+            ),
+        )
+        .with_state(agent_state);
+    let mock_agent_srv = common::TestServer::spawn(mock_agent_app).await;
+    let mock_agent_port = mock_agent_srv
+        .base_url
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+
+    // 源模板机记录：初始处于已关机离线态，绑定至 vm-tpl-kylin（power_policy=manual 不被常规唤醒）
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-tpl-kylin".into(),
+        hostname: "kylin-tpl-src".into(),
+        os_type: "麒麟(x86)".into(),
+        advertise_host: "127.0.0.1".into(),
+        api_port: mock_agent_port,
+        mac_address: "52:54:00:aa:bb:01".into(),
+        mac_addresses: vec!["52:54:00:aa:bb:01".into()],
+        agent_status: "offline".into(),
+        execution_status: "unknown".into(),
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-tpl-kylin".into(),
+        hci_vm_name: "kylin-tpl-src".into(),
+        hci_power_policy: domain::HCI_POLICY_MANUAL.into(),
+        hci_power_state: domain::HCI_POWER_STOPPED.into(),
+        hci_vcpu: 4,
+        hci_memory_mb: 8192,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 后台模拟真实 PZAgent 开机上报心跳：当 MockProvider 将 vm-tpl-kylin 拉起后，自动置 m-tpl-kylin online
+    let watcher_repo = Arc::clone(&repo);
+    let watcher_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher_stop_clone = Arc::clone(&watcher_stop);
+    let watcher = tokio::spawn(async move {
+        let prov = testx::hci::build_provider(ClusterConfig {
+            cluster: domain::HCICluster {
+                id: "watch".into(),
+                provider_type: domain::HCI_PROVIDER_MOCK.into(),
+                base_url: base_url.to_string(),
+                ..Default::default()
+            },
+            plain_auth_secret: String::new(),
+            extra_headers: BTreeMap::new(),
+        })
+        .unwrap();
+        while !watcher_stop_clone.load(Ordering::SeqCst) {
+            if let Ok(vm) = prov.get_vm("vm-tpl-kylin").await {
+                if vm.power_state == domain::HCI_POWER_RUNNING {
+                    if let Ok(mut m) = watcher_repo.get_machine("m-tpl-kylin").await {
+                        if m.agent_status != "online" {
+                            m.agent_status = "online".into();
+                            m.execution_status = "idle".into();
+                            m.hci_power_state = domain::HCI_POWER_RUNNING.into();
+                            m.last_heartbeat_at = Utc::now();
+                            let _ = watcher_repo.upsert_machine(m).await;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    // 创建框架、项目与自动扩容克隆模板（特意配置 source_snapshot_id 验证预执行时自动忽略旧快照）
+    repo.create_framework(domain::Framework {
+        name: "pytest".into(),
+        display_name: "Pytest".into(),
+        is_active: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let proj = repo
+        .create_project(domain::Project {
+            id: "proj-pre-clone".into(),
+            name: "PreCloneProj".into(),
+            framework_name: "pytest".into(),
+            support_distributed: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let vm_tpl = hci_svc
+        .create_template(
+            &cluster.id,
+            testx::service::HCIVmTemplateUpsertInput {
+                name: "麒麟动态克隆模板".into(),
+                source_vm_id: "vm-tpl-kylin".into(),
+                source_snapshot_id: Some("snap-vm-tpl-kylin-old".into()),
+                os_type: "麒麟(x86)".into(),
+                clone_type: "link".into(),
+                name_prefix: "kylin-auto".into(),
+                project_ids: Some(vec![proj.id.clone()]),
+                enabled: Some(true),
+                auto_scale_enabled: Some(true),
+                max_cloned_vms: Some(5),
+                max_concurrent_cloning: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create_template");
+
+    // 场景 1：不需要克隆机器的任务（已有在线空闲机足够承接），即便配置了 template_pre_clone_script 也绝不拉起模板机
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-existing-online".into(),
+        hostname: "kylin-existing-01".into(),
+        os_type: "麒麟(x86)".into(),
+        advertise_host: "10.0.0.99".into(),
+        api_port: 19700,
+        agent_status: "online".into(),
+        execution_status: "idle".into(),
+        last_heartbeat_at: Utc::now(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut proj_with_existing = proj.clone();
+    proj_with_existing.machine_codes = vec!["m-existing-online".into()];
+    repo.update_project(proj_with_existing).await.unwrap();
+
+    let task_no_clone = repo
+        .create_task(domain::Task {
+            id: "task-no-clone".into(),
+            name: "无需克隆任务".into(),
+            project_id: proj.id.clone(),
+            framework_name: "pytest".into(),
+            status: "running".into(),
+            parallelism: 1,
+            target_os_types: vec!["麒麟(x86)".into()],
+            template_pre_clone_script: "echo should-not-run".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    repo.create_allocation(domain::Allocation {
+        id: "alloc-existing-1".into(),
+        task_id: task_no_clone.id.clone(),
+        machine_code: "m-existing-online".into(),
+        role: "standalone".into(),
+        status: "running".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let preview_no_clone = hci_svc
+        .reconcile_cluster(&cluster.id)
+        .await
+        .expect("reconcile no-clone");
+    assert!(preview_no_clone.planned_clones.is_empty());
+    assert_eq!(recorded_calls.lock().unwrap().len(), 0);
+    let t_no_clone_after = repo.get_task(&task_no_clone.id).await.unwrap();
+    assert!(!t_no_clone_after.template_pre_clone_done);
+
+    // 清理场景 1 任务
+    repo.delete_task(&task_no_clone.id).await.unwrap();
+    let mut proj_empty_pool = repo.get_project(&proj.id).await.unwrap();
+    proj_empty_pool.machine_codes.clear();
+    repo.update_project(proj_empty_pool).await.unwrap();
+
+    // 场景 2：需要克隆机器的任务（先克隆 1 台，再模拟同一任务追加第 2 批克隆），验证：
+    //   a) 先拉起模板机 -> 执行命令（支持 {{params.*}} 渲染） -> 关机模板机 -> 再克隆
+    //   b) 同一任务后续再次克隆时，不再重复执行模板机命令（全任务仅生效 1 次）
+    let mut task_params = BTreeMap::new();
+    task_params.insert("pkg".into(), json!("v2.5"));
+    let task_clone = repo
+        .create_task(domain::Task {
+            id: "task-with-pre-clone".into(),
+            name: "需克隆任务".into(),
+            project_id: proj.id.clone(),
+            framework_name: "pytest".into(),
+            status: "queued".into(),
+            parallelism: 1,
+            target_os_types: vec!["麒麟(x86)".into()],
+            params: task_params,
+            template_pre_clone_script: "echo prep-{{params.pkg}}".into(),
+            template_pre_clone_shell: "bash".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let res1 = hci_svc
+        .reconcile_cluster(&cluster.id)
+        .await
+        .expect("reconcile clone 1");
+    assert_eq!(res1.planned_clones.len(), 1);
+    let op1_id = res1.planned_clones[0].operation_id.clone();
+
+    // 等待异步克隆流水收敛至 waiting_claim
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let op = repo.get_hci_clone_operation(&op1_id).await.unwrap();
+        if op.status == "waiting_claim" {
+            assert!(!op.new_vm_id.is_empty());
+            assert!(
+                op.source_snapshot_id.is_empty(),
+                "pre-clone task should clone from live template state instead of stale snapshot"
+            );
+            break;
+        }
+        assert_ne!(op.status, "failed", "clone op1 failed: {}", op.error_message);
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "timeout waiting op1, current status={}",
+            op.status
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 校验命令严格执行 1 次、真实健康探针 /api/v1/agent/health 被命中、参数已渲染、任务状态落库、且源模板机已关闭
+    assert!(
+        *health_hits.lock().unwrap() >= 1,
+        "must probe real PZAgent /api/v1/agent/health endpoint"
+    );
+    {
+        let calls = recorded_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "expected exactly 1 pre-clone execution");
+        assert_eq!(calls[0].0, "echo prep-v2.5");
+        assert_eq!(calls[0].1, "bash");
+    }
+    let t_after_1 = repo.get_task(&task_clone.id).await.unwrap();
+    assert!(t_after_1.template_pre_clone_done);
+    assert_eq!(t_after_1.template_pre_clone_status, "succeeded");
+    assert!(t_after_1.template_pre_clone_executed_at.is_some());
+    assert!(t_after_1.template_pre_clone_output.contains("executed: echo prep-v2.5"));
+
+    let prov_check = testx::hci::build_provider(ClusterConfig {
+        cluster: cluster.clone(),
+        plain_auth_secret: String::new(),
+        extra_headers: BTreeMap::new(),
+    })
+    .unwrap();
+    let tpl_vm_after = prov_check.get_vm("vm-tpl-kylin").await.unwrap();
+    assert_eq!(
+        tpl_vm_after.power_state,
+        domain::HCI_POWER_STOPPED,
+        "template source VM must be shut down after pre-clone execution"
+    );
+
+    // 同一任务再发起第 2 批克隆（直接构造 auto_demand 克隆流水并执行 execute_clone_batch），
+    // 验证模板机预命令不再重复执行（总调用次数仍为 1）
+    let op2 = repo
+        .create_hci_clone_operation(domain::HCICloneOperation {
+            id: "op-same-task-second-batch".into(),
+            cluster_id: cluster.id.clone(),
+            template_id: vm_tpl.id.clone(),
+            action: "clone".into(),
+            status: "pending".into(),
+            trigger_source: "auto_demand".into(),
+            trigger_task_id: task_clone.id.clone(),
+            source_vm_id: "vm-tpl-kylin".into(),
+            clone_type: "link".into(),
+            target_vm_name: "kylin-auto-second".into(),
+            target_vcpu: 4,
+            target_memory_mb: 8192,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    hci_svc
+        .clone_service()
+        .execute_clone_batch(&cluster.id, &[op2.id.clone()])
+        .await
+        .expect("second clone batch should succeed without re-running pre-clone");
+    let op2_after = repo.get_hci_clone_operation(&op2.id).await.unwrap();
+    assert_eq!(op2_after.status, "waiting_claim");
+
+    // 场景 2.5：若某任务正处于模板机执行中 (template_pre_clone_status = running)，巡检绝不得为其再并发规划克隆单
+    let task_running_pre = repo
+        .create_task(domain::Task {
+            id: "task-pre-clone-running-gate".into(),
+            name: "模板机执行中门禁测试任务".into(),
+            project_id: proj.id.clone(),
+            framework_name: "pytest".into(),
+            status: "queued".into(),
+            parallelism: 2,
+            target_os_types: vec!["麒麟(x86)".into()],
+            template_pre_clone_script: "echo preparing".into(),
+            template_pre_clone_shell: "bash".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    repo.update_task_template_pre_clone(&task_running_pre.id, "running", false, None, "")
+        .await
+        .unwrap();
+    let res_gated = hci_svc
+        .reconcile_cluster(&cluster.id)
+        .await
+        .expect("reconcile while pre-clone running");
+    assert!(
+        !res_gated
+            .planned_clones
+            .iter()
+            .any(|p| p.for_task_id == task_running_pre.id),
+        "must NOT plan parallel clones while task template_pre_clone is still running"
+    );
+    assert!(
+        res_gated
+            .blocked_reasons
+            .iter()
+            .any(|r| r.contains("正在执行模板机克隆前命令")),
+        "expected serial-gate blocked reason, got: {:?}",
+        res_gated.blocked_reasons
+    );
+    // 收尾该门禁测试任务，避免干扰后续失败路径断言
+    repo.delete_task(&task_running_pre.id).await.unwrap();
+
+    assert_eq!(
+        recorded_calls.lock().unwrap().len(),
+        1,
+        "template pre-clone command must execute at most ONCE per task"
+    );
+
+    // 清理场景 2 任务与流水，进入场景 3：预命令退出码非 0 失败安全校验
+    repo.delete_task(&task_clone.id).await.unwrap();
+    let vms_before_fail = prov_check.list_vms().await.unwrap().len();
+    let task_fail = repo
+        .create_task(domain::Task {
+            id: "task-pre-clone-fail".into(),
+            name: "预执行失败任务".into(),
+            project_id: proj.id.clone(),
+            framework_name: "pytest".into(),
+            status: "queued".into(),
+            parallelism: 1,
+            target_os_types: vec!["麒麟(x86)".into()],
+            template_pre_clone_script: "FAIL_NOW".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let op_fail = repo
+        .create_hci_clone_operation(domain::HCICloneOperation {
+            id: "op-pre-clone-fail".into(),
+            cluster_id: cluster.id.clone(),
+            template_id: vm_tpl.id.clone(),
+            action: "clone".into(),
+            status: "pending".into(),
+            trigger_source: "auto_demand".into(),
+            trigger_task_id: task_fail.id.clone(),
+            source_vm_id: "vm-tpl-kylin".into(),
+            clone_type: "link".into(),
+            target_vm_name: "kylin-auto-fail".into(),
+            target_vcpu: 4,
+            target_memory_mb: 8192,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let fail_res = hci_svc
+        .clone_service()
+        .execute_clone_batch(&cluster.id, &[op_fail.id.clone()])
+        .await;
+    assert!(fail_res.is_err(), "non-zero pre-clone command must fail batch");
+
+    let op_fail_after = repo.get_hci_clone_operation(&op_fail.id).await.unwrap();
+    assert_eq!(op_fail_after.status, "failed");
+    assert!(
+        op_fail_after.error_message.contains("退出码 1")
+            && op_fail_after.error_message.contains("boom"),
+        "unexpected error_message: {}",
+        op_fail_after.error_message
+    );
+    assert_eq!(
+        prov_check.list_vms().await.unwrap().len(),
+        vms_before_fail,
+        "must NOT clone any VM when template pre-clone command fails"
+    );
+    assert_eq!(
+        prov_check.get_vm("vm-tpl-kylin").await.unwrap().power_state,
+        domain::HCI_POWER_STOPPED,
+        "template source VM must STILL be shut down after failed pre-clone command"
+    );
+    let t_fail_after = repo.get_task(&task_fail.id).await.unwrap();
+    assert_eq!(t_fail_after.template_pre_clone_status, "failed");
+    assert!(!t_fail_after.template_pre_clone_done);
+    assert_eq!(
+        t_fail_after.status, "failed",
+        "pure-clone task with no other pool machines should fail fast instead of hanging in queued"
+    );
+
+    watcher_stop.store(true, Ordering::SeqCst);
+    let _ = watcher.await;
+}
+
+#[tokio::test]
+async fn test_batch_delete_machines_powers_off_then_force_deletes_in_batch() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let alerts = Arc::new(AlertService::new(Arc::clone(&repo)));
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "batch-delete-secret",
+        Some(alerts),
+        Duration::from_secs(60),
+    ));
+    let tokens = Arc::new(testx::service::TokenService::new(Arc::clone(&repo)));
+    let bridge_svc = Arc::new(testx::service::BridgeService::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+    ));
+    bridge_svc.set_hci_clone(hci_svc.clone_service());
+
+    let base_url = "mock://batch-delete-phase-test";
+    testx::hci::clear_mock_operation_timeline(base_url);
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "批量删除测试集群".into(),
+            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+            base_url: base_url.into(),
+            enabled: Some(true),
+            auto_schedule_enabled: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("create cluster");
+
+    // 创建 3 台开机中可删克隆机 + 1 台有活跃租约的开机克隆机 + 1 台普通非克隆测试机
+    for idx in 1..=4 {
+        let vm_id = format!("vm-bdel-{idx}");
+        let code = format!("m-bdel-{idx}");
+        testx::hci::set_mock_vm(
+            base_url,
+            testx::hci::VMInfo {
+                vm_id: vm_id.clone(),
+                name: format!("bdel-cloned-{idx}"),
+                power_state: domain::HCI_POWER_RUNNING.into(),
+                vcpu: 4,
+                memory_mb: 8192,
+                ip_addresses: vec![format!("10.20.1.{idx}")],
+                mac_addresses: vec![format!("52:54:00:b0:01:0{idx}")],
+                ..Default::default()
+            },
+        );
+        repo.upsert_machine(domain::Machine {
+            machine_code: code,
+            name: format!("bdel-cloned-{idx}"),
+            hostname: format!("bdel-cloned-{idx}"),
+            os_type: "麒麟(x86)".into(),
+            advertise_host: format!("10.20.1.{idx}"),
+            api_port: 19700,
+            agent_status: "online".into(),
+            execution_status: "idle".into(),
+            hci_cluster_id: cluster.id.clone(),
+            hci_vm_id: vm_id,
+            hci_vm_name: format!("bdel-cloned-{idx}"),
+            hci_is_cloned: true,
+            hci_power_state: domain::HCI_POWER_RUNNING.into(),
+            last_heartbeat_at: Utc::now(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    // 第 4 台绑定活跃任务租约，应被安全跳过而不阻塞其他机器
+    repo.create_allocation(domain::Allocation {
+        id: "alloc-busy-4".into(),
+        task_id: "task-busy-4".into(),
+        machine_code: "m-bdel-4".into(),
+        role: "worker".into(),
+        status: "running".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    // 第 5 台普通物理/静态机
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-normal-5".into(),
+        name: "normal-box-5".into(),
+        hostname: "normal-box-5".into(),
+        agent_status: "offline".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let codes = vec![
+        "m-bdel-1".to_string(),
+        "m-bdel-2".to_string(),
+        "m-bdel-3".to_string(),
+        "m-bdel-4".to_string(),
+        "m-normal-5".to_string(),
+    ];
+    let results = bridge_svc
+        .batch_delete_machines_with_actor(&codes, "admin")
+        .await;
+    assert_eq!(results.len(), 5);
+    assert!(results[0].ok && results[0].hci_deleted);
+    assert!(results[1].ok && results[1].hci_deleted);
+    assert!(results[2].ok && results[2].hci_deleted);
+    assert!(!results[3].ok && results[3].error.contains("活跃任务租约"));
+    assert!(results[4].ok && !results[4].hci_deleted);
+
+    // 断言阶段 1：3 台开机克隆机合并为 1 次批量强断电调用
+    let batch_off_calls = testx::hci::mock_batch_power_off_calls(base_url);
+    assert_eq!(
+        batch_off_calls.len(),
+        1,
+        "expected exactly ONE batch_power_off call for all 3 VMs, got: {:?}",
+        batch_off_calls
+    );
+    let mut powered_ids = batch_off_calls[0].clone();
+    powered_ids.sort();
+    assert_eq!(powered_ids, vec!["vm-bdel-1", "vm-bdel-2", "vm-bdel-3"]);
+
+    // 断言两阶段严格顺序：批量关机必须在所有 delete_vm 之前，且全部使用 force=true 彻底删除
+    let timeline = testx::hci::mock_operation_timeline(base_url);
+    let batch_off_pos = timeline
+        .iter()
+        .position(|e| e.starts_with("batch_power_off:"))
+        .expect("batch_power_off event");
+    let first_delete_pos = timeline
+        .iter()
+        .position(|e| e.starts_with("delete_vm:"))
+        .expect("delete_vm event");
+    assert!(
+        batch_off_pos < first_delete_pos,
+        "batch_power_off must finish BEFORE any delete_vm, timeline={:?}",
+        timeline
+    );
+    for idx in 1..=3 {
+        let vid = format!("vm-bdel-{idx}");
+        assert_eq!(
+            testx::hci::mock_last_delete_force(base_url, &vid),
+            Some(true),
+            "{vid} must be permanently deleted with force=true"
+        );
+        assert!(repo.get_machine(&format!("m-bdel-{idx}")).await.is_err());
+    }
+    assert!(repo.get_machine("m-normal-5").await.is_err());
+
+    // 第 4 台有活跃任务的机器与超融合 VM 均完整保留
+    assert!(repo.get_machine("m-bdel-4").await.is_ok());
+    let prov = testx::hci::build_provider(ClusterConfig {
+        cluster: cluster.clone(),
+        plain_auth_secret: String::new(),
+        extra_headers: BTreeMap::new(),
+    })
+    .unwrap();
+    assert!(prov.get_vm("vm-bdel-1").await.is_err());
+    assert!(prov.get_vm("vm-bdel-2").await.is_err());
+    assert!(prov.get_vm("vm-bdel-3").await.is_err());
+    assert_eq!(
+        prov.get_vm("vm-bdel-4").await.unwrap().power_state,
+        domain::HCI_POWER_RUNNING
+    );
+}
+
+#[tokio::test]
+async fn test_task_stopped_cancels_remaining_clones_and_force_deletes_task_cloned_vms() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let alerts = Arc::new(AlertService::new(Arc::clone(&repo)));
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "task-stop-cleanup-secret",
+        Some(alerts),
+        Duration::from_secs(60),
+    ));
+    let tokens = Arc::new(testx::service::TokenService::new(Arc::clone(&repo)));
+    let bridge_svc = Arc::new(testx::service::BridgeService::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+    ));
+    bridge_svc.set_hci_clone(hci_svc.clone_service());
+
+    let base_url = "mock://task-stop-cleanup-test";
+    testx::hci::clear_mock_operation_timeline(base_url);
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "任务停止清理测试集群".into(),
+            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+            base_url: base_url.into(),
+            enabled: Some(true),
+            auto_schedule_enabled: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("create cluster");
+
+    // 准备 Task A（将被手动取消）与 Task B（无关正常任务）
+    repo.create_framework(domain::Framework {
+        name: "pytest".into(),
+        display_name: "Pytest".into(),
+        is_active: true,
+        capabilities: domain::FrameworkCapabilities {
+            case_queue_distributed: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let proj = repo
+        .create_project(domain::Project {
+            id: "proj-abort".into(),
+            name: "AbortCleanupProj".into(),
+            framework_name: "pytest".into(),
+            support_distributed: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let task_a = repo
+        .create_task(domain::Task {
+            id: "task-abort-a".into(),
+            name: "待取消任务A".into(),
+            project_id: proj.id.clone(),
+            framework_name: "pytest".into(),
+            status: "running".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let task_b = repo
+        .create_task(domain::Task {
+            id: "task-keep-b".into(),
+            name: "运行中任务B".into(),
+            project_id: proj.id.clone(),
+            framework_name: "pytest".into(),
+            status: "running".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 为 Task A 创建：
+    //  1) m-a1（已认领且正持有 Task A 自身活跃租约）
+    //  2) m-a2（已认领空闲）
+    //  3) vm-a-wait（已克隆开机，处于 waiting_claim 尚未认领）
+    //  4) op-a-pend（尚在 pending 队列中未开始克隆）
+    for (vm_id, code, mac, running_for_a) in [
+        ("vm-a1", "m-a1", "52:54:00:a1:00:01", true),
+        ("vm-a2", "m-a2", "52:54:00:a1:00:02", false),
+    ] {
+        testx::hci::set_mock_vm(
+            base_url,
+            testx::hci::VMInfo {
+                vm_id: vm_id.into(),
+                name: format!("clone-{vm_id}"),
+                power_state: domain::HCI_POWER_RUNNING.into(),
+                mac_addresses: vec![mac.into()],
+                ..Default::default()
+            },
+        );
+        repo.upsert_machine(domain::Machine {
+            machine_code: code.into(),
+            name: format!("clone-{vm_id}"),
+            agent_status: "online".into(),
+            execution_status: if running_for_a { "running" } else { "idle" }.into(),
+            current_task_id: if running_for_a { task_a.id.clone() } else { String::new() },
+            current_execution_id: if running_for_a { "alloc-a1".into() } else { String::new() },
+            hci_cluster_id: cluster.id.clone(),
+            hci_vm_id: vm_id.into(),
+            hci_vm_name: format!("clone-{vm_id}"),
+            hci_is_cloned: true,
+            hci_power_state: domain::HCI_POWER_RUNNING.into(),
+            mac_address: mac.into(),
+            mac_addresses: vec![mac.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        repo.create_hci_clone_operation(domain::HCICloneOperation {
+            id: format!("op-{vm_id}"),
+            cluster_id: cluster.id.clone(),
+            action: "clone".into(),
+            status: "succeeded".into(),
+            trigger_source: "auto_demand".into(),
+            trigger_task_id: task_a.id.clone(),
+            source_vm_id: "vm-tpl-src".into(),
+            new_vm_id: vm_id.into(),
+            new_mac_addresses: vec![mac.into()],
+            claimed_machine_code: code.into(),
+            target_vm_name: format!("clone-{vm_id}"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    repo.create_allocation(domain::Allocation {
+        id: "alloc-a1".into(),
+        task_id: task_a.id.clone(),
+        machine_code: "m-a1".into(),
+        role: "worker".into(),
+        status: "running".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-a-wait".into(),
+            name: "clone-a-wait".into(),
+            power_state: domain::HCI_POWER_RUNNING.into(),
+            mac_addresses: vec!["52:54:00:a1:00:03".into()],
+            ..Default::default()
+        },
+    );
+    repo.create_hci_clone_operation(domain::HCICloneOperation {
+        id: "op-a-wait".into(),
+        cluster_id: cluster.id.clone(),
+        action: "clone".into(),
+        status: "waiting_claim".into(),
+        trigger_source: "auto_demand".into(),
+        trigger_task_id: task_a.id.clone(),
+        source_vm_id: "vm-tpl-src".into(),
+        new_vm_id: "vm-a-wait".into(),
+        new_mac_addresses: vec!["52:54:00:a1:00:03".into()],
+        target_vm_name: "clone-a-wait".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.create_hci_clone_operation(domain::HCICloneOperation {
+        id: "op-a-pend".into(),
+        cluster_id: cluster.id.clone(),
+        action: "clone".into(),
+        status: "pending".into(),
+        trigger_source: "auto_demand".into(),
+        trigger_task_id: task_a.id.clone(),
+        source_vm_id: "vm-tpl-src".into(),
+        target_vm_name: "clone-a-pend".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Task B 的克隆机（不应受 Task A 取消影响）
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-b1".into(),
+            name: "clone-b1".into(),
+            power_state: domain::HCI_POWER_RUNNING.into(),
+            mac_addresses: vec!["52:54:00:b1:00:01".into()],
+            ..Default::default()
+        },
+    );
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-b1".into(),
+        name: "clone-b1".into(),
+        agent_status: "online".into(),
+        execution_status: "idle".into(),
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-b1".into(),
+        hci_is_cloned: true,
+        hci_power_state: domain::HCI_POWER_RUNNING.into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.create_hci_clone_operation(domain::HCICloneOperation {
+        id: "op-b1".into(),
+        cluster_id: cluster.id.clone(),
+        action: "clone".into(),
+        status: "succeeded".into(),
+        trigger_source: "auto_demand".into(),
+        trigger_task_id: task_b.id.clone(),
+        source_vm_id: "vm-tpl-src".into(),
+        new_vm_id: "vm-b1".into(),
+        claimed_machine_code: "m-b1".into(),
+        target_vm_name: "clone-b1".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 取消 Task A
+    bridge_svc
+        .cancel_task(&task_a.id, "用户手动终止测试")
+        .await
+        .expect("cancel task A");
+
+    let prov = testx::hci::build_provider(ClusterConfig {
+        cluster: cluster.clone(),
+        plain_auth_secret: String::new(),
+        extra_headers: BTreeMap::new(),
+    })
+    .unwrap();
+
+    // 等待后台两阶段批量彻底删除完成
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let gone_a1 = prov.get_vm("vm-a1").await.is_err();
+        let gone_a2 = prov.get_vm("vm-a2").await.is_err();
+        let gone_wait = prov.get_vm("vm-a-wait").await.is_err();
+        let db_clean = repo.get_machine("m-a1").await.is_err()
+            && repo.get_machine("m-a2").await.is_err();
+        if gone_a1 && gone_a2 && gone_wait && db_clean {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timeout waiting Task A cloned VMs cleanup"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    assert_eq!(
+        repo.get_hci_clone_operation("op-a-pend").await.unwrap().status,
+        "cancelled"
+    );
+    assert_eq!(
+        repo.get_hci_clone_operation("op-a-wait").await.unwrap().status,
+        "cancelled"
+    );
+    for vid in ["vm-a1", "vm-a2", "vm-a-wait"] {
+        assert_eq!(
+            testx::hci::mock_last_delete_force(base_url, vid),
+            Some(true),
+            "{vid} must be permanently deleted with force=true"
+        );
+    }
+    // Task B 的克隆机完全不受影响
+    assert!(repo.get_machine("m-b1").await.is_ok());
+    assert_eq!(
+        prov.get_vm("vm-b1").await.unwrap().power_state,
+        domain::HCI_POWER_RUNNING
+    );
+
+    // 场景 2：异常终止（用例收集失败 collect_failed -> status=error），同样取消剩余克隆单并彻底删机
+    let task_c = repo
+        .create_task(domain::Task {
+            id: "task-collect-abort-c".into(),
+            name: "收集失败任务C".into(),
+            project_id: proj.id.clone(),
+            framework_name: "pytest".into(),
+            status: "running".into(),
+            framework_snapshot: domain::FrameworkSnapshot {
+                name: "pytest".into(),
+                capabilities: domain::FrameworkCapabilities {
+                    case_queue_distributed: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-c1".into(),
+            name: "clone-c1".into(),
+            power_state: domain::HCI_POWER_RUNNING.into(),
+            mac_addresses: vec!["52:54:00:c1:00:01".into()],
+            ..Default::default()
+        },
+    );
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-c1".into(),
+        name: "clone-c1".into(),
+        agent_status: "online".into(),
+        execution_status: "running".into(),
+        current_task_id: task_c.id.clone(),
+        current_execution_id: "alloc-c1".into(),
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-c1".into(),
+        hci_is_cloned: true,
+        hci_power_state: domain::HCI_POWER_RUNNING.into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.create_allocation(domain::Allocation {
+        id: "alloc-c1".into(),
+        task_id: task_c.id.clone(),
+        machine_code: "m-c1".into(),
+        role: "worker".into(),
+        status: "running".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.create_hci_clone_operation(domain::HCICloneOperation {
+        id: "op-c1".into(),
+        cluster_id: cluster.id.clone(),
+        action: "clone".into(),
+        status: "succeeded".into(),
+        trigger_source: "auto_demand".into(),
+        trigger_task_id: task_c.id.clone(),
+        source_vm_id: "vm-tpl-src".into(),
+        new_vm_id: "vm-c1".into(),
+        claimed_machine_code: "m-c1".into(),
+        target_vm_name: "clone-c1".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.create_hci_clone_operation(domain::HCICloneOperation {
+        id: "op-c-pend".into(),
+        cluster_id: cluster.id.clone(),
+        action: "clone".into(),
+        status: "pending".into(),
+        trigger_source: "auto_demand".into(),
+        trigger_task_id: task_c.id.clone(),
+        source_vm_id: "vm-tpl-src".into(),
+        target_vm_name: "clone-c-pend".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    bridge_svc
+        .handle_execution_lifecycle(testx::service::LifecycleInput {
+            execution_id: "alloc-c1".into(),
+            task_id: task_c.id.clone(),
+            machine_code: "m-c1".into(),
+            phase: "exited".into(),
+            stage: "collect".into(),
+            exit_code: Some(2),
+            error_message: "ImportError during pytest collect".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("handle collect fail lifecycle");
+
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if prov.get_vm("vm-c1").await.is_err() && repo.get_machine("m-c1").await.is_err() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline2,
+            "timeout waiting Task C cloned VM cleanup on collect failure"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        repo.get_hci_clone_operation("op-c-pend").await.unwrap().status,
+        "cancelled"
+    );
+    assert_eq!(
+        testx::hci::mock_last_delete_force(base_url, "vm-c1"),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn test_task_cancelled_during_template_pre_clone_aborts_and_shuts_down_source_vm() {
+    let cmd_started = Arc::new(tokio::sync::Notify::new());
+    let cmd_cancelled_notify = Arc::new(tokio::sync::Notify::new());
+    let cancel_endpoint_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let started_tx = Arc::clone(&cmd_started);
+    let cancel_rx = Arc::clone(&cmd_cancelled_notify);
+    let cancel_tx = Arc::clone(&cmd_cancelled_notify);
+    let cancel_hit_flag = Arc::clone(&cancel_endpoint_hit);
+
+    let agent_router = Router::new()
+        .route("/api/v1/agent/health", get(|| async { Json(json!({ "status": "ok" })) }))
+        .route(
+            "/api/v1/agent/debug/commands",
+            post(move |Json(_body): Json<serde_json::Value>| {
+                let started = Arc::clone(&started_tx);
+                let cancelled = Arc::clone(&cancel_rx);
+                async move {
+                    let (tx, rx) =
+                        tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
+                    tokio::spawn(async move {
+                        let first = format!(
+                            "{}\n",
+                            json!({"type": "started", "execution_id": "dbg-slow-1"})
+                        );
+                        let _ = tx.send(Ok(axum::body::Bytes::from(first))).await;
+                        // 等客户端 HTTP 流读完首个 started 事件后再触发测试取消，确定性验证 /cancel 转发
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        started.notify_one();
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            cancelled.notified(),
+                        )
+                        .await;
+                        let done = format!(
+                            "{}\n",
+                            json!({"type": "done", "timed_out": false, "killed": true})
+                        );
+                        let _ = tx.send(Ok(axum::body::Bytes::from(done))).await;
+                    });
+                    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/x-ndjson")
+                        .body(axum::body::Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/agent/debug/commands/{exec_id}/cancel",
+            post(move |Path(exec_id): Path<String>| {
+                let hit = Arc::clone(&cancel_hit_flag);
+                let notify = Arc::clone(&cancel_tx);
+                async move {
+                    if exec_id == "dbg-slow-1" {
+                        hit.store(true, Ordering::SeqCst);
+                        notify.notify_one();
+                    }
+                    Json(json!({ "ok": true, "execution_id": exec_id, "cancelled": true }))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_port = listener.local_addr().unwrap().port() as i32;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, agent_router).await;
+    });
+
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let alerts = Arc::new(AlertService::new(Arc::clone(&repo)));
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "tpl-cancel-secret",
+        Some(alerts),
+        Duration::from_secs(60),
+    ));
+    let tokens = Arc::new(testx::service::TokenService::new(Arc::clone(&repo)));
+    let bridge_svc = Arc::new(testx::service::BridgeService::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+    ));
+    bridge_svc.set_hci_clone(hci_svc.clone_service());
+
+    let base_url = "mock://tpl-cancel-mid-cmd-test";
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "模板取消测试集群".into(),
+            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+            base_url: base_url.into(),
+            enabled: Some(true),
+            auto_schedule_enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-tpl-cancel".into(),
+            name: "tpl-cancel-src".into(),
+            power_state: domain::HCI_POWER_STOPPED.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            ip_addresses: vec!["127.0.0.1".into()],
+            mac_addresses: vec!["52:54:00:cc:cc:01".into()],
+            ..Default::default()
+        },
+    );
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-tpl-cancel".into(),
+        hostname: "tpl-cancel-src".into(),
+        os_type: "麒麟(x86)".into(),
+        advertise_host: "127.0.0.1".into(),
+        api_port: agent_port,
+        agent_status: "offline".into(),
+        execution_status: "unknown".into(),
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-tpl-cancel".into(),
+        hci_power_state: domain::HCI_POWER_STOPPED.into(),
+        mac_address: "52:54:00:cc:cc:01".into(),
+        mac_addresses: vec!["52:54:00:cc:cc:01".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 模拟源模板机开机后 PZAgent 上线
+    let w_repo = Arc::clone(&repo);
+    let w_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w_stop_clone = Arc::clone(&w_stop);
+    let watcher = tokio::spawn(async move {
+        let prov = testx::hci::build_provider(ClusterConfig {
+            cluster: domain::HCICluster {
+                id: "w".into(),
+                provider_type: domain::HCI_PROVIDER_MOCK.into(),
+                base_url: base_url.into(),
+                ..Default::default()
+            },
+            plain_auth_secret: String::new(),
+            extra_headers: BTreeMap::new(),
+        })
+        .unwrap();
+        while !w_stop_clone.load(Ordering::SeqCst) {
+            if let Ok(vm) = prov.get_vm("vm-tpl-cancel").await {
+                if vm.power_state == domain::HCI_POWER_RUNNING {
+                    if let Ok(mut m) = w_repo.get_machine("m-tpl-cancel").await {
+                        if m.agent_status != "online" {
+                            m.agent_status = "online".into();
+                            m.execution_status = "idle".into();
+                            m.hci_power_state = domain::HCI_POWER_RUNNING.into();
+                            m.last_heartbeat_at = Utc::now();
+                            let _ = w_repo.upsert_machine(m).await;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+
+    let prov_check = testx::hci::build_provider(ClusterConfig {
+        cluster: cluster.clone(),
+        plain_auth_secret: String::new(),
+        extra_headers: BTreeMap::new(),
+    })
+    .unwrap();
+    let vms_before = prov_check.list_vms().await.unwrap().len();
+
+    let task = repo
+        .create_task(domain::Task {
+            id: "task-cancel-mid-tpl".into(),
+            name: "模板预执行途中取消任务".into(),
+            project_id: "proj-1".into(),
+            framework_name: "pytest".into(),
+            status: "queued".into(),
+            parallelism: 2,
+            target_os_types: vec!["麒麟(x86)".into()],
+            template_pre_clone_script: "sleep 300".into(),
+            template_pre_clone_shell: "bash".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let op = repo
+        .create_hci_clone_operation(domain::HCICloneOperation {
+            id: "op-cancel-mid-tpl".into(),
+            cluster_id: cluster.id.clone(),
+            action: "clone".into(),
+            status: "pending".into(),
+            trigger_source: "auto_demand".into(),
+            trigger_task_id: task.id.clone(),
+            source_vm_id: "vm-tpl-cancel".into(),
+            clone_type: "link".into(),
+            target_vm_name: "kylin-cancel-mid".into(),
+            target_vcpu: 4,
+            target_memory_mb: 8192,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let cs = hci_svc.clone_service();
+    let cid = cluster.id.clone();
+    let oid = op.id.clone();
+    let clone_handle = tokio::spawn(async move { cs.execute_clone_batch(&cid, &[oid]).await });
+
+    // 等模板机预命令真正进入执行态后，立刻取消任务
+    tokio::time::timeout(Duration::from_secs(5), cmd_started.notified())
+        .await
+        .expect("template pre-clone command should start");
+
+    bridge_svc
+        .cancel_task(&task.id, "模板机执行中途取消")
+        .await
+        .expect("cancel task mid pre-clone");
+
+    let batch_res = tokio::time::timeout(Duration::from_secs(5), clone_handle)
+        .await
+        .expect("clone batch should exit promptly on cancel")
+        .unwrap();
+    assert!(batch_res.is_ok());
+
+    assert!(
+        cancel_endpoint_hit.load(Ordering::SeqCst),
+        "must invoke PZAgent /api/v1/agent/debug/commands/{{exec_id}}/cancel"
+    );
+    assert_eq!(
+        prov_check.get_vm("vm-tpl-cancel").await.unwrap().power_state,
+        domain::HCI_POWER_STOPPED,
+        "source template VM must be safely shut down and NEVER deleted"
+    );
+    assert_eq!(
+        prov_check.list_vms().await.unwrap().len(),
+        vms_before,
+        "must NOT clone any VM after task was cancelled during template pre-clone"
+    );
+    assert_eq!(
+        repo.get_hci_clone_operation(&op.id).await.unwrap().status,
+        "cancelled"
+    );
+    assert_eq!(
+        repo.get_task(&task.id).await.unwrap().template_pre_clone_status,
+        "cancelled"
+    );
+
+    w_stop.store(true, Ordering::SeqCst);
+    let _ = watcher.await;
+}
+
+#[tokio::test]
+async fn test_deleting_machine_status_blocks_task_dispatch_and_survives_heartbeat() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let alerts = Arc::new(AlertService::new(Arc::clone(&repo)));
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "deleting-status-secret",
+        Some(alerts),
+        Duration::from_secs(60),
+    ));
+    let tokens = Arc::new(testx::service::TokenService::new(Arc::clone(&repo)));
+    let bridge_svc = Arc::new(testx::service::BridgeService::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+    ));
+    bridge_svc.set_hci_clone(hci_svc.clone_service());
+    let dispatcher = Arc::new(testx::service::Dispatcher::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+        "http://127.0.0.1:18090",
+        Duration::from_secs(45),
+    ));
+
+    let base_url = "mock://deleting-status-test";
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "删除中状态测试集群".into(),
+            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+            base_url: base_url.into(),
+            enabled: Some(true),
+            auto_schedule_enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    repo.create_framework(domain::Framework {
+        name: "pytest".into(),
+        display_name: "Pytest".into(),
+        is_active: true,
+        execution_spec: domain::ExecutionSpec {
+            commands: domain::StageCommands {
+                run: domain::OSCommandSet {
+                    default: "pytest".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-del-lock".into(),
+            name: "cloned-deleting".into(),
+            power_state: domain::HCI_POWER_STOPPED.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            mac_addresses: vec!["52:54:00:dd:00:01".into()],
+            ..Default::default()
+        },
+    );
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-del-lock".into(),
+        name: "cloned-deleting".into(),
+        hostname: "cloned-deleting".into(),
+        os_type: "麒麟(x86)".into(),
+        advertise_host: "127.0.0.1".into(),
+        api_port: 19999,
+        agent_status: "online".into(),
+        execution_status: "deleting".into(),
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-del-lock".into(),
+        hci_is_cloned: true,
+        hci_power_policy: domain::HCI_POLICY_ELASTIC.into(),
+        hci_power_state: domain::HCI_POWER_STOPPED.into(),
+        mac_address: "52:54:00:dd:00:01".into(),
+        mac_addresses: vec!["52:54:00:dd:00:01".into()],
+        last_heartbeat_at: Utc::now(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let proj = repo
+        .create_project(domain::Project {
+            id: "proj-del-lock".into(),
+            name: "DeletingLockProj".into(),
+            framework_name: "pytest".into(),
+            machine_codes: vec!["m-del-lock".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. 即使 PZAgent 在关机前又发来一次 idle 心跳，也不得把 deleting 覆写回 idle
+    let (after_hb, _) = bridge_svc
+        .machine_heartbeat(domain::Machine {
+            machine_code: "m-del-lock".into(),
+            hostname: "cloned-deleting".into(),
+            advertise_host: "127.0.0.1".into(),
+            api_port: 19999,
+            execution_status: "idle".into(),
+            mac_address: "52:54:00:dd:00:01".into(),
+            mac_addresses: vec!["52:54:00:dd:00:01".into()],
+            ..Default::default()
+        })
+        .await
+        .expect("heartbeat on deleting machine");
+    assert_eq!(
+        after_hb.execution_status, "deleting",
+        "heartbeat must NOT overwrite deleting back to idle"
+    );
+
+    // 2. 新建任务显式指定该「删除中」机器必须直接被拒绝
+    let create_err = bridge_svc
+        .create_task(testx::service::CreateTaskInput {
+            name: "指定删除中机器任务".into(),
+            project_id: proj.id.clone(),
+            parallelism: 1,
+            preferred_machine_code: "m-del-lock".into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        create_err.is_err(),
+        "creating task pinned to a deleting machine must fail"
+    );
+
+    // 3. 普通排队任务由调度器巡检时，绝不得派发给「删除中」机器，超融合编排器也不得唤醒它
+    let task_q = bridge_svc
+        .create_task(testx::service::CreateTaskInput {
+            name: "普通排队任务".into(),
+            project_id: proj.id.clone(),
+            parallelism: 1,
+            target_os_types: vec!["麒麟(x86)".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    dispatcher.reconcile_once().await;
+    let allocs = repo.list_allocations_by_task(&task_q.id).await.unwrap();
+    assert!(
+        allocs.is_empty(),
+        "dispatcher must NOT dispatch tasks to a deleting machine, got: {:?}",
+        allocs
+    );
+
+    let preview = hci_svc
+        .preview_reconcile(&cluster.id)
+        .await
+        .expect("preview reconcile");
+    assert!(
+        !preview
+            .planned_boots
+            .iter()
+            .any(|b| b.machine_code == "m-del-lock"),
+        "orchestrator must NOT wake up a deleting machine"
+    );
+
+    // 4. 销毁失败时自动恢复状态（避免永久卡死在 deleting）
+    // 删掉关联集群触发失败路径
+    repo.delete_hci_cluster(&cluster.id).await.unwrap();
+    let fail_outcomes = hci_svc
+        .clone_service()
+        .destroy_targets_batch(
+            vec![testx::hci::BatchDestroyTarget {
+                cluster_id: cluster.id.clone(),
+                vm_id: "vm-del-lock".into(),
+                vm_name: "cloned-deleting".into(),
+                machine_code: "m-del-lock".into(),
+                ..Default::default()
+            }],
+            true,
+            "触发失败恢复校验",
+            "admin",
+            "test",
+        )
+        .await;
+    assert_eq!(fail_outcomes.len(), 1);
+    assert!(!fail_outcomes[0].ok);
+    let m_recovered = repo.get_machine("m-del-lock").await.unwrap();
+    assert_ne!(
+        m_recovered.execution_status, "deleting",
+        "failed deletion must restore machine out of deleting status"
+    );
+}

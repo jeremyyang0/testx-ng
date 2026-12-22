@@ -71,8 +71,9 @@ export function MachineCard({
   const { openTab } = useConsoleTabs()
   const online = m.agent_status === 'online'
   const inMaint = m.execution_status === 'maintenance'
+  const deleting = m.execution_status === 'deleting'
   const managed = isHCIManaged(m)
-  const canConsole = canOpenMachineConsole(m)
+  const canConsole = !deleting && canOpenMachineConsole(m)
   const stopped = isManagedStopped(m)
   const primaryStatus = machinePrimaryStatusKey(m)
 
@@ -200,12 +201,12 @@ export function MachineCard({
               </Button>
             )}
             {managed && stopped && actions.perms.powerOn && (
-              <Button size="icon" variant="ghost" className="size-7" title="开机" onClick={actions.onPowerOn}>
+              <Button size="icon" variant="ghost" className="size-7" disabled={deleting} title={deleting ? '机器正在删除中' : '开机'} onClick={actions.onPowerOn}>
                 <Power className="size-3.5 text-emerald-600" />
               </Button>
             )}
             {managed && !stopped && actions.perms.powerOff && (
-              <Button size="icon" variant="ghost" className="size-7" title="关机" onClick={actions.onPowerOff}>
+              <Button size="icon" variant="ghost" className="size-7" disabled={deleting} title={deleting ? '机器正在删除中' : '关机'} onClick={actions.onPowerOff}>
                 <PowerOff className="size-3.5 text-amber-600" />
               </Button>
             )}
@@ -214,8 +215,8 @@ export function MachineCard({
                 size="icon"
                 variant={inMaint ? 'secondary' : 'ghost'}
                 className="size-7"
-                disabled={!online}
-                title={inMaint ? '退出维护模式' : '开启维护模式（防派发与自动关机）'}
+                disabled={!online || deleting}
+                title={deleting ? '机器正在删除中' : inMaint ? '退出维护模式' : '开启维护模式（防派发与自动关机）'}
                 onClick={actions.onToggleMaint}
               >
                 <Wrench className="size-3.5" />
@@ -227,16 +228,16 @@ export function MachineCard({
                 size="icon"
                 variant="ghost"
                 className="size-7"
-                disabled={!online}
+                disabled={!online || deleting}
                 data-testid={`open-terminal-btn-${m.machine_code}`}
-                title="在顶部标签页打开交互式终端"
+                title={deleting ? '机器正在删除中' : '在顶部标签页打开交互式终端'}
                 onClick={actions.onOpenDebug}
               >
                 <Terminal className="size-3.5" />
               </Button>
             )}
             {actions.perms.files && (
-              <Button size="icon" variant="ghost" className="size-7" disabled={!online} title="远程文件" onClick={actions.onOpenFiles}>
+              <Button size="icon" variant="ghost" className="size-7" disabled={!online || deleting} title={deleting ? '机器正在删除中' : '远程文件'} onClick={actions.onOpenFiles}>
                 <FolderOpen className="size-3.5" />
               </Button>
             )}
@@ -245,11 +246,13 @@ export function MachineCard({
                 size="icon"
                 variant="ghost"
                 className="size-7"
-                disabled={!online}
+                disabled={!online || deleting}
                 title={
-                  m.agent_update_status === 'update_available' && m.latest_agent_version
-                    ? `升级到 v${m.latest_agent_version}`
-                    : 'Agent 原子升级'
+                  deleting
+                    ? '机器正在删除中'
+                    : m.agent_update_status === 'update_available' && m.latest_agent_version
+                      ? `升级到 v${m.latest_agent_version}`
+                      : 'Agent 原子升级'
                 }
                 onClick={actions.onOpenUpdate}
               >
@@ -268,7 +271,8 @@ export function MachineCard({
                 size="icon"
                 variant="ghost"
                 className="size-7 text-destructive hover:text-destructive"
-                title="删除机器"
+                disabled={deleting}
+                title={deleting ? '机器正在删除中' : '删除机器'}
                 onClick={actions.onDelete}
               >
                 <Trash2 className="size-3.5" />

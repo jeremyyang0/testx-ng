@@ -319,6 +319,46 @@ class TestPytestTestXPackage(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_04_collect_error_aborts_case_registration(self) -> None:
+        state = _MockOpenRunState()
+        server, base_url = _start_mock_server(state)
+        try:
+            with tempfile.TemporaryDirectory(prefix="pytest-testx-collect-err-") as td:
+                root = Path(td)
+                self._create_sample_suite(root)
+                (root / "test_broken_import.py").write_text(
+                    "import nonexistent_module_for_testx_collect_check\n"
+                    "def test_never_collected():\n"
+                    "    assert True\n",
+                    encoding="utf-8",
+                )
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "TESTX_API_URL": base_url,
+                        "TESTX_RUN_TOKEN": "tok-collect-err",
+                        "TESTX_TASK_ID": "task-104",
+                    }
+                )
+                res = subprocess.run(
+                    [sys.executable, "-m", "pytest", "--collect-only", "--testx-collect", "-q"],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn("放弃注册用例队列", res.stderr)
+                self.assertEqual(
+                    len(state.registered),
+                    0,
+                    f"收集出错时绝不能向平台注册部分用例: registered={state.registered}",
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

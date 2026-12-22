@@ -273,12 +273,27 @@ export default function MachinesPage() {
     onError: (e: Error) => toast.error(e.message),
   })
 
+  const isClonedHCIMachine = (m: Machine) => Boolean(m.hci_is_cloned && m.hci_cluster_id && m.hci_vm_id)
+
+  const confirmDeleteMachine = (m: Machine) => {
+    const label = machineDisplayName(m)
+    const prompt = isClonedHCIMachine(m)
+      ? `确认删除机器 ${label}？\n\n该机器为超融合克隆机，将一并断电并彻底删除超融合上的虚拟机（不进入回收站），操作不可恢复。`
+      : `确认删除机器 ${label}？`
+    if (window.confirm(prompt)) {
+      deleteMutation.mutate(m.machine_code)
+    }
+  }
+
   const deleteMutation = useMutation({
     mutationFn: (code: string) => api.deleteMachine(code),
-    onSuccess: (_, code) => {
-      toast.success(`已删除机器 ${code}`)
+    onSuccess: (res, code) => {
+      toast.success(res?.message || `已删除机器 ${code}`)
       setSelectedCodes((prev) => prev.filter((c) => c !== code))
       void qc.invalidateQueries({ queryKey: ['machines'] })
+      void qc.invalidateQueries({ queryKey: ['hci-clusters'] })
+      void qc.invalidateQueries({ queryKey: ['hci-templates'] })
+      void qc.invalidateQueries({ queryKey: ['hci-clone-ops'] })
     },
     onError: (e: Error) => toast.error(e.message),
   })
@@ -309,7 +324,47 @@ export default function MachinesPage() {
 
   const runBatchAction = async (kind: 'power_on' | 'power_off' | 'maint_on' | 'maint_off' | 'delete') => {
     if (selectedMachines.length === 0) return
-    if (kind === 'delete' && !window.confirm(`确认删除选中的 ${selectedMachines.length} 台测试机？`)) return
+    if (kind === 'delete') {
+      const clonedCount = selectedMachines.filter(isClonedHCIMachine).length
+      const confirmMsg =
+        clonedCount > 0
+          ? `确认删除选中的 ${selectedMachines.length} 台测试机？\n\n其中 ${clonedCount} 台为超融合克隆机，将先批量断电关机，再并发彻底删除超融合虚拟机（不进入回收站），操作不可恢复。`
+          : `确认删除选中的 ${selectedMachines.length} 台测试机？`
+      if (!window.confirm(confirmMsg)) return
+      const toastId = toast.loading(
+        clonedCount > 0
+          ? `正在批量关机并彻底删除 ${selectedMachines.length} 台测试机（含 ${clonedCount} 台超融合克隆机）...`
+          : `正在批量删除 ${selectedMachines.length} 台测试机...`,
+      )
+      try {
+        const items = await api.batchDeleteMachines(selectedMachines.map((m) => m.machine_code))
+        const okCount = items.filter((i) => i.ok).length
+        const hciCount = items.filter((i) => i.ok && i.hci_deleted).length
+        const failedItems = items.filter((i) => !i.ok)
+        if (failedItems.length === 0) {
+          toast.success(
+            hciCount > 0
+              ? `批量删除完成：共删除 ${okCount} 台（其中 ${hciCount} 台已同步彻底删除超融合虚拟机）`
+              : `批量删除完成：共删除 ${okCount} 台`,
+            { id: toastId },
+          )
+        } else {
+          const sampleErr = failedItems[0]?.error ? `（${failedItems[0].name || failedItems[0].machine_code}: ${failedItems[0].error}）` : ''
+          toast.warning(`批量删除完成：成功 ${okCount} 台，失败/跳过 ${failedItems.length} 台${sampleErr}`, {
+            id: toastId,
+          })
+        }
+        const okCodes = new Set(items.filter((i) => i.ok).map((i) => i.machine_code))
+        setSelectedCodes((prev) => prev.filter((c) => !okCodes.has(c)))
+      } catch (e) {
+        toast.error((e as Error).message || '批量删除失败', { id: toastId })
+      }
+      void qc.invalidateQueries({ queryKey: ['hci-clusters'] })
+      void qc.invalidateQueries({ queryKey: ['hci-templates'] })
+      void qc.invalidateQueries({ queryKey: ['hci-clone-ops'] })
+      void qc.invalidateQueries({ queryKey: ['machines'] })
+      return
+    }
     let ok = 0
     let fail = 0
     for (const m of selectedMachines) {
@@ -318,14 +373,12 @@ export default function MachinesPage() {
         else if (kind === 'power_off') await api.powerOffMachine(m.machine_code, false)
         else if (kind === 'maint_on') await api.setMachineMaintenance(m.machine_code, true, '批量维护模式')
         else if (kind === 'maint_off') await api.setMachineMaintenance(m.machine_code, false)
-        else if (kind === 'delete') await api.deleteMachine(m.machine_code)
         ok++
       } catch {
         fail++
       }
     }
     toast.success(`批量操作完成：成功 ${ok} 台${fail > 0 ? `，失败/跳过 ${fail} 台` : ''}`)
-    if (kind === 'delete') setSelectedCodes([])
     void qc.invalidateQueries({ queryKey: ['machines'] })
   }
 
@@ -588,6 +641,7 @@ export default function MachinesPage() {
                 {paged.map((m) => {
                   const online = m.agent_status === 'online'
                   const inMaint = m.execution_status === 'maintenance'
+                  const deleting = m.execution_status === 'deleting'
                   const managed = isHCIManaged(m)
                   const stopped = isManagedStopped(m)
                   return (
@@ -665,7 +719,7 @@ export default function MachinesPage() {
                       <TableCell className="text-xs text-muted-foreground">{formatTime(m.last_heartbeat_at)}</TableCell>
                       <TableCell className="text-right">
                         <div className="flex items-center justify-end gap-0.5">
-                          {canOpenMachineConsole(m) && perms.console && (
+                          {!deleting && canOpenMachineConsole(m) && perms.console && (
                             <Button
                               type="button"
                               size="icon"
@@ -683,7 +737,8 @@ export default function MachinesPage() {
                               size="icon"
                               variant="ghost"
                               className="size-7"
-                              title="开机"
+                              disabled={deleting}
+                              title={deleting ? '机器正在删除中' : '开机'}
                               onClick={() => powerOnMutation.mutate(m.machine_code)}
                             >
                               <Power className="size-4 text-emerald-600" />
@@ -694,7 +749,8 @@ export default function MachinesPage() {
                               size="icon"
                               variant="ghost"
                               className="size-7"
-                              title="关机"
+                              disabled={deleting}
+                              title={deleting ? '机器正在删除中' : '关机'}
                               onClick={() => setPowerOffTarget(m)}
                             >
                               <PowerOff className="size-4 text-amber-600" />
@@ -705,8 +761,8 @@ export default function MachinesPage() {
                               size="icon"
                               variant={inMaint ? 'secondary' : 'ghost'}
                               className="size-7"
-                              disabled={!online}
-                              title={inMaint ? '退出维护' : '维护模式'}
+                              disabled={!online || deleting}
+                              title={deleting ? '机器正在删除中' : inMaint ? '退出维护' : '维护模式'}
                               onClick={() => maintMutation.mutate({ code: m.machine_code, enabled: !inMaint })}
                             >
                               <Wrench className="size-3.5" />
@@ -718,9 +774,9 @@ export default function MachinesPage() {
                               size="icon"
                               variant="ghost"
                               className="size-7"
-                              disabled={!online}
+                              disabled={!online || deleting}
                               data-testid={`open-terminal-btn-${m.machine_code}`}
-                              title="在顶部标签页打开交互式终端"
+                              title={deleting ? '机器正在删除中' : '在顶部标签页打开交互式终端'}
                               onClick={() =>
                                 openTerminalTab({
                                   machineCode: m.machine_code,
@@ -737,8 +793,8 @@ export default function MachinesPage() {
                               size="icon"
                               variant="ghost"
                               className="size-7"
-                              disabled={!online}
-                              title="远程文件"
+                              disabled={!online || deleting}
+                              title={deleting ? '机器正在删除中' : '远程文件'}
                               onClick={() => setFilesMachine(m)}
                             >
                               <FolderOpen className="size-4" />
@@ -749,11 +805,13 @@ export default function MachinesPage() {
                               size="icon"
                               variant="ghost"
                               className="size-7"
-                              disabled={!online}
+                              disabled={!online || deleting}
                               title={
-                                m.agent_update_status === 'update_available' && m.latest_agent_version
-                                  ? `升级到 v${m.latest_agent_version}`
-                                  : 'Agent 原子升级'
+                                deleting
+                                  ? '机器正在删除中'
+                                  : m.agent_update_status === 'update_available' && m.latest_agent_version
+                                    ? `升级到 v${m.latest_agent_version}`
+                                    : 'Agent 原子升级'
                               }
                               onClick={() => setUpdateMachine(m)}
                             >
@@ -776,12 +834,15 @@ export default function MachinesPage() {
                               size="icon"
                               variant="ghost"
                               className="size-7 text-destructive hover:text-destructive"
-                              title="删除"
-                              onClick={() => {
-                                if (window.confirm(`确认删除机器 ${machineDisplayName(m)}？`)) {
-                                  deleteMutation.mutate(m.machine_code)
-                                }
-                              }}
+                              disabled={deleting}
+                              title={
+                                deleting
+                                  ? '机器正在删除中'
+                                  : isClonedHCIMachine(m)
+                                    ? '删除（同步彻底删除超融合克隆虚拟机）'
+                                    : '删除'
+                              }
+                              onClick={() => confirmDeleteMachine(m)}
                             >
                               <Trash2 className="size-4" />
                             </Button>
@@ -832,11 +893,7 @@ export default function MachinesPage() {
                 onOpenUpdate: () => setUpdateMachine(m),
                 onPowerOn: () => powerOnMutation.mutate(m.machine_code),
                 onPowerOff: () => setPowerOffTarget(m),
-                onDelete: () => {
-                  if (window.confirm(`确认删除机器 ${machineDisplayName(m)}？`)) {
-                    deleteMutation.mutate(m.machine_code)
-                  }
-                },
+                onDelete: () => confirmDeleteMachine(m),
                 perms,
               }}
             />

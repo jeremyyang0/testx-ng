@@ -119,9 +119,11 @@ async fn main() {
     if cfg.hci_enabled {
         let orch_for_disp = hci_svc.orchestrator();
         dispatcher.set_hci_wake(move || orch_for_disp.notify());
+        dispatcher.set_hci_clone(hci_svc.clone_service());
         let orch_for_bridge = hci_svc.orchestrator();
         bridge_svc.set_hci_wake(move || orch_for_bridge.notify());
         bridge_svc.set_hci_clone(hci_svc.clone_service());
+        open_run_svc.set_hci_clone(hci_svc.clone_service());
         hci_svc
             .orchestrator()
             .set_dispatch_wake(dispatcher.wake_handle());

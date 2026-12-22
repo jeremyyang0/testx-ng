@@ -1046,3 +1046,175 @@ async fn test_cloned_vm_reusing_template_machine_code_is_rejected_without_pollut
         testx::service::ServiceError::Conflict(_)
     ));
 }
+
+#[tokio::test]
+async fn test_delete_cloned_machine_permanently_deletes_hci_vm_and_preserves_stock_vm() {
+    reset_mock_clusters();
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let alerts = Arc::new(AlertService::new(Arc::clone(&repo)));
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "delete-clone-secret",
+        Some(Arc::clone(&alerts)),
+        Duration::from_secs(10),
+    ));
+    let bridge = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    bridge.set_hci_clone(hci_svc.clone_service());
+
+    let base_url = "mock://delete-clone-cascade";
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "mock-del-cascade".into(),
+            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+            base_url: base_url.into(),
+            provider_options: Some(common::btree_from_json(json!({
+                "mock_total_vcpu": 32,
+                "mock_total_memory_mb": 65536
+            }))),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. 准备一台超融合克隆机（开机态）+ 一台非克隆存量超融合机（开机态）
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-cloned-del-1".into(),
+            name: "cloned-worker-001".into(),
+            power_state: domain::HCI_POWER_RUNNING.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            mac_addresses: vec!["52:54:00:cc:01:01".into()],
+            ..Default::default()
+        },
+    );
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-stock-keep-1".into(),
+            name: "stock-worker-001".into(),
+            power_state: domain::HCI_POWER_RUNNING.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            mac_addresses: vec!["52:54:00:cc:02:02".into()],
+            ..Default::default()
+        },
+    );
+
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-cloned-del".into(),
+        name: "cloned-worker-001".into(),
+        os_type: "Win10".into(),
+        agent_status: "online".into(),
+        execution_status: "idle".into(),
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-cloned-del-1".into(),
+        hci_vm_name: "cloned-worker-001".into(),
+        hci_is_cloned: true,
+        hci_power_state: domain::HCI_POWER_RUNNING.into(),
+        hci_vcpu: 4,
+        hci_memory_mb: 8192,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-stock-keep".into(),
+        name: "stock-worker-001".into(),
+        os_type: "Win10".into(),
+        agent_status: "online".into(),
+        execution_status: "idle".into(),
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-stock-keep-1".into(),
+        hci_vm_name: "stock-worker-001".into(),
+        hci_is_cloned: false,
+        hci_power_state: domain::HCI_POWER_RUNNING.into(),
+        hci_vcpu: 4,
+        hci_memory_mb: 8192,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let prov = testx::hci::build_provider(ClusterConfig {
+        cluster: cluster.clone(),
+        plain_auth_secret: String::new(),
+        extra_headers: BTreeMap::new(),
+    })
+    .unwrap();
+
+    // 2. 活跃租约拦截：有运行中任务时禁止删除，超融合 VM 与机器记录均保持不变
+    repo.create_allocation(domain::Allocation {
+        id: "alloc-lock-del".into(),
+        task_id: "task-lock-del".into(),
+        machine_code: "m-cloned-del".into(),
+        role: "standalone".into(),
+        status: "running".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(bridge
+        .delete_machine_with_actor("m-cloned-del", "admin")
+        .await
+        .is_err());
+    assert!(prov.get_vm("vm-cloned-del-1").await.is_ok());
+    assert!(repo.get_machine("m-cloned-del").await.is_ok());
+
+    // 释放租约后再删除
+    let mut released = repo.get_allocation("alloc-lock-del").await.unwrap();
+    released.status = "released".into();
+    repo.update_allocation(released).await.unwrap();
+
+    // 3. 删除超融合动态克隆机 -> 同步断电并以 force=true（彻底删除，不进回收站）销毁超融合 VM 并移除平台记录
+    let hci_deleted = bridge
+        .delete_machine_with_actor("m-cloned-del", "admin")
+        .await
+        .expect("deleting cloned machine should also destroy HCI VM");
+    assert!(hci_deleted, "expected hci_deleted = true for cloned machine");
+    assert!(
+        repo.get_machine("m-cloned-del").await.is_err(),
+        "platform machine record should be removed"
+    );
+    assert!(
+        prov.get_vm("vm-cloned-del-1").await.is_err(),
+        "cloned HCI VM must be deleted from HCI provider"
+    );
+    assert_eq!(
+        testx::hci::mock_last_delete_force(base_url, "vm-cloned-del-1"),
+        Some(true),
+        "cloned HCI VM must be permanently deleted (force=true, bypassing recycle bin)"
+    );
+    let ops = repo
+        .list_hci_clone_operations(&cluster.id, 20)
+        .await
+        .unwrap();
+    assert!(
+        ops.iter().any(|op| op.action == "delete"
+            && op.claimed_machine_code == "m-cloned-del"
+            && op.status == "succeeded"),
+        "expected succeeded HCI delete audit op, got {ops:?}"
+    );
+
+    // 4. 删除非克隆存量超融合机 -> 仅移除平台记录，绝不触碰超融合原机
+    let stock_hci_deleted = bridge
+        .delete_machine_with_actor("m-stock-keep", "admin")
+        .await
+        .expect("deleting stock machine should succeed");
+    assert!(
+        !stock_hci_deleted,
+        "non-cloned stock machine must NOT trigger HCI VM deletion"
+    );
+    assert!(repo.get_machine("m-stock-keep").await.is_err());
+    assert!(
+        prov.get_vm("vm-stock-keep-1").await.is_ok(),
+        "stock HCI VM must remain untouched on HCI provider"
+    );
+    assert_eq!(
+        testx::hci::mock_last_delete_force(base_url, "vm-stock-keep-1"),
+        None
+    );
+}

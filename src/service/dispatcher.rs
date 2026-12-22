@@ -1,15 +1,15 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::domain;
-use crate::hci::ensure_rustls_provider;
+use crate::hci::{ensure_rustls_provider, CloneService};
 use crate::service::bridge_service::clone_clean_string_map;
 use crate::service::framework_service::{render_command_template, render_env_map};
 use crate::service::{
@@ -20,6 +20,54 @@ use crate::service::{
 use crate::store::Store;
 
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// 宿主机系统时钟前跳保护状态（防止 NTP 校时向前跳变触发全池误判心跳超时）。
+struct ClockJumpGuard {
+    last_mono: Instant,
+    last_wall: DateTime<Utc>,
+    grace_until: Option<Instant>,
+}
+
+impl ClockJumpGuard {
+    fn new() -> Self {
+        Self {
+            last_mono: Instant::now(),
+            last_wall: Utc::now(),
+            grace_until: None,
+        }
+    }
+
+    /// 检测墙钟是否相对单调时钟大幅向前跳变（>5s）；若命中或在宽限期内返回 `true`。
+    fn check_and_update(
+        &mut self,
+        mono_now: Instant,
+        wall_now: DateTime<Utc>,
+        grace_duration: Duration,
+    ) -> (bool, Option<i64>) {
+        let mono_delta_ms = mono_now.saturating_duration_since(self.last_mono).as_millis() as i64;
+        let wall_delta_ms = (wall_now - self.last_wall).num_milliseconds();
+        self.last_mono = mono_now;
+        self.last_wall = wall_now;
+
+        let forward_skew_ms = wall_delta_ms - mono_delta_ms;
+        if forward_skew_ms > 5_000 {
+            let until = mono_now + grace_duration;
+            self.grace_until = Some(match self.grace_until {
+                Some(prev) if prev > until => prev,
+                _ => until,
+            });
+            return (true, Some(forward_skew_ms));
+        }
+
+        if let Some(until) = self.grace_until {
+            if mono_now < until {
+                return (true, None);
+            }
+            self.grace_until = None;
+        }
+        (false, None)
+    }
+}
 
 /// Dispatcher 负责将待执行任务分配给空闲在线的 PZAgent、转发取消指令、
 /// 监控心跳超时自动重排批次，以及在平台原生 xrun 队列全部终态时自动收敛任务。
@@ -33,9 +81,11 @@ pub struct Dispatcher {
     http_client: reqwest::Client,
     wake: Arc<Notify>,
     hci_wake: RwLock<Option<WakeFn>>,
+    hci_clone: RwLock<Option<Arc<CloneService>>>,
     reconcile_mu: Mutex<()>,
     collector_allocs: Arc<RwLock<HashMap<String, String>>>,
     server_aggregating: Arc<RwLock<HashSet<String>>>,
+    clock_guard: RwLock<ClockJumpGuard>,
 }
 
 impl Dispatcher {
@@ -47,7 +97,7 @@ impl Dispatcher {
     ) -> Self {
         ensure_rustls_provider();
         let heartbeat_timeout = if heartbeat_timeout < Duration::from_secs(3) {
-            Duration::from_secs(30)
+            Duration::from_secs(45)
         } else {
             heartbeat_timeout
         };
@@ -66,9 +116,11 @@ impl Dispatcher {
             http_client,
             wake: Arc::new(Notify::new()),
             hci_wake: RwLock::new(None),
+            hci_clone: RwLock::new(None),
             reconcile_mu: Mutex::new(()),
             collector_allocs: Arc::new(RwLock::new(HashMap::new())),
             server_aggregating: Arc::new(RwLock::new(HashSet::new())),
+            clock_guard: RwLock::new(ClockJumpGuard::new()),
         }
     }
 
@@ -93,7 +145,21 @@ impl Dispatcher {
         *self.notifier.write().unwrap() = Some(n);
     }
 
+    pub fn set_hci_clone(&self, cs: Arc<CloneService>) {
+        *self.hci_clone.write().unwrap() = Some(cs);
+    }
+
     async fn notify_terminal(&self, task: domain::Task) {
+        let hci_clone = self.hci_clone.read().unwrap().clone();
+        if let Some(cs) = hci_clone {
+            let destroy_claimed = domain::is_aborted_task_status(&task.status);
+            let reason = if !task.error_message.trim().is_empty() {
+                task.error_message.trim().to_string()
+            } else {
+                format!("任务状态变更为 {}", task.status)
+            };
+            cs.on_task_stopped(&task.id, destroy_claimed, &reason).await;
+        }
         let notifier = self.notifier.read().unwrap().clone();
         if let Some(n) = notifier {
             n.notify_task_terminal(task).await;
@@ -191,10 +257,27 @@ impl Dispatcher {
     }
 
     async fn reap_stale_machines(&self) {
+        let now = Utc::now();
+        let mono_now = Instant::now();
+        let (in_clock_grace, jump_ms) = self
+            .clock_guard
+            .write()
+            .unwrap()
+            .check_and_update(mono_now, now, self.heartbeat_timeout);
+        if let Some(skew_ms) = jump_ms {
+            warn!(
+                forward_skew_ms = skew_ms,
+                grace_secs = self.heartbeat_timeout.as_secs(),
+                "检测到宿主机系统时钟向前跳变，已自动顺延心跳超时检测宽限窗口"
+            );
+        }
+        if in_clock_grace {
+            return;
+        }
+
         let Ok(machines) = self.repo.list_machines().await else {
             return;
         };
-        let now = Utc::now();
         let timeout_ms = self.heartbeat_timeout.as_millis() as i64;
         let mut stale_set = HashSet::new();
 
@@ -204,12 +287,19 @@ impl Dispatcher {
                 let code = m.machine_code.clone();
                 stale_set.insert(code.clone());
                 m.agent_status = "offline".to_string();
-                m.execution_status = "unknown".to_string();
+                if m.execution_status != "deleting" {
+                    m.execution_status = "unknown".to_string();
+                }
                 m.current_execution_id.clear();
                 m.current_task_id.clear();
                 m.hci_idle_since = None;
                 let _ = self.repo.upsert_machine(m).await;
-                warn!(machine_code = %code, "检测到 PZAgent 心跳超时，已置为 offline");
+                warn!(
+                    machine_code = %code,
+                    elapsed_ms,
+                    timeout_ms,
+                    "检测到 PZAgent 心跳超时，已置为 offline"
+                );
             }
         }
         if stale_set.is_empty() {
@@ -520,6 +610,31 @@ impl Dispatcher {
             busy_machines.insert(a.machine_code.clone());
             *active_count_by_task.entry(a.task_id.clone()).or_insert(0) += 1;
         }
+        // 正在执行「模板机预命令」或克隆中的源模板机暂不参与常规任务派发，避免刚拉起即被抢占
+        if let Ok(active_clones) = self.repo.list_active_hci_clone_operations().await {
+            let preparing_sources: HashSet<(&str, &str)> = active_clones
+                .iter()
+                .filter(|op| {
+                    op.action == "clone"
+                        && matches!(
+                            op.status.as_str(),
+                            "pending" | "preparing_template" | "cloning"
+                        )
+                        && !op.source_vm_id.is_empty()
+                })
+                .map(|op| (op.cluster_id.as_str(), op.source_vm_id.as_str()))
+                .collect();
+            if !preparing_sources.is_empty() {
+                for m in &machines {
+                    if m.is_hci_managed()
+                        && preparing_sources
+                            .contains(&(m.hci_cluster_id.as_str(), m.hci_vm_id.as_str()))
+                    {
+                        busy_machines.insert(m.machine_code.clone());
+                    }
+                }
+            }
+        }
 
         for mut task in tasks {
             if domain::is_terminal_task_status(&task.status) {
@@ -636,7 +751,11 @@ impl Dispatcher {
                     }
                     busy_machines.insert(m.machine_code.clone());
                     *active_count_by_task.entry(task.id.clone()).or_insert(0) += 1;
-                    let mut updated_m = m.clone();
+                    let mut updated_m = self
+                        .repo
+                        .get_machine(&m.machine_code)
+                        .await
+                        .unwrap_or_else(|_| m.clone());
                     updated_m.execution_status = "preparing".to_string();
                     updated_m.current_execution_id = alloc_id.clone();
                     updated_m.current_task_id = task.id.clone();
@@ -870,7 +989,11 @@ impl Dispatcher {
                     has_active_collector = true;
                 }
 
-                let mut updated_m = m.clone();
+                let mut updated_m = self
+                    .repo
+                    .get_machine(&m.machine_code)
+                    .await
+                    .unwrap_or_else(|_| m.clone());
                 updated_m.execution_status = "preparing".to_string();
                 updated_m.current_execution_id = alloc_id.clone();
                 updated_m.current_task_id = task.id.clone();
@@ -1303,7 +1426,8 @@ fn is_machine_eligible(
     task: &domain::Task,
     busy: &HashSet<String>,
 ) -> bool {
-    if m.agent_status != "online"
+    if m.execution_status == "deleting"
+        || m.agent_status != "online"
         || m.execution_status != "idle"
         || busy.contains(&m.machine_code)
     {
@@ -1349,6 +1473,9 @@ fn is_machine_potential_candidate(
     failed_machines: &HashSet<String>,
     active_task_machines: &HashSet<String>,
 ) -> bool {
+    if m.execution_status == "deleting" {
+        return false;
+    }
     if failed_machines.contains(&m.machine_code) || active_task_machines.contains(&m.machine_code) {
         return false;
     }
@@ -1417,4 +1544,53 @@ fn merge_string_maps(
         out.insert(k.clone(), v.clone());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+
+    #[test]
+    fn clock_jump_guard_grants_grace_window_on_forward_wall_jump() {
+        let t0 = Instant::now();
+        let w0 = Utc::now();
+        let mut guard = ClockJumpGuard {
+            last_mono: t0,
+            last_wall: w0,
+            grace_until: None,
+        };
+
+        // 正常推进 500ms：不进入宽限期
+        let (in_grace, skew) = guard.check_and_update(
+            t0 + Duration::from_millis(500),
+            w0 + ChronoDuration::milliseconds(500),
+            Duration::from_secs(45),
+        );
+        assert!(!in_grace);
+        assert!(skew.is_none());
+
+        // 模拟 NTP 墙钟向前跳变 +60s（单调时钟仅过 500ms）：应触发 45s 宽限期
+        let t2 = t0 + Duration::from_millis(1000);
+        let w2 = w0 + ChronoDuration::seconds(61);
+        let (in_grace, skew) = guard.check_and_update(t2, w2, Duration::from_secs(45));
+        assert!(in_grace);
+        assert!(skew.is_some_and(|ms| ms >= 55_000));
+
+        // 宽限期内继续跳过超时误杀
+        let (still_in_grace, _) = guard.check_and_update(
+            t2 + Duration::from_secs(10),
+            w2 + ChronoDuration::seconds(10),
+            Duration::from_secs(45),
+        );
+        assert!(still_in_grace);
+
+        // 宽限期结束后恢复正常检测
+        let (after_grace, _) = guard.check_and_update(
+            t2 + Duration::from_secs(46),
+            w2 + ChronoDuration::seconds(46),
+            Duration::from_secs(45),
+        );
+        assert!(!after_grace);
+    }
 }

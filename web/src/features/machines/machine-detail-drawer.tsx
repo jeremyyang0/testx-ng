@@ -58,7 +58,7 @@ export function MachineDetailDrawer({
   const [specReason, setSpecReason] = useState('')
 
   const [destroyOpen, setDestroyOpen] = useState(false)
-  const [destroyForce, setDestroyForce] = useState(false)
+  const [destroyForce, setDestroyForce] = useState(true)
   const [destroyReason, setDestroyReason] = useState('')
 
   useEffect(() => {
@@ -74,7 +74,7 @@ export function MachineDetailDrawer({
     setSpecMemGb(Math.max(1, Math.round((machine.hci_memory_mb || 8192) / 1024)))
     setSpecReason('')
     setDestroyOpen(false)
-    setDestroyForce(false)
+    setDestroyForce(true)
     setDestroyReason('')
   }, [machine])
 
@@ -555,8 +555,14 @@ export function MachineDetailDrawer({
                       仅平台动态克隆生成的测试机支持此操作；将先断电并调用超融合删除 VM，再清理平台记录。
                     </div>
                   </div>
-                  <Button size="sm" variant="destructive" onClick={() => setDestroyOpen(true)}>
-                    <Trash2 className="mr-1 size-3.5" /> 销毁回收
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    disabled={machine.execution_status === 'deleting'}
+                    onClick={() => setDestroyOpen(true)}
+                  >
+                    <Trash2 className="mr-1 size-3.5" />
+                    {machine.execution_status === 'deleting' ? '删除中...' : '销毁回收'}
                   </Button>
                 </div>
               )}

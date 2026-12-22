@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pytest-testx"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standard TestX NG Open Run Protocol v1.2 pytest plugin and Allure shard aggregator (zero third-party runtime dependencies)."
 readme = "README.md"
 license = { text = "MIT" }

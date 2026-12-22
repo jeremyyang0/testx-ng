@@ -305,6 +305,10 @@ pub struct TemplatePayload {
     #[serde(default)]
     pub extra_cli_args: String,
     #[serde(default)]
+    pub template_pre_clone_script: String,
+    #[serde(default)]
+    pub template_pre_clone_shell: String,
+    #[serde(default)]
     pub setup_script: String,
     #[serde(default)]
     pub setup_shell: String,

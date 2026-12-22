@@ -1828,8 +1828,8 @@ impl Command for MachineDeleteCmd {
         Meta {
             id: "machine.delete".into(),
             domain: "machine".into(),
-            label: "删除测试机记录".into(),
-            summary: "删除已下线或废弃的测试机记录（有活跃任务时拒绝删除）".into(),
+            label: "删除测试机".into(),
+            summary: "删除测试机记录；若为超融合动态克隆机，将一并彻底删除超融合上的虚拟机（不进入回收站；有活跃任务时拒绝删除）".into(),
             keywords: ["删除机器", "移除测试机", "delete machine"]
                 .into_iter()
                 .map(String::from)
@@ -1874,30 +1874,43 @@ impl Command for MachineDeleteCmd {
             .get_machine(&code)
             .await
             .map_err(|e| map_service_error(e, "机器不存在", ""))?;
-        Ok(machine_target_info(
-            &m,
-            "删除后该机器记录及项目关联将被移除。",
-        ))
+        let notice = if m.hci_is_cloned && m.is_hci_managed() {
+            "该机器为超融合动态克隆机，删除后将断电并彻底删除超融合虚拟机（不进入回收站），同时移除平台记录与项目关联。"
+        } else {
+            "删除后该机器记录及项目关联将被移除。"
+        };
+        Ok(machine_target_info(&m, notice))
     }
 
     async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
         require_fields(p, "缺少机器码", &[("machine_code", "请填写机器码")])
     }
 
-    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+    async fn execute(&self, cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
         let code = str_val(p, "machine_code");
-        self.0
+        let uid = cctx.user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
+        let hci_deleted = self
+            .0
             .bridge
             .as_ref()
             .unwrap()
-            .delete_machine(&code)
+            .delete_machine_with_actor(&code, uid)
             .await
             .map_err(|e| map_service_error(e, "机器不存在", ""))?;
         let mut summary = JsonMap::new();
         summary.insert("machine_code".into(), json!(code));
+        summary.insert("hci_vm_deleted".into(), json!(hci_deleted));
         Ok(CommandResult {
-            data: Some(json!({ "machine_code": code, "deleted": true })),
-            message: "测试机已删除".to_string(),
+            data: Some(json!({
+                "machine_code": code,
+                "deleted": true,
+                "hci_vm_deleted": hci_deleted,
+            })),
+            message: if hci_deleted {
+                "测试机及超融合克隆虚拟机已彻底删除".to_string()
+            } else {
+                "测试机已删除".to_string()
+            },
             summary,
         })
     }

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -18,7 +19,7 @@ use crate::hci::{
     ProviderError, ProviderTaskStatus, ResizeVMRequest,
 };
 use crate::serde_helpers::{deserialize_null_default, is_false, is_zero_i32};
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 
 const MAX_PROVIDER_BATCH_CLONE_COUNT: usize = 20;
 const CLONE_TASK_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -29,6 +30,10 @@ const SOURCE_VM_FORCE_POWER_OFF_TIMEOUT: Duration = Duration::from_secs(60);
 const CLONE_BUSY_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const CLONE_BUSY_RETRY_TIMEOUT: Duration = Duration::from_secs(90);
 const CLAIM_TIMEOUT_MIN_SECONDS: i64 = 600;
+const TEMPLATE_PRE_CLONE_CMD_TIMEOUT_SECS: u64 = 600;
+const TEMPLATE_PRE_CLONE_OUTPUT_MAX_CHARS: usize = 8000;
+const TEMPLATE_PRE_CLONE_FAST_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const TEMPLATE_PRE_CLONE_SLOW_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 集群动态克隆与改配核数/内存上限（单宿主机硬件上限 + 集群当前可配余量）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -132,12 +137,54 @@ pub struct ReconcileReclaimPlanItem {
     pub reason: String,
 }
 
+/// 批量销毁目标（兼容已认领克隆测试机与尚未认领的在途克隆 VM）。
+#[derive(Debug, Clone, Default)]
+pub struct BatchDestroyTarget {
+    pub cluster_id: String,
+    pub vm_id: String,
+    pub vm_name: String,
+    pub template_id: String,
+    pub machine_code: String,
+    pub mac_addresses: Vec<String>,
+    pub vcpu: i32,
+    pub memory_mb: i32,
+    pub trigger_task_id: String,
+}
+
+/// 批量销毁中单台目标的执行结果。
+#[derive(Debug, Clone, Default)]
+pub struct BatchDestroyOutcome {
+    pub machine_code: String,
+    pub vm_id: String,
+    pub ok: bool,
+    pub error: String,
+}
+
+enum PreCloneOutcome {
+    Completed,
+    Cancelled,
+}
+
+enum AgentCmdOutcome {
+    Succeeded(String),
+    Cancelled(String),
+    Failed(String, String),
+}
+
+enum FinalizeOutcome {
+    Ready,
+    Cancelled(BatchDestroyTarget),
+}
+
 /// 超融合动态克隆、关机态改配、MAC 自动认领与双阶段自动回收引擎。
 pub struct CloneService {
     repo: Arc<dyn Store>,
     load_config: ConfigLoader,
     alerts: Option<Arc<dyn AlertRaiser>>,
+    http_client: reqwest::Client,
     dispatch_wake: StdRwLock<Option<Arc<Notify>>>,
+    task_pre_clone_locks: StdRwLock<HashMap<String, Arc<AsyncMutex<()>>>>,
+    task_cancels: StdRwLock<HashMap<String, CancellationToken>>,
     source_vm_locks: StdRwLock<HashMap<String, Arc<AsyncMutex<()>>>>,
     capacity_refresh_locks: StdRwLock<HashMap<String, Arc<AsyncMutex<()>>>>,
     capacity_cache: StdRwLock<HashMap<String, (Instant, domain::HCICapacitySnapshot)>>,
@@ -150,11 +197,19 @@ impl CloneService {
         load_config: ConfigLoader,
         alerts: Option<Arc<dyn AlertRaiser>>,
     ) -> Self {
+        let http_client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             repo,
             load_config,
             alerts,
+            http_client,
             dispatch_wake: StdRwLock::new(None),
+            task_pre_clone_locks: StdRwLock::new(HashMap::new()),
+            task_cancels: StdRwLock::new(HashMap::new()),
             source_vm_locks: StdRwLock::new(HashMap::new()),
             capacity_refresh_locks: StdRwLock::new(HashMap::new()),
             capacity_cache: StdRwLock::new(HashMap::new()),
@@ -175,6 +230,72 @@ impl CloneService {
     fn build_provider(&self, cluster: &domain::HCICluster) -> Result<Box<dyn Provider>> {
         let cfg = (self.load_config)(cluster)?;
         build_provider(cfg).map_err(|e| anyhow!("{e}"))
+    }
+
+    fn task_pre_clone_lock(&self, task_id: &str) -> Arc<AsyncMutex<()>> {
+        if let Some(lock) = self.task_pre_clone_locks.read().unwrap().get(task_id).cloned() {
+            return lock;
+        }
+        let mut map = self.task_pre_clone_locks.write().unwrap();
+        map.entry(task_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    fn task_cancel_token(&self, task_id: &str) -> CancellationToken {
+        if let Some(tok) = self.task_cancels.read().unwrap().get(task_id).cloned() {
+            return tok;
+        }
+        let mut map = self.task_cancels.write().unwrap();
+        map.entry(task_id.to_string())
+            .or_insert_with(CancellationToken::new)
+            .clone()
+    }
+
+    /// 立即触发指定任务的克隆取消令牌（唤醒并中断在途模板机执行/克隆等待）。
+    pub fn cancel_task_token(&self, task_id: &str) {
+        let tid = task_id.trim();
+        if tid.is_empty() {
+            return;
+        }
+        let tok = self.task_cancel_token(tid);
+        tok.cancel();
+    }
+
+    async fn is_task_stopped(&self, task_id: &str) -> bool {
+        let tid = task_id.trim();
+        if tid.is_empty() {
+            return false;
+        }
+        if self
+            .task_cancels
+            .read()
+            .unwrap()
+            .get(tid)
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return true;
+        }
+        match self.repo.get_task(tid).await {
+            Ok(task) => domain::is_terminal_task_status(&task.status),
+            Err(StoreError::NotFound) => true,
+            Err(_) => false,
+        }
+    }
+
+    async fn cancel_clone_operations(&self, op_ids: &[String], reason: &str) {
+        let now = Utc::now();
+        let msg: String = reason.chars().take(4000).collect();
+        for oid in op_ids {
+            if let Ok(mut op) = self.repo.get_hci_clone_operation(oid).await {
+                if !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled") {
+                    op.status = "cancelled".into();
+                    op.completed_at = Some(now);
+                    op.error_message = msg.clone();
+                    let _ = self.repo.update_hci_clone_operation(op).await;
+                }
+            }
+        }
     }
 
     fn source_vm_lock(&self, cluster_id: &str, source_vm_id: &str) -> Arc<AsyncMutex<()>> {
@@ -878,7 +999,11 @@ impl CloneService {
     }
 
     /// 执行同源同批克隆操作：阶段 1（源机加锁关机 + 原生 count=N 批量克隆）→ 阶段 2（并发联网/归组/开机/认领）。
-    pub async fn execute_clone_batch(&self, cluster_id: &str, op_ids: &[String]) -> Result<()> {
+    pub async fn execute_clone_batch(
+        self: &Arc<Self>,
+        cluster_id: &str,
+        op_ids: &[String],
+    ) -> Result<()> {
         if op_ids.is_empty() {
             return Ok(());
         }
@@ -926,26 +1051,73 @@ impl CloneService {
         };
 
         let mut phase2_items: Vec<(String, String)> = Vec::new();
+        let mut aborted_phase1_targets: Vec<BatchDestroyTarget> = Vec::new();
 
-        // 阶段 1：按 (cluster_id, source_vm_id) 加锁，确保源机先关机且同批以 count=N 一次克隆
+        // 若为任务触发且配置了「模板机执行」，按全局锁顺序 Level-1(task_pre_clone_lock) → Level-2(source_vm_lock) 加锁，
+        // 保证同一任务即便产生多个克隆批次，模板机预执行也严格只执行一次且无死锁。
+        let auto_task_id: Option<String> = ops
+            .first()
+            .filter(|op| op.trigger_source == "auto_demand" && !op.trigger_task_id.is_empty())
+            .map(|op| op.trigger_task_id.clone());
+
+        if let Some(ref tid) = auto_task_id {
+            if self.is_task_stopped(tid).await {
+                let ids: Vec<String> = ops.iter().map(|o| o.id.clone()).collect();
+                self.cancel_clone_operations(&ids, "任务已停止，自动取消剩余克隆任务")
+                    .await;
+                return Ok(());
+            }
+        }
+
+        let _task_pre_clone_guard = if let Some(ref tid) = auto_task_id {
+            let needs_lock = self
+                .repo
+                .get_task(tid)
+                .await
+                .ok()
+                .map(|t| {
+                    !domain::is_terminal_task_status(&t.status)
+                        && !t.template_pre_clone_script.trim().is_empty()
+                        && !t.template_pre_clone_done
+                })
+                .unwrap_or(false);
+            if needs_lock {
+                let lock = self.task_pre_clone_lock(tid);
+                Some(lock.lock_owned().await)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 阶段 1：按 (cluster_id, source_vm_id) 加锁，确保必要时先拉起模板机执行预命令并关机，再以 count=N 一次克隆
         {
             let src_lock = self.source_vm_lock(cluster_id, &source_vm_id);
             let _lock_guard = src_lock.lock().await;
 
-            let now = Utc::now();
+            // 拿到锁后重新核验任务与操作状态，防止排队等待锁期间任务已被取消/终止
             let mut phase1_ops = Vec::new();
-            for mut op in ops {
+            let now = Utc::now();
+            for stale_op in ops {
+                let Ok(mut op) = self.repo.get_hci_clone_operation(&stale_op.id).await else {
+                    continue;
+                };
+                if matches!(
+                    op.status.as_str(),
+                    "succeeded" | "failed" | "cancelled" | "waiting_claim"
+                ) {
+                    continue;
+                }
                 if !op.new_vm_id.is_empty()
                     && matches!(op.status.as_str(), "configuring" | "booting")
                 {
                     phase2_items.push((op.id.clone(), op.new_vm_id.clone()));
                     continue;
                 }
-                op.status = "cloning".into();
                 if op.started_at.is_none() {
                     op.started_at = Some(now);
                 }
-                let _ = self.repo.update_hci_clone_operation(op.clone()).await;
                 phase1_ops.push(op);
             }
 
@@ -954,6 +1126,115 @@ impl CloneService {
                 let batch_count = phase1_ops.len();
                 let phase1_ids: Vec<String> = phase1_ops.iter().map(|o| o.id.clone()).collect();
                 let phase1_id_set: HashSet<String> = phase1_ids.iter().cloned().collect();
+
+                if let Some(ref tid) = auto_task_id {
+                    if self.is_task_stopped(tid).await {
+                        self.cancel_clone_operations(
+                            &phase1_ids,
+                            "任务已停止，自动取消剩余克隆任务",
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+
+                // 若触发任务配置了「模板机执行」，在克隆前先拉起模板机执行完并关机（同任务仅生效一次）
+                if leader.trigger_source == "auto_demand" && !leader.trigger_task_id.is_empty() {
+                    if let Ok(task) = self.repo.get_task(&leader.trigger_task_id).await {
+                        if domain::is_terminal_task_status(&task.status) {
+                            self.cancel_clone_operations(
+                                &phase1_ids,
+                                "任务已停止，自动取消剩余克隆任务",
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                        if !task.template_pre_clone_script.trim().is_empty() {
+                            if task.template_pre_clone_status == "failed" {
+                                let msg = "该任务的模板机执行已失败，已中止自动克隆";
+                                self.fail_clone_operations(&phase1_ids, msg).await;
+                                return Err(anyhow!(msg));
+                            }
+                            if !task.template_pre_clone_done {
+                                for op in &mut phase1_ops {
+                                    op.status = "preparing_template".into();
+                                    let _ = self.repo.update_hci_clone_operation(op.clone()).await;
+                                }
+                                let _ = self
+                                    .repo
+                                    .update_task_template_pre_clone(
+                                        &task.id,
+                                        "running",
+                                        false,
+                                        None,
+                                        "",
+                                    )
+                                    .await;
+
+                                let cancel_tok = self.task_cancel_token(&task.id);
+                                match self
+                                    .execute_template_pre_clone(
+                                        &cluster,
+                                        provider.as_ref(),
+                                        &source_vm_id,
+                                        &task,
+                                        &leader.id,
+                                        &cancel_tok,
+                                    )
+                                    .await
+                                {
+                                    Ok(PreCloneOutcome::Completed) => {}
+                                    Ok(PreCloneOutcome::Cancelled) => {
+                                        self.cancel_clone_operations(
+                                            &phase1_ids,
+                                            "任务已停止，已中止模板机执行并取消后续克隆",
+                                        )
+                                        .await;
+                                        return Ok(());
+                                    }
+                                    Err(err) => {
+                                        if self.is_task_stopped(&task.id).await {
+                                            self.cancel_clone_operations(
+                                                &phase1_ids,
+                                                "任务已停止，已中止模板机执行并取消后续克隆",
+                                            )
+                                            .await;
+                                            return Ok(());
+                                        }
+                                        let msg = err.to_string();
+                                        self.fail_clone_operations(&phase1_ids, &msg).await;
+                                        self.handle_template_pre_clone_failure(
+                                            &cluster,
+                                            &source_vm_id,
+                                            &task,
+                                            &msg,
+                                        )
+                                        .await;
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 模板机执行并关机后、发起实际克隆前再次校验任务是否已被取消/终止
+                if let Some(ref tid) = auto_task_id {
+                    if self.is_task_stopped(tid).await {
+                        self.cancel_clone_operations(
+                            &phase1_ids,
+                            "任务已停止，取消后续克隆操作",
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+
+                for op in &mut phase1_ops {
+                    op.status = "cloning".into();
+                    let _ = self.repo.update_hci_clone_operation(op.clone()).await;
+                }
+                leader.status = "cloning".into();
 
                 // 异步后台实盘规格同步与实时容量复核（不阻塞前台点击；超限时将流水精准置 failed 并写明原因）
                 let mut verified_vcpu = leader.target_vcpu.max(1);
@@ -1048,6 +1329,16 @@ impl CloneService {
                 let mut pre_clone_vm_ids: HashSet<String> = HashSet::new();
 
                 let phase1_res: Result<Vec<String>> = loop {
+                    if let Some(ref tid) = auto_task_id {
+                        if self.is_task_stopped(tid).await {
+                            self.cancel_clone_operations(
+                                &phase1_ids,
+                                "任务已停止，自动取消剩余克隆任务",
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                    }
                     let req_token = if clone_attempt == 0 {
                         leader.id.clone()
                     } else {
@@ -1062,6 +1353,12 @@ impl CloneService {
                             &req_token,
                         )
                         .await?;
+
+                        if let Some(ref tid) = auto_task_id {
+                            if self.is_task_stopped(tid).await {
+                                return Ok(Vec::new());
+                            }
+                        }
 
                         if batch_count > 1 {
                             if let Ok(vms) = provider.list_vms().await {
@@ -1227,32 +1524,93 @@ impl CloneService {
 
                 match phase1_res {
                     Ok(vm_ids) => {
-                        let mut unmatched = Vec::new();
-                        for (idx, oid) in phase1_ids.iter().enumerate() {
-                            if let Some(vid) = vm_ids.get(idx) {
+                        let task_stopped_now = match auto_task_id.as_deref() {
+                            Some(tid) => self.is_task_stopped(tid).await,
+                            None => false,
+                        };
+                        if task_stopped_now {
+                            let now_cancel = Utc::now();
+                            for (idx, oid) in phase1_ids.iter().enumerate() {
+                                let vid_opt = vm_ids.get(idx).cloned();
                                 if let Ok(mut op) = self.repo.get_hci_clone_operation(oid).await {
-                                    op.status = "configuring".into();
-                                    op.new_vm_id = vid.clone();
-                                    let _ = self.repo.update_hci_clone_operation(op).await;
+                                    if let Some(ref vid) = vid_opt {
+                                        op.new_vm_id = vid.clone();
+                                    }
+                                    op.status = "cancelled".into();
+                                    op.completed_at = Some(now_cancel);
+                                    op.error_message =
+                                        "任务在克隆阶段已停止，自动取消并彻底删除刚克隆出的虚拟机"
+                                            .into();
+                                    let _ = self.repo.update_hci_clone_operation(op.clone()).await;
+                                    if let Some(vid) = vid_opt {
+                                        aborted_phase1_targets.push(BatchDestroyTarget {
+                                            cluster_id: cluster.id.clone(),
+                                            vm_id: vid,
+                                            vm_name: op.target_vm_name,
+                                            template_id: op.template_id,
+                                            machine_code: String::new(),
+                                            mac_addresses: op.new_mac_addresses,
+                                            vcpu: op.target_vcpu,
+                                            memory_mb: op.target_memory_mb,
+                                            trigger_task_id: op.trigger_task_id,
+                                        });
+                                    }
                                 }
-                                phase2_items.push((oid.clone(), vid.clone()));
-                            } else {
-                                unmatched.push(oid.clone());
                             }
-                        }
-                        if !unmatched.is_empty() {
-                            self.fail_clone_operations(
-                                &unmatched,
-                                &format!(
-                                    "批量克隆返回虚拟机数量不足（期望 {} 台，实际识别 {} 台）",
-                                    batch_count,
-                                    vm_ids.len()
-                                ),
-                            )
-                            .await;
+                            // 兼容 vm_ids 数量大于 phase1_ids 的罕见边界，同样纳入清理避免孤儿 VM
+                            for extra_vid in vm_ids.iter().skip(phase1_ids.len()) {
+                                aborted_phase1_targets.push(BatchDestroyTarget {
+                                    cluster_id: cluster.id.clone(),
+                                    vm_id: extra_vid.clone(),
+                                    vm_name: leader.target_vm_name.clone(),
+                                    template_id: leader.template_id.clone(),
+                                    machine_code: String::new(),
+                                    mac_addresses: Vec::new(),
+                                    vcpu: leader.target_vcpu,
+                                    memory_mb: leader.target_memory_mb,
+                                    trigger_task_id: leader.trigger_task_id.clone(),
+                                });
+                            }
+                        } else {
+                            let mut unmatched = Vec::new();
+                            for (idx, oid) in phase1_ids.iter().enumerate() {
+                                if let Some(vid) = vm_ids.get(idx) {
+                                    if let Ok(mut op) =
+                                        self.repo.get_hci_clone_operation(oid).await
+                                    {
+                                        op.status = "configuring".into();
+                                        op.new_vm_id = vid.clone();
+                                        let _ = self.repo.update_hci_clone_operation(op).await;
+                                    }
+                                    phase2_items.push((oid.clone(), vid.clone()));
+                                } else {
+                                    unmatched.push(oid.clone());
+                                }
+                            }
+                            if !unmatched.is_empty() {
+                                self.fail_clone_operations(
+                                    &unmatched,
+                                    &format!(
+                                        "批量克隆返回虚拟机数量不足（期望 {} 台，实际识别 {} 台）",
+                                        batch_count,
+                                        vm_ids.len()
+                                    ),
+                                )
+                                .await;
+                            }
                         }
                     }
                     Err(err) => {
+                        if let Some(ref tid) = auto_task_id {
+                            if self.is_task_stopped(tid).await {
+                                self.cancel_clone_operations(
+                                    &phase1_ids,
+                                    "任务已停止，自动取消克隆任务",
+                                )
+                                .await;
+                                return Ok(());
+                            }
+                        }
                         self.fail_clone_operations(&phase1_ids, &err.to_string())
                             .await;
                         return Err(err);
@@ -1260,27 +1618,858 @@ impl CloneService {
                 }
             }
         } // 释放源模板机锁，后续批次可立刻开始阶段 1 克隆
+        drop(_task_pre_clone_guard);
+
+        // 若任务在阶段 1 克隆途中被取消/终止，释放模板机锁后立即批量彻底删除刚产出的克隆机（跳过阶段 2 开机）
+        if !aborted_phase1_targets.is_empty() {
+            let _ = self
+                .destroy_targets_batch(
+                    aborted_phase1_targets,
+                    true,
+                    "任务在克隆阶段已停止，自动彻底删除刚创建的克隆虚拟机",
+                    "",
+                    "task_abort",
+                )
+                .await;
+            return Ok(());
+        }
 
         // 阶段 2：全批克隆机并发联网校验、归组、采集 MAC、开机并等待 MAC 自动认领
         if !phase2_items.is_empty() {
             let futs = phase2_items.into_iter().map(|(oid, vid)| {
                 let prov = Arc::clone(&provider);
                 let gid = target_group_id.clone();
+                let svc = Arc::clone(self);
                 async move {
-                    let r = self
+                    let r = svc
                         .finalize_single_cloned_vm(prov.as_ref(), &oid, &vid, gid.as_deref())
                         .await;
                     (oid, r)
                 }
             });
             let results = join_all(futs).await;
+            let mut aborted_phase2_targets = Vec::new();
             for (oid, res) in results {
-                if let Err(err) = res {
-                    self.fail_clone_operations(&[oid], &err.to_string()).await;
+                match res {
+                    Ok(FinalizeOutcome::Ready) => {}
+                    Ok(FinalizeOutcome::Cancelled(target)) => {
+                        aborted_phase2_targets.push(target);
+                    }
+                    Err(err) => {
+                        self.fail_clone_operations(&[oid], &err.to_string()).await;
+                    }
                 }
+            }
+            if !aborted_phase2_targets.is_empty() {
+                let _ = self
+                    .destroy_targets_batch(
+                        aborted_phase2_targets,
+                        true,
+                        "任务在配置/开机阶段已停止，自动彻底删除克隆虚拟机",
+                        "",
+                        "task_abort",
+                    )
+                    .await;
             }
         }
         Ok(())
+    }
+
+    async fn execute_template_pre_clone(
+        &self,
+        cluster: &domain::HCICluster,
+        provider: &dyn Provider,
+        source_vm_id: &str,
+        task: &domain::Task,
+        request_id: &str,
+        cancel_token: &CancellationToken,
+    ) -> Result<PreCloneOutcome> {
+        if cancel_token.is_cancelled() || self.is_task_stopped(&task.id).await {
+            let _ = self
+                .repo
+                .update_task_template_pre_clone(
+                    &task.id,
+                    "cancelled",
+                    false,
+                    Some(Utc::now()),
+                    "任务已停止，已取消模板机执行",
+                )
+                .await;
+            return Ok(PreCloneOutcome::Cancelled);
+        }
+
+        let rendered_cmd = crate::service::framework_service::render_command_template(
+            &task.template_pre_clone_script,
+            &task.params,
+            &task.retry_targets,
+            &task.branch,
+        );
+        let trimmed_cmd = rendered_cmd.trim().to_string();
+        if trimmed_cmd.is_empty() {
+            let _ = self
+                .repo
+                .update_task_template_pre_clone(
+                    &task.id,
+                    "succeeded",
+                    true,
+                    Some(Utc::now()),
+                    "",
+                )
+                .await;
+            return Ok(PreCloneOutcome::Completed);
+        }
+
+        let src_vm = provider
+            .get_vm(source_vm_id)
+            .await
+            .map_err(|e| anyhow!("读取源模板虚拟机失败: {e}"))?;
+        let vm_label = if src_vm.name.trim().is_empty() {
+            source_vm_id.to_string()
+        } else {
+            src_vm.name.clone()
+        };
+        let initial_state = normalize_power_state(&src_vm.power_state);
+
+        // 先检查源模板机是否正承载活跃测试任务，避免打断正在运行的任务
+        let machines = self.repo.list_machines().await.unwrap_or_default();
+        let initial_bound = find_source_vm_machine(&machines, &cluster.id, source_vm_id, &src_vm);
+        if let Some(ref m) = initial_bound {
+            let active_allocs = self
+                .repo
+                .list_active_allocations()
+                .await
+                .unwrap_or_default();
+            let has_lease = active_allocs.iter().any(|a| a.machine_code == m.machine_code);
+            if has_lease
+                || !m.current_task_id.is_empty()
+                || !m.current_execution_id.is_empty()
+                || matches!(
+                    m.execution_status.as_str(),
+                    "preparing" | "running" | "stopping"
+                )
+            {
+                return Err(anyhow!(
+                    "模板机执行失败：源模板机「{}」当前正有活跃任务运行，无法执行克隆前命令",
+                    vm_label
+                ));
+            }
+        }
+
+        let mut booted_by_us = false;
+        if initial_state != domain::HCI_POWER_RUNNING {
+            if cancel_token.is_cancelled() || self.is_task_stopped(&task.id).await {
+                let _ = self
+                    .repo
+                    .update_task_template_pre_clone(
+                        &task.id,
+                        "cancelled",
+                        false,
+                        Some(Utc::now()),
+                        "任务已停止，已取消模板机开机与预执行",
+                    )
+                    .await;
+                return Ok(PreCloneOutcome::Cancelled);
+            }
+            let boot_started_at = Utc::now();
+            if let Some(mut m) = initial_bound.clone() {
+                m.hci_power_state = domain::HCI_POWER_STARTING.into();
+                m.hci_last_boot_at = Some(boot_started_at);
+                m.hci_power_updated_at = Some(boot_started_at);
+                // 关机态拉起前先将旧 online 标记清为 offline，防止误用关机前残留心跳
+                if m.agent_status == "online" {
+                    m.agent_status = "offline".into();
+                }
+                let _ = self.repo.upsert_machine(m).await;
+            }
+            info!(
+                task_id = %task.id,
+                source_vm_id = %source_vm_id,
+                vm_name = %vm_label,
+                "模板机执行：克隆前先拉起源模板虚拟机"
+            );
+            let power_res = provider
+                .power_on(source_vm_id, &format!("{request_id}:tpl-boot"))
+                .await
+                .map_err(|e| anyhow!("模板机执行失败：拉起源模板机「{vm_label}」失败: {e}"))?;
+            booted_by_us = true;
+            if !power_res.provider_task_id.is_empty() {
+                let poll_res = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => None,
+                    r = poll_provider_task(
+                        provider,
+                        &power_res.provider_task_id,
+                        Duration::from_secs(180),
+                    ) => Some(r),
+                };
+                match poll_res {
+                    None => {
+                        let _ = self
+                            .ensure_source_vm_stopped_before_clone(
+                                cluster,
+                                provider,
+                                source_vm_id,
+                                &format!("{request_id}:tpl-boot-cancel-stop"),
+                            )
+                            .await;
+                        let _ = self
+                            .repo
+                            .update_task_template_pre_clone(
+                                &task.id,
+                                "cancelled",
+                                false,
+                                Some(Utc::now()),
+                                "任务已停止，已安全关闭源模板机并中止后续克隆",
+                            )
+                            .await;
+                        return Ok(PreCloneOutcome::Cancelled);
+                    }
+                    Some(Err(err)) => {
+                        let _ = self
+                            .ensure_source_vm_stopped_before_clone(
+                                cluster,
+                                provider,
+                                source_vm_id,
+                                &format!("{request_id}:tpl-boot-fail-stop"),
+                            )
+                            .await;
+                        return Err(anyhow!(
+                            "模板机执行失败：等待源模板机「{vm_label}」开机任务完成失败: {err}"
+                        ));
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+
+        // 等待模板机 PZAgent 上线并就绪（支持任务停止时即时中断并关机源模板机）
+        let boot_timeout = Duration::from_secs(cluster.boot_timeout_seconds.max(30) as u64);
+        let ready_res = self
+            .wait_source_vm_agent_ready(
+                cluster,
+                provider,
+                source_vm_id,
+                &vm_label,
+                boot_timeout,
+                &task.id,
+                cancel_token,
+            )
+            .await;
+
+        let target_machine = match ready_res {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                let _ = self
+                    .ensure_source_vm_stopped_before_clone(
+                        cluster,
+                        provider,
+                        source_vm_id,
+                        &format!("{request_id}:tpl-wait-cancel-stop"),
+                    )
+                    .await;
+                let _ = self
+                    .repo
+                    .update_task_template_pre_clone(
+                        &task.id,
+                        "cancelled",
+                        false,
+                        Some(Utc::now()),
+                        "任务已停止，已安全关闭源模板机并中止后续克隆",
+                    )
+                    .await;
+                return Ok(PreCloneOutcome::Cancelled);
+            }
+            Err(err) => {
+                let _ = self
+                    .ensure_source_vm_stopped_before_clone(
+                        cluster,
+                        provider,
+                        source_vm_id,
+                        &format!("{request_id}:tpl-wait-fail-stop"),
+                    )
+                    .await;
+                let _ = self
+                    .repo
+                    .update_task_template_pre_clone(
+                        &task.id,
+                        "failed",
+                        false,
+                        Some(Utc::now()),
+                        &truncate_tail_chars(&err.to_string(), TEMPLATE_PRE_CLONE_OUTPUT_MAX_CHARS),
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
+
+        if cancel_token.is_cancelled() || self.is_task_stopped(&task.id).await {
+            let _ = self
+                .ensure_source_vm_stopped_before_clone(
+                    cluster,
+                    provider,
+                    source_vm_id,
+                    &format!("{request_id}:tpl-pre-cmd-cancel-stop"),
+                )
+                .await;
+            let _ = self
+                .repo
+                .update_task_template_pre_clone(
+                    &task.id,
+                    "cancelled",
+                    false,
+                    Some(Utc::now()),
+                    "任务已停止，已安全关闭源模板机并中止后续克隆",
+                )
+                .await;
+            return Ok(PreCloneOutcome::Cancelled);
+        }
+
+        // 在模板机上执行预命令（流式读取 NDJSON，任务被停止时立即向 PZAgent 发取消并关机）
+        let cmd_timeout_secs: u64 = if task.timeout_seconds > 0 {
+            (task.timeout_seconds as u64).clamp(60, 1800)
+        } else {
+            TEMPLATE_PRE_CLONE_CMD_TIMEOUT_SECS
+        };
+        let shell_norm = domain::normalize_shell(&task.template_pre_clone_shell);
+        let shell_str = if shell_norm.is_empty() {
+            "auto"
+        } else {
+            shell_norm
+        };
+
+        info!(
+            task_id = %task.id,
+            source_vm_id = %source_vm_id,
+            machine_code = %target_machine.machine_code,
+            shell = %shell_str,
+            booted_by_us = booted_by_us,
+            "模板机执行：源模板机 PZAgent 已就绪，开始执行克隆前命令"
+        );
+
+        let exec_res = self
+            .run_agent_debug_command(
+                &target_machine,
+                &trimmed_cmd,
+                shell_str,
+                cmd_timeout_secs,
+                &task.id,
+                cancel_token,
+            )
+            .await;
+
+        // 无论预命令成功、取消还是失败，均先安全关机模板机（避免源机残留开机状态）
+        let stop_res = self
+            .ensure_source_vm_stopped_before_clone(
+                cluster,
+                provider,
+                source_vm_id,
+                &format!("{request_id}:tpl-post-stop"),
+            )
+            .await;
+
+        match exec_res {
+            AgentCmdOutcome::Succeeded(output) => {
+                if cancel_token.is_cancelled() || self.is_task_stopped(&task.id).await {
+                    let stored_out = truncate_tail_chars(
+                        &format!("{output}\n\n[已取消] 任务已停止，不再继续克隆"),
+                        TEMPLATE_PRE_CLONE_OUTPUT_MAX_CHARS,
+                    );
+                    let _ = self
+                        .repo
+                        .update_task_template_pre_clone(
+                            &task.id,
+                            "cancelled",
+                            false,
+                            Some(Utc::now()),
+                            &stored_out,
+                        )
+                        .await;
+                    return Ok(PreCloneOutcome::Cancelled);
+                }
+                if let Err(stop_err) = stop_res {
+                    let msg = format!(
+                        "模板机预命令已执行成功，但关闭源模板机「{vm_label}」失败，已中止克隆: {stop_err}"
+                    );
+                    let stored_out = if output.trim().is_empty() {
+                        msg.clone()
+                    } else {
+                        truncate_tail_chars(
+                            &format!("{output}\n\n[关机失败] {stop_err}"),
+                            TEMPLATE_PRE_CLONE_OUTPUT_MAX_CHARS,
+                        )
+                    };
+                    let _ = self
+                        .repo
+                        .update_task_template_pre_clone(
+                            &task.id,
+                            "failed",
+                            false,
+                            Some(Utc::now()),
+                            &stored_out,
+                        )
+                        .await;
+                    return Err(anyhow!(msg));
+                }
+                let stored_out =
+                    truncate_tail_chars(&output, TEMPLATE_PRE_CLONE_OUTPUT_MAX_CHARS);
+                let _ = self
+                    .repo
+                    .update_task_template_pre_clone(
+                        &task.id,
+                        "succeeded",
+                        true,
+                        Some(Utc::now()),
+                        &stored_out,
+                    )
+                    .await;
+                info!(
+                    task_id = %task.id,
+                    source_vm_id = %source_vm_id,
+                    machine_code = %target_machine.machine_code,
+                    "模板机执行完成并已关机，即将开始克隆机器"
+                );
+                Ok(PreCloneOutcome::Completed)
+            }
+            AgentCmdOutcome::Cancelled(output) => {
+                if let Err(stop_err) = stop_res {
+                    warn!(
+                        task_id = %task.id,
+                        source_vm_id = %source_vm_id,
+                        error = %stop_err,
+                        "任务取消后尝试关机源模板机仍异常"
+                    );
+                }
+                let combined_out = if output.trim().is_empty() {
+                    "任务已停止，已中止模板机执行并关闭源模板机".to_string()
+                } else {
+                    truncate_tail_chars(
+                        &format!("{output}\n\n[已取消] 任务已停止，已中止模板机执行并关闭源模板机"),
+                        TEMPLATE_PRE_CLONE_OUTPUT_MAX_CHARS,
+                    )
+                };
+                let _ = self
+                    .repo
+                    .update_task_template_pre_clone(
+                        &task.id,
+                        "cancelled",
+                        false,
+                        Some(Utc::now()),
+                        &combined_out,
+                    )
+                    .await;
+                info!(
+                    task_id = %task.id,
+                    source_vm_id = %source_vm_id,
+                    "任务已停止，已中止模板机执行并关闭源模板机"
+                );
+                Ok(PreCloneOutcome::Cancelled)
+            }
+            AgentCmdOutcome::Failed(err_msg, output) => {
+                if let Err(stop_err) = stop_res {
+                    warn!(
+                        task_id = %task.id,
+                        source_vm_id = %source_vm_id,
+                        error = %stop_err,
+                        "模板机预命令失败后尝试关机源模板机仍异常"
+                    );
+                }
+                let combined_out = if output.trim().is_empty() {
+                    err_msg.clone()
+                } else {
+                    truncate_tail_chars(
+                        &format!("{output}\n\n[错误] {err_msg}"),
+                        TEMPLATE_PRE_CLONE_OUTPUT_MAX_CHARS,
+                    )
+                };
+                let _ = self
+                    .repo
+                    .update_task_template_pre_clone(
+                        &task.id,
+                        "failed",
+                        false,
+                        Some(Utc::now()),
+                        &combined_out,
+                    )
+                    .await;
+                Err(anyhow!(err_msg))
+            }
+        }
+    }
+
+    async fn wait_source_vm_agent_ready(
+        &self,
+        cluster: &domain::HCICluster,
+        provider: &dyn Provider,
+        source_vm_id: &str,
+        vm_label: &str,
+        timeout: Duration,
+        task_id: &str,
+        cancel_token: &CancellationToken,
+    ) -> Result<Option<domain::Machine>> {
+        let deadline = Instant::now() + timeout;
+        let mut attempt = 0u32;
+        loop {
+            if cancel_token.is_cancelled() || self.is_task_stopped(task_id).await {
+                return Ok(None);
+            }
+            let cur_vm = provider.get_vm(source_vm_id).await.ok();
+            let machines = self.repo.list_machines().await.unwrap_or_default();
+            let matched = cur_vm
+                .as_ref()
+                .and_then(|vm| find_source_vm_machine(&machines, &cluster.id, source_vm_id, vm))
+                .or_else(|| {
+                    machines
+                        .iter()
+                        .find(|m| m.hci_cluster_id == cluster.id && m.hci_vm_id == source_vm_id)
+                        .cloned()
+                });
+
+            if let Some(m) = matched {
+                if m.agent_status == "online"
+                    && !m.advertise_host.trim().is_empty()
+                    && m.api_port > 0
+                {
+                    let base = format_agent_base_url(&m.advertise_host, m.api_port);
+                    // 真实 PZAgent 暴露 /api/v1/agent/health；若返回 404 则兼容回退 /healthz
+                    let primary_url = format!("{base}/api/v1/agent/health");
+                    let ready = match self
+                        .http_client
+                        .get(&primary_url)
+                        .timeout(Duration::from_secs(3))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => true,
+                        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                            let legacy_url = format!("{base}/healthz");
+                            self.http_client
+                                .get(&legacy_url)
+                                .timeout(Duration::from_secs(3))
+                                .send()
+                                .await
+                                .is_ok_and(|r| r.status().is_success())
+                        }
+                        _ => false,
+                    };
+                    if ready {
+                        return Ok(Some(m));
+                    }
+                }
+            }
+
+            if Instant::now() >= deadline {
+                return Err(anyhow!(
+                    "模板机执行失败：源模板机「{}」拉起超过 {} 秒仍未检测到 PZAgent 在线就绪（请确认模板机已安装并自启 PZAgent 且网络互通）",
+                    vm_label,
+                    timeout.as_secs()
+                ));
+            }
+            attempt = attempt.saturating_add(1);
+            let sleep_dur = if attempt <= 10 {
+                TEMPLATE_PRE_CLONE_FAST_POLL_INTERVAL
+            } else {
+                TEMPLATE_PRE_CLONE_SLOW_POLL_INTERVAL
+            };
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Ok(None),
+                _ = tokio::time::sleep(sleep_dur) => {}
+            }
+        }
+    }
+
+    async fn run_agent_debug_command(
+        &self,
+        machine: &domain::Machine,
+        command: &str,
+        shell: &str,
+        timeout_secs: u64,
+        task_id: &str,
+        cancel_token: &CancellationToken,
+    ) -> AgentCmdOutcome {
+        let base_url = format_agent_base_url(&machine.advertise_host, machine.api_port);
+        let url = format!("{base_url}/api/v1/agent/debug/commands");
+        let body = json!({
+            "command": command,
+            "shell": shell,
+            "timeout_seconds": timeout_secs,
+        });
+        let send_res = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                return AgentCmdOutcome::Cancelled(String::new());
+            }
+            res = self
+                .http_client
+                .post(&url)
+                .json(&body)
+                .timeout(Duration::from_secs(timeout_secs + 30))
+                .send() => res,
+        };
+        let mut resp = match send_res {
+            Ok(r) => r,
+            Err(e) => {
+                if cancel_token.is_cancelled() || self.is_task_stopped(task_id).await {
+                    return AgentCmdOutcome::Cancelled(String::new());
+                }
+                return AgentCmdOutcome::Failed(
+                    format!(
+                        "模板机执行失败：调用模板机 {} PZAgent 命令接口异常: {e}",
+                        machine.display_name()
+                    ),
+                    String::new(),
+                );
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body_text = resp.text().await.unwrap_or_default();
+            let short = truncate_tail_chars(body_text.trim(), 1000);
+            return AgentCmdOutcome::Failed(
+                format!(
+                    "模板机执行失败：PZAgent 返回 HTTP {}: {}",
+                    status.as_u16(),
+                    short
+                ),
+                body_text,
+            );
+        }
+
+        let mut rc: Option<i32> = None;
+        let mut timed_out = false;
+        let mut killed = false;
+        let mut errs: Vec<String> = Vec::new();
+        let mut out = String::new();
+        let mut agent_exec_id = String::new();
+        let mut line_buf = String::new();
+
+        let process_line = |raw_line: &str,
+                                rc: &mut Option<i32>,
+                                timed_out: &mut bool,
+                                killed: &mut bool,
+                                errs: &mut Vec<String>,
+                                out: &mut String,
+                                agent_exec_id: &mut String| {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                return;
+            }
+            let Ok(Value::Object(evt)) = serde_json::from_str::<Value>(line) else {
+                out.push_str(line);
+                out.push('\n');
+                return;
+            };
+            let kind = evt.get("type").and_then(Value::as_str).unwrap_or("");
+            match kind {
+                "started" => {
+                    if let Some(eid) = evt.get("execution_id").and_then(Value::as_str) {
+                        if !eid.trim().is_empty() {
+                            *agent_exec_id = eid.trim().to_string();
+                        }
+                    }
+                }
+                "stdout" | "stderr" => {
+                    if let Some(data) = evt.get("data").and_then(Value::as_str) {
+                        out.push_str(data);
+                    }
+                }
+                "error" => {
+                    let msg = evt
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("执行异常")
+                        .to_string();
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str(&msg);
+                    out.push('\n');
+                    errs.push(msg);
+                }
+                "exit" => {
+                    if let Some(code) = evt.get("return_code").and_then(Value::as_i64) {
+                        *rc = Some(code as i32);
+                    }
+                }
+                "done" => {
+                    *timed_out = evt
+                        .get("timed_out")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    *killed = evt.get("killed").and_then(Value::as_bool).unwrap_or(false);
+                }
+                _ => {}
+            }
+        };
+
+        loop {
+            let next_chunk = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    if !agent_exec_id.is_empty() {
+                        let cancel_url = format!(
+                            "{base_url}/api/v1/agent/debug/commands/{}/cancel",
+                            url::form_urlencoded::byte_serialize(agent_exec_id.as_bytes())
+                                .collect::<String>()
+                        );
+                        let _ = self
+                            .http_client
+                            .post(&cancel_url)
+                            .timeout(Duration::from_secs(3))
+                            .send()
+                            .await;
+                    }
+                    return AgentCmdOutcome::Cancelled(out);
+                }
+                chunk = resp.chunk() => chunk,
+            };
+            match next_chunk {
+                Ok(Some(bytes)) => {
+                    line_buf.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(pos) = line_buf.find('\n') {
+                        let raw_line: String = line_buf.drain(..=pos).collect();
+                        process_line(
+                            &raw_line,
+                            &mut rc,
+                            &mut timed_out,
+                            &mut killed,
+                            &mut errs,
+                            &mut out,
+                            &mut agent_exec_id,
+                        );
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    if cancel_token.is_cancelled() || self.is_task_stopped(task_id).await {
+                        return AgentCmdOutcome::Cancelled(out);
+                    }
+                    errs.push(format!("读取 PZAgent 命令流异常: {e}"));
+                    break;
+                }
+            }
+        }
+        if !line_buf.trim().is_empty() {
+            process_line(
+                &line_buf,
+                &mut rc,
+                &mut timed_out,
+                &mut killed,
+                &mut errs,
+                &mut out,
+                &mut agent_exec_id,
+            );
+        }
+
+        if cancel_token.is_cancelled() || self.is_task_stopped(task_id).await {
+            return AgentCmdOutcome::Cancelled(out);
+        }
+        if errs.is_empty() && !timed_out && !killed && rc == Some(0) {
+            return AgentCmdOutcome::Succeeded(out);
+        }
+
+        let detail = if timed_out {
+            format!("模板机执行命令超时（>{timeout_secs}s）")
+        } else if killed {
+            "模板机执行命令被中止".to_string()
+        } else if !errs.is_empty() {
+            format!("模板机执行命令出错：{}", errs.join("; "))
+        } else if let Some(code) = rc {
+            format!("模板机执行命令失败（退出码 {code}）")
+        } else {
+            "模板机执行命令未返回退出码".to_string()
+        };
+        let snippet = truncate_tail_chars(out.trim(), 400);
+        let full_err = if snippet.is_empty() {
+            detail
+        } else {
+            format!("{detail} | 输出摘要: {snippet}")
+        };
+        AgentCmdOutcome::Failed(full_err, out)
+    }
+
+    async fn handle_template_pre_clone_failure(
+        &self,
+        cluster: &domain::HCICluster,
+        source_vm_id: &str,
+        task: &domain::Task,
+        err_msg: &str,
+    ) {
+        let mut payload = BTreeMap::new();
+        payload.insert("cluster_id".into(), json!(cluster.id));
+        payload.insert("source_vm_id".into(), json!(source_vm_id));
+        payload.insert("task_id".into(), json!(task.id));
+        payload.insert("task_name".into(), json!(task.name));
+        self.raise_alert(
+            domain::ALERT_LEVEL_WARNING,
+            &format!("hci:template_pre_clone_failed:{}", task.id),
+            &format!("模板机执行失败（任务：{}）", task.name),
+            err_msg,
+            payload,
+        )
+        .await;
+
+        // 若任务仍处于 queued、无活跃租约、且项目机器池中没有其他可承接该任务的非模板源机器，
+        // 则直接置任务 failed，避免任务无限期卡在 queued 等待克隆。
+        let Ok(mut latest) = self.repo.get_task(&task.id).await else {
+            return;
+        };
+        if latest.status != "queued" {
+            return;
+        }
+        let allocs = self
+            .repo
+            .list_allocations_by_task(&task.id)
+            .await
+            .unwrap_or_default();
+        if !allocs.is_empty() {
+            return;
+        }
+        let Ok(proj) = self.repo.get_project(&latest.project_id).await else {
+            return;
+        };
+        let all_machines = self.repo.list_machines().await.unwrap_or_default();
+        let has_other_candidate = all_machines.iter().any(|m| {
+            if !proj.machine_codes.iter().any(|c| c == &m.machine_code) {
+                return false;
+            }
+            if m.hci_cluster_id == cluster.id && m.hci_vm_id == source_vm_id {
+                return false;
+            }
+            if !latest.target_os_types.is_empty()
+                && !latest
+                    .target_os_types
+                    .iter()
+                    .any(|os| os.trim().eq_ignore_ascii_case(m.os_type.trim()))
+            {
+                return false;
+            }
+            let online_candidate = m.agent_status == "online"
+                && !matches!(m.execution_status.as_str(), "maintenance" | "deleting");
+            let wakeable_candidate = m.is_hci_managed()
+                && m.execution_status != "deleting"
+                && m.effective_hci_power_policy() != domain::HCI_POLICY_UNMANAGED
+                && matches!(
+                    m.hci_power_state.as_str(),
+                    domain::HCI_POWER_STOPPED
+                        | domain::HCI_POWER_STARTING
+                        | domain::HCI_POWER_RUNNING
+                );
+            online_candidate || wakeable_candidate
+        });
+        if !has_other_candidate {
+            let now = Utc::now();
+            latest.status = "failed".into();
+            latest.result = "failed".into();
+            latest.error_message = err_msg.chars().take(2000).collect();
+            latest.completed_at = Some(now);
+            let tid = latest.id.clone();
+            let _ = self.repo.update_task(latest).await;
+            self.cancel_task_token(&tid);
+        }
     }
 
     async fn ensure_source_vm_stopped_before_clone(
@@ -1343,6 +2532,11 @@ impl CloneService {
             "源模板虚拟机当前非关机态，克隆前先执行优雅关机"
         );
 
+        let graceful_timeout = Duration::from_secs(
+            (cluster.graceful_shutdown_timeout_seconds.max(15) as u64)
+                .min(SOURCE_VM_GRACEFUL_SHUTDOWN_TIMEOUT.as_secs()),
+        );
+
         if state != domain::HCI_POWER_STOPPING {
             let stop_res = provider
                 .shutdown(
@@ -1351,6 +2545,22 @@ impl CloneService {
                     "动态克隆前先将源模板机优雅关机",
                 )
                 .await?;
+            if !stop_res.provider_task_id.is_empty() {
+                if let Err(err) = poll_provider_task(
+                    provider,
+                    &stop_res.provider_task_id,
+                    graceful_timeout,
+                )
+                .await
+                {
+                    warn!(
+                        source_vm_id = %source_vm_id,
+                        task_id = %stop_res.provider_task_id,
+                        error = %err,
+                        "等待源模板机优雅关机异步任务未完成，继续核验电源态并按需升级强制断电"
+                    );
+                }
+            }
             if stop_res.already_in_state
                 || normalize_power_state(&stop_res.power_state) == domain::HCI_POWER_STOPPED
             {
@@ -1365,10 +2575,6 @@ impl CloneService {
             }
         }
 
-        let graceful_timeout = Duration::from_secs(
-            (cluster.graceful_shutdown_timeout_seconds.max(15) as u64)
-                .min(SOURCE_VM_GRACEFUL_SHUTDOWN_TIMEOUT.as_secs()),
-        );
         let mut stopped = wait_vm_stopped(provider, source_vm_id, graceful_timeout).await?;
 
         if !stopped {
@@ -1376,13 +2582,21 @@ impl CloneService {
                 source_vm_id = %source_vm_id,
                 "源模板虚拟机优雅关机超时，升级为强制断电后再克隆"
             );
-            let _ = provider
+            let force_res = provider
                 .power_off(
                     source_vm_id,
                     &format!("{request_id}:src-force-off"),
                     "动态克隆前源模板机优雅关机超时，强制断电",
                 )
                 .await?;
+            if !force_res.provider_task_id.is_empty() {
+                let _ = poll_provider_task(
+                    provider,
+                    &force_res.provider_task_id,
+                    SOURCE_VM_FORCE_POWER_OFF_TIMEOUT,
+                )
+                .await;
+            }
             stopped =
                 wait_vm_stopped(provider, source_vm_id, SOURCE_VM_FORCE_POWER_OFF_TIMEOUT).await?;
         }
@@ -1411,19 +2625,56 @@ impl CloneService {
         if m.agent_status != "offline" {
             m.agent_status = "offline".into();
         }
-        if m.execution_status != "maintenance" {
+        if !matches!(m.execution_status.as_str(), "maintenance" | "deleting") {
             m.execution_status = "unknown".into();
         }
         let _ = self.repo.upsert_machine(m).await;
     }
 
     async fn finalize_single_cloned_vm(
-        &self,
+        self: &Arc<Self>,
         provider: &dyn Provider,
         op_id: &str,
         new_vm_id: &str,
         target_group_id: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<FinalizeOutcome> {
+        let initial_op = self.repo.get_hci_clone_operation(op_id).await.ok();
+        let auto_task_id = initial_op
+            .as_ref()
+            .filter(|op| op.trigger_source == "auto_demand" && !op.trigger_task_id.is_empty())
+            .map(|op| op.trigger_task_id.clone());
+
+        let make_cancel_target = |op_opt: Option<domain::HCICloneOperation>, macs: Vec<String>| {
+            let op = op_opt.unwrap_or_default();
+            BatchDestroyTarget {
+                cluster_id: op.cluster_id,
+                vm_id: new_vm_id.to_string(),
+                vm_name: op.target_vm_name,
+                template_id: op.template_id,
+                machine_code: String::new(),
+                mac_addresses: if macs.is_empty() {
+                    op.new_mac_addresses
+                } else {
+                    macs
+                },
+                vcpu: op.target_vcpu,
+                memory_mb: op.target_memory_mb,
+                trigger_task_id: op.trigger_task_id,
+            }
+        };
+
+        if let Some(ref tid) = auto_task_id {
+            if self.is_task_stopped(tid).await {
+                self.cancel_clone_operations(&[op_id.to_string()], "任务已停止，跳过配置开机并彻底删除克隆虚拟机")
+                    .await;
+                let latest = self.repo.get_hci_clone_operation(op_id).await.ok();
+                return Ok(FinalizeOutcome::Cancelled(make_cancel_target(
+                    latest.or(initial_op),
+                    Vec::new(),
+                )));
+            }
+        }
+
         let vm_before = provider
             .get_vm(new_vm_id)
             .await
@@ -1469,6 +2720,18 @@ impl CloneService {
             }
         }
 
+        if let Some(ref tid) = auto_task_id {
+            if self.is_task_stopped(tid).await {
+                self.cancel_clone_operations(&[op_id.to_string()], "任务已停止，跳过开机并彻底删除克隆虚拟机")
+                    .await;
+                let latest = self.repo.get_hci_clone_operation(op_id).await.ok();
+                return Ok(FinalizeOutcome::Cancelled(make_cancel_target(
+                    latest.or(initial_op),
+                    initial_macs,
+                )));
+            }
+        }
+
         let _ = provider
             .ensure_vm_group(new_vm_id, target_group_id, &format!("{op_id}:group"))
             .await;
@@ -1485,6 +2748,12 @@ impl CloneService {
         };
 
         if let Ok(mut op) = self.repo.get_hci_clone_operation(op_id).await {
+            if op.status == "cancelled" {
+                return Ok(FinalizeOutcome::Cancelled(make_cancel_target(
+                    Some(op),
+                    final_macs,
+                )));
+            }
             op.status = "booting".into();
             op.new_vm_id = new_vm_id.to_string();
             if vm_after.vcpu > 0 {
@@ -1497,10 +2766,34 @@ impl CloneService {
             let _ = self.repo.update_hci_clone_operation(op).await;
         }
 
+        if let Some(ref tid) = auto_task_id {
+            if self.is_task_stopped(tid).await {
+                self.cancel_clone_operations(&[op_id.to_string()], "任务已停止，取消开机并彻底删除克隆虚拟机")
+                    .await;
+                let latest = self.repo.get_hci_clone_operation(op_id).await.ok();
+                return Ok(FinalizeOutcome::Cancelled(make_cancel_target(
+                    latest.or(initial_op),
+                    final_macs,
+                )));
+            }
+        }
+
         let power_res = provider
             .power_on(new_vm_id, &format!("{op_id}:start"))
             .await
             .map_err(|e| anyhow!("{e}"))?;
+
+        if let Some(ref tid) = auto_task_id {
+            if self.is_task_stopped(tid).await {
+                self.cancel_clone_operations(&[op_id.to_string()], "任务已停止，自动断电并彻底删除刚开机的克隆虚拟机")
+                    .await;
+                let latest = self.repo.get_hci_clone_operation(op_id).await.ok();
+                return Ok(FinalizeOutcome::Cancelled(make_cancel_target(
+                    latest.or(initial_op),
+                    final_macs,
+                )));
+            }
+        }
 
         if let Ok(mut op) = self.repo.get_hci_clone_operation(op_id).await {
             if !matches!(op.status.as_str(), "succeeded" | "failed" | "cancelled") {
@@ -1510,6 +2803,11 @@ impl CloneService {
                 op.status = "waiting_claim".into();
                 op.new_mac_addresses = final_macs.clone();
                 let _ = self.repo.update_hci_clone_operation(op).await;
+            } else if op.status == "cancelled" {
+                return Ok(FinalizeOutcome::Cancelled(make_cancel_target(
+                    Some(op),
+                    final_macs,
+                )));
             }
         }
 
@@ -1528,7 +2826,7 @@ impl CloneService {
                 }
             }
         }
-        Ok(())
+        Ok(FinalizeOutcome::Ready)
     }
 
     async fn fail_clone_operations(&self, op_ids: &[String], error: &str) {
@@ -1550,154 +2848,199 @@ impl CloneService {
     }
 
     /// 在机器注册或心跳时按 MAC（兼容未升级旧 Agent 的 4 格式 MAC-MD5）自动认领动态克隆机。
-    pub async fn claim_cloned_machine(&self, machine_code: &str) -> Result<bool> {
-        let _guard = self.claim_mu.lock().await;
-        let Ok(mut machine) = self.repo.get_machine(machine_code).await else {
-            return Ok(false);
-        };
-        if machine.is_hci_managed() {
-            return Ok(false);
-        }
-
-        let active_ops = self.repo.list_active_hci_clone_operations().await?;
-        let mut pending_ops: Vec<domain::HCICloneOperation> = active_ops
-            .into_iter()
-            .filter(|op| {
-                op.action == "clone"
-                    && matches!(op.status.as_str(), "configuring" | "booting" | "waiting_claim")
-                    && op.claimed_machine_code.is_empty()
-                    && !op.new_vm_id.is_empty()
-                    && !op.new_mac_addresses.is_empty()
-            })
-            .collect();
-        if pending_ops.is_empty() {
-            return Ok(false);
-        }
-        pending_ops.sort_by_key(|op| op.created_at);
-
-        let (_, machine_macs_vec) =
-            domain::normalize_mac_list(&machine.mac_address, &machine.mac_addresses);
-        let machine_macs: HashSet<String> = machine_macs_vec.into_iter().collect();
-        let code_lower = machine.machine_code.trim().to_ascii_lowercase();
-
-        let mut matched_op: Option<domain::HCICloneOperation> = None;
-        for op in pending_ops {
-            let (_, op_macs_vec) = domain::normalize_mac_list("", &op.new_mac_addresses);
-            let op_macs: HashSet<String> = op_macs_vec.into_iter().collect();
-            if op_macs.is_empty() {
-                continue;
+    pub async fn claim_cloned_machine(self: &Arc<Self>, machine_code: &str) -> Result<bool> {
+        let mut stale_destroy_target: Option<BatchDestroyTarget> = None;
+        let claimed = {
+            let _guard = self.claim_mu.lock().await;
+            let Ok(mut machine) = self.repo.get_machine(machine_code).await else {
+                return Ok(false);
+            };
+            if machine.is_hci_managed() {
+                return Ok(false);
             }
-            if !machine_macs.is_empty() && machine_macs.iter().any(|m| op_macs.contains(m)) {
-                matched_op = Some(op);
-                break;
+
+            let active_ops = self.repo.list_active_hci_clone_operations().await?;
+            let mut pending_ops: Vec<domain::HCICloneOperation> = active_ops
+                .into_iter()
+                .filter(|op| {
+                    op.action == "clone"
+                        && matches!(op.status.as_str(), "configuring" | "booting" | "waiting_claim")
+                        && op.claimed_machine_code.is_empty()
+                        && !op.new_vm_id.is_empty()
+                        && !op.new_mac_addresses.is_empty()
+                })
+                .collect();
+            if pending_ops.is_empty() {
+                return Ok(false);
             }
-            if machine_macs.is_empty() && !code_lower.is_empty() {
-                let mut candidates = HashSet::new();
-                for mac in &op_macs {
-                    candidates.extend(domain::mac_machine_code_candidates(mac));
+            pending_ops.sort_by_key(|op| op.created_at);
+
+            let (_, machine_macs_vec) =
+                domain::normalize_mac_list(&machine.mac_address, &machine.mac_addresses);
+            let machine_macs: HashSet<String> = machine_macs_vec.into_iter().collect();
+            let code_lower = machine.machine_code.trim().to_ascii_lowercase();
+
+            let mut matched_op: Option<domain::HCICloneOperation> = None;
+            for op in pending_ops {
+                let (_, op_macs_vec) = domain::normalize_mac_list("", &op.new_mac_addresses);
+                let op_macs: HashSet<String> = op_macs_vec.into_iter().collect();
+                if op_macs.is_empty() {
+                    continue;
                 }
-                if candidates.contains(&code_lower) {
+                if !machine_macs.is_empty() && machine_macs.iter().any(|m| op_macs.contains(m)) {
                     matched_op = Some(op);
                     break;
                 }
-            }
-        }
-
-        let Some(mut op) = matched_op else {
-            return Ok(false);
-        };
-
-        // 防御性检查：避免重复认领同一个 vm_id
-        let all_machines = self.repo.list_machines().await.unwrap_or_default();
-        if all_machines.iter().any(|other| {
-            other.machine_code != machine.machine_code
-                && other.hci_cluster_id == op.cluster_id
-                && other.hci_vm_id == op.new_vm_id
-        }) {
-            return Ok(false);
-        }
-
-        let tpl_os_type = if !op.template_id.is_empty() {
-            self.repo
-                .get_hci_vm_template(&op.template_id)
-                .await
-                .ok()
-                .map(|t| t.os_type.trim().to_string())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        let now = Utc::now();
-        machine.hci_cluster_id = op.cluster_id.clone();
-        machine.hci_vm_id = op.new_vm_id.clone();
-        machine.hci_vm_name = op.target_vm_name.clone();
-        machine.name = op.target_vm_name.clone();
-        machine.hci_name_locked = true;
-        machine.hci_is_cloned = true;
-        machine.hci_template_id = op.template_id.clone();
-        machine.hci_power_policy = if op.target_power_policy.is_empty() {
-            domain::HCI_POLICY_ELASTIC.into()
-        } else {
-            op.target_power_policy.clone()
-        };
-        machine.hci_power_state = if machine.agent_status == "online" {
-            domain::HCI_POWER_RUNNING.into()
-        } else {
-            domain::HCI_POWER_STARTING.into()
-        };
-        machine.hci_vcpu = op.target_vcpu.max(1);
-        machine.hci_memory_mb = op.target_memory_mb.max(512);
-        machine.hci_last_boot_at = Some(now);
-        machine.hci_stopped_since = None;
-        machine.hci_power_updated_at = Some(now);
-        machine.hci_last_error.clear();
-        if !tpl_os_type.is_empty()
-            && (machine.os_type.trim().is_empty()
-                || machine.os_type.trim().eq_ignore_ascii_case("unknown"))
-        {
-            machine.os_type = tpl_os_type;
-        }
-        let is_online = machine.agent_status == "online";
-        self.repo.upsert_machine(machine.clone()).await?;
-
-        if !op.target_project_ids.is_empty() {
-            let proj_map = self.repo.list_machine_project_map().await.unwrap_or_default();
-            let mut merged: Vec<String> = proj_map
-                .get(&machine.machine_code)
-                .cloned()
-                .unwrap_or_default();
-            for pid in &op.target_project_ids {
-                if !pid.trim().is_empty() && !merged.contains(pid) {
-                    merged.push(pid.clone());
+                if machine_macs.is_empty() && !code_lower.is_empty() {
+                    let mut candidates = HashSet::new();
+                    for mac in &op_macs {
+                        candidates.extend(domain::mac_machine_code_candidates(mac));
+                    }
+                    if candidates.contains(&code_lower) {
+                        matched_op = Some(op);
+                        break;
+                    }
                 }
             }
-            let _ = self
-                .repo
-                .set_machine_projects(&machine.machine_code, &merged)
-                .await;
+
+            let Some(mut op) = matched_op else {
+                return Ok(false);
+            };
+
+            // 若该克隆单所属任务已停止/取消，拒绝认领入池，删除幽灵机器记录并异步彻底销毁超融合 VM
+            if op.trigger_source == "auto_demand"
+                && !op.trigger_task_id.is_empty()
+                && self.is_task_stopped(&op.trigger_task_id).await
+            {
+                let now = Utc::now();
+                op.status = "cancelled".into();
+                op.completed_at = Some(now);
+                op.error_message = "任务已停止，拒绝认领并自动彻底删除该克隆虚拟机".into();
+                let _ = self.repo.update_hci_clone_operation(op.clone()).await;
+                let _ = self.repo.delete_machine(&machine.machine_code).await;
+                stale_destroy_target = Some(BatchDestroyTarget {
+                    cluster_id: op.cluster_id,
+                    vm_id: op.new_vm_id,
+                    vm_name: op.target_vm_name,
+                    template_id: op.template_id,
+                    machine_code: String::new(),
+                    mac_addresses: op.new_mac_addresses,
+                    vcpu: op.target_vcpu,
+                    memory_mb: op.target_memory_mb,
+                    trigger_task_id: op.trigger_task_id,
+                });
+                false
+            } else {
+                // 防御性检查：避免重复认领同一个 vm_id
+                let all_machines = self.repo.list_machines().await.unwrap_or_default();
+                if all_machines.iter().any(|other| {
+                    other.machine_code != machine.machine_code
+                        && other.hci_cluster_id == op.cluster_id
+                        && other.hci_vm_id == op.new_vm_id
+                }) {
+                    return Ok(false);
+                }
+
+                let tpl_os_type = if !op.template_id.is_empty() {
+                    self.repo
+                        .get_hci_vm_template(&op.template_id)
+                        .await
+                        .ok()
+                        .map(|t| t.os_type.trim().to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+
+                let now = Utc::now();
+                machine.hci_cluster_id = op.cluster_id.clone();
+                machine.hci_vm_id = op.new_vm_id.clone();
+                machine.hci_vm_name = op.target_vm_name.clone();
+                machine.name = op.target_vm_name.clone();
+                machine.hci_name_locked = true;
+                machine.hci_is_cloned = true;
+                machine.hci_template_id = op.template_id.clone();
+                machine.hci_power_policy = if op.target_power_policy.is_empty() {
+                    domain::HCI_POLICY_ELASTIC.into()
+                } else {
+                    op.target_power_policy.clone()
+                };
+                machine.hci_power_state = if machine.agent_status == "online" {
+                    domain::HCI_POWER_RUNNING.into()
+                } else {
+                    domain::HCI_POWER_STARTING.into()
+                };
+                machine.hci_vcpu = op.target_vcpu.max(1);
+                machine.hci_memory_mb = op.target_memory_mb.max(512);
+                machine.hci_last_boot_at = Some(now);
+                machine.hci_stopped_since = None;
+                machine.hci_power_updated_at = Some(now);
+                machine.hci_last_error.clear();
+                if !tpl_os_type.is_empty()
+                    && (machine.os_type.trim().is_empty()
+                        || machine.os_type.trim().eq_ignore_ascii_case("unknown"))
+                {
+                    machine.os_type = tpl_os_type;
+                }
+                let is_online = machine.agent_status == "online";
+                self.repo.upsert_machine(machine.clone()).await?;
+
+                if !op.target_project_ids.is_empty() {
+                    let proj_map = self.repo.list_machine_project_map().await.unwrap_or_default();
+                    let mut merged: Vec<String> = proj_map
+                        .get(&machine.machine_code)
+                        .cloned()
+                        .unwrap_or_default();
+                    for pid in &op.target_project_ids {
+                        if !pid.trim().is_empty() && !merged.contains(pid) {
+                            merged.push(pid.clone());
+                        }
+                    }
+                    let _ = self
+                        .repo
+                        .set_machine_projects(&machine.machine_code, &merged)
+                        .await;
+                }
+
+                op.claimed_machine_code = machine.machine_code.clone();
+                op.status = "succeeded".into();
+                op.completed_at = Some(now);
+                op.error_message.clear();
+                self.repo.update_hci_clone_operation(op.clone()).await?;
+                self.resolve_alert(&format!("hci:clone_machine_code_conflict:{}", op.id))
+                    .await;
+                self.resolve_alert(&format!("hci:clone_timeout:{}", op.id))
+                    .await;
+
+                info!(
+                    target_vm_name = %op.target_vm_name,
+                    vm_id = %op.new_vm_id,
+                    machine_code = %machine.machine_code,
+                    "动态克隆机已通过 MAC 自动认领入池"
+                );
+                if is_online {
+                    self.notify_dispatcher();
+                }
+                true
+            }
+        };
+
+        if let Some(target) = stale_destroy_target {
+            let svc = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = svc
+                    .destroy_targets_batch(
+                        vec![target],
+                        true,
+                        "任务已停止，拒绝认领并自动彻底删除该克隆虚拟机",
+                        "",
+                        "task_abort",
+                    )
+                    .await;
+            });
         }
 
-        op.claimed_machine_code = machine.machine_code.clone();
-        op.status = "succeeded".into();
-        op.completed_at = Some(now);
-        op.error_message.clear();
-        self.repo.update_hci_clone_operation(op.clone()).await?;
-        self.resolve_alert(&format!("hci:clone_machine_code_conflict:{}", op.id))
-            .await;
-        self.resolve_alert(&format!("hci:clone_timeout:{}", op.id))
-            .await;
-
-        info!(
-            target_vm_name = %op.target_vm_name,
-            vm_id = %op.new_vm_id,
-            machine_code = %machine.machine_code,
-            "动态克隆机已通过 MAC 自动认领入池"
-        );
-        if is_online {
-            self.notify_dispatcher();
-        }
-        Ok(true)
+        Ok(claimed)
     }
 
     /// 关机状态下调整已绑定超融合虚拟机的 CPU 核数与内存大小。
@@ -1883,6 +3226,15 @@ impl CloneService {
         &self,
         machine: &domain::Machine,
     ) -> Result<()> {
+        self.ensure_safe_to_destroy_cloned_machine_for_task(machine, None)
+            .await
+    }
+
+    async fn ensure_safe_to_destroy_cloned_machine_for_task(
+        &self,
+        machine: &domain::Machine,
+        allow_stopped_task_id: Option<&str>,
+    ) -> Result<()> {
         if !machine.hci_is_cloned {
             return Err(anyhow!(
                 "安全保护拦截：仅允许销毁由平台动态克隆生成的机器，禁止删除存量物理/虚拟机"
@@ -1905,35 +3257,82 @@ impl CloneService {
             ));
         }
         let active_allocs = self.repo.list_active_allocations().await.unwrap_or_default();
-        if active_allocs.iter().any(|a| a.machine_code == machine.machine_code)
-            || !machine.current_task_id.is_empty()
-            || !machine.current_execution_id.is_empty()
-            || matches!(
-                machine.execution_status.as_str(),
-                "preparing" | "running" | "stopping"
-            )
-        {
+        let has_blocking_lease = match allow_stopped_task_id {
+            Some(stopped_tid) => active_allocs
+                .iter()
+                .any(|a| a.machine_code == machine.machine_code && a.task_id != stopped_tid),
+            None => active_allocs
+                .iter()
+                .any(|a| a.machine_code == machine.machine_code),
+        };
+        let has_blocking_machine_task = match allow_stopped_task_id {
+            Some(stopped_tid) => {
+                (!machine.current_task_id.is_empty() && machine.current_task_id != stopped_tid)
+                    || (machine.current_task_id.is_empty()
+                        && !machine.current_execution_id.is_empty())
+            }
+            None => {
+                !machine.current_task_id.is_empty()
+                    || !machine.current_execution_id.is_empty()
+                    || matches!(
+                        machine.execution_status.as_str(),
+                        "preparing" | "running" | "stopping"
+                    )
+            }
+        };
+        if has_blocking_lease || has_blocking_machine_task {
             return Err(anyhow!("该机器当前有运行中的任务或活跃租约，禁止销毁"));
         }
-        let active_power = self
-            .repo
-            .list_active_hci_power_operations()
-            .await
-            .unwrap_or_default();
-        if active_power
-            .iter()
-            .any(|p| p.machine_code == machine.machine_code)
-        {
-            return Err(anyhow!("该机器当前有进行中的超融合电源操作，请稍候再试"));
+        if allow_stopped_task_id.is_none() && machine.execution_status == "deleting" {
+            return Err(anyhow!("该机器当前正在删除中，请勿重复操作"));
         }
-        if machine
-            .hci_console_active_until
-            .map(|u| u > Utc::now())
-            .unwrap_or(false)
-        {
-            return Err(anyhow!("该机器当前正处于远程控制台活跃保护期，禁止销毁"));
+        if allow_stopped_task_id.is_none() {
+            let active_power = self
+                .repo
+                .list_active_hci_power_operations()
+                .await
+                .unwrap_or_default();
+            if active_power
+                .iter()
+                .any(|p| p.machine_code == machine.machine_code)
+            {
+                return Err(anyhow!("该机器当前有进行中的超融合电源操作，请稍候再试"));
+            }
+            if machine
+                .hci_console_active_until
+                .map(|u| u > Utc::now())
+                .unwrap_or(false)
+            {
+                return Err(anyhow!("该机器当前正处于远程控制台活跃保护期，禁止销毁"));
+            }
         }
         Ok(())
+    }
+
+    async fn mark_machine_deleting(&self, machine: &domain::Machine) {
+        let mut upd = machine.clone();
+        upd.execution_status = "deleting".into();
+        upd.current_task_id.clear();
+        upd.current_execution_id.clear();
+        upd.hci_idle_since = None;
+        let _ = self.repo.upsert_machine(upd).await;
+    }
+
+    async fn restore_machine_after_delete_failure(&self, machine_code: &str, err_msg: &str) {
+        if machine_code.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut m) = self.repo.get_machine(machine_code).await {
+            if m.execution_status == "deleting" {
+                m.execution_status = if m.agent_status == "online" {
+                    "idle".into()
+                } else {
+                    "unknown".into()
+                };
+            }
+            m.hci_last_error = err_msg.chars().take(500).collect();
+            let _ = self.repo.upsert_machine(m).await;
+        }
     }
 
     /// 校验铁律门禁后创建动态克隆机销毁操作并启动后台断电删除。
@@ -1948,7 +3347,6 @@ impl CloneService {
         let created = {
             let _guard = self.claim_mu.lock().await;
             let machine = self.repo.get_machine(machine_code).await?;
-            self.ensure_safe_to_destroy_cloned_machine(&machine).await?;
 
             let active_ops = self
                 .repo
@@ -1958,8 +3356,12 @@ impl CloneService {
             if let Some(existing) = active_ops.into_iter().find(|op| {
                 op.action == "delete" && op.claimed_machine_code == machine.machine_code
             }) {
+                self.mark_machine_deleting(&machine).await;
                 return Ok(existing);
             }
+
+            self.ensure_safe_to_destroy_cloned_machine(&machine).await?;
+            self.mark_machine_deleting(&machine).await;
 
             let cluster = self.repo.get_hci_cluster(&machine.hci_cluster_id).await?;
             let op = domain::HCICloneOperation {
@@ -2003,6 +3405,75 @@ impl CloneService {
         });
 
         Ok(created)
+    }
+
+    /// 校验铁律门禁后同步断电并删除超融合动态克隆机（含平台机器记录清理），失败时不孤立超融合虚拟机。
+    pub async fn destroy_cloned_machine_now(
+        self: &Arc<Self>,
+        machine_code: &str,
+        force_delete: bool,
+        reason: &str,
+        user_id: &str,
+        trigger_source: &str,
+    ) -> Result<domain::HCICloneOperation> {
+        let created = {
+            let _guard = self.claim_mu.lock().await;
+            let machine = self.repo.get_machine(machine_code).await?;
+
+            let active_ops = self
+                .repo
+                .list_active_hci_clone_operations()
+                .await
+                .unwrap_or_default();
+            if let Some(existing) = active_ops.into_iter().find(|op| {
+                op.action == "delete" && op.claimed_machine_code == machine.machine_code
+            }) {
+                self.mark_machine_deleting(&machine).await;
+                existing
+            } else {
+                self.ensure_safe_to_destroy_cloned_machine(&machine).await?;
+                self.mark_machine_deleting(&machine).await;
+                let cluster = self.repo.get_hci_cluster(&machine.hci_cluster_id).await?;
+                let op = domain::HCICloneOperation {
+                    id: Uuid::new_v4().to_string(),
+                    cluster_id: cluster.id.clone(),
+                    template_id: machine.hci_template_id.clone(),
+                    action: "delete".into(),
+                    status: "pending".into(),
+                    trigger_source: if trigger_source.is_empty() {
+                        "manual".into()
+                    } else {
+                        trigger_source.to_string()
+                    },
+                    source_vm_id: machine.hci_vm_id.clone(),
+                    target_vm_name: if !machine.hci_vm_name.is_empty() {
+                        machine.hci_vm_name.clone()
+                    } else {
+                        machine.display_name().to_string()
+                    },
+                    target_vcpu: machine.hci_vcpu.max(1),
+                    target_memory_mb: machine.hci_memory_mb.max(512),
+                    new_vm_id: machine.hci_vm_id.clone(),
+                    claimed_machine_code: machine.machine_code.clone(),
+                    requested_by_user_id: user_id.to_string(),
+                    reason: if !reason.trim().is_empty() {
+                        reason.trim().to_string()
+                    } else {
+                        "删除测试机时一并彻底删除超融合克隆虚拟机".into()
+                    },
+                    ..Default::default()
+                };
+                self.repo.create_hci_clone_operation(op).await?
+            }
+        };
+
+        self.execute_delete_operation(&created.id, force_delete).await?;
+        let final_op = self
+            .repo
+            .get_hci_clone_operation(&created.id)
+            .await
+            .unwrap_or(created);
+        Ok(final_op)
     }
 
     /// 执行动态克隆机销毁：若仍开机先强断电，再调用超融合 DELETE 并清理平台机器记录。
@@ -2051,10 +3522,21 @@ impl CloneService {
                         normalize_power_state(&remote.power_state).as_str(),
                         domain::HCI_POWER_RUNNING | domain::HCI_POWER_STARTING
                     ) {
-                        let _ = provider
+                        let off_res = provider
                             .power_off(&vm_id, &format!("{op_id}:off"), "销毁动态克隆机前断电")
                             .await
                             .map_err(|e| anyhow!("{e}"))?;
+                        if !off_res.provider_task_id.is_empty() {
+                            let _ = poll_provider_task(
+                                provider.as_ref(),
+                                &off_res.provider_task_id,
+                                Duration::from_secs(60),
+                            )
+                            .await;
+                        }
+                        let _ =
+                            wait_vm_stopped(provider.as_ref(), &vm_id, Duration::from_secs(30))
+                                .await;
                     }
                 }
                 Err(err) if err.is_not_found() => {}
@@ -2095,18 +3577,668 @@ impl CloneService {
                 Ok(())
             }
             Err(err) => {
+                let err_str = err.to_string();
+                self.restore_machine_after_delete_failure(&op.claimed_machine_code, &err_str)
+                    .await;
                 op.status = "failed".into();
                 op.completed_at = Some(Utc::now());
-                op.error_message = err.to_string().chars().take(4000).collect();
+                op.error_message = err_str.chars().take(4000).collect();
                 let _ = self.repo.update_hci_clone_operation(op).await;
                 Err(err)
             }
         }
     }
 
-    /// 收敛超时的动态克隆等待认领操作并产生告警（不静默删 VM 以便人工排障）。
-    pub async fn converge_in_flight_clones(
+    /// 批量销毁动态克隆测试机：按集群分组执行「阶段 1 原生批量断电关机 → 阶段 2 并发彻底删除（不进回收站）→ 阶段 3 清理平台记录」。
+    pub async fn destroy_cloned_machines_batch(
         &self,
+        machine_codes: &[String],
+        force_delete: bool,
+        reason: &str,
+        user_id: &str,
+        trigger_source: &str,
+    ) -> Vec<BatchDestroyOutcome> {
+        let mut outcomes: Vec<BatchDestroyOutcome> = Vec::new();
+        let mut targets: Vec<BatchDestroyTarget> = Vec::new();
+
+        {
+            let _guard = self.claim_mu.lock().await;
+            let mut seen_codes: HashSet<String> = HashSet::new();
+            for raw in machine_codes {
+                let code = raw.trim();
+                if code.is_empty() || !seen_codes.insert(code.to_string()) {
+                    continue;
+                }
+                let machine = match self.repo.get_machine(code).await {
+                    Ok(m) => m,
+                    Err(_) => {
+                        outcomes.push(BatchDestroyOutcome {
+                            machine_code: code.to_string(),
+                            vm_id: String::new(),
+                            ok: false,
+                            error: "机器不存在".into(),
+                        });
+                        continue;
+                    }
+                };
+                if let Err(err) = self.ensure_safe_to_destroy_cloned_machine(&machine).await {
+                    outcomes.push(BatchDestroyOutcome {
+                        machine_code: machine.machine_code,
+                        vm_id: machine.hci_vm_id,
+                        ok: false,
+                        error: err.to_string(),
+                    });
+                    continue;
+                }
+                self.mark_machine_deleting(&machine).await;
+                let (_, macs) =
+                    domain::normalize_mac_list(&machine.mac_address, &machine.mac_addresses);
+                targets.push(BatchDestroyTarget {
+                    cluster_id: machine.hci_cluster_id.clone(),
+                    vm_id: machine.hci_vm_id.clone(),
+                    vm_name: if !machine.hci_vm_name.is_empty() {
+                        machine.hci_vm_name.clone()
+                    } else {
+                        machine.display_name().to_string()
+                    },
+                    template_id: machine.hci_template_id.clone(),
+                    machine_code: machine.machine_code.clone(),
+                    mac_addresses: macs,
+                    vcpu: machine.hci_vcpu.max(1),
+                    memory_mb: machine.hci_memory_mb.max(512),
+                    trigger_task_id: String::new(),
+                });
+            }
+        }
+
+        if !targets.is_empty() {
+            let batch_res = self
+                .destroy_targets_batch(targets, force_delete, reason, user_id, trigger_source)
+                .await;
+            outcomes.extend(batch_res);
+        }
+        outcomes
+    }
+
+    /// 两阶段批量销毁超融合虚拟机（同时兼容已认领机器与未认领克隆 VM）：
+    /// - 阶段 1：按集群一次性查询状态 + 原生批量强断电 (`POST /servers/action poweroff_servers_action`) + 批量等停机；
+    /// - 阶段 2：`force_delete=true` 时高并发调用 `DELETE /servers/{id} {"force":1}` 跳过回收站一步彻底删除并并发等任务收敛；
+    /// - 阶段 3：清理平台机器记录与幽灵未绑定 MAC 记录，落库 `HCICloneOperation(action="delete")`。
+    pub async fn destroy_targets_batch(
+        &self,
+        targets: Vec<BatchDestroyTarget>,
+        force_delete: bool,
+        reason: &str,
+        user_id: &str,
+        trigger_source: &str,
+    ) -> Vec<BatchDestroyOutcome> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        // 按 (cluster_id, vm_id) 去重
+        let mut dedup: Vec<BatchDestroyTarget> = Vec::with_capacity(targets.len());
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for t in targets {
+            if t.cluster_id.trim().is_empty() || t.vm_id.trim().is_empty() {
+                continue;
+            }
+            if seen.insert((t.cluster_id.clone(), t.vm_id.clone())) {
+                dedup.push(t);
+            }
+        }
+        if dedup.is_empty() {
+            return Vec::new();
+        }
+
+        // 为每台目标创建/复用 delete 流水
+        let mut by_cluster: BTreeMap<String, Vec<(BatchDestroyTarget, Option<domain::HCICloneOperation>)>> =
+            BTreeMap::new();
+        let active_ops = self
+            .repo
+            .list_active_hci_clone_operations()
+            .await
+            .unwrap_or_default();
+        let now = Utc::now();
+        let clean_trigger = if trigger_source.trim().is_empty() {
+            "manual"
+        } else {
+            trigger_source.trim()
+        };
+        let clean_reason = if reason.trim().is_empty() {
+            "批量彻底删除超融合克隆虚拟机"
+        } else {
+            reason.trim()
+        };
+
+        for target in dedup {
+            let existing = active_ops.iter().find(|op| {
+                op.action == "delete"
+                    && op.cluster_id == target.cluster_id
+                    && (op.new_vm_id == target.vm_id || op.source_vm_id == target.vm_id)
+            });
+            let op_opt = if let Some(ex) = existing {
+                let mut upd = ex.clone();
+                upd.status = "configuring".into();
+                if upd.started_at.is_none() {
+                    upd.started_at = Some(now);
+                }
+                let _ = self.repo.update_hci_clone_operation(upd.clone()).await;
+                Some(upd)
+            } else {
+                let op = domain::HCICloneOperation {
+                    id: Uuid::new_v4().to_string(),
+                    cluster_id: target.cluster_id.clone(),
+                    template_id: target.template_id.clone(),
+                    action: "delete".into(),
+                    status: "configuring".into(),
+                    trigger_source: clean_trigger.into(),
+                    trigger_task_id: target.trigger_task_id.clone(),
+                    source_vm_id: target.vm_id.clone(),
+                    target_vm_name: if !target.vm_name.is_empty() {
+                        target.vm_name.clone()
+                    } else {
+                        target.vm_id.clone()
+                    },
+                    target_vcpu: target.vcpu.max(1),
+                    target_memory_mb: target.memory_mb.max(512),
+                    new_vm_id: target.vm_id.clone(),
+                    new_mac_addresses: target.mac_addresses.clone(),
+                    claimed_machine_code: target.machine_code.clone(),
+                    requested_by_user_id: user_id.to_string(),
+                    reason: clean_reason.into(),
+                    started_at: Some(now),
+                    ..Default::default()
+                };
+                self.repo.create_hci_clone_operation(op).await.ok()
+            };
+            by_cluster
+                .entry(target.cluster_id.clone())
+                .or_default()
+                .push((target, op_opt));
+        }
+
+        let mut all_outcomes: Vec<BatchDestroyOutcome> = Vec::new();
+        for (cluster_id, items) in by_cluster {
+            let cluster = match self.repo.get_hci_cluster(&cluster_id).await {
+                Ok(c) => c,
+                Err(_) => {
+                    for (t, op_opt) in items {
+                        self.restore_machine_after_delete_failure(
+                            &t.machine_code,
+                            "关联超融合集群不存在",
+                        )
+                        .await;
+                        if let Some(mut op) = op_opt {
+                            op.status = "failed".into();
+                            op.completed_at = Some(Utc::now());
+                            op.error_message = "关联超融合集群不存在".into();
+                            let _ = self.repo.update_hci_clone_operation(op).await;
+                        }
+                        all_outcomes.push(BatchDestroyOutcome {
+                            machine_code: t.machine_code,
+                            vm_id: t.vm_id,
+                            ok: false,
+                            error: "关联超融合集群不存在".into(),
+                        });
+                    }
+                    continue;
+                }
+            };
+            let provider: Arc<dyn Provider> = match self.build_provider(&cluster) {
+                Ok(p) => Arc::from(p),
+                Err(err) => {
+                    let msg = err.to_string();
+                    for (t, op_opt) in items {
+                        self.restore_machine_after_delete_failure(&t.machine_code, &msg)
+                            .await;
+                        if let Some(mut op) = op_opt {
+                            op.status = "failed".into();
+                            op.completed_at = Some(Utc::now());
+                            op.error_message = msg.clone();
+                            let _ = self.repo.update_hci_clone_operation(op).await;
+                        }
+                        all_outcomes.push(BatchDestroyOutcome {
+                            machine_code: t.machine_code,
+                            vm_id: t.vm_id,
+                            ok: false,
+                            error: msg.clone(),
+                        });
+                    }
+                    continue;
+                }
+            };
+
+            // 铁律二次防护：严禁删除任何克隆模板源机
+            let source_vm_ids: HashSet<String> = self
+                .repo
+                .list_hci_vm_templates(&cluster_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| t.source_vm_id)
+                .filter(|id| !id.is_empty())
+                .collect();
+
+            let mut safe_items: Vec<(BatchDestroyTarget, Option<domain::HCICloneOperation>)> =
+                Vec::with_capacity(items.len());
+            for (t, op_opt) in items {
+                if source_vm_ids.contains(&t.vm_id) {
+                    let msg = "安全保护拦截：禁止销毁克隆模板源虚拟机".to_string();
+                    self.restore_machine_after_delete_failure(&t.machine_code, &msg)
+                        .await;
+                    if let Some(mut op) = op_opt {
+                        op.status = "failed".into();
+                        op.completed_at = Some(Utc::now());
+                        op.error_message = msg.clone();
+                        let _ = self.repo.update_hci_clone_operation(op).await;
+                    }
+                    all_outcomes.push(BatchDestroyOutcome {
+                        machine_code: t.machine_code,
+                        vm_id: t.vm_id,
+                        ok: false,
+                        error: msg,
+                    });
+                } else {
+                    safe_items.push((t, op_opt));
+                }
+            }
+            if safe_items.is_empty() {
+                continue;
+            }
+
+            let batch_req_id = format!("bdel-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let all_vm_ids: Vec<String> = safe_items.iter().map(|(t, _)| t.vm_id.clone()).collect();
+
+            // 阶段 1：一次性批量拉取电源态 → 原生批量断电关机 → 批量轮询等待全部停机
+            let need_stop_ids: Vec<String> = match provider.batch_get_vms(&all_vm_ids).await {
+                Ok(live_map) => all_vm_ids
+                    .iter()
+                    .filter(|vid| {
+                        live_map
+                            .get(*vid)
+                            .map(|vm| {
+                                normalize_power_state(&vm.power_state) != domain::HCI_POWER_STOPPED
+                            })
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect(),
+                Err(_) => all_vm_ids.clone(),
+            };
+            if !need_stop_ids.is_empty() {
+                info!(
+                    cluster_id = %cluster_id,
+                    count = need_stop_ids.len(),
+                    "批量销毁阶段 1：发起原生批量强断电关机"
+                );
+                if let Err(err) = provider
+                    .batch_power_off(&need_stop_ids, &batch_req_id, clean_reason)
+                    .await
+                {
+                    warn!(
+                        cluster_id = %cluster_id,
+                        error = %err,
+                        "批量断电存在部分异常，继续核验停机状态并尝试删除已关机节点"
+                    );
+                }
+                wait_vms_stopped_batch(
+                    provider.as_ref(),
+                    &need_stop_ids,
+                    Duration::from_secs(60),
+                    &batch_req_id,
+                )
+                .await;
+            }
+
+            // 阶段 2：全批关机后并发彻底删除（force=true 直接跳过回收站一步彻底删除）
+            info!(
+                cluster_id = %cluster_id,
+                count = safe_items.len(),
+                force_delete = force_delete,
+                "批量销毁阶段 2：并发发起超融合删除"
+            );
+            let mut per_item_res: Vec<Result<String, String>> =
+                vec![Ok(String::new()); safe_items.len()];
+
+            if force_delete {
+                let mut pending_tasks: Vec<(usize, String)> = Vec::new();
+                for chunk_start in (0..safe_items.len()).step_by(8) {
+                    let chunk_end = (chunk_start + 8).min(safe_items.len());
+                    let futs = (chunk_start..chunk_end).map(|idx| {
+                        let prov = Arc::clone(&provider);
+                        let vid = safe_items[idx].0.vm_id.clone();
+                        let req_id = safe_items[idx]
+                            .1
+                            .as_ref()
+                            .map(|o| o.id.clone())
+                            .unwrap_or_else(|| format!("{batch_req_id}:{idx}"));
+                        async move {
+                            let r = delete_vm_with_busy_retry(prov.as_ref(), &vid, true, &req_id)
+                                .await;
+                            (idx, r)
+                        }
+                    });
+                    for (idx, res) in join_all(futs).await {
+                        match res {
+                            Ok(del_res) => {
+                                if !del_res.provider_task_id.is_empty() {
+                                    pending_tasks.push((idx, del_res.provider_task_id.clone()));
+                                }
+                                per_item_res[idx] = Ok(del_res.provider_task_id);
+                            }
+                            Err(err) => {
+                                per_item_res[idx] = Err(err.to_string());
+                            }
+                        }
+                    }
+                }
+
+                // 并发轮询全部超融合异步彻底删除任务
+                for chunk in pending_tasks.chunks(8) {
+                    let futs = chunk.iter().map(|(idx, task_id)| {
+                        let prov = Arc::clone(&provider);
+                        let idx = *idx;
+                        let tid = task_id.clone();
+                        async move {
+                            let r = poll_provider_task(
+                                prov.as_ref(),
+                                &tid,
+                                Duration::from_secs(180),
+                            )
+                            .await;
+                            (idx, r)
+                        }
+                    });
+                    for (idx, res) in join_all(futs).await {
+                        if let Err(err) = res {
+                            per_item_res[idx] = Err(err.to_string());
+                        }
+                    }
+                }
+            } else {
+                if let Err(err) = provider
+                    .batch_soft_delete_vms(&all_vm_ids, &batch_req_id)
+                    .await
+                {
+                    let msg = err.to_string();
+                    for slot in &mut per_item_res {
+                        *slot = Err(msg.clone());
+                    }
+                }
+            }
+
+            // 阶段 3：清理平台数据库记录与未绑定幽灵 MAC 记录
+            let all_machines_after = self.repo.list_machines().await.unwrap_or_default();
+            for ((target, op_opt), res) in safe_items.into_iter().zip(per_item_res.into_iter()) {
+                match res {
+                    Ok(provider_task_id) => {
+                        if !target.machine_code.is_empty() {
+                            if let Ok(m) = self.repo.get_machine(&target.machine_code).await {
+                                if m.hci_is_cloned {
+                                    let _ = self.repo.delete_machine(&m.machine_code).await;
+                                }
+                            }
+                        }
+                        // 同步清理同 (cluster_id, vm_id) 的克隆机器或刚上线但尚未认领的幽灵 MAC 机器
+                        let (_, target_macs) =
+                            domain::normalize_mac_list("", &target.mac_addresses);
+                        for m in &all_machines_after {
+                            if m.machine_code == target.machine_code {
+                                continue;
+                            }
+                            let same_cloned_vm = m.hci_is_cloned
+                                && m.hci_cluster_id == target.cluster_id
+                                && m.hci_vm_id == target.vm_id;
+                            let ghost_unbound_mac = !m.is_hci_managed() && !target_macs.is_empty() && {
+                                let (_, mm) =
+                                    domain::normalize_mac_list(&m.mac_address, &m.mac_addresses);
+                                !mm.is_empty() && domain::has_mac_intersection(&target_macs, &mm)
+                            };
+                            if same_cloned_vm || ghost_unbound_mac {
+                                let _ = self.repo.delete_machine(&m.machine_code).await;
+                            }
+                        }
+                        if let Some(mut op) = op_opt {
+                            op.status = "succeeded".into();
+                            op.completed_at = Some(Utc::now());
+                            op.provider_task_id = provider_task_id;
+                            op.error_message.clear();
+                            let _ = self.repo.update_hci_clone_operation(op).await;
+                        }
+                        all_outcomes.push(BatchDestroyOutcome {
+                            machine_code: target.machine_code,
+                            vm_id: target.vm_id,
+                            ok: true,
+                            error: String::new(),
+                        });
+                    }
+                    Err(err_msg) => {
+                        self.restore_machine_after_delete_failure(&target.machine_code, &err_msg)
+                            .await;
+                        if let Some(mut op) = op_opt {
+                            op.status = "failed".into();
+                            op.completed_at = Some(Utc::now());
+                            op.error_message = err_msg.chars().take(4000).collect();
+                            let _ = self.repo.update_hci_clone_operation(op).await;
+                        }
+                        all_outcomes.push(BatchDestroyOutcome {
+                            machine_code: target.machine_code,
+                            vm_id: target.vm_id,
+                            ok: false,
+                            error: err_msg,
+                        });
+                    }
+                }
+            }
+        }
+
+        all_outcomes
+    }
+
+    /// 内部收集并取消指定已停止任务的全部剩余克隆单，返回需彻底销毁的克隆 VM 目标清单。
+    async fn prepare_stopped_task_cleanup(
+        &self,
+        task_id: &str,
+        destroy_claimed: bool,
+        reason: &str,
+    ) -> Vec<BatchDestroyTarget> {
+        let tid = task_id.trim();
+        if tid.is_empty() {
+            return Vec::new();
+        }
+        self.cancel_task_token(tid);
+
+        let _guard = self.claim_mu.lock().await;
+        let ops = match self.repo.list_hci_clone_operations_by_task(tid).await {
+            Ok(list) => list,
+            Err(_) => return Vec::new(),
+        };
+        if ops.is_empty() {
+            return Vec::new();
+        }
+
+        let now = Utc::now();
+        let cancel_msg = if reason.trim().is_empty() {
+            "任务已停止，自动取消剩余克隆任务并彻底删除相关已克隆机".to_string()
+        } else {
+            format!("任务已停止（{}），自动取消剩余克隆任务", reason.trim())
+        };
+
+        let mut targets: Vec<BatchDestroyTarget> = Vec::new();
+        let mut seen_vms: HashSet<(String, String)> = HashSet::new();
+
+        for mut op in ops {
+            if op.action != "clone" {
+                continue;
+            }
+            if domain::is_active_hci_clone_status(&op.status) {
+                op.status = "cancelled".into();
+                op.completed_at = Some(now);
+                op.error_message = cancel_msg.clone();
+                let _ = self.repo.update_hci_clone_operation(op.clone()).await;
+            }
+
+            // 1. 已认领入池的本任务克隆机：仅在任务取消/异常终止 (`destroy_claimed == true`) 时彻底删除
+            if !op.claimed_machine_code.is_empty() {
+                if !destroy_claimed {
+                    continue;
+                }
+                let Ok(mut machine) = self.repo.get_machine(&op.claimed_machine_code).await else {
+                    // 平台机器记录已被清理，但若超融合 VM ID 仍存在也尝试兜底核验删除
+                    if !op.new_vm_id.is_empty()
+                        && seen_vms.insert((op.cluster_id.clone(), op.new_vm_id.clone()))
+                    {
+                        targets.push(BatchDestroyTarget {
+                            cluster_id: op.cluster_id.clone(),
+                            vm_id: op.new_vm_id.clone(),
+                            vm_name: op.target_vm_name.clone(),
+                            template_id: op.template_id.clone(),
+                            machine_code: String::new(),
+                            mac_addresses: op.new_mac_addresses.clone(),
+                            vcpu: op.target_vcpu,
+                            memory_mb: op.target_memory_mb,
+                            trigger_task_id: tid.to_string(),
+                        });
+                    }
+                    continue;
+                };
+                if let Err(err) = self
+                    .ensure_safe_to_destroy_cloned_machine_for_task(&machine, Some(tid))
+                    .await
+                {
+                    warn!(
+                        task_id = %tid,
+                        machine_code = %machine.machine_code,
+                        error = %err,
+                        "任务停止后跳过销毁该已克隆机（安全保护或正被其他任务占用）"
+                    );
+                    continue;
+                }
+
+                // 立即释放仅属于当前已停止任务的活跃租约，避免自锁阻塞销毁
+                if let Ok(task_allocs) = self.repo.list_allocations_by_task(tid).await {
+                    for mut a in task_allocs {
+                        if a.machine_code == machine.machine_code
+                            && matches!(a.status.as_str(), "allocated" | "running" | "cancelling")
+                        {
+                            a.status = "cancelled".into();
+                            if a.failure_reason.is_empty() {
+                                a.failure_reason = "任务已停止，回收并销毁动态克隆机".into();
+                            }
+                            a.released_at = Some(now);
+                            let _ = self.repo.update_allocation(a).await;
+                        }
+                    }
+                }
+                // 立即将机器置为 deleting（删除中），禁止后续调度器向该机派发新任务
+                machine.current_task_id.clear();
+                machine.current_execution_id.clear();
+                machine.execution_status = "deleting".into();
+                machine.hci_idle_since = None;
+                let _ = self.repo.upsert_machine(machine.clone()).await;
+
+                if seen_vms.insert((machine.hci_cluster_id.clone(), machine.hci_vm_id.clone())) {
+                    let (_, mut macs) =
+                        domain::normalize_mac_list(&machine.mac_address, &machine.mac_addresses);
+                    if macs.is_empty() {
+                        macs = op.new_mac_addresses.clone();
+                    }
+                    targets.push(BatchDestroyTarget {
+                        cluster_id: machine.hci_cluster_id.clone(),
+                        vm_id: machine.hci_vm_id.clone(),
+                        vm_name: if !machine.hci_vm_name.is_empty() {
+                            machine.hci_vm_name.clone()
+                        } else {
+                            machine.display_name().to_string()
+                        },
+                        template_id: machine.hci_template_id.clone(),
+                        machine_code: machine.machine_code.clone(),
+                        mac_addresses: macs,
+                        vcpu: machine.hci_vcpu.max(1),
+                        memory_mb: machine.hci_memory_mb.max(512),
+                        trigger_task_id: tid.to_string(),
+                    });
+                }
+            } else if !op.new_vm_id.is_empty() {
+                // 2. 尚未认领入池但已在超融合侧创建出的克隆 VM：无论取消/异常终止还是已完成均需彻底清理
+                if seen_vms.insert((op.cluster_id.clone(), op.new_vm_id.clone())) {
+                    targets.push(BatchDestroyTarget {
+                        cluster_id: op.cluster_id.clone(),
+                        vm_id: op.new_vm_id.clone(),
+                        vm_name: op.target_vm_name.clone(),
+                        template_id: op.template_id.clone(),
+                        machine_code: String::new(),
+                        mac_addresses: op.new_mac_addresses.clone(),
+                        vcpu: op.target_vcpu,
+                        memory_mb: op.target_memory_mb,
+                        trigger_task_id: tid.to_string(),
+                    });
+                }
+            }
+        }
+
+        targets
+    }
+
+    /// 任务停止（取消或异常终止）时调用：同步取消全部在途克隆单与预执行令牌，并后台批量断电彻底删除相关已克隆机。
+    pub async fn on_task_stopped(
+        self: &Arc<Self>,
+        task_id: &str,
+        destroy_claimed: bool,
+        reason: &str,
+    ) {
+        let targets = self
+            .prepare_stopped_task_cleanup(task_id, destroy_claimed, reason)
+            .await;
+        if targets.is_empty() {
+            return;
+        }
+        info!(
+            task_id = %task_id,
+            destroy_claimed = destroy_claimed,
+            vm_count = targets.len(),
+            "任务已停止，后台批量断电并彻底删除关联克隆机"
+        );
+        let svc = Arc::clone(self);
+        let clean_reason = if reason.trim().is_empty() {
+            "任务已停止，自动彻底删除该任务关联的全部克隆机".to_string()
+        } else {
+            format!("任务已停止（{}），自动彻底删除关联克隆机", reason.trim())
+        };
+        tokio::spawn(async move {
+            let _ = svc
+                .destroy_targets_batch(targets, true, &clean_reason, "", "task_abort")
+                .await;
+        });
+    }
+
+    /// 同步等待版任务停止克隆清理（主要用于自动化测试或需要等待销毁完成的场景）。
+    pub async fn cleanup_stopped_task_clones_now(
+        &self,
+        task_id: &str,
+        destroy_claimed: bool,
+        reason: &str,
+    ) -> Vec<BatchDestroyOutcome> {
+        let targets = self
+            .prepare_stopped_task_cleanup(task_id, destroy_claimed, reason)
+            .await;
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let clean_reason = if reason.trim().is_empty() {
+            "任务已停止，自动彻底删除该任务关联的全部克隆机".to_string()
+        } else {
+            format!("任务已停止（{}），自动彻底删除关联克隆机", reason.trim())
+        };
+        self.destroy_targets_batch(targets, true, &clean_reason, "", "task_abort")
+            .await
+    }
+
+    /// 收敛超时的动态克隆等待认领操作并产生告警（不静默删 VM 以便人工排障），
+    /// 同时巡检兜底清理已停止任务的残留活跃克隆单。
+    pub async fn converge_in_flight_clones(
+        self: &Arc<Self>,
         cluster: &domain::HCICluster,
         dry_run: bool,
     ) -> Result<()> {
@@ -2120,11 +4252,46 @@ impl CloneService {
             CLAIM_TIMEOUT_MIN_SECONDS.max((cluster.boot_timeout_seconds.max(60) as i64) * 2),
         );
 
+        let mut stopped_task_ids: HashMap<String, bool> = HashMap::new();
+        for op in &active_ops {
+            if op.cluster_id != cluster.id
+                || op.action != "clone"
+                || op.trigger_source != "auto_demand"
+                || op.trigger_task_id.is_empty()
+            {
+                continue;
+            }
+            if stopped_task_ids.contains_key(&op.trigger_task_id) {
+                continue;
+            }
+            match self.repo.get_task(&op.trigger_task_id).await {
+                Ok(t) if domain::is_terminal_task_status(&t.status) => {
+                    stopped_task_ids.insert(
+                        op.trigger_task_id.clone(),
+                        domain::is_aborted_task_status(&t.status),
+                    );
+                }
+                Err(StoreError::NotFound) => {
+                    stopped_task_ids.insert(op.trigger_task_id.clone(), true);
+                }
+                _ => {}
+            }
+        }
+        if !dry_run && !stopped_task_ids.is_empty() {
+            for (tid, destroy_claimed) in &stopped_task_ids {
+                self.on_task_stopped(tid, *destroy_claimed, "巡检发现任务已停止，兜底清理残留克隆")
+                    .await;
+            }
+        }
+
         for mut op in active_ops {
             if op.cluster_id != cluster.id
                 || op.action != "clone"
                 || op.status != "waiting_claim"
             {
+                continue;
+            }
+            if stopped_task_ids.contains_key(&op.trigger_task_id) {
                 continue;
             }
             let ref_time = op.started_at.unwrap_or(op.created_at).max(op.updated_at);
@@ -2287,12 +4454,37 @@ impl CloneService {
         let mut rem_mem = (eff_free_mem - in_flight_mem).max(0);
         let mut rem_slots = (eff_free_slots - active_clone_ops.len() as i32).max(0);
 
-        let mut auto_batches_by_key: HashMap<(String, String, String, String), Vec<String>> =
+        let mut auto_batches_by_key: HashMap<(String, String, String, String, String), Vec<String>> =
             HashMap::new();
 
         for (task, orig_shortfall) in unfulfilled_demands {
             let mut shortfall = *orig_shortfall;
             if shortfall <= 0 {
+                continue;
+            }
+            if self.is_task_stopped(&task.id).await {
+                continue;
+            }
+            let has_pre_clone_script = !task.template_pre_clone_script.trim().is_empty();
+            if has_pre_clone_script && task.template_pre_clone_status == "failed" {
+                blocked_reasons.push(format!(
+                    "任务「{}」的模板机执行已失败，已暂停自动克隆，请排查后重跑任务",
+                    task.name
+                ));
+                continue;
+            }
+            let pre_clone_in_flight = has_pre_clone_script
+                && !task.template_pre_clone_done
+                && (task.template_pre_clone_status == "running"
+                    || active_clone_ops.iter().any(|op| {
+                        op.trigger_task_id == task.id
+                            && matches!(op.status.as_str(), "pending" | "preparing_template")
+                    }));
+            if pre_clone_in_flight {
+                blocked_reasons.push(format!(
+                    "任务「{}」正在执行模板机克隆前命令，待执行完成并关机后再继续克隆",
+                    task.name
+                ));
                 continue;
             }
             let target_os_list: Vec<String> = task
@@ -2337,6 +4529,7 @@ impl CloneService {
                 if shortfall <= 0 {
                     break;
                 }
+                let before_planned = planned_clones.len();
 
                 // 防失控循环克隆熔断：已克隆上线机器实际 Agent 上报的 os_type 与任务目标系统不匹配时立即停止继续克隆
                 if !target_os_list.is_empty() {
@@ -2428,10 +4621,23 @@ impl CloneService {
                     } else {
                         tpl.clone_type.clone()
                     };
-                    let clone_reason = format!(
-                        "为任务「{}」({}) 自动按模板「{}」克隆扩容 ({}C/{}MB)",
-                        task.name, tpl.os_type, tpl.name, req_vcpu, req_mem
-                    );
+                    let clone_reason = if has_pre_clone_script && !task.template_pre_clone_done {
+                        format!(
+                            "为任务「{}」({}) 自动按模板「{}」克隆扩容 ({}C/{}MB，克隆前执行模板机命令)",
+                            task.name, tpl.os_type, tpl.name, req_vcpu, req_mem
+                        )
+                    } else {
+                        format!(
+                            "为任务「{}」({}) 自动按模板「{}」克隆扩容 ({}C/{}MB)",
+                            task.name, tpl.os_type, tpl.name, req_vcpu, req_mem
+                        )
+                    };
+                    // 配置了「模板机执行」时，必须基于模板机最新磁盘状态克隆，不能回退到旧快照
+                    let effective_snapshot_id = if has_pre_clone_script {
+                        String::new()
+                    } else {
+                        tpl.source_snapshot_id.clone()
+                    };
                     let mut op_id = String::new();
                     if !dry_run {
                         op_id = Uuid::new_v4().to_string();
@@ -2448,7 +4654,7 @@ impl CloneService {
                             trigger_source: "auto_demand".into(),
                             trigger_task_id: task.id.clone(),
                             source_vm_id: tpl.source_vm_id.clone(),
-                            source_snapshot_id: tpl.source_snapshot_id.clone(),
+                            source_snapshot_id: effective_snapshot_id.clone(),
                             clone_type: clone_type.clone(),
                             target_vm_name: vm_name.clone(),
                             target_vcpu: req_vcpu,
@@ -2463,11 +4669,17 @@ impl CloneService {
                             ..Default::default()
                         };
                         if self.repo.create_hci_clone_operation(op).await.is_ok() {
+                            let task_batch_key = if has_pre_clone_script {
+                                task.id.clone()
+                            } else {
+                                String::new()
+                            };
                             let batch_key = (
                                 tpl.id.clone(),
                                 tpl.source_vm_id.clone(),
-                                tpl.source_snapshot_id.clone(),
+                                effective_snapshot_id,
                                 clone_type.clone(),
+                                task_batch_key,
                             );
                             auto_batches_by_key
                                 .entry(batch_key)
@@ -2493,6 +4705,14 @@ impl CloneService {
                         for_task_id: task.id.clone(),
                         reason: clone_reason,
                     });
+                }
+                // 若任务尚未完成「模板机执行」，首轮仅围绕首个命中的模板规划串行执行与克隆，
+                // 避免同时向多台不同源模板机并发建单。
+                if has_pre_clone_script
+                    && !task.template_pre_clone_done
+                    && planned_clones.len() > before_planned
+                {
+                    break;
                 }
             }
         }
@@ -2625,6 +4845,63 @@ impl CloneService {
     }
 }
 
+fn format_agent_base_url(host: &str, port: i32) -> String {
+    let h = host.trim();
+    if h.contains(':') && !h.starts_with('[') {
+        format!("http://[{h}]:{port}")
+    } else {
+        format!("http://{h}:{port}")
+    }
+}
+
+fn truncate_tail_chars(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    let skip = total - max_chars;
+    let tail: String = s.chars().skip(skip).collect();
+    format!("...[已截断前部输出]...\n{tail}")
+}
+
+fn find_source_vm_machine(
+    machines: &[domain::Machine],
+    cluster_id: &str,
+    source_vm_id: &str,
+    src_vm: &crate::hci::VMInfo,
+) -> Option<domain::Machine> {
+    if let Some(m) = machines
+        .iter()
+        .find(|m| m.hci_cluster_id == cluster_id && m.hci_vm_id == source_vm_id)
+    {
+        return Some(m.clone());
+    }
+    let (_, vm_macs) = domain::normalize_mac_list("", &src_vm.mac_addresses);
+    if !vm_macs.is_empty() {
+        if let Some(m) = machines.iter().find(|m| {
+            (m.hci_vm_id.is_empty() || m.hci_vm_id == source_vm_id) && {
+                let (_, m_macs) = domain::normalize_mac_list(&m.mac_address, &m.mac_addresses);
+                !m_macs.is_empty() && domain::has_mac_intersection(&vm_macs, &m_macs)
+            }
+        }) {
+            return Some(m.clone());
+        }
+    }
+    if !src_vm.ip_addresses.is_empty() {
+        if let Some(m) = machines.iter().find(|m| {
+            (m.hci_vm_id.is_empty() || m.hci_vm_id == source_vm_id)
+                && !m.advertise_host.trim().is_empty()
+                && src_vm
+                    .ip_addresses
+                    .iter()
+                    .any(|ip| ip.trim().eq_ignore_ascii_case(m.advertise_host.trim()))
+        }) {
+            return Some(m.clone());
+        }
+    }
+    None
+}
+
 async fn poll_provider_task(
     provider: &dyn Provider,
     task_id: &str,
@@ -2678,6 +4955,88 @@ async fn wait_vm_stopped(
         }
         tokio::time::sleep(SOURCE_VM_SHUTDOWN_POLL_INTERVAL).await;
     }
+}
+
+/// 批量等待一组 VM 进入停机态（或已不存在）；超过 20s 仍未停机的个体补发一次单机强断电兜底。
+async fn wait_vms_stopped_batch(
+    provider: &dyn Provider,
+    vm_ids: &[String],
+    timeout: Duration,
+    request_id: &str,
+) {
+    if vm_ids.is_empty() {
+        return;
+    }
+    let started = Instant::now();
+    let deadline = started + timeout.max(Duration::from_secs(5));
+    let mut remaining: HashSet<String> = vm_ids.iter().cloned().collect();
+    let mut retried_single = false;
+
+    loop {
+        if remaining.is_empty() {
+            return;
+        }
+        let query_ids: Vec<String> = remaining.iter().cloned().collect();
+        if let Ok(live) = provider.batch_get_vms(&query_ids).await {
+            remaining.retain(|vid| match live.get(vid) {
+                None => false, // 已不存在视为无需再等关机
+                Some(vm) => normalize_power_state(&vm.power_state) != domain::HCI_POWER_STOPPED,
+            });
+        }
+        if remaining.is_empty() || Instant::now() >= deadline {
+            return;
+        }
+        if !retried_single && started.elapsed() >= Duration::from_secs(20) {
+            retried_single = true;
+            let stragglers: Vec<String> = remaining.iter().cloned().collect();
+            for (idx, vid) in stragglers.into_iter().enumerate() {
+                let _ = provider
+                    .power_off(
+                        &vid,
+                        &format!("{request_id}:straggler:{idx}"),
+                        "批量销毁等待关机超时，单机补发强断电",
+                    )
+                    .await;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// 带短暂忙碌重试的 VM 删除（处理断电后超融合网关瞬间返回 423/正在关机锁冲突的窗口期）。
+async fn delete_vm_with_busy_retry(
+    provider: &dyn Provider,
+    vm_id: &str,
+    force: bool,
+    request_id: &str,
+) -> Result<crate::hci::DeleteVMResult, ProviderError> {
+    let mut last_err: Option<ProviderError> = None;
+    for attempt in 0..4u32 {
+        let req = if attempt == 0 {
+            request_id.to_string()
+        } else {
+            format!("{request_id}:dr{attempt}")
+        };
+        match provider.delete_vm(vm_id, force, &req).await {
+            Ok(res) => return Ok(res),
+            Err(err) if err.is_not_found() => {
+                return Ok(crate::hci::DeleteVMResult {
+                    accepted: true,
+                    already_deleted: true,
+                    provider_task_id: String::new(),
+                    message: "虚拟机已不存在".into(),
+                });
+            }
+            Err(err) if (err.is_transient() || is_hci_busy_retryable_error(&err)) && attempt < 3 => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        ProviderError::new(ErrorKind::Transient, format!("删除虚拟机 {vm_id} 重试失败"))
+    }))
 }
 
 fn sanitize_name_prefix(prefix: &str) -> String {

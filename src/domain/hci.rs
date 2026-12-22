@@ -39,7 +39,7 @@ pub fn is_active_hci_operation_status(status: &str) -> bool {
 pub fn is_active_hci_clone_status(status: &str) -> bool {
     matches!(
         status,
-        "pending" | "cloning" | "configuring" | "booting" | "waiting_claim"
+        "pending" | "preparing_template" | "cloning" | "configuring" | "booting" | "waiting_claim"
     )
 }
 

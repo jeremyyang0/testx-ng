@@ -1084,9 +1084,28 @@ impl PostgresStore {
         &self,
     ) -> StoreResult<Vec<domain::HCICloneOperation>> {
         let sql = format!(
-            "SELECT {HCI_CLONE_OP_SELECT_COLUMNS} FROM hci_clone_operations WHERE status IN ('pending', 'cloning', 'configuring', 'booting', 'waiting_claim') ORDER BY created_at ASC"
+            "SELECT {HCI_CLONE_OP_SELECT_COLUMNS} FROM hci_clone_operations WHERE status IN ('pending', 'preparing_template', 'cloning', 'configuring', 'booting', 'waiting_claim') ORDER BY created_at ASC"
         );
         let rows = sqlx::query(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(scan_hci_clone_op).collect()
+    }
+
+    pub(crate) async fn pg_list_hci_clone_operations_by_task(
+        &self,
+        task_id: &str,
+    ) -> StoreResult<Vec<domain::HCICloneOperation>> {
+        let tid = task_id.trim();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {HCI_CLONE_OP_SELECT_COLUMNS} FROM hci_clone_operations WHERE trigger_task_id = $1 ORDER BY created_at ASC"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(tid)
             .fetch_all(&self.pool)
             .await
             .map_err(map_pg_err)?;

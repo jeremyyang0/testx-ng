@@ -68,6 +68,20 @@ pub struct BatchEditResultItem {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct BatchDeleteResultItem {
+    pub machine_code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub advertise_host: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub hci_deleted: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct CreateTaskInput {
     #[serde(default)]
     pub name: String,
@@ -89,6 +103,10 @@ pub struct CreateTaskInput {
     pub params: BTreeMap<String, Value>,
     #[serde(default)]
     pub extra_cli_args: String,
+    #[serde(default)]
+    pub template_pre_clone_script: String,
+    #[serde(default)]
+    pub template_pre_clone_shell: String,
     #[serde(default)]
     pub setup_script: String,
     #[serde(default)]
@@ -305,7 +323,21 @@ impl BridgeService {
         }
     }
 
+    async fn trigger_hci_task_stopped(&self, task: &domain::Task) {
+        let clone_svc = self.hci_clone.read().unwrap().clone();
+        if let Some(svc) = clone_svc {
+            let destroy_claimed = domain::is_aborted_task_status(&task.status);
+            let reason = if !task.error_message.trim().is_empty() {
+                task.error_message.trim().to_string()
+            } else {
+                format!("任务状态变更为 {}", task.status)
+            };
+            svc.on_task_stopped(&task.id, destroy_claimed, &reason).await;
+        }
+    }
+
     async fn notify_terminal(&self, task: domain::Task) {
+        self.trigger_hci_task_stopped(&task).await;
         let notifier = self.notifier.read().unwrap().clone();
         if let Some(n) = notifier {
             n.notify_task_terminal(task).await;
@@ -379,6 +411,11 @@ impl BridgeService {
         execution_status: &str,
     ) -> ServiceResult<()> {
         let mut m = self.repo.get_machine(machine_code).await?;
+        if m.execution_status == "deleting" && execution_status != "deleting" {
+            return Err(ServiceError::InvalidInput(
+                "该机器正在删除中，无法修改状态".to_string(),
+            ));
+        }
         let now = Utc::now();
         m.execution_status = execution_status.to_string();
         if execution_status == "idle" {
@@ -424,7 +461,18 @@ impl BridgeService {
     }
 
     pub async fn delete_machine(&self, machine_code: &str) -> ServiceResult<()> {
-        let _ = self.repo.get_machine(machine_code).await?;
+        let _ = self.delete_machine_with_actor(machine_code, "").await?;
+        Ok(())
+    }
+
+    /// 删除测试机记录；若该机器由超融合动态克隆生成，则同步先断电并彻底删除超融合虚拟机（`force=true`，不进入回收站）。
+    /// 返回 `Ok(true)` 表示同时彻底删除了超融合克隆虚拟机，`Ok(false)` 表示仅删除平台测试机记录。
+    pub async fn delete_machine_with_actor(
+        &self,
+        machine_code: &str,
+        user_id: &str,
+    ) -> ServiceResult<bool> {
+        let machine = self.repo.get_machine(machine_code).await?;
         if let Ok(active_allocs) = self.repo.list_active_allocations().await {
             if active_allocs.iter().any(|a| a.machine_code == machine_code) {
                 return Err(ServiceError::InvalidInput(
@@ -432,7 +480,202 @@ impl BridgeService {
                 ));
             }
         }
-        Ok(self.repo.delete_machine(machine_code).await?)
+        if machine.hci_is_cloned && machine.is_hci_managed() {
+            let clone_svc = self.hci_clone.read().unwrap().clone();
+            if let Some(svc) = clone_svc {
+                match self.repo.get_hci_cluster(&machine.hci_cluster_id).await {
+                    Ok(_) => {
+                        svc.destroy_cloned_machine_now(
+                            machine_code,
+                            true,
+                            "删除测试机时一并彻底删除超融合克隆虚拟机",
+                            user_id,
+                            "machine_delete",
+                        )
+                        .await
+                        .map_err(|e| {
+                            ServiceError::InvalidInput(format!(
+                                "删除超融合克隆虚拟机失败: {e}"
+                            ))
+                        })?;
+                        return Ok(true);
+                    }
+                    Err(crate::store::StoreError::NotFound) => {
+                        tracing::warn!(
+                            machine_code = %machine_code,
+                            cluster_id = %machine.hci_cluster_id,
+                            vm_id = %machine.hci_vm_id,
+                            "关联超融合集群已不存在，仅清理平台测试机记录"
+                        );
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        self.repo.delete_machine(machine_code).await?;
+        Ok(false)
+    }
+
+    /// 批量删除测试机：
+    /// - 对超融合动态克隆机，按集群分组执行「先原生批量断电关机 → 再并发彻底删除（不进回收站）」并清理平台记录；
+    /// - 对非克隆测试机，直接清理平台记录；
+    /// - 持有活跃任务租约的机器会被单独安全跳过并返回错误原因，不阻塞其余机器。
+    pub async fn batch_delete_machines_with_actor(
+        &self,
+        machine_codes: &[String],
+        user_id: &str,
+    ) -> Vec<BatchDeleteResultItem> {
+        let active_allocs = self
+            .repo
+            .list_active_allocations()
+            .await
+            .unwrap_or_default();
+        let active_codes: HashSet<String> = active_allocs
+            .into_iter()
+            .map(|a| a.machine_code)
+            .collect();
+
+        let mut ordered_codes: Vec<String> = Vec::with_capacity(machine_codes.len());
+        let mut seen: HashSet<String> = HashSet::new();
+        for raw in machine_codes {
+            let code = raw.trim();
+            if !code.is_empty() && seen.insert(code.to_string()) {
+                ordered_codes.push(code.to_string());
+            }
+        }
+
+        let clone_svc = self.hci_clone.read().unwrap().clone();
+        let mut by_code: HashMap<String, BatchDeleteResultItem> = HashMap::new();
+        let mut cloned_codes: Vec<String> = Vec::new();
+        let mut cloned_meta: HashMap<String, (String, String)> = HashMap::new();
+
+        for code in &ordered_codes {
+            let Ok(m) = self.repo.get_machine(code).await else {
+                by_code.insert(
+                    code.clone(),
+                    BatchDeleteResultItem {
+                        machine_code: code.clone(),
+                        ok: false,
+                        error: "机器不存在".into(),
+                        ..Default::default()
+                    },
+                );
+                continue;
+            };
+            let display_name = m.display_name().to_string();
+            let host = m.advertise_host.clone();
+            if active_codes.contains(&m.machine_code) {
+                by_code.insert(
+                    code.clone(),
+                    BatchDeleteResultItem {
+                        machine_code: code.clone(),
+                        name: display_name,
+                        advertise_host: host,
+                        ok: false,
+                        hci_deleted: false,
+                        error: "该机器当前持有活跃任务租约，请先取消任务后再删除".into(),
+                    },
+                );
+                continue;
+            }
+            if m.hci_is_cloned && m.is_hci_managed() {
+                if clone_svc.is_some() {
+                    match self.repo.get_hci_cluster(&m.hci_cluster_id).await {
+                        Ok(_) => {
+                            cloned_codes.push(code.clone());
+                            cloned_meta.insert(code.clone(), (display_name, host));
+                            continue;
+                        }
+                        Err(crate::store::StoreError::NotFound) => {
+                            tracing::warn!(
+                                machine_code = %code,
+                                cluster_id = %m.hci_cluster_id,
+                                vm_id = %m.hci_vm_id,
+                                "关联超融合集群已不存在，仅清理平台测试机记录"
+                            );
+                        }
+                        Err(err) => {
+                            by_code.insert(
+                                code.clone(),
+                                BatchDeleteResultItem {
+                                    machine_code: code.clone(),
+                                    name: display_name,
+                                    advertise_host: host,
+                                    ok: false,
+                                    hci_deleted: false,
+                                    error: format!("读取关联超融合集群失败: {err}"),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+            match self.repo.delete_machine(code).await {
+                Ok(()) => {
+                    by_code.insert(
+                        code.clone(),
+                        BatchDeleteResultItem {
+                            machine_code: code.clone(),
+                            name: display_name,
+                            advertise_host: host,
+                            ok: true,
+                            hci_deleted: false,
+                            error: String::new(),
+                        },
+                    );
+                }
+                Err(err) => {
+                    by_code.insert(
+                        code.clone(),
+                        BatchDeleteResultItem {
+                            machine_code: code.clone(),
+                            name: display_name,
+                            advertise_host: host,
+                            ok: false,
+                            hci_deleted: false,
+                            error: format!("删除测试机失败: {err}"),
+                        },
+                    );
+                }
+            }
+        }
+
+        if !cloned_codes.is_empty() {
+            if let Some(svc) = clone_svc {
+                let outcomes = svc
+                    .destroy_cloned_machines_batch(
+                        &cloned_codes,
+                        true,
+                        "批量删除测试机时一并彻底删除超融合克隆虚拟机",
+                        user_id,
+                        "machine_batch_delete",
+                    )
+                    .await;
+                for out in outcomes {
+                    let (name, host) = cloned_meta
+                        .get(&out.machine_code)
+                        .cloned()
+                        .unwrap_or_default();
+                    by_code.insert(
+                        out.machine_code.clone(),
+                        BatchDeleteResultItem {
+                            machine_code: out.machine_code,
+                            name,
+                            advertise_host: host,
+                            ok: out.ok,
+                            hci_deleted: out.ok,
+                            error: out.error,
+                        },
+                    );
+                }
+            }
+        }
+
+        ordered_codes
+            .into_iter()
+            .filter_map(|c| by_code.remove(&c))
+            .collect()
     }
 
     pub async fn batch_edit_machines(
@@ -695,10 +938,26 @@ impl BridgeService {
         m.mac_address = mac;
         m.mac_addresses = macs;
 
+        let mut same_running_instance = false;
+        let mut preserve_deleting = false;
         if let Ok(existing) = self.repo.get_machine(&m.machine_code).await {
             self.validate_incoming_machine_identity(&existing, &m, now)
                 .await?;
+            preserve_deleting = existing.execution_status == "deleting";
+            same_running_instance = !existing.agent_instance_id.is_empty()
+                && existing.agent_instance_id == m.agent_instance_id;
             merge_existing_machine_fields(&mut m, &existing, false);
+            if preserve_deleting {
+                m.execution_status = "deleting".to_string();
+                m.current_execution_id.clear();
+                m.current_task_id.clear();
+                m.hci_idle_since = None;
+            } else if same_running_instance && m.execution_status.is_empty() {
+                // 同一存活 Agent 实例因 DHCP IP 或主机名变更自愈重注册，保留当前执行状态与租约
+                m.execution_status = existing.execution_status.clone();
+                m.current_execution_id = existing.current_execution_id.clone();
+                m.current_task_id = existing.current_task_id.clone();
+            }
         }
         if m.name.trim().is_empty() {
             m.name = m.hostname.trim().to_string();
@@ -716,6 +975,8 @@ impl BridgeService {
             m.hci_backoff_until = None;
             if m.execution_status == "idle" && m.hci_idle_since.is_none() {
                 m.hci_idle_since = Some(now);
+            } else if preserve_deleting {
+                m.hci_idle_since = None;
             }
         }
         let mut saved = self.repo.upsert_machine(m).await?;
@@ -725,8 +986,8 @@ impl BridgeService {
             }
         }
 
-        // 若 Agent 刚重启以 idle 状态注册，立即回收该机在数据库里遗留的旧活跃租约，避免排他索引长期卡死。
-        if saved.execution_status == "idle" {
+        // 仅当 Agent 进程确实重启（agent_instance_id 变化）且以 idle 状态注册时，回收旧活跃租约
+        if !same_running_instance && saved.execution_status == "idle" {
             if let Ok(active_allocs) = self.repo.list_active_allocations().await {
                 for mut alloc in active_allocs {
                     if alloc.machine_code != saved.machine_code {
@@ -766,10 +1027,18 @@ impl BridgeService {
         m.mac_address = mac;
         m.mac_addresses = macs;
 
+        let mut preserve_deleting = false;
         if let Ok(existing) = self.repo.get_machine(&m.machine_code).await {
             self.validate_incoming_machine_identity(&existing, &m, now)
                 .await?;
+            preserve_deleting = existing.execution_status == "deleting";
             merge_existing_machine_fields(&mut m, &existing, true);
+            if preserve_deleting {
+                m.execution_status = "deleting".to_string();
+                m.current_execution_id.clear();
+                m.current_task_id.clear();
+                m.hci_idle_since = None;
+            }
         }
         if m.name.trim().is_empty() {
             m.name = m.hostname.trim().to_string();
@@ -794,7 +1063,7 @@ impl BridgeService {
             }
         }
         let mut updated = self.repo.upsert_machine(m).await?;
-        if !updated.is_hci_managed() && self.try_claim_hci_clone(&updated.machine_code).await {
+        if !updated.is_hci_managed() && !preserve_deleting && self.try_claim_hci_clone(&updated.machine_code).await {
             if let Ok(reloaded) = self.repo.get_machine(&updated.machine_code).await {
                 updated = reloaded;
             }
@@ -814,6 +1083,18 @@ impl BridgeService {
     pub async fn create_task(&self, input: CreateTaskInput) -> ServiceResult<domain::Task> {
         let proj = self.repo.get_project(&input.project_id).await?;
         let fw = self.repo.get_framework(&proj.framework_name).await?;
+
+        let pref_code = input.preferred_machine_code.trim();
+        if !pref_code.is_empty() {
+            if let Ok(pm) = self.repo.get_machine(pref_code).await {
+                if pm.execution_status == "deleting" {
+                    return Err(ServiceError::InvalidInput(format!(
+                        "指定执行机器「{}」正在删除中，无法接受新任务",
+                        pm.display_name()
+                    )));
+                }
+            }
+        }
 
         let parallelism = input.parallelism.max(1);
         if parallelism > 1
@@ -871,6 +1152,9 @@ impl BridgeService {
             branch: input.branch.trim().to_string(),
             params: input.params,
             extra_cli_args: input.extra_cli_args.trim().to_string(),
+            template_pre_clone_script: input.template_pre_clone_script.trim().to_string(),
+            template_pre_clone_shell: domain::normalize_shell(&input.template_pre_clone_shell)
+                .to_string(),
             setup_script: input.setup_script.trim().to_string(),
             setup_shell: domain::normalize_shell(&input.setup_shell).to_string(),
             setup_env: clone_clean_string_map(&input.setup_env),
@@ -989,17 +1273,27 @@ impl BridgeService {
 
     pub async fn cancel_task(&self, task_id: &str, reason: &str) -> ServiceResult<domain::Task> {
         let mut task = self.repo.get_task(task_id).await?;
-        if !domain::is_terminal_task_status(&task.status) {
+        // 第一时间触发克隆取消令牌，立即中断在途模板机执行/克隆等待
+        let hci_clone = self.hci_clone.read().unwrap().clone();
+        if let Some(svc) = hci_clone {
+            svc.cancel_task_token(&task.id);
+        }
+        let transitioned = !domain::is_terminal_task_status(&task.status);
+        if transitioned {
             task.status = "cancelled".to_string();
             task.error_message = reason.trim().to_string();
             task.completed_at = Some(Utc::now());
             self.repo.update_task(task.clone()).await?;
-            self.notify_terminal(task.clone()).await;
         }
         let _ = self.tokens.revoke_task(&task.id, "task_cancelled").await;
         let disp = self.dispatcher.read().unwrap().clone();
         if let Some(d) = disp {
             d.cancel_task_agents(&task.id, reason).await;
+        }
+        if transitioned {
+            self.notify_terminal(task.clone()).await;
+        } else if domain::is_aborted_task_status(&task.status) {
+            self.trigger_hci_task_stopped(&task).await;
         }
         Ok(task)
     }
@@ -1124,6 +1418,8 @@ impl BridgeService {
             branch: src.branch,
             params: next_params,
             extra_cli_args: src.extra_cli_args,
+            template_pre_clone_script: src.template_pre_clone_script,
+            template_pre_clone_shell: src.template_pre_clone_shell,
             setup_script: src.setup_script,
             setup_shell: src.setup_shell,
             setup_env: src.setup_env,
@@ -1188,12 +1484,16 @@ impl BridgeService {
                     }
                 }
 
-                // 分布式 worker 退出：归还该机尚未终态的租约用例给其他在线节点
+                // 分布式 worker 退出：归还该机尚未终态的租约用例给其他在线节点；
+                // 若在用例收集阶段 (stage=collect) 执行失败/超时，严禁继续执行，立即中止整次任务并取消全部执行机。
                 if let Some(mut alloc) = alloc_opt.clone().filter(|a| a.role == "worker") {
                     let _ = self
                         .repo
                         .release_allocation_batches(&task.id, &alloc.id)
                         .await;
+                    let collect_failed = input.stage.eq_ignore_ascii_case("collect")
+                        && !input.cancelled
+                        && (input.exit_code != Some(0) || input.timed_out);
                     if input.exit_code == Some(0) && !input.cancelled && !input.timed_out {
                         alloc.status = "released".to_string();
                     } else {
@@ -1218,18 +1518,60 @@ impl BridgeService {
                     }
                     alloc.released_at = Some(now);
                     let alloc_id = alloc.id.clone();
+                    let fail_reason_snapshot = alloc.failure_reason.clone();
                     let _ = self.repo.update_allocation(alloc).await;
                     let _ = self
                         .tokens
                         .revoke_allocation(&alloc_id, "worker_exited")
                         .await;
                     if let Ok(mut m) = self.repo.get_machine(&input.machine_code).await {
-                        m.execution_status = "idle".to_string();
+                        if m.execution_status != "deleting" {
+                            m.execution_status = "idle".to_string();
+                            m.hci_idle_since = Some(now);
+                        } else {
+                            m.hci_idle_since = None;
+                        }
                         m.current_execution_id.clear();
                         m.current_task_id.clear();
-                        m.hci_idle_since = Some(now);
                         let _ = self.repo.upsert_machine(m).await;
                     }
+
+                    if collect_failed {
+                        let hci_clone = self.hci_clone.read().unwrap().clone();
+                        if let Some(svc) = hci_clone {
+                            svc.cancel_task_token(&task.id);
+                        }
+                        let abort_reason = if fail_reason_snapshot.contains("收集") {
+                            format!(
+                                "{}（执行机 {}），已中止整次任务",
+                                fail_reason_snapshot, input.machine_code
+                            )
+                        } else {
+                            format!(
+                                "用例收集失败（执行机 {}）：{}，已中止整次任务",
+                                input.machine_code, fail_reason_snapshot
+                            )
+                        };
+                        let transitioned = !domain::is_terminal_task_status(&task.status);
+                        if transitioned {
+                            task.status = "error".to_string();
+                            task.result = "error".to_string();
+                            task.error_message = abort_reason.clone();
+                            task.completed_at = Some(now);
+                            let _ = self.repo.update_task(task.clone()).await;
+                        }
+                        let _ = self.tokens.revoke_task(&task.id, "collect_failed").await;
+                        let disp = self.dispatcher.read().unwrap().clone();
+                        if let Some(d) = disp {
+                            d.cancel_task_agents(&task.id, &abort_reason).await;
+                        }
+                        if transitioned {
+                            self.notify_terminal(task.clone()).await;
+                        } else {
+                            self.trigger_hci_task_stopped(&task).await;
+                        }
+                    }
+
                     self.notify_dispatcher();
                     self.notify_hci();
                     return Ok(());
@@ -1329,6 +1671,8 @@ impl BridgeService {
 
                         // 单机模式启用了 shard_artifacts 且配置为 Allure Server 时，异步由平台推送报告且不阻断执行机释放
                         let allure_srv_cfg = if !input.cancelled
+                            && !matches!(status.as_str(), "error" | "timeout")
+                            && !input.stage.eq_ignore_ascii_case("collect")
                             && task.framework_snapshot.capabilities.shard_artifacts
                             && task.result_url.is_empty()
                         {
@@ -1360,6 +1704,7 @@ impl BridgeService {
 
                             let repo = Arc::clone(&self.repo);
                             let notifier = self.notifier.read().unwrap().clone();
+                            let hci_clone = self.hci_clone.read().unwrap().clone();
                             let tid = task.id.clone();
                             tokio::spawn(async move {
                                 let outcome = aggregate_shards_to_allure_server(
@@ -1403,6 +1748,15 @@ impl BridgeService {
                                     }
                                 }
                                 let _ = repo.update_task(t.clone()).await;
+                                if let Some(cs) = hci_clone {
+                                    let destroy_claimed = domain::is_aborted_task_status(&t.status);
+                                    let reason = if !t.error_message.trim().is_empty() {
+                                        t.error_message.trim().to_string()
+                                    } else {
+                                        format!("任务状态变更为 {}", t.status)
+                                    };
+                                    cs.on_task_stopped(&t.id, destroy_claimed, &reason).await;
+                                }
                                 if let Some(n) = notifier {
                                     n.notify_task_terminal(t).await;
                                 }
@@ -1439,10 +1793,14 @@ impl BridgeService {
                     let _ = self.repo.update_allocation(alloc).await;
                 }
                 if let Ok(mut m) = self.repo.get_machine(&input.machine_code).await {
-                    m.execution_status = "idle".to_string();
+                    if m.execution_status != "deleting" {
+                        m.execution_status = "idle".to_string();
+                        m.hci_idle_since = Some(now);
+                    } else {
+                        m.hci_idle_since = None;
+                    }
                     m.current_execution_id.clear();
                     m.current_task_id.clear();
-                    m.hci_idle_since = Some(now);
                     let _ = self.repo.upsert_machine(m).await;
                 }
                 if !spawned_standalone_allure_agg {

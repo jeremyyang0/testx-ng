@@ -95,6 +95,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0013_ai_platform_primitives.sql",
         include_str!("../../migrations/0013_ai_platform_primitives.sql"),
     ),
+    (
+        "0014_template_pre_clone_exec.sql",
+        include_str!("../../migrations/0014_template_pre_clone_exec.sql"),
+    ),
 ];
 
 /// 平台核心领域仓储抽象（PostgreSQL 与 Memory 双实现）。
@@ -186,6 +190,10 @@ pub trait Store: Send + Sync + 'static {
         cluster_id: &str,
         limit: usize,
     ) -> StoreResult<Vec<domain::HCICloneOperation>>;
+    async fn list_hci_clone_operations_by_task(
+        &self,
+        task_id: &str,
+    ) -> StoreResult<Vec<domain::HCICloneOperation>>;
     async fn list_active_hci_clone_operations(&self) -> StoreResult<Vec<domain::HCICloneOperation>>;
 
     // System Alerts
@@ -227,6 +235,14 @@ pub trait Store: Send + Sync + 'static {
     async fn create_task(&self, task: domain::Task) -> StoreResult<domain::Task>;
     async fn get_task(&self, id: &str) -> StoreResult<domain::Task>;
     async fn update_task(&self, task: domain::Task) -> StoreResult<()>;
+    async fn update_task_template_pre_clone(
+        &self,
+        task_id: &str,
+        status: &str,
+        done: bool,
+        executed_at: Option<chrono::DateTime<chrono::Utc>>,
+        output: &str,
+    ) -> StoreResult<()>;
     async fn delete_task(&self, id: &str) -> StoreResult<()>;
     async fn list_tasks(&self) -> StoreResult<Vec<domain::Task>>;
     async fn list_tasks_page(

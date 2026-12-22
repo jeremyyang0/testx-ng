@@ -137,6 +137,8 @@ export function TemplatesPanel({
         timeout_seconds: payload.timeout_seconds,
         params: payload.params,
         extra_cli_args: payload.extra_cli_args || undefined,
+        template_pre_clone_script: payload.template_pre_clone_script || undefined,
+        template_pre_clone_shell: payload.template_pre_clone_shell || undefined,
         setup_script: payload.setup_script || undefined,
         setup_shell: payload.setup_shell || undefined,
         setup_env: payload.setup_env,
@@ -173,6 +175,8 @@ export function TemplatesPanel({
         timeout_seconds: tpl.timeout_seconds,
         params: tpl.params,
         extra_cli_args: tpl.extra_cli_args,
+        template_pre_clone_script: tpl.template_pre_clone_script,
+        template_pre_clone_shell: tpl.template_pre_clone_shell,
         setup_script: tpl.setup_script,
         setup_shell: tpl.setup_shell,
         setup_env: tpl.setup_env,
@@ -330,6 +334,7 @@ export function TemplatesPanel({
                         <div className="text-xs text-muted-foreground">
                           {row.preferred_machine_code ? `指定 ${row.preferred_machine_code}` : '自动分配'} ·{' '}
                           {row.branch || '默认分支'}
+                          {row.template_pre_clone_script ? ' · 含模板机执行' : ''}
                         </div>
                       </div>
                     </TableCell>

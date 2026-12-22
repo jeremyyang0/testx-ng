@@ -92,6 +92,10 @@ pub struct TaskTemplate {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub extra_cli_args: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template_pre_clone_script: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template_pre_clone_shell: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub setup_script: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub setup_shell: String,

@@ -42,7 +42,14 @@ const ACTION_LABELS: Record<string, string> = {
   delete: '回收销毁',
 }
 
-const ACTIVE_CLONE_STATUSES = new Set(['pending', 'cloning', 'configuring', 'booting', 'waiting_claim'])
+const ACTIVE_CLONE_STATUSES = new Set([
+  'pending',
+  'preparing_template',
+  'cloning',
+  'configuring',
+  'booting',
+  'waiting_claim',
+])
 
 interface TemplateFormState {
   name: string

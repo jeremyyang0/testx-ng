@@ -17,7 +17,9 @@ use crate::httpapi::{
     ApiError, ApiJson, ApiResult, AppState, CurrentUser, SimpleAck,
 };
 use crate::serde_helpers::deserialize_null_default;
-use crate::service::{BatchEditMachinesInput, BatchEditResultItem, UpdateMachineInput};
+use crate::service::{
+    BatchDeleteResultItem, BatchEditMachinesInput, BatchEditResultItem, UpdateMachineInput,
+};
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct MachineRegisterRequest {
@@ -148,6 +150,16 @@ pub struct MachineBatchEditResponse {
     pub items: Vec<BatchEditResultItem>,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MachineBatchDeleteRequest {
+    pub machine_codes: Vec<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MachineBatchDeleteResponse {
+    pub items: Vec<BatchDeleteResultItem>,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct FavoriteListResponse {
     pub machine_codes: Vec<String>,
@@ -243,23 +255,29 @@ async fn update_machine(
     delete,
     path = "/api/v1/machines/{machine_code}",
     operation_id = "delete-machine",
-    summary = "删除已下线或废弃的测试机记录",
+    summary = "删除测试机记录（若为超融合动态克隆机，则同步彻底删除对应超融合虚拟机，不进入回收站）",
     tag = "Machines",
     params(("machine_code" = String, Path, description = "机器码")),
     responses((status = 200, body = SimpleAck))
 )]
 async fn delete_machine(
     State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
     Path(machine_code): Path<String>,
 ) -> ApiResult<Json<SimpleAck>> {
-    state
+    let uid = current_user_id(&current_user_from_ext(cur));
+    let hci_deleted = state
         .bridge()?
-        .delete_machine(&machine_code)
+        .delete_machine_with_actor(&machine_code, &uid)
         .await
         .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
     Ok(Json(SimpleAck {
         ok: true,
-        message: "测试机已删除".to_string(),
+        message: if hci_deleted {
+            "测试机及超融合克隆虚拟机已彻底删除".to_string()
+        } else {
+            "测试机已删除".to_string()
+        },
     }))
 }
 
@@ -287,6 +305,28 @@ async fn list_machine_tasks(
         .await
         .map_err(|e| ApiError::internal(format!("查询机器历史任务失败: {e}")))?;
     Ok(Json(MachineTasksResponse { items }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/machines/batch-delete",
+    operation_id = "batch-delete-machines",
+    summary = "批量删除测试机（超融合动态克隆机先原生批量断电关机，再并发彻底删除，不进入回收站）",
+    tag = "Machines",
+    request_body = MachineBatchDeleteRequest,
+    responses((status = 200, body = MachineBatchDeleteResponse))
+)]
+async fn batch_delete_machines(
+    State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
+    ApiJson(body): ApiJson<MachineBatchDeleteRequest>,
+) -> ApiResult<Json<MachineBatchDeleteResponse>> {
+    let uid = current_user_id(&current_user_from_ext(cur));
+    let items = state
+        .bridge()?
+        .batch_delete_machines_with_actor(&body.machine_codes, &uid)
+        .await;
+    Ok(Json(MachineBatchDeleteResponse { items }))
 }
 
 #[utoipa::path(
@@ -481,6 +521,7 @@ pub fn openapi_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(list_machines))
         .routes(routes!(list_favorite_machines))
         .routes(routes!(batch_edit_machines))
+        .routes(routes!(batch_delete_machines))
         .routes(routes!(get_machine, update_machine, delete_machine))
         .routes(routes!(list_machine_tasks))
         .routes(routes!(add_favorite_machine, remove_favorite_machine))

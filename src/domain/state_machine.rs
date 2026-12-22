@@ -11,6 +11,14 @@ pub fn is_terminal_task_status(status: &str) -> bool {
     )
 }
 
+/// 判断任务是否因取消或异常终止而停止（区别于正常完成 `completed`）。
+pub fn is_aborted_task_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "failed" | "error" | "cancelled" | "timeout"
+    )
+}
+
 /// 返回用例状态的单调收敛等级：`pending(0) < running(1) < terminal(2)`。
 pub fn case_status_rank(status: &str) -> i32 {
     match status.trim().to_ascii_lowercase().as_str() {
@@ -60,7 +68,10 @@ pub fn settle_from_process_exit(
     if timed_out {
         return ("timeout".into(), "error".into(), err_msg.into());
     }
-    if stage == "git" || stage == "setup" {
+    if stage.eq_ignore_ascii_case("git")
+        || stage.eq_ignore_ascii_case("setup")
+        || stage.eq_ignore_ascii_case("collect")
+    {
         return ("error".into(), "error".into(), err_msg.into());
     }
     if exit_code == Some(0) {

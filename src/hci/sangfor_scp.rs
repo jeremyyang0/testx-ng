@@ -2826,6 +2826,141 @@ impl Provider for SangforSCPProvider {
         }
     }
 
+    /// 调用深信服 SCP 官方批量操作接口 `POST /janus/20180725/servers/action`（SCP 6.8.0+）。
+    /// 若版本不支持或混合状态导致单批失败，则由调用方回退为高并发单机执行。
+    async fn batch_power_off(
+        &self,
+        vm_ids: &[String],
+        request_id: &str,
+        reason: &str,
+    ) -> ProviderResult<()> {
+        let clean: Vec<String> = vm_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        for (chunk_idx, chunk) in clean.chunks(50).enumerate() {
+            let req_id = format!("{request_id}:boff:{chunk_idx}");
+            let body = json!({
+                "server_ids": chunk,
+                "server_action": { "poweroff_servers_action": "" }
+            });
+            match self
+                .request(
+                    Method::POST,
+                    "/janus/20180725/servers/action",
+                    &BTreeMap::new(),
+                    Some(body),
+                    &req_id,
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(err) if err.kind == ErrorKind::Auth => return Err(err),
+                Err(err) => {
+                    tracing::warn!(
+                        count = chunk.len(),
+                        error = %err,
+                        "深信服 SCP 批量断电接口不可用或部分异常，回退并发单机断电"
+                    );
+                    let mut fallback_err: Option<ProviderError> = None;
+                    for (sub_idx, sub) in chunk.chunks(8).enumerate() {
+                        let sub_futs = sub.iter().enumerate().map(|(i, vm_id)| {
+                            let sub_req = format!("{req_id}:f:{sub_idx}:{i}");
+                            async move {
+                                match self.power_off(vm_id, &sub_req, reason).await {
+                                    Ok(_) => Ok(()),
+                                    Err(e) if e.is_not_found() => Ok(()),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        });
+                        for r in join_all(sub_futs).await {
+                            if let Err(e) = r {
+                                if fallback_err.is_none() {
+                                    fallback_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = fallback_err {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn batch_soft_delete_vms(
+        &self,
+        vm_ids: &[String],
+        request_id: &str,
+    ) -> ProviderResult<()> {
+        let clean: Vec<String> = vm_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        for (chunk_idx, chunk) in clean.chunks(50).enumerate() {
+            let req_id = format!("{request_id}:bsoftdel:{chunk_idx}");
+            let body = json!({
+                "server_ids": chunk,
+                "server_action": { "soft_del_servers_action": "" }
+            });
+            match self
+                .request(
+                    Method::POST,
+                    "/janus/20180725/servers/action",
+                    &BTreeMap::new(),
+                    Some(body),
+                    &req_id,
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(err) if err.kind == ErrorKind::Auth => return Err(err),
+                Err(err) => {
+                    tracing::warn!(
+                        count = chunk.len(),
+                        error = %err,
+                        "深信服 SCP 批量软删接口不可用或部分异常，回退并发单机删除"
+                    );
+                    let mut fallback_err: Option<ProviderError> = None;
+                    for sub in chunk.chunks(8) {
+                        let sub_futs = sub.iter().enumerate().map(|(i, vm_id)| {
+                            let sub_req = format!("{req_id}:f:{i}");
+                            async move {
+                                match self.delete_vm(vm_id, false, &sub_req).await {
+                                    Ok(_) => Ok(()),
+                                    Err(e) if e.is_not_found() => Ok(()),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        });
+                        for r in join_all(sub_futs).await {
+                            if let Err(e) = r {
+                                if fallback_err.is_none() {
+                                    fallback_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = fallback_err {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn ensure_vm_group(
         &self,
         vm_id: &str,

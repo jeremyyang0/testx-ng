@@ -538,6 +538,73 @@ pub trait Provider: Send + Sync {
         ))
     }
 
+    /// 批量强断电关机（支持原生批量接口的驱动可覆写为单次批量请求；默认并发单机降级）。
+    async fn batch_power_off(
+        &self,
+        vm_ids: &[String],
+        request_id: &str,
+        reason: &str,
+    ) -> ProviderResult<()> {
+        let mut first_err: Option<ProviderError> = None;
+        for chunk in vm_ids.chunks(8) {
+            let futs = chunk.iter().enumerate().map(|(i, vm_id)| {
+                let req = format!("{request_id}:off:{i}");
+                async move {
+                    match self.power_off(vm_id, &req, reason).await {
+                        Ok(_) => Ok(()),
+                        Err(err) if err.is_not_found() => Ok(()),
+                        Err(err) => Err(err),
+                    }
+                }
+            });
+            for res in futures_util::future::join_all(futs).await {
+                if let Err(e) = res {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 批量软删除云主机（移入回收站；支持原生批量接口的驱动可覆写；默认并发单机降级）。
+    async fn batch_soft_delete_vms(
+        &self,
+        vm_ids: &[String],
+        request_id: &str,
+    ) -> ProviderResult<()> {
+        let mut first_err: Option<ProviderError> = None;
+        for chunk in vm_ids.chunks(8) {
+            let futs = chunk.iter().enumerate().map(|(i, vm_id)| {
+                let req = format!("{request_id}:softdel:{i}");
+                async move {
+                    match self.delete_vm(vm_id, false, &req).await {
+                        Ok(_) => Ok(()),
+                        Err(err) if err.is_not_found() => Ok(()),
+                        Err(err) => Err(err),
+                    }
+                }
+            });
+            for res in futures_util::future::join_all(futs).await {
+                if let Err(e) = res {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
     async fn ensure_vm_group(
         &self,
         _vm_id: &str,

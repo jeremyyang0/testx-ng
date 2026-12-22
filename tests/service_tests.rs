@@ -712,6 +712,8 @@ async fn test_task_and_template_hooks_dispatch_payload() {
             branch: "release/1.0".to_string(),
             parallelism: 1,
             params: common::btree_from_json(json!({"env_name": "staging"})),
+            template_pre_clone_script: "echo tpl-prep-{{params.env_name}}".to_string(),
+            template_pre_clone_shell: "powershell".to_string(),
             setup_script: "echo line1-{{params.env_name}}\necho branch={{project_branch}}"
                 .to_string(),
             setup_env: common::btree_str_map(&[("HOOK_ENV", "setup-{{params.env_name}}")]),
@@ -724,6 +726,9 @@ async fn test_task_and_template_hooks_dispatch_payload() {
 
     // 2. 通过模板触发任务并验证继承
     let task = tpl_svc.run_template(&tpl.id, "模板触发任务").await.unwrap();
+    assert_eq!(task.template_pre_clone_script, tpl.template_pre_clone_script);
+    assert_eq!(task.template_pre_clone_shell, "powershell");
+    assert!(!task.template_pre_clone_done);
     assert_eq!(task.setup_script, tpl.setup_script);
     assert_eq!(task.teardown_script, tpl.teardown_script);
     assert_eq!(
@@ -795,11 +800,17 @@ async fn test_task_and_template_hooks_dispatch_payload() {
     assert!(agg_payload["setup_command"].is_null());
     assert!(agg_payload["teardown_command"].is_null());
 
-    // 5. 验证重跑任务同样继承源任务的 setup / teardown 脚本与环境变量
+    // 5. 验证重跑任务同样继承源任务的 setup / teardown / template_pre_clone 脚本与环境变量（且重置模板机执行完成态）
+    repo.update_task_template_pre_clone(&task.id, "succeeded", true, Some(Utc::now()), "ok")
+        .await
+        .unwrap();
     let retry_task = bridge
         .retry_cases(&task.id, &["tests/test_a.py::test_1".to_string()])
         .await
         .unwrap();
+    assert_eq!(retry_task.template_pre_clone_script, task.template_pre_clone_script);
+    assert_eq!(retry_task.template_pre_clone_shell, task.template_pre_clone_shell);
+    assert!(!retry_task.template_pre_clone_done);
     assert_eq!(retry_task.setup_script, task.setup_script);
     assert_eq!(retry_task.teardown_script, task.teardown_script);
     assert_eq!(
@@ -2222,4 +2233,366 @@ async fn test_strict_machine_project_binding_blocks_unbound_machines() {
     let allocs_b = bridge_svc.list_allocations_by_task(&task_b.id).await.unwrap();
     assert_eq!(allocs_b.len(), 1);
     assert_eq!(allocs_b[0].machine_code, "m-unbound");
+}
+
+#[tokio::test]
+async fn stale_upsert_cannot_regress_heartbeat_and_same_instance_reregister_keeps_running_task() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
+    fw_svc.ensure_default_frameworks().await.unwrap();
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let bridge_svc = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+
+    // 1. 注册执行机并关联项目
+    let registered = bridge_svc
+        .register_machine(domain::Machine {
+            machine_code: "m-hb-guard".to_string(),
+            hostname: "hb-host".to_string(),
+            os_type: "Win10".to_string(),
+            advertise_host: "10.0.0.10".to_string(),
+            api_port: 19700,
+            agent_instance_id: "inst-alive-01".to_string(),
+            mac_address: "aa:bb:cc:dd:ee:10".to_string(),
+            mac_addresses: vec!["aa:bb:cc:dd:ee:10".to_string()],
+            screen_available: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 模拟并发慢操作提前读出的旧快照（带 120s 前的旧心跳时间）
+    let mut stale_snapshot = registered.clone();
+    stale_snapshot.last_heartbeat_at = Utc::now() - chrono::Duration::seconds(120);
+    stale_snapshot.agent_sync_version = 0;
+
+    // 期间 Agent 正常上报了最新心跳
+    let (after_hb, _) = bridge_svc
+        .machine_heartbeat(domain::Machine {
+            machine_code: "m-hb-guard".to_string(),
+            hostname: "hb-host".to_string(),
+            advertise_host: "10.0.0.10".to_string(),
+            api_port: 19700,
+            agent_instance_id: "inst-alive-01".to_string(),
+            agent_sync_version: 5,
+            execution_status: "idle".to_string(),
+            mac_address: "aa:bb:cc:dd:ee:10".to_string(),
+            mac_addresses: vec!["aa:bb:cc:dd:ee:10".to_string()],
+            screen_available: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 旧快照随后整行回写 upsert_machine：不得将 last_heartbeat_at 回退为 120s 前
+    let saved = repo.upsert_machine(stale_snapshot).await.unwrap();
+    assert!(
+        saved.last_heartbeat_at >= after_hb.last_heartbeat_at,
+        "stale upsert must never regress last_heartbeat_at"
+    );
+    assert_eq!(saved.agent_sync_version, 5);
+
+    // 调度器检查不应误判心跳超时
+    let disp = Dispatcher::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+        "http://127.0.0.1:8080/api/v1/open",
+        Duration::from_secs(30),
+    );
+    disp.reconcile_once().await;
+    assert_eq!(
+        repo.get_machine("m-hb-guard").await.unwrap().agent_status,
+        "online"
+    );
+
+    // 2. 模拟执行中任务：同一存活实例因 DHCP IP 变化重注册，不得误回收活跃租约
+    let default_fw = repo
+        .list_frameworks()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("default frameworks seeded");
+    let proj = bridge_svc
+        .create_project(domain::Project {
+            name: "proj-reregister".to_string(),
+            framework_name: default_fw.name,
+            machine_codes: vec!["m-hb-guard".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let task = bridge_svc
+        .create_task(CreateTaskInput {
+            name: "task-reregister".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let alloc = domain::Allocation {
+        id: "alloc-alive-1".to_string(),
+        task_id: task.id.clone(),
+        machine_code: "m-hb-guard".to_string(),
+        role: "standalone".to_string(),
+        status: "running".to_string(),
+        agent_url: "http://10.0.0.10:19700".to_string(),
+        allocated_at: Utc::now(),
+        ..Default::default()
+    };
+    repo.create_allocation(alloc).await.unwrap();
+    let mut running_m = repo.get_machine("m-hb-guard").await.unwrap();
+    running_m.execution_status = "running".to_string();
+    running_m.current_execution_id = "alloc-alive-1".to_string();
+    running_m.current_task_id = task.id.clone();
+    repo.upsert_machine(running_m).await.unwrap();
+
+    // 同一 agent_instance_id 更换 IP 后重注册
+    let reregistered = bridge_svc
+        .register_machine(domain::Machine {
+            machine_code: "m-hb-guard".to_string(),
+            hostname: "hb-host".to_string(),
+            os_type: "Win10".to_string(),
+            advertise_host: "10.0.0.99".to_string(),
+            api_port: 19700,
+            agent_instance_id: "inst-alive-01".to_string(),
+            mac_address: "aa:bb:cc:dd:ee:10".to_string(),
+            mac_addresses: vec!["aa:bb:cc:dd:ee:10".to_string()],
+            screen_available: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(reregistered.advertise_host, "10.0.0.99");
+    assert_eq!(reregistered.execution_status, "running");
+    assert_eq!(reregistered.current_execution_id, "alloc-alive-1");
+    assert_eq!(
+        repo.get_allocation("alloc-alive-1").await.unwrap().status,
+        "running",
+        "same agent_instance_id re-register must NOT kill active allocation"
+    );
+
+    // 若 agent_instance_id 发生变化（进程真正重启），则必须立即回收旧活跃租约
+    bridge_svc
+        .register_machine(domain::Machine {
+            machine_code: "m-hb-guard".to_string(),
+            hostname: "hb-host".to_string(),
+            os_type: "Win10".to_string(),
+            advertise_host: "10.0.0.99".to_string(),
+            api_port: 19700,
+            agent_instance_id: "inst-restarted-02".to_string(),
+            mac_address: "aa:bb:cc:dd:ee:10".to_string(),
+            mac_addresses: vec!["aa:bb:cc:dd:ee:10".to_string()],
+            screen_available: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_allocation("alloc-alive-1").await.unwrap().status,
+        "failed",
+        "new agent_instance_id restart MUST reclaim stale allocation"
+    );
+}
+
+#[tokio::test]
+async fn collect_command_failure_immediately_aborts_entire_distributed_task_and_cancels_other_workers() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
+    fw_svc.ensure_default_frameworks().await.unwrap();
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let bridge_svc = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    let disp = Arc::new(Dispatcher::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+        "http://127.0.0.1:8080/api/v1/open",
+        Duration::from_secs(30),
+    ));
+    bridge_svc.set_dispatcher(Arc::clone(&disp));
+
+    // 启动 mock PZAgent 监听取消回调，验证其他正在执行的 Worker 会被立即下发 /cancel
+    let cancelled_allocs: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cancelled_clone = Arc::clone(&cancelled_allocs);
+    let mock_app = Router::new().route(
+        "/api/v1/agent/executions/{alloc_id}/cancel",
+        post(
+            move |axum::extract::Path(alloc_id): axum::extract::Path<String>| {
+                let cancelled = Arc::clone(&cancelled_clone);
+                async move {
+                    cancelled.lock().unwrap().push(alloc_id);
+                    Json(json!({ "ok": true }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    // 注册 3 台在线机器（m-1 负责收集，m-2 正在并跑，m-3 为剩余空闲候选机）
+    for code in ["m-col-1", "m-col-2", "m-col-3"] {
+        bridge_svc
+            .register_machine(domain::Machine {
+                machine_code: code.to_string(),
+                hostname: code.to_string(),
+                os_type: "Win10".to_string(),
+                advertise_host: mock_addr.ip().to_string(),
+                api_port: mock_addr.port() as i32,
+                agent_instance_id: format!("inst-{code}"),
+                screen_available: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    // 创建一个支持分布式用例队列的框架与项目
+    let fw = fw_svc
+        .register(domain::Framework {
+            name: "pytest-collect-abort".to_string(),
+            display_name: "Pytest Collect Abort".to_string(),
+            is_active: true,
+            capabilities: domain::FrameworkCapabilities {
+                case_results: true,
+                case_queue_distributed: true,
+                ..Default::default()
+            },
+            execution_spec: domain::ExecutionSpec {
+                commands: domain::StageCommands {
+                    collect: domain::OSCommandSet {
+                        default: "pytest --collect-only --testx-collect".to_string(),
+                        ..Default::default()
+                    },
+                    run: domain::OSCommandSet {
+                        default: "pytest".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let proj = bridge_svc
+        .create_project(domain::Project {
+            name: "proj-collect-abort".to_string(),
+            framework_name: fw.name,
+            support_distributed: true,
+            machine_codes: vec![
+                "m-col-1".to_string(),
+                "m-col-2".to_string(),
+                "m-col-3".to_string(),
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let task = bridge_svc
+        .create_task(CreateTaskInput {
+            name: "task-collect-abort".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 为 m-col-1（收集机）与 m-col-2（并发等待/执行机）建立活跃租约与 token
+    let agent_url = format!("http://{mock_addr}");
+    for (alloc_id, code) in [("alloc-col-1", "m-col-1"), ("alloc-col-2", "m-col-2")] {
+        repo.create_allocation(domain::Allocation {
+            id: alloc_id.to_string(),
+            task_id: task.id.clone(),
+            machine_code: code.to_string(),
+            role: "worker".to_string(),
+            status: "running".to_string(),
+            agent_url: agent_url.clone(),
+            allocated_at: Utc::now(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    let (tok_w2, _) = tokens
+        .issue(
+            &task.id,
+            "alloc-col-2",
+            "m-col-2",
+            "worker",
+            Duration::from_secs(600),
+        )
+        .await
+        .unwrap();
+
+    // 即使旧版插件在报错前已经把部分用例塞进队列（queue_state = ready），收集命令退出码非 0 仍必须立即中止整次任务！
+    repo.register_cases(
+        &task.id,
+        &[domain::CaseResult {
+            case_id: "c-partial".to_string(),
+            case_key: "tests/test_ok.py::test_a".to_string(),
+            display_name: "test_a".to_string(),
+            status: "pending".to_string(),
+            ..Default::default()
+        }],
+        true,
+    )
+    .await
+    .unwrap();
+
+    // m-col-1 收集阶段失败退出（典型：pytest import error -> exit_code=2）
+    bridge_svc
+        .handle_execution_lifecycle(LifecycleInput {
+            task_id: task.id.clone(),
+            execution_id: "alloc-col-1".to_string(),
+            machine_code: "m-col-1".to_string(),
+            phase: "exited".to_string(),
+            stage: "collect".to_string(),
+            exit_code: Some(2),
+            batches_completed: 0,
+            cancelled: false,
+            timed_out: false,
+            error_message: "用例收集命令执行失败 (exit_code=Some(2))".to_string(),
+        })
+        .await
+        .unwrap();
+
+    mock_server.abort();
+
+    // 1. 整次任务必须立刻变为 error 终态（不得继续让 m-col-2 跑或把任务重派给 m-col-3）
+    let updated_task = repo.get_task(&task.id).await.unwrap();
+    assert_eq!(updated_task.status, "error");
+    assert_eq!(updated_task.result, "error");
+    assert!(
+        updated_task.error_message.contains("用例收集命令执行失败")
+            && updated_task.error_message.contains("已中止整次任务"),
+        "error_message={}",
+        updated_task.error_message
+    );
+    assert!(updated_task.completed_at.is_some());
+
+    // 2. 其他活跃 Worker（alloc-col-2）必须立即收到取消请求，且其 run_token 已被吊销
+    let cancelled = cancelled_allocs.lock().unwrap().clone();
+    assert_eq!(cancelled, vec!["alloc-col-2".to_string()]);
+    assert!(
+        tokens.verify(&tok_w2, &task.id).await.is_err(),
+        "worker 2 token must be revoked after collect failure"
+    );
+
+    // 3. 收集机 m-col-1 立即释放回 idle，且后续对账绝不再派发 m-col-3
+    assert_eq!(
+        repo.get_machine("m-col-1").await.unwrap().execution_status,
+        "idle"
+    );
+    disp.reconcile_once().await;
+    let final_allocs = repo.list_allocations_by_task(&task.id).await.unwrap();
+    assert!(
+        !final_allocs.iter().any(|a| a.machine_code == "m-col-3"),
+        "aborted task must never dispatch to remaining candidate machine m-col-3"
+    );
 }

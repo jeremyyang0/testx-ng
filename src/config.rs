@@ -67,7 +67,7 @@ impl Config {
             .parse::<u64>()
             .ok()
             .filter(|v| *v >= 3)
-            .unwrap_or(30);
+            .unwrap_or(45);
 
         let ttl_days = env_trimmed("TESTX_ARTIFACT_TTL_DAYS")
             .parse::<i32>()

@@ -22,6 +22,9 @@ struct MockClusterState {
     vms: HashMap<String, VMInfo>,
     snapshots: HashMap<String, Vec<VMSnapshotInfo>>,
     groups: Vec<ServerGroup>,
+    deleted_force_flags: HashMap<String, bool>,
+    batch_power_off_calls: Vec<Vec<String>>,
+    operation_timeline: Vec<String>,
 }
 
 fn mock_clusters() -> &'static Mutex<HashMap<String, Arc<RwLock<MockClusterState>>>> {
@@ -109,6 +112,9 @@ fn get_or_create_mock_state(key: &str) -> Arc<RwLock<MockClusterState>> {
                 vm_count: 8,
             },
         ],
+        deleted_force_flags: HashMap::new(),
+        batch_power_off_calls: Vec::new(),
+        operation_timeline: Vec::new(),
     }));
     guard.insert(key.to_string(), st.clone());
     st
@@ -129,6 +135,31 @@ pub fn delete_mock_vm(base_url: &str, vm_id: &str) {
     let mut guard = st.write().unwrap();
     guard.vms.remove(vm_id);
     guard.snapshots.remove(vm_id);
+}
+
+pub fn mock_last_delete_force(base_url: &str, vm_id: &str) -> Option<bool> {
+    let st = get_or_create_mock_state(base_url);
+    let guard = st.read().unwrap();
+    guard.deleted_force_flags.get(vm_id).copied()
+}
+
+pub fn mock_batch_power_off_calls(base_url: &str) -> Vec<Vec<String>> {
+    let st = get_or_create_mock_state(base_url);
+    let guard = st.read().unwrap();
+    guard.batch_power_off_calls.clone()
+}
+
+pub fn mock_operation_timeline(base_url: &str) -> Vec<String> {
+    let st = get_or_create_mock_state(base_url);
+    let guard = st.read().unwrap();
+    guard.operation_timeline.clone()
+}
+
+pub fn clear_mock_operation_timeline(base_url: &str) {
+    let st = get_or_create_mock_state(base_url);
+    let mut guard = st.write().unwrap();
+    guard.batch_power_off_calls.clear();
+    guard.operation_timeline.clear();
 }
 
 fn value_as_i32(v: Option<&Value>) -> Option<i32> {
@@ -535,10 +566,13 @@ impl Provider for MockProvider {
     async fn delete_vm(
         &self,
         vm_id: &str,
-        _force: bool,
+        force: bool,
         request_id: &str,
     ) -> ProviderResult<DeleteVMResult> {
         let mut st = self.state.write().unwrap();
+        st.deleted_force_flags.insert(vm_id.to_string(), force);
+        st.operation_timeline
+            .push(format!("delete_vm:{vm_id}:force={force}"));
         if st.vms.remove(vm_id).is_none() {
             return Ok(DeleteVMResult {
                 accepted: true,
@@ -554,6 +588,56 @@ impl Provider for MockProvider {
             provider_task_id: format!("mock-delete-{request_id}"),
             message: String::new(),
         })
+    }
+
+    async fn batch_power_off(
+        &self,
+        vm_ids: &[String],
+        _request_id: &str,
+        _reason: &str,
+    ) -> ProviderResult<()> {
+        let mut st = self.state.write().unwrap();
+        let clean: Vec<String> = vm_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        st.batch_power_off_calls.push(clean.clone());
+        st.operation_timeline
+            .push(format!("batch_power_off:{}", clean.join(",")));
+        for vid in &clean {
+            if let Some(vm) = st.vms.get_mut(vid) {
+                vm.power_state = domain::HCI_POWER_STOPPED.into();
+            }
+        }
+        Ok(())
+    }
+
+    async fn batch_soft_delete_vms(
+        &self,
+        vm_ids: &[String],
+        _request_id: &str,
+    ) -> ProviderResult<()> {
+        let mut st = self.state.write().unwrap();
+        let clean: Vec<String> = vm_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        st.operation_timeline
+            .push(format!("batch_soft_delete:{}", clean.join(",")));
+        for vid in &clean {
+            st.deleted_force_flags.insert(vid.clone(), false);
+            st.vms.remove(vid);
+            st.snapshots.remove(vid);
+        }
+        Ok(())
     }
 
     async fn ensure_vm_group(

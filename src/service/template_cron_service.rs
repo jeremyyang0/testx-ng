@@ -129,6 +129,8 @@ impl TemplateService {
                 branch: tpl.branch.clone(),
                 params,
                 extra_cli_args: tpl.extra_cli_args.clone(),
+                template_pre_clone_script: tpl.template_pre_clone_script.clone(),
+                template_pre_clone_shell: tpl.template_pre_clone_shell.clone(),
                 setup_script: tpl.setup_script.clone(),
                 setup_shell: tpl.setup_shell.clone(),
                 setup_env: tpl.setup_env.clone(),
@@ -263,6 +265,9 @@ impl TemplateService {
         tpl.project_id = tpl.project_id.trim().to_string();
         tpl.preferred_machine_code = tpl.preferred_machine_code.trim().to_string();
         tpl.extra_cli_args = tpl.extra_cli_args.trim().to_string();
+        tpl.template_pre_clone_script = tpl.template_pre_clone_script.trim().to_string();
+        tpl.template_pre_clone_shell =
+            domain::normalize_shell(&tpl.template_pre_clone_shell).to_string();
         tpl.setup_script = tpl.setup_script.trim().to_string();
         tpl.setup_env = clone_clean_string_map(&tpl.setup_env);
         tpl.teardown_script = tpl.teardown_script.trim().to_string();

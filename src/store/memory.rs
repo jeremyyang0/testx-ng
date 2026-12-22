@@ -200,6 +200,14 @@ impl Store for MemoryStore {
 
     async fn upsert_machine(&self, mut m: domain::Machine) -> StoreResult<domain::Machine> {
         let mut st = self.state.write().unwrap();
+        if let Some(prev) = st.machines.get(&m.machine_code) {
+            if prev.last_heartbeat_at > m.last_heartbeat_at {
+                m.last_heartbeat_at = prev.last_heartbeat_at;
+            }
+            if prev.agent_sync_version > m.agent_sync_version {
+                m.agent_sync_version = prev.agent_sync_version;
+            }
+        }
         m.updated_at = Utc::now();
         m.hci_power_policy = m.effective_hci_power_policy().to_string();
         if m.hci_power_state.trim().is_empty() {
@@ -644,6 +652,25 @@ impl Store for MemoryStore {
         Ok(out)
     }
 
+    async fn list_hci_clone_operations_by_task(
+        &self,
+        task_id: &str,
+    ) -> StoreResult<Vec<domain::HCICloneOperation>> {
+        let tid = task_id.trim();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let st = self.state.read().unwrap();
+        let mut out: Vec<_> = st
+            .hci_clone_ops
+            .values()
+            .filter(|op| op.trigger_task_id == tid)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(out)
+    }
+
     async fn list_active_hci_clone_operations(
         &self,
     ) -> StoreResult<Vec<domain::HCICloneOperation>> {
@@ -851,11 +878,38 @@ impl Store for MemoryStore {
 
     async fn update_task(&self, mut task: domain::Task) -> StoreResult<()> {
         let mut st = self.state.write().unwrap();
-        if !st.tasks.contains_key(&task.id) {
+        let Some(existing) = st.tasks.get(&task.id) else {
             return Err(StoreError::NotFound);
-        }
+        };
+        // 保留原子更新的模板机预执行状态，防止并发 update_task 用旧副本回写覆盖
+        task.template_pre_clone_status = existing.template_pre_clone_status.clone();
+        task.template_pre_clone_done = existing.template_pre_clone_done;
+        task.template_pre_clone_executed_at = existing.template_pre_clone_executed_at;
+        task.template_pre_clone_output = existing.template_pre_clone_output.clone();
         task.updated_at = Utc::now();
         st.tasks.insert(task.id.clone(), task);
+        Ok(())
+    }
+
+    async fn update_task_template_pre_clone(
+        &self,
+        task_id: &str,
+        status: &str,
+        done: bool,
+        executed_at: Option<DateTime<Utc>>,
+        output: &str,
+    ) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        let Some(existing) = st.tasks.get_mut(task_id) else {
+            return Err(StoreError::NotFound);
+        };
+        existing.template_pre_clone_status = status.to_string();
+        existing.template_pre_clone_done = existing.template_pre_clone_done || done;
+        if let Some(ts) = executed_at {
+            existing.template_pre_clone_executed_at = Some(ts);
+        }
+        existing.template_pre_clone_output = output.to_string();
+        existing.updated_at = Utc::now();
         Ok(())
     }
 
@@ -963,6 +1017,9 @@ impl Store for MemoryStore {
                 t.description.clear();
                 t.params.clear();
                 t.extra_cli_args.clear();
+                t.template_pre_clone_script.clear();
+                t.template_pre_clone_shell.clear();
+                t.template_pre_clone_output.clear();
                 t.setup_script.clear();
                 t.setup_shell.clear();
                 t.setup_env.clear();
