@@ -7,6 +7,37 @@ services:
       dockerfile: Dockerfile
     image: pzauto/testx-postgres-pgvector:16-alpine
     restart: unless-stopped
+    shm_size: ${TESTX_PG_SHM_SIZE:-1gb}
+    command:
+      - postgres
+      - -c
+      - max_connections=${TESTX_PG_MAX_CONNECTIONS:-200}
+      - -c
+      - shared_buffers=${TESTX_PG_SHARED_BUFFERS:-2GB}
+      - -c
+      - effective_cache_size=${TESTX_PG_EFFECTIVE_CACHE_SIZE:-8GB}
+      - -c
+      - work_mem=${TESTX_PG_WORK_MEM:-16MB}
+      - -c
+      - maintenance_work_mem=${TESTX_PG_MAINTENANCE_WORK_MEM:-512MB}
+      - -c
+      - wal_buffers=${TESTX_PG_WAL_BUFFERS:-32MB}
+      - -c
+      - min_wal_size=${TESTX_PG_MIN_WAL_SIZE:-1GB}
+      - -c
+      - max_wal_size=${TESTX_PG_MAX_WAL_SIZE:-4GB}
+      - -c
+      - checkpoint_completion_target=${TESTX_PG_CHECKPOINT_COMPLETION_TARGET:-0.9}
+      - -c
+      - autovacuum_naptime=${TESTX_PG_AUTOVACUUM_NAPTIME:-15s}
+      - -c
+      - autovacuum_max_workers=${TESTX_PG_AUTOVACUUM_MAX_WORKERS:-4}
+      - -c
+      - random_page_cost=${TESTX_PG_RANDOM_PAGE_COST:-1.1}
+      - -c
+      - effective_io_concurrency=${TESTX_PG_EFFECTIVE_IO_CONCURRENCY:-200}
+      - -c
+      - synchronous_commit=${TESTX_PG_SYNCHRONOUS_COMMIT:-on}
     environment:
       POSTGRES_USER: ${TESTX_PG_USER:-testx}
       POSTGRES_PASSWORD: ${TESTX_PG_PASSWORD:-testx_ng_dev}
@@ -63,11 +94,13 @@ services:
       TESTX_REPORT_STORAGE_DIR: "/data/reports"
       TESTX_AGENT_RELEASE_STORAGE_DIR: "/data/agent-releases"
       TESTX_ARTIFACT_TTL_DAYS: "${TESTX_ARTIFACT_TTL_DAYS:-30}"
+      TESTX_LOG_TTL_DAYS: "${TESTX_LOG_TTL_DAYS:-30}"
       TESTX_DATABASE_URL: "postgres://${TESTX_PG_USER:-testx}:${TESTX_PG_PASSWORD:-testx_ng_dev}@postgres:5432/${TESTX_PG_DB:-testx_ng}?sslmode=disable"
+      TESTX_DB_MAX_CONNECTIONS: "${TESTX_DB_MAX_CONNECTIONS:-64}"
       TESTX_OPEN_API_BASE_URL: "${TESTX_OPEN_API_BASE_URL:-http://127.0.0.1:18090/api/v1/open}"
       TESTX_PUBLIC_BASE_URL: "${TESTX_PUBLIC_BASE_URL:-http://127.0.0.1:18090}"
       TESTX_DEFAULT_ALLURE_SERVER_URL: "${TESTX_DEFAULT_ALLURE_SERVER_URL:-http://allure-server:8000}"
-      TESTX_HEARTBEAT_TIMEOUT_SECS: "${TESTX_HEARTBEAT_TIMEOUT_SECS:-45}"
+      TESTX_HEARTBEAT_TIMEOUT_SECS: "${TESTX_HEARTBEAT_TIMEOUT_SECS:-60}"
       TESTX_AUTH_ENABLED: "${TESTX_AUTH_ENABLED:-false}"
       TESTX_GUEST_READ_ENABLED: "${TESTX_GUEST_READ_ENABLED:-true}"
       TESTX_SECRET_KEY: "${TESTX_SECRET_KEY:-testx-ng-default-aes-key-change-me-in-production}"
@@ -95,6 +128,7 @@ services:
       TESTX_AI_SELF_GATEWAY_URL: "http://127.0.0.1:8091/v1"
       TESTX_CORE_URL: "http://testx:8080"
       TESTX_DATABASE_URL: "postgres://${TESTX_PG_USER:-testx}:${TESTX_PG_PASSWORD:-testx_ng_dev}@postgres:5432/${TESTX_PG_DB:-testx_ng}?sslmode=disable"
+      TESTX_AI_DB_MAX_CONNECTIONS: "${TESTX_AI_DB_MAX_CONNECTIONS:-24}"
       TESTX_SECRET_KEY: "${TESTX_SECRET_KEY:-testx-ng-default-aes-key-change-me-in-production}"
       TESTX_AI_INTERNAL_TOKEN: "${TESTX_AI_INTERNAL_TOKEN:-}"
       TESTX_AI_ATTACHMENT_DIR: "/data/ai_attachments"

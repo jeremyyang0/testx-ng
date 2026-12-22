@@ -408,6 +408,32 @@ pub struct LogQuery {
     pub machine_code: String,
 }
 
+/// 单任务的用例计数摘要（由数据库聚合返回，避免全量加载 `task_cases` 明细行）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskCaseSummary {
+    pub total: i32,
+    pub passed: i32,
+    pub failed: i32,
+    pub errored: i32,
+    pub skipped: i32,
+    pub terminal: i32,
+    pub unclaimed_pending: i32,
+}
+
+impl TaskCaseSummary {
+    pub fn progress(&self) -> i32 {
+        if self.total > 0 {
+            ((self.terminal as f64 / self.total as f64) * 100.0).floor() as i32
+        } else {
+            0
+        }
+    }
+
+    pub fn all_terminal(&self) -> bool {
+        self.total > 0 && self.terminal >= self.total
+    }
+}
+
 /// 任务执行日志分段查询结果。
 #[derive(Debug, Clone, Default)]
 pub struct LogPageResult {

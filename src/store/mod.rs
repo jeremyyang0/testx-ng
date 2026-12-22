@@ -99,6 +99,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0014_template_pre_clone_exec.sql",
         include_str!("../../migrations/0014_template_pre_clone_exec.sql"),
     ),
+    (
+        "0015_high_concurrency_indexes.sql",
+        include_str!("../../migrations/0015_high_concurrency_indexes.sql"),
+    ),
 ];
 
 /// 平台核心领域仓储抽象（PostgreSQL 与 Memory 双实现）。
@@ -245,6 +249,7 @@ pub trait Store: Send + Sync + 'static {
     ) -> StoreResult<()>;
     async fn delete_task(&self, id: &str) -> StoreResult<()>;
     async fn list_tasks(&self) -> StoreResult<Vec<domain::Task>>;
+    async fn list_active_tasks(&self) -> StoreResult<Vec<domain::Task>>;
     async fn list_tasks_page(
         &self,
         query: &domain::TaskPageQuery,
@@ -278,7 +283,7 @@ pub trait Store: Send + Sync + 'static {
         task_id: &str,
         batch_id: &str,
         input: &domain::BatchSettleInput,
-    ) -> StoreResult<(domain::BatchSettleResult, Vec<domain::CaseResult>)>;
+    ) -> StoreResult<(domain::BatchSettleResult, domain::TaskCaseSummary)>;
     async fn release_batch(
         &self,
         task_id: &str,
@@ -295,7 +300,8 @@ pub trait Store: Send + Sync + 'static {
         &self,
         task_id: &str,
         items: &[domain::CaseResult],
-    ) -> StoreResult<(usize, usize, Vec<domain::CaseResult>)>;
+    ) -> StoreResult<(usize, usize, domain::TaskCaseSummary)>;
+    async fn summarize_task_cases(&self, task_id: &str) -> StoreResult<domain::TaskCaseSummary>;
     async fn list_cases_by_task(&self, task_id: &str) -> StoreResult<Vec<domain::CaseResult>>;
     async fn list_cases_by_task_page(
         &self,
@@ -338,6 +344,10 @@ pub trait Store: Send + Sync + 'static {
         task_id: &str,
         query: &domain::LogQuery,
     ) -> StoreResult<domain::LogPageResult>;
+    async fn prune_expired_log_batches(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> StoreResult<u64>;
 
     // Git Credentials
     async fn create_git_credential(

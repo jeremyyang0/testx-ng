@@ -442,22 +442,17 @@ impl OpenRunService {
             });
         }
 
-        let (res, all_cases) = self.repo.settle_batch(&task.id, batch_id, &input).await?;
-        let (total, passed, failed, errored, skipped, terminal) = count_case_totals(&all_cases);
-        let progress = if total > 0 {
-            ((terminal as f64 / total as f64) * 100.0).floor() as i32
-        } else {
-            0
-        };
-        task.total_cases = total;
-        task.passed_cases = passed;
-        task.failed_cases = failed;
-        task.error_cases = errored;
-        task.skipped_cases = skipped;
+        let (res, summary) = self.repo.settle_batch(&task.id, batch_id, &input).await?;
+        let progress = summary.progress();
+        task.total_cases = summary.total;
+        task.passed_cases = summary.passed;
+        task.failed_cases = summary.failed;
+        task.error_cases = summary.errored;
+        task.skipped_cases = summary.skipped;
         task.progress = progress;
         self.repo.update_task(task).await?;
 
-        if (total > 0 && terminal == total) || res.requeued_cases > 0 {
+        if summary.all_terminal() || res.requeued_cases > 0 {
             self.notify_dispatcher();
         }
         Ok(res)
@@ -512,20 +507,15 @@ impl OpenRunService {
             })
             .collect();
 
-        let (upserted, ignored, all_cases) =
+        let (upserted, ignored, summary) =
             self.repo.batch_upsert_cases(&task.id, &normalized).await?;
-        let (total, passed, failed, errored, skipped, terminal) = count_case_totals(&all_cases);
-        let progress = if total > 0 {
-            ((terminal as f64 / total as f64) * 100.0).floor() as i32
-        } else {
-            0
-        };
+        let progress = summary.progress();
 
-        task.total_cases = total;
-        task.passed_cases = passed;
-        task.failed_cases = failed;
-        task.error_cases = errored;
-        task.skipped_cases = skipped;
+        task.total_cases = summary.total;
+        task.passed_cases = summary.passed;
+        task.failed_cases = summary.failed;
+        task.error_cases = summary.errored;
+        task.skipped_cases = summary.skipped;
         task.progress = progress;
         if matches!(task.status.as_str(), "queued" | "preparing" | "collecting") {
             task.status = "running".to_string();
@@ -536,18 +526,18 @@ impl OpenRunService {
         let task_id = task.id.clone();
         self.repo.update_task(task).await?;
 
-        if total > 0 && terminal == total {
+        if summary.all_terminal() {
             self.notify_dispatcher();
         }
         Ok(CaseBatchOutput {
             task_id,
             upserted: upserted as i32,
             ignored: ignored as i32,
-            total_cases: total,
-            passed_cases: passed,
-            failed_cases: failed,
-            error_cases: errored,
-            skipped_cases: skipped,
+            total_cases: summary.total,
+            passed_cases: summary.passed,
+            failed_cases: summary.failed,
+            error_cases: summary.errored,
+            skipped_cases: summary.skipped,
             progress,
         })
     }
@@ -706,36 +696,6 @@ impl OpenRunService {
             ignored_reason: String::new(),
         })
     }
-}
-
-fn count_case_totals(cases: &[domain::CaseResult]) -> (i32, i32, i32, i32, i32, i32) {
-    let total = cases.len() as i32;
-    let (mut passed, mut failed, mut errored, mut skipped, mut terminal) = (0, 0, 0, 0, 0);
-    for c in cases {
-        match c.status.as_str() {
-            "passed" => {
-                passed += 1;
-                terminal += 1;
-            }
-            "failed" => {
-                failed += 1;
-                terminal += 1;
-            }
-            "error" => {
-                errored += 1;
-                terminal += 1;
-            }
-            "skipped" => {
-                skipped += 1;
-                terminal += 1;
-            }
-            "cancelled" => {
-                terminal += 1;
-            }
-            _ => {}
-        }
-    }
-    (total, passed, failed, errored, skipped, terminal)
 }
 
 fn is_status_writer_role(role: &str) -> bool {

@@ -411,7 +411,7 @@ impl Modify for SecurityAddon {
 #[openapi(
     info(
         title = "TestX NG Execution Core",
-        version = "1.5.1",
+        version = "1.5.2",
         description = "TestX 新一代中心化框架管理、平台原生 xrun 用例队列编排、生产运维基建、RBAC 权限治理与开放 HTTP 执行接入内核（Rust + Axum + utoipa）。"
     ),
     modifiers(&SecurityAddon)

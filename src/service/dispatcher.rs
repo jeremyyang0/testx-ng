@@ -180,14 +180,20 @@ impl Dispatcher {
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
         let mut ticker = tokio::time::interval(Duration::from_millis(500));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick_count: u64 = 0;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 _ = self.wake.notified() => {
-                    self.reconcile_once().await;
+                    self.reconcile_dispatch_only().await;
                 }
                 _ = ticker.tick() => {
-                    self.reconcile_once().await;
+                    tick_count = tick_count.wrapping_add(1);
+                    if tick_count % 2 == 1 {
+                        self.reconcile_once().await;
+                    } else {
+                        self.reconcile_dispatch_only().await;
+                    }
                 }
             }
         }
@@ -196,9 +202,16 @@ impl Dispatcher {
     /// 执行一轮完整对账：失联机器回收 → 分布式完成态收敛 → 空闲机器派发。
     pub async fn reconcile_once(&self) {
         let _guard = self.reconcile_mu.lock().await;
-        self.reap_stale_machines().await;
+        let prefetched_machines = self.reap_stale_machines().await;
         self.reconcile_distributed_completion().await;
-        self.dispatch_pending_tasks().await;
+        self.dispatch_pending_tasks(prefetched_machines).await;
+    }
+
+    /// 事件唤醒轻量化对账：跳过心跳超时全池扫描，直接收敛活跃任务并派发。
+    async fn reconcile_dispatch_only(&self) {
+        let _guard = self.reconcile_mu.lock().await;
+        self.reconcile_distributed_completion().await;
+        self.dispatch_pending_tasks(None).await;
     }
 
     /// 向任务所有活跃租约的 PZAgent 并发发送取消命令。
@@ -256,7 +269,7 @@ impl Dispatcher {
         }
     }
 
-    async fn reap_stale_machines(&self) {
+    async fn reap_stale_machines(&self) -> Option<Vec<domain::Machine>> {
         let now = Utc::now();
         let mono_now = Instant::now();
         let (in_clock_grace, jump_ms) = self
@@ -272,16 +285,16 @@ impl Dispatcher {
             );
         }
         if in_clock_grace {
-            return;
+            return None;
         }
 
-        let Ok(machines) = self.repo.list_machines().await else {
-            return;
+        let Ok(mut machines) = self.repo.list_machines().await else {
+            return None;
         };
         let timeout_ms = self.heartbeat_timeout.as_millis() as i64;
         let mut stale_set = HashSet::new();
 
-        for mut m in machines {
+        for m in &mut machines {
             let elapsed_ms = (now - m.last_heartbeat_at).num_milliseconds();
             if m.agent_status == "online" && elapsed_ms > timeout_ms {
                 let code = m.machine_code.clone();
@@ -293,7 +306,7 @@ impl Dispatcher {
                 m.current_execution_id.clear();
                 m.current_task_id.clear();
                 m.hci_idle_since = None;
-                let _ = self.repo.upsert_machine(m).await;
+                let _ = self.repo.upsert_machine(m.clone()).await;
                 warn!(
                     machine_code = %code,
                     elapsed_ms,
@@ -303,11 +316,11 @@ impl Dispatcher {
             }
         }
         if stale_set.is_empty() {
-            return;
+            return Some(machines);
         }
 
         let Ok(active_allocs) = self.repo.list_active_allocations().await else {
-            return;
+            return Some(machines);
         };
         for mut alloc in active_allocs {
             if !stale_set.contains(&alloc.machine_code) {
@@ -393,12 +406,16 @@ impl Dispatcher {
                 }
             }
         }
+        Some(machines)
     }
 
     async fn reconcile_distributed_completion(&self) {
-        let Ok(tasks) = self.repo.list_tasks().await else {
+        let Ok(tasks) = self.repo.list_active_tasks().await else {
             return;
         };
+        if tasks.is_empty() {
+            return;
+        }
         let now = Utc::now();
 
         for mut task in tasks {
@@ -423,31 +440,17 @@ impl Dispatcher {
                 continue;
             }
 
-            let Ok(cases) = self.repo.list_cases_by_task(&task.id).await else {
+            let Ok(summary) = self.repo.summarize_task_cases(&task.id).await else {
                 continue;
             };
-            if cases.is_empty() {
+            if !summary.all_terminal() {
                 continue;
             }
-
-            let mut all_terminal = true;
-            let (mut passed, mut failed, mut errored, mut skipped) = (0, 0, 0, 0);
-            for c in &cases {
-                if domain::case_status_rank(&c.status) < 2 {
-                    all_terminal = false;
-                    break;
-                }
-                match c.status.as_str() {
-                    "passed" => passed += 1,
-                    "failed" => failed += 1,
-                    "error" => errored += 1,
-                    "skipped" => skipped += 1,
-                    _ => {}
-                }
-            }
-            if !all_terminal {
-                continue;
-            }
+            let total = summary.total;
+            let passed = summary.passed;
+            let failed = summary.failed;
+            let errored = summary.errored;
+            let skipped = summary.skipped;
 
             let allocs = self
                 .repo
@@ -493,7 +496,6 @@ impl Dispatcher {
                                 .unwrap()
                                 .insert(task.id.clone());
                             if inserted {
-                                let total = cases.len() as i32;
                                 task.total_cases = total;
                                 task.passed_cases = passed;
                                 task.failed_cases = failed;
@@ -520,7 +522,6 @@ impl Dispatcher {
                     }
                     domain::EffectiveAggregateMode::Command => {
                         if !has_aggregator_alloc {
-                            let total = cases.len() as i32;
                             task.total_cases = total;
                             task.passed_cases = passed;
                             task.failed_cases = failed;
@@ -546,7 +547,6 @@ impl Dispatcher {
                 }
             }
 
-            let total = cases.len() as i32;
             task.status = "completed".to_string();
             task.result = if failed > 0 || errored > 0 {
                 "failed".to_string()
@@ -587,15 +587,19 @@ impl Dispatcher {
         }
     }
 
-    async fn dispatch_pending_tasks(&self) {
-        let Ok(tasks) = self.repo.list_tasks().await else {
+    async fn dispatch_pending_tasks(&self, prefetched_machines: Option<Vec<domain::Machine>>) {
+        let Ok(tasks) = self.repo.list_active_tasks().await else {
             return;
         };
         if tasks.is_empty() {
             return;
         }
-        let Ok(machines) = self.repo.list_machines().await else {
-            return;
+        let machines = match prefetched_machines {
+            Some(m) => m,
+            None => match self.repo.list_machines().await {
+                Ok(m) => m,
+                Err(_) => return,
+            },
         };
         if machines.is_empty() {
             return;
@@ -803,11 +807,8 @@ impl Dispatcher {
 
             // 若队列已就绪，动态扩容上限不超过剩余未认领用例数
             if use_batch_queue && task.queue_state == "ready" {
-                if let Ok(cases) = self.repo.list_cases_by_task(&task.id).await {
-                    let pending = cases
-                        .iter()
-                        .filter(|c| c.status == "pending" && c.lease_batch_id.is_empty())
-                        .count() as i32;
+                if let Ok(summary) = self.repo.summarize_task_cases(&task.id).await {
+                    let pending = summary.unclaimed_pending;
                     if pending == 0 {
                         continue;
                     }
@@ -1089,19 +1090,15 @@ impl Dispatcher {
     }
 
     async fn resolve_case_counts(&self, task: &domain::Task) -> (i32, i32, i32, i32, i32) {
-        if let Ok(cases) = self.repo.list_cases_by_task(&task.id).await {
-            if !cases.is_empty() {
-                let (mut passed, mut failed, mut errored, mut skipped) = (0, 0, 0, 0);
-                for c in &cases {
-                    match c.status.as_str() {
-                        "passed" => passed += 1,
-                        "failed" => failed += 1,
-                        "error" => errored += 1,
-                        "skipped" => skipped += 1,
-                        _ => {}
-                    }
-                }
-                return (cases.len() as i32, passed, failed, errored, skipped);
+        if let Ok(summary) = self.repo.summarize_task_cases(&task.id).await {
+            if summary.total > 0 {
+                return (
+                    summary.total,
+                    summary.passed,
+                    summary.failed,
+                    summary.errored,
+                    summary.skipped,
+                );
             }
         }
         (
@@ -1146,20 +1143,8 @@ impl Dispatcher {
             }
 
             let (total, passed, failed, errored, skipped) =
-                match repo.list_cases_by_task(&task_id).await {
-                    Ok(cases) if !cases.is_empty() => {
-                        let (mut p, mut f, mut e, mut s) = (0, 0, 0, 0);
-                        for c in &cases {
-                            match c.status.as_str() {
-                                "passed" => p += 1,
-                                "failed" => f += 1,
-                                "error" => e += 1,
-                                "skipped" => s += 1,
-                                _ => {}
-                            }
-                        }
-                        (cases.len() as i32, p, f, e, s)
-                    }
+                match repo.summarize_task_cases(&task_id).await {
+                    Ok(s) if s.total > 0 => (s.total, s.passed, s.failed, s.errored, s.skipped),
                     _ => (
                         task.total_cases,
                         task.passed_cases,

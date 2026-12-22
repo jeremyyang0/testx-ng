@@ -1201,7 +1201,7 @@ impl Orchestrator {
         &self,
         active_count_by_task: &HashMap<String, i32>,
     ) -> Vec<TaskDemand> {
-        let Ok(tasks) = self.repo.list_tasks().await else {
+        let Ok(tasks) = self.repo.list_active_tasks().await else {
             return Vec::new();
         };
         let mut demands = Vec::new();
@@ -1242,11 +1242,8 @@ impl Orchestrator {
             let mut desired = t.parallelism.max(1);
             let active_now = *active_count_by_task.get(&t.id).unwrap_or(&0);
             if t.queue_state == "ready" {
-                if let Ok(cases) = self.repo.list_cases_by_task(&t.id).await {
-                    let pending = cases
-                        .iter()
-                        .filter(|c| c.status == "pending" && c.lease_batch_id.is_empty())
-                        .count() as i32;
+                if let Ok(summary) = self.repo.summarize_task_cases(&t.id).await {
+                    let pending = summary.unclaimed_pending;
                     if pending == 0 {
                         continue;
                     }

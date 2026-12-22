@@ -935,6 +935,18 @@ impl Store for MemoryStore {
         Ok(out)
     }
 
+    async fn list_active_tasks(&self) -> StoreResult<Vec<domain::Task>> {
+        let st = self.state.read().unwrap();
+        let mut out: Vec<_> = st
+            .tasks
+            .values()
+            .filter(|t| !domain::is_terminal_task_status(&t.status))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(out)
+    }
+
     async fn list_tasks_page(
         &self,
         query: &domain::TaskPageQuery,
@@ -1311,7 +1323,7 @@ impl Store for MemoryStore {
         task_id: &str,
         batch_id: &str,
         input: &domain::BatchSettleInput,
-    ) -> StoreResult<(domain::BatchSettleResult, Vec<domain::CaseResult>)> {
+    ) -> StoreResult<(domain::BatchSettleResult, domain::TaskCaseSummary)> {
         let mut st = self.state.write().unwrap();
         if !st.tasks.contains_key(task_id) {
             return Err(StoreError::NotFound);
@@ -1380,7 +1392,7 @@ impl Store for MemoryStore {
             bucket.insert(c.case_id.clone(), c);
         }
 
-        let all: Vec<_> = bucket.values().cloned().collect();
+        let summary = summarize_case_iter(bucket.values());
         Ok((
             domain::BatchSettleResult {
                 batch_id: batch_id.to_string(),
@@ -1388,7 +1400,7 @@ impl Store for MemoryStore {
                 requeued_cases: requeue_pending.len() as i32,
                 completed_cases: completed.len() as i32,
             },
-            all,
+            summary,
         ))
     }
 
@@ -1457,7 +1469,7 @@ impl Store for MemoryStore {
         &self,
         task_id: &str,
         items: &[domain::CaseResult],
-    ) -> StoreResult<(usize, usize, Vec<domain::CaseResult>)> {
+    ) -> StoreResult<(usize, usize, domain::TaskCaseSummary)> {
         let mut st = self.state.write().unwrap();
         if !st.tasks.contains_key(task_id) {
             return Err(StoreError::NotFound);
@@ -1533,12 +1545,21 @@ impl Store for MemoryStore {
             .entry(task_id.to_string())
             .or_default()
             .extend(new_ids);
-        let all: Vec<_> = st
+        let summary = st
             .cases
             .get(task_id)
-            .map(|b| b.values().cloned().collect())
+            .map(|b| summarize_case_iter(b.values()))
             .unwrap_or_default();
-        Ok((upserted, ignored, all))
+        Ok((upserted, ignored, summary))
+    }
+
+    async fn summarize_task_cases(&self, task_id: &str) -> StoreResult<domain::TaskCaseSummary> {
+        let st = self.state.read().unwrap();
+        Ok(st
+            .cases
+            .get(task_id)
+            .map(|b| summarize_case_iter(b.values()))
+            .unwrap_or_default())
     }
 
     async fn list_cases_by_task(&self, task_id: &str) -> StoreResult<Vec<domain::CaseResult>> {
@@ -1818,6 +1839,26 @@ impl Store for MemoryStore {
             has_more_before,
             machine_codes: machine_set.into_iter().collect(),
         })
+    }
+
+    async fn prune_expired_log_batches(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> StoreResult<u64> {
+        let mut st = self.state.write().unwrap();
+        let mut removed = 0u64;
+        for batches in st.logs_by_task.values_mut() {
+            let before_len = batches.len();
+            batches.retain(|b| {
+                b.items
+                    .last()
+                    .map(|i| i.timestamp >= before)
+                    .unwrap_or(true)
+            });
+            removed += (before_len - batches.len()) as u64;
+        }
+        st.logs_by_task.retain(|_, v| !v.is_empty());
+        Ok(removed)
     }
 
     // --- Git Credentials ---
@@ -2720,4 +2761,40 @@ impl Store for MemoryStore {
         items.truncate(lim);
         Ok(items)
     }
+}
+
+fn summarize_case_iter<'a, I>(iter: I) -> domain::TaskCaseSummary
+where
+    I: IntoIterator<Item = &'a domain::CaseResult>,
+{
+    let mut s = domain::TaskCaseSummary::default();
+    for c in iter {
+        s.total += 1;
+        match c.status.as_str() {
+            "passed" => {
+                s.passed += 1;
+                s.terminal += 1;
+            }
+            "failed" => {
+                s.failed += 1;
+                s.terminal += 1;
+            }
+            "error" => {
+                s.errored += 1;
+                s.terminal += 1;
+            }
+            "skipped" => {
+                s.skipped += 1;
+                s.terminal += 1;
+            }
+            "cancelled" => {
+                s.terminal += 1;
+            }
+            "pending" if c.lease_batch_id.is_empty() => {
+                s.unclaimed_pending += 1;
+            }
+            _ => {}
+        }
+    }
+    s
 }

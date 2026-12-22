@@ -7,6 +7,7 @@ use std::time::Duration;
 pub struct Config {
     pub server_addr: String,
     pub database_url: String,
+    pub db_max_connections: u32,
     pub open_api_base_url: String,
     pub public_base_url: String,
     pub web_dist_dir: String,
@@ -14,6 +15,7 @@ pub struct Config {
     pub report_dir: String,
     pub agent_release_dir: String,
     pub artifact_ttl_days: i32,
+    pub log_ttl_days: i32,
     pub heartbeat_timeout: Duration,
     pub secret_key: String,
     pub auth_enabled: bool,
@@ -67,13 +69,31 @@ impl Config {
             .parse::<u64>()
             .ok()
             .filter(|v| *v >= 3)
-            .unwrap_or(45);
+            .unwrap_or(60);
+
+        let db_max_connections = env_trimmed("TESTX_DB_MAX_CONNECTIONS")
+            .parse::<u32>()
+            .ok()
+            .map(|v| v.clamp(4, 256))
+            .unwrap_or(64);
 
         let ttl_days = env_trimmed("TESTX_ARTIFACT_TTL_DAYS")
             .parse::<i32>()
             .ok()
             .filter(|v| *v >= 1)
             .unwrap_or(30);
+
+        let log_ttl_days = {
+            let raw = env_trimmed("TESTX_LOG_TTL_DAYS");
+            if raw.is_empty() {
+                ttl_days
+            } else {
+                raw.parse::<i32>()
+                    .ok()
+                    .filter(|v| *v >= 0)
+                    .unwrap_or(ttl_days)
+            }
+        };
 
         let mut web_dist = env_trimmed("TESTX_WEB_DIST_DIR");
         if web_dist.is_empty() {
@@ -163,6 +183,7 @@ impl Config {
         Self {
             server_addr: addr,
             database_url: env_trimmed("TESTX_DATABASE_URL"),
+            db_max_connections,
             open_api_base_url: open_base.trim_end_matches('/').to_string(),
             public_base_url: public_base.trim_end_matches('/').to_string(),
             web_dist_dir: web_dist,
@@ -170,6 +191,7 @@ impl Config {
             report_dir,
             agent_release_dir,
             artifact_ttl_days: ttl_days,
+            log_ttl_days,
             heartbeat_timeout: Duration::from_secs(hb_timeout_secs),
             secret_key,
             auth_enabled,

@@ -684,3 +684,202 @@ async fn test_http_gzip_etag_304_and_rbac_cache_invalidation() {
         .await;
     assert_eq!(blocked_resp.status().as_u16(), 401);
 }
+
+/// 6. 验证高并发热点路径优化：仅查活跃任务、用例 SQL/内存计数摘要、日志 TTL 清理、空闲机器重复心跳不反复唤醒调度器。
+#[tokio::test]
+async fn test_high_concurrency_active_tasks_case_summary_log_prune_and_heartbeat_throttle() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let frameworks = Arc::new(FrameworkService::new(Arc::clone(&repo)));
+    frameworks.ensure_default_frameworks().await.unwrap();
+
+    let proj = repo
+        .create_project(domain::Project {
+            id: "proj-hc".into(),
+            name: "HighConcurrencyProj".into(),
+            framework_name: "pytest".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. list_active_tasks 应严格过滤全部终态，仅返回活跃任务
+    let statuses = [
+        ("t-q", "queued"),
+        ("t-c", "collecting"),
+        ("t-r", "running"),
+        ("t-a", "aggregating"),
+        ("t-ok", "completed"),
+        ("t-fail", "failed"),
+        ("t-err", "error"),
+        ("t-can", "cancelled"),
+        ("t-to", "timeout"),
+    ];
+    for (id, st) in statuses {
+        repo.create_task(domain::Task {
+            id: id.into(),
+            name: id.into(),
+            project_id: proj.id.clone(),
+            framework_name: "pytest".into(),
+            status: st.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    let active = repo.list_active_tasks().await.unwrap();
+    let mut active_ids: Vec<String> = active.into_iter().map(|t| t.id).collect();
+    active_ids.sort();
+    assert_eq!(active_ids, vec!["t-a", "t-c", "t-q", "t-r"]);
+
+    // 2. summarize_task_cases 与 batch_upsert_cases 返回的摘要应准确统计各态及未认领 pending
+    let cases = vec![
+        domain::CaseResult {
+            case_id: "c1".into(),
+            case_key: "k1".into(),
+            status: "passed".into(),
+            ..Default::default()
+        },
+        domain::CaseResult {
+            case_id: "c2".into(),
+            case_key: "k2".into(),
+            status: "failed".into(),
+            ..Default::default()
+        },
+        domain::CaseResult {
+            case_id: "c3".into(),
+            case_key: "k3".into(),
+            status: "error".into(),
+            ..Default::default()
+        },
+        domain::CaseResult {
+            case_id: "c4".into(),
+            case_key: "k4".into(),
+            status: "skipped".into(),
+            ..Default::default()
+        },
+        domain::CaseResult {
+            case_id: "c5".into(),
+            case_key: "k5".into(),
+            status: "cancelled".into(),
+            ..Default::default()
+        },
+        domain::CaseResult {
+            case_id: "c6".into(),
+            case_key: "k6".into(),
+            status: "pending".into(),
+            lease_batch_id: "batch-1".into(),
+            ..Default::default()
+        },
+        domain::CaseResult {
+            case_id: "c7".into(),
+            case_key: "k7".into(),
+            status: "pending".into(),
+            ..Default::default()
+        },
+    ];
+    let (upserted, ignored, upsert_summary) = repo.batch_upsert_cases("t-r", &cases).await.unwrap();
+    assert_eq!(upserted, 7);
+    assert_eq!(ignored, 0);
+    let direct_summary = repo.summarize_task_cases("t-r").await.unwrap();
+    assert_eq!(upsert_summary, direct_summary);
+    assert_eq!(direct_summary.total, 7);
+    assert_eq!(direct_summary.passed, 1);
+    assert_eq!(direct_summary.failed, 1);
+    assert_eq!(direct_summary.errored, 1);
+    assert_eq!(direct_summary.skipped, 1);
+    assert_eq!(direct_summary.terminal, 5);
+    assert_eq!(direct_summary.unclaimed_pending, 1);
+    assert_eq!(direct_summary.progress(), 71);
+    assert!(!direct_summary.all_terminal());
+
+    // 3. prune_expired_log_batches 仅清理过期日志，保留近期日志
+    let now = Utc::now();
+    repo.append_log_batch(domain::LogBatch {
+        task_id: "t-ok".into(),
+        execution_id: "exec-old".into(),
+        machine_code: "m1".into(),
+        session_id: "sess-old".into(),
+        items: vec![domain::LogItem {
+            sequence: 1,
+            stream: "stdout".into(),
+            content: "old line".into(),
+            timestamp: now - chrono::Duration::days(40),
+        }],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.append_log_batch(domain::LogBatch {
+        task_id: "t-r".into(),
+        execution_id: "exec-new".into(),
+        machine_code: "m1".into(),
+        session_id: "sess-new".into(),
+        items: vec![domain::LogItem {
+            sequence: 1,
+            stream: "stdout".into(),
+            content: "fresh line".into(),
+            timestamp: now - chrono::Duration::hours(2),
+        }],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let pruned = repo
+        .prune_expired_log_batches(now - chrono::Duration::days(30))
+        .await
+        .unwrap();
+    assert_eq!(pruned, 1);
+    assert!(repo.list_logs_by_task("t-ok").await.unwrap().is_empty());
+    assert_eq!(repo.list_logs_by_task("t-r").await.unwrap().len(), 1);
+
+    // 4. 已在线空闲机器的周期心跳不应重复唤醒调度器，但从 busy -> idle 时应立即唤醒
+    let bridge = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    let dispatcher = Arc::new(testx::service::Dispatcher::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+        "http://127.0.0.1:18090/api/v1/open",
+        Duration::from_secs(60),
+    ));
+    bridge.set_dispatcher(Arc::clone(&dispatcher));
+    let wake = dispatcher.wake_handle();
+
+    let make_hb = |exec_status: &str| domain::Machine {
+        machine_code: "m-throttle".into(),
+        hostname: "host-throttle".into(),
+        os_type: "windows".into(),
+        arch: "amd64".into(),
+        advertise_host: "127.0.0.1".into(),
+        api_port: 19700,
+        execution_status: exec_status.into(),
+        ..Default::default()
+    };
+
+    // 首次心跳上线 -> 唤醒一次
+    bridge.machine_heartbeat(make_hb("idle")).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), wake.notified())
+            .await
+            .is_ok(),
+        "first online idle heartbeat should wake dispatcher"
+    );
+
+    // 持续在线空闲周期心跳 -> 不再触发冗余唤醒
+    bridge.machine_heartbeat(make_hb("idle")).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), wake.notified())
+            .await
+            .is_err(),
+        "repeated online+idle heartbeat should NOT spuriously wake dispatcher"
+    );
+
+    // 进入 busy 后再恢复 idle -> 立即唤醒
+    bridge.machine_heartbeat(make_hb("busy")).await.unwrap();
+    bridge.machine_heartbeat(make_hb("idle")).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), wake.notified())
+            .await
+            .is_ok(),
+        "busy -> idle transition should immediately wake dispatcher"
+    );
+}

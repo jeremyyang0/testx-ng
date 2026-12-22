@@ -29,9 +29,19 @@ pub struct PostgresStore {
 
 impl PostgresStore {
     pub async fn connect(database_url: &str, shard_dir: &str) -> StoreResult<Self> {
+        Self::connect_with_pool_size(database_url, shard_dir, 64).await
+    }
+
+    pub async fn connect_with_pool_size(
+        database_url: &str,
+        shard_dir: &str,
+        max_connections: u32,
+    ) -> StoreResult<Self> {
+        let max_conns = max_connections.clamp(4, 256);
+        let min_conns = (max_conns / 8).clamp(2, 16);
         let pool = PgPoolOptions::new()
-            .max_connections(32)
-            .min_connections(2)
+            .max_connections(max_conns)
+            .min_connections(min_conns)
             .idle_timeout(Duration::from_secs(300))
             .acquire_timeout(Duration::from_secs(10))
             .connect(database_url)
@@ -1186,6 +1196,17 @@ impl Store for PostgresStore {
         rows.iter().map(scan_task_row).collect()
     }
 
+    async fn list_active_tasks(&self) -> StoreResult<Vec<domain::Task>> {
+        let sql = format!(
+            "SELECT {TASK_SELECT_COLUMNS} FROM tasks WHERE status NOT IN ('completed', 'failed', 'error', 'cancelled', 'timeout') ORDER BY created_at DESC"
+        );
+        let rows = sqlx::query(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(scan_task_row).collect()
+    }
+
     async fn list_tasks_page(
         &self,
         query: &domain::TaskPageQuery,
@@ -1539,7 +1560,7 @@ impl Store for PostgresStore {
         task_id: &str,
         batch_id: &str,
         input: &domain::BatchSettleInput,
-    ) -> StoreResult<(domain::BatchSettleResult, Vec<domain::CaseResult>)> {
+    ) -> StoreResult<(domain::BatchSettleResult, domain::TaskCaseSummary)> {
         let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
         let rows = sqlx::query(
             r#"
@@ -1634,7 +1655,7 @@ impl Store for PostgresStore {
         }
 
         tx.commit().await.map_err(map_pg_err)?;
-        let all = self.list_cases_by_task(task_id).await?;
+        let summary = self.summarize_task_cases(task_id).await?;
         Ok((
             domain::BatchSettleResult {
                 batch_id: batch_id.to_string(),
@@ -1642,7 +1663,7 @@ impl Store for PostgresStore {
                 requeued_cases: requeue_pending.len() as i32,
                 completed_cases: completed.len() as i32,
             },
-            all,
+            summary,
         ))
     }
 
@@ -1695,7 +1716,7 @@ impl Store for PostgresStore {
         &self,
         task_id: &str,
         items: &[domain::CaseResult],
-    ) -> StoreResult<(usize, usize, Vec<domain::CaseResult>)> {
+    ) -> StoreResult<(usize, usize, domain::TaskCaseSummary)> {
         let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
         let mut upserted = 0usize;
         let mut ignored = 0usize;
@@ -1761,8 +1782,41 @@ impl Store for PostgresStore {
             upserted += 1;
         }
         tx.commit().await.map_err(map_pg_err)?;
-        let all = self.list_cases_by_task(task_id).await?;
-        Ok((upserted, ignored, all))
+        let summary = self.summarize_task_cases(task_id).await?;
+        Ok((upserted, ignored, summary))
+    }
+
+    async fn summarize_task_cases(&self, task_id: &str) -> StoreResult<domain::TaskCaseSummary> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                COUNT(*)::BIGINT AS total,
+                COUNT(*) FILTER (WHERE status = 'passed')::BIGINT AS passed,
+                COUNT(*) FILTER (WHERE status = 'failed')::BIGINT AS failed,
+                COUNT(*) FILTER (WHERE status = 'error')::BIGINT AS errored,
+                COUNT(*) FILTER (WHERE status = 'skipped')::BIGINT AS skipped,
+                COUNT(*) FILTER (WHERE status IN ('passed', 'failed', 'error', 'skipped', 'cancelled'))::BIGINT AS terminal,
+                COUNT(*) FILTER (WHERE status = 'pending' AND COALESCE(lease_batch_id, '') = '')::BIGINT AS unclaimed_pending
+            FROM task_cases
+            WHERE task_id = $1
+            "#,
+        )
+        .bind(task_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+
+        Ok(domain::TaskCaseSummary {
+            total: row.try_get::<i64, _>("total").map_err(map_pg_err)? as i32,
+            passed: row.try_get::<i64, _>("passed").map_err(map_pg_err)? as i32,
+            failed: row.try_get::<i64, _>("failed").map_err(map_pg_err)? as i32,
+            errored: row.try_get::<i64, _>("errored").map_err(map_pg_err)? as i32,
+            skipped: row.try_get::<i64, _>("skipped").map_err(map_pg_err)? as i32,
+            terminal: row.try_get::<i64, _>("terminal").map_err(map_pg_err)? as i32,
+            unclaimed_pending: row
+                .try_get::<i64, _>("unclaimed_pending")
+                .map_err(map_pg_err)? as i32,
+        })
     }
 
     async fn list_cases_by_task(&self, task_id: &str) -> StoreResult<Vec<domain::CaseResult>> {
@@ -2097,6 +2151,40 @@ impl Store for PostgresStore {
         query: &domain::LogQuery,
     ) -> StoreResult<domain::LogPageResult> {
         self.pg_query_logs_by_task(task_id, query).await
+    }
+
+    async fn prune_expired_log_batches(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> StoreResult<u64> {
+        const CHUNK_SIZE: i64 = 10_000;
+        const MAX_CHUNKS_PER_RUN: usize = 50;
+        let mut total_deleted = 0u64;
+        for _ in 0..MAX_CHUNKS_PER_RUN {
+            let res = sqlx::query(
+                r#"
+                DELETE FROM execution_log_batches
+                WHERE id IN (
+                    SELECT id FROM execution_log_batches
+                    WHERE created_at < $1
+                    ORDER BY created_at ASC
+                    LIMIT $2
+                )
+                "#,
+            )
+            .bind(before)
+            .bind(CHUNK_SIZE)
+            .execute(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
+            let deleted = res.rows_affected();
+            total_deleted += deleted;
+            if deleted < CHUNK_SIZE as u64 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(total_deleted)
     }
 
     // --- Git Credentials ---

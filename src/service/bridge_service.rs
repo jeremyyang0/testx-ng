@@ -1028,9 +1028,12 @@ impl BridgeService {
         m.mac_addresses = macs;
 
         let mut preserve_deleting = false;
+        let mut was_online_idle = false;
         if let Ok(existing) = self.repo.get_machine(&m.machine_code).await {
             self.validate_incoming_machine_identity(&existing, &m, now)
                 .await?;
+            was_online_idle =
+                existing.agent_status == "online" && existing.execution_status == "idle";
             preserve_deleting = existing.execution_status == "deleting";
             merge_existing_machine_fields(&mut m, &existing, true);
             if preserve_deleting {
@@ -1063,12 +1066,18 @@ impl BridgeService {
             }
         }
         let mut updated = self.repo.upsert_machine(m).await?;
-        if !updated.is_hci_managed() && !preserve_deleting && self.try_claim_hci_clone(&updated.machine_code).await {
+        let mut claimed_clone = false;
+        if !updated.is_hci_managed()
+            && !preserve_deleting
+            && self.try_claim_hci_clone(&updated.machine_code).await
+        {
+            claimed_clone = true;
             if let Ok(reloaded) = self.repo.get_machine(&updated.machine_code).await {
                 updated = reloaded;
             }
         }
-        if updated.execution_status == "idle" {
+        // 仅在机器新上线、状态转为 idle 或刚完成克隆认领时主动唤醒调度器，避免数百台空闲机周期心跳引发高频空转
+        if updated.execution_status == "idle" && (!was_online_idle || claimed_clone) {
             self.notify_dispatcher();
         }
         Ok((updated, Vec::new()))
@@ -1611,19 +1620,9 @@ impl BridgeService {
                         } else {
                             // 报告合并失败不算任务失败：始终按用例统计收敛为 completed + passed/failed
                             let (total, passed, failed, errored, skipped) =
-                                match self.repo.list_cases_by_task(&task.id).await {
-                                    Ok(cases) if !cases.is_empty() => {
-                                        let (mut p, mut f, mut e, mut s) = (0, 0, 0, 0);
-                                        for c in &cases {
-                                            match c.status.as_str() {
-                                                "passed" => p += 1,
-                                                "failed" => f += 1,
-                                                "error" => e += 1,
-                                                "skipped" => s += 1,
-                                                _ => {}
-                                            }
-                                        }
-                                        (cases.len() as i32, p, f, e, s)
+                                match self.repo.summarize_task_cases(&task.id).await {
+                                    Ok(s) if s.total > 0 => {
+                                        (s.total, s.passed, s.failed, s.errored, s.skipped)
                                     }
                                     _ => (
                                         task.total_cases,

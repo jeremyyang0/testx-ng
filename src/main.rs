@@ -31,9 +31,18 @@ async fn main() {
     let cfg = Config::load_from_env();
 
     let repo: Arc<dyn Store> = if !cfg.database_url.is_empty() {
-        match PostgresStore::connect(&cfg.database_url, &cfg.shard_dir).await {
+        match PostgresStore::connect_with_pool_size(
+            &cfg.database_url,
+            &cfg.shard_dir,
+            cfg.db_max_connections,
+        )
+        .await
+        {
             Ok(pg) => {
-                info!("已连接 PostgreSQL 存储并完成数据库迁移");
+                info!(
+                    db_max_connections = cfg.db_max_connections,
+                    "已连接 PostgreSQL 存储并完成数据库迁移"
+                );
                 Arc::new(pg)
             }
             Err(err) => {
@@ -165,6 +174,33 @@ async fn main() {
     tokio::spawn(Arc::clone(&dispatcher).run(cancel.clone()));
     tokio::spawn(Arc::clone(&template_svc).run_cron_loop(cancel.clone()));
     tokio::spawn(Arc::clone(&report_storage).run_ttl_cleaner(cancel.clone(), cfg.artifact_ttl_days));
+    if cfg.log_ttl_days > 0 {
+        let log_repo = Arc::clone(&repo);
+        let log_cancel = cancel.clone();
+        let log_ttl_days = cfg.log_ttl_days;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3600));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = log_cancel.cancelled() => return,
+                    _ = ticker.tick() => {
+                        let cutoff = chrono::Utc::now() - chrono::Duration::days(log_ttl_days as i64);
+                        match log_repo.prune_expired_log_batches(cutoff).await {
+                            Ok(deleted) if deleted > 0 => {
+                                info!(deleted, log_ttl_days, "已按 TTL 分批清理过期执行日志批次");
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(error = %err, log_ttl_days, "清理过期执行日志批次失败");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
     if cfg.hci_enabled {
         let orch = hci_svc.orchestrator();
         let orch_cancel = cancel.clone();
@@ -216,8 +252,11 @@ async fn main() {
         open_api_base_url = %cfg.open_api_base_url,
         public_base_url = %cfg.public_base_url,
         auth_enabled = cfg.auth_enabled,
+        db_max_connections = cfg.db_max_connections,
+        heartbeat_timeout_secs = cfg.heartbeat_timeout.as_secs(),
         report_dir = %cfg.report_dir,
         artifact_ttl_days = cfg.artifact_ttl_days,
+        log_ttl_days = cfg.log_ttl_days,
         web_ui = %format!("{display_base}/"),
         docs = %format!("{display_base}/docs"),
         "TestX NG 执行内核已启动"
