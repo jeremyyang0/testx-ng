@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::domain;
 use crate::hci::{
-    build_provider, option_bool, option_string, CloneService, ClusterConfig, Provider,
-    ReconcileClonePlanItem, ReconcileReclaimPlanItem, VMInfo,
+    build_provider, normalize_power_state, option_bool, option_string, CloneService, ClusterConfig,
+    Provider, ReconcileClonePlanItem, ReconcileReclaimPlanItem, VMInfo,
 };
 use crate::serde_helpers::deserialize_null_default;
 use crate::store::{Store, StoreError};
@@ -81,6 +81,9 @@ pub struct SyncResult {
     pub mac_mismatches: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<domain::HCICapacitySnapshot>,
+    /// 本次同步在超融合实盘确认处于开机状态的 VM ID 集合（仅内部编排使用，避免重复扣减已开机未认领克隆机算力）。
+    #[serde(skip)]
+    pub running_vm_ids: HashSet<String>,
 }
 
 /// 一次编排（或 Dry-Run 预览）计划执行的单台虚拟机动作。
@@ -158,18 +161,20 @@ impl Orchestrator {
         } else {
             interval
         };
+        let wake = Arc::new(Notify::new());
         let clone_service = Arc::new(CloneService::new(
             Arc::clone(&repo),
             Arc::clone(&load_config),
             alerts.clone(),
         ));
+        clone_service.set_hci_wake(Arc::clone(&wake));
         Self {
             repo,
             load_config,
             alerts,
             clone_service,
             interval,
-            wake: Arc::new(Notify::new()),
+            wake,
             reconcile_mu: Mutex::new(()),
             dispatch_wake: StdRwLock::new(None),
         }
@@ -315,7 +320,7 @@ impl Orchestrator {
         auto_bind: bool,
         explicit_policy: Option<&str>,
     ) -> Result<SyncResult> {
-        let mut cluster = self.repo.get_hci_cluster(cluster_id).await?;
+        let cluster = self.repo.get_hci_cluster(cluster_id).await?;
         let prov = self.build_provider(&cluster)?;
 
         let now = Utc::now();
@@ -323,25 +328,34 @@ impl Orchestrator {
         let vms = match prov.list_vms().await {
             Ok(v) => v,
             Err(err) => {
-                cluster.last_error = err.to_string();
-                let _ = self.repo.update_hci_cluster(cluster).await;
+                let _ = self
+                    .repo
+                    .update_hci_cluster_sync_state(cluster_id, None, false, None, err.to_string())
+                    .await;
                 return Err(anyhow!("{err}"));
             }
         };
 
-        let mut cap_opt = None;
-        match &cap_res {
-            Ok(snap) => {
-                cluster.last_capacity_snapshot = Some(snap.clone());
-                cluster.last_error.clear();
-                cap_opt = Some(snap.clone());
-            }
-            Err(err) => {
-                cluster.last_error = format!("采集集群容量告警: {err}");
-            }
-        }
-        cluster.last_synced_at = Some(now);
-        let _ = self.repo.update_hci_cluster(cluster.clone()).await;
+        let (cap_opt, sync_err) = match &cap_res {
+            Ok(snap) => (Some(snap.clone()), String::new()),
+            Err(err) => (None, format!("采集集群容量告警: {err}")),
+        };
+        let _ = self
+            .repo
+            .update_hci_cluster_sync_state(
+                cluster_id,
+                cap_opt.clone(),
+                cap_opt.is_some(),
+                Some(now),
+                sync_err,
+            )
+            .await;
+
+        let running_vm_ids: HashSet<String> = vms
+            .iter()
+            .filter(|v| normalize_power_state(&v.power_state) == domain::HCI_POWER_RUNNING)
+            .map(|v| v.vm_id.clone())
+            .collect();
 
         let mut res = SyncResult {
             cluster_id: cluster.id.clone(),
@@ -354,6 +368,7 @@ impl Orchestrator {
             missing_vm_codes: Vec::new(),
             mac_mismatches: Vec::new(),
             capacity: cap_opt,
+            running_vm_ids,
         };
 
         let mut vm_by_id: HashMap<String, VMInfo> = HashMap::with_capacity(vms.len());
@@ -779,19 +794,19 @@ impl Orchestrator {
             ..Default::default()
         };
 
-        let cap_snap = if !dry_run {
+        let (cap_snap, synced_running_vm_ids) = if !dry_run {
             let sync_res = self.sync_cluster_locked(cluster_id, false, None).await?;
             preview.deleted_machines = sync_res.deleted_machines;
             if let Ok(refreshed) = self.repo.get_hci_cluster(cluster_id).await {
                 cluster = refreshed;
             }
-            sync_res.capacity
+            (sync_res.capacity, sync_res.running_vm_ids)
         } else {
             let live = match self.build_provider(&cluster) {
                 Ok(prov) => prov.get_capacity().await.ok(),
                 Err(_) => None,
             };
-            live.or_else(|| cluster.last_capacity_snapshot.clone())
+            (live.or_else(|| cluster.last_capacity_snapshot.clone()), HashSet::new())
         };
         preview.capacity = cap_snap.clone();
 
@@ -894,26 +909,24 @@ impl Orchestrator {
             cluster_machines.push(m);
         }
 
-        let mut eff_free_vcpu = 100_000;
-        let mut eff_free_mem_mb = 100_000_000;
+        let mut phys_free_vcpu = 100_000;
+        let mut phys_free_mem_mb = 100_000_000;
         if let Some(ref snap) = cap_snap {
-            eff_free_vcpu = (snap.available_vcpu - cluster.min_free_vcpu_reserve - booting_vcpu).max(0);
-            eff_free_mem_mb =
+            phys_free_vcpu = (snap.available_vcpu - cluster.min_free_vcpu_reserve - booting_vcpu).max(0);
+            phys_free_mem_mb =
                 (snap.available_memory_mb - cluster.min_free_memory_mb_reserve - booting_mem_mb)
                     .max(0);
         }
-        if let Some(budget) = cluster.max_vcpu_budget {
-            if budget > 0 {
-                let left = (budget - running_managed_vcpu - booting_vcpu).max(0);
-                eff_free_vcpu = eff_free_vcpu.min(left);
-            }
-        }
-        if let Some(budget) = cluster.max_memory_mb_budget {
-            if budget > 0 {
-                let left = (budget - running_managed_mem_mb - booting_mem_mb).max(0);
-                eff_free_mem_mb = eff_free_mem_mb.min(left);
-            }
-        }
+        let mut budget_free_vcpu = match cluster.max_vcpu_budget {
+            Some(budget) if budget > 0 => (budget - running_managed_vcpu - booting_vcpu).max(0),
+            _ => 100_000,
+        };
+        let mut budget_free_mem_mb = match cluster.max_memory_mb_budget {
+            Some(budget) if budget > 0 => (budget - running_managed_mem_mb - booting_mem_mb).max(0),
+            _ => 100_000_000,
+        };
+        let mut eff_free_vcpu = phys_free_vcpu.min(budget_free_vcpu);
+        let mut eff_free_mem_mb = phys_free_mem_mb.min(budget_free_mem_mb);
         let mut eff_free_slots = match cluster.max_running_vms {
             Some(cap) if cap > 0 => (cap - running_managed_count - booting_count).max(0),
             _ => 10_000,
@@ -1068,8 +1081,12 @@ impl Orchestrator {
                 });
                 planned_boot_codes.insert(m.machine_code.clone());
                 booting_count += 1;
-                eff_free_vcpu = (eff_free_vcpu - need_vcpu).max(0);
-                eff_free_mem_mb = (eff_free_mem_mb - need_mem).max(0);
+                phys_free_vcpu = (phys_free_vcpu - need_vcpu).max(0);
+                phys_free_mem_mb = (phys_free_mem_mb - need_mem).max(0);
+                budget_free_vcpu = (budget_free_vcpu - need_vcpu).max(0);
+                budget_free_mem_mb = (budget_free_mem_mb - need_mem).max(0);
+                eff_free_vcpu = phys_free_vcpu.min(budget_free_vcpu);
+                eff_free_mem_mb = phys_free_mem_mb.min(budget_free_mem_mb);
                 eff_free_slots = (eff_free_slots - 1).max(0);
                 remaining -= 1;
 
@@ -1093,15 +1110,22 @@ impl Orchestrator {
 
         // 3. 存量关机机唤醒后仍有缺口 → 按启用自动扩容的模板规划动态克隆
         if !unfulfilled_demands.is_empty() {
+            let clone_cap = crate::hci::AutoCloneCapacity {
+                phys_free_vcpu,
+                phys_free_mem: phys_free_mem_mb,
+                budget_free_vcpu,
+                budget_free_mem: budget_free_mem_mb,
+                budget_free_slots: eff_free_slots,
+                running_vm_ids: synced_running_vm_ids,
+                has_live_running_vm_ids: !dry_run,
+            };
             if let Ok((clones, clone_blocks, new_vcpu, new_mem, _new_slots)) = self
                 .clone_service
                 .plan_auto_clones(
                     &cluster,
                     &unfulfilled_demands,
                     &cluster_machines,
-                    eff_free_vcpu,
-                    eff_free_mem_mb,
-                    eff_free_slots,
+                    clone_cap,
                     cpu_overheated,
                     dry_run,
                 )

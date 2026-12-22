@@ -2302,3 +2302,354 @@ async fn test_deleting_machine_status_blocks_task_dispatch_and_survives_heartbea
         "failed deletion must restore machine out of deleting status"
     );
 }
+
+#[tokio::test]
+async fn test_hci_cluster_budget_update_not_clobbered_by_sync_and_validates_bounds() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "budget-test-secret",
+        None,
+        Duration::from_secs(60),
+    ));
+
+    let base_url = "mock://hci-budget-guardrails-01";
+    let mut opts = BTreeMap::new();
+    opts.insert("mock_total_vcpu".into(), json!(256));
+    opts.insert("mock_total_memory_mb".into(), json!(524288));
+
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "预算持久化测试集群".into(),
+            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+            base_url: base_url.into(),
+            provider_options: Some(opts),
+            enabled: Some(true),
+            auto_schedule_enabled: Some(true),
+            max_vcpu_budget: Some(32),
+            max_memory_mb_budget: Some(65536),
+            max_running_vms: Some(8),
+            min_free_vcpu_reserve: Some(4),
+            min_free_memory_mb_reserve: Some(4096),
+            max_cpu_usage_percent: Some(85.0),
+            max_concurrent_booting: Some(3),
+            idle_shutdown_minutes: Some(10),
+            min_boot_hold_minutes: Some(5),
+            boot_timeout_seconds: Some(240),
+            graceful_shutdown_timeout_seconds: Some(90),
+            warm_standby_count: Some(0),
+            ..Default::default()
+        })
+        .await
+        .expect("create cluster");
+
+    // 1. 修改全部算力预算与护栏（含 max_cpu_usage_percent=0 关闭熔断、idle_shutdown_minutes=0 关闭空闲回收）
+    let updated = hci_svc
+        .update_cluster(
+            &cluster.id,
+            HCIClusterUpsertInput {
+                name: cluster.name.clone(),
+                provider_type: domain::HCI_PROVIDER_MOCK.into(),
+                base_url: base_url.into(),
+                enabled: Some(true),
+                auto_schedule_enabled: Some(true),
+                max_vcpu_budget: Some(160),
+                max_memory_mb_budget: Some(327680),
+                max_running_vms: Some(50),
+                min_free_vcpu_reserve: Some(12),
+                min_free_memory_mb_reserve: Some(16384),
+                max_cpu_usage_percent: Some(0.0),
+                max_concurrent_booting: Some(10),
+                idle_shutdown_minutes: Some(0),
+                min_boot_hold_minutes: Some(15),
+                boot_timeout_seconds: Some(360),
+                graceful_shutdown_timeout_seconds: Some(120),
+                warm_standby_count: Some(4),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update cluster budgets");
+    assert_eq!(updated.max_vcpu_budget, Some(160));
+    assert_eq!(updated.max_cpu_usage_percent, 0.0);
+
+    // 2. 紧接着触发同步、测试连接、刷新容量及局部状态写回，确认绝不会覆盖刚刚保存的算力预算与护栏
+    let _ = hci_svc.sync_cluster(&cluster.id, false, None).await.unwrap();
+    let _ = hci_svc.test_cluster(&cluster.id).await.unwrap();
+    let _ = hci_svc.get_cluster_capacity(&cluster.id, true).await.unwrap();
+    repo.update_hci_cluster_sync_state(
+        &cluster.id,
+        None,
+        false,
+        Some(Utc::now()),
+        "simulated transient error".into(),
+    )
+    .await
+    .unwrap();
+
+    let reloaded = hci_svc.get_cluster(&cluster.id).await.unwrap();
+    assert_eq!(reloaded.max_vcpu_budget, Some(160));
+    assert_eq!(reloaded.max_memory_mb_budget, Some(327680));
+    assert_eq!(reloaded.max_running_vms, Some(50));
+    assert_eq!(reloaded.min_free_vcpu_reserve, 12);
+    assert_eq!(reloaded.min_free_memory_mb_reserve, 16384);
+    assert_eq!(reloaded.max_cpu_usage_percent, 0.0);
+    assert_eq!(reloaded.max_concurrent_booting, 10);
+    assert_eq!(reloaded.idle_shutdown_minutes, 0);
+    assert_eq!(reloaded.min_boot_hold_minutes, 15);
+    assert_eq!(reloaded.boot_timeout_seconds, 360);
+    assert_eq!(reloaded.graceful_shutdown_timeout_seconds, 120);
+    assert_eq!(reloaded.warm_standby_count, 4);
+    assert_eq!(reloaded.last_error, "simulated transient error");
+    assert!(reloaded.last_capacity_snapshot.is_some());
+
+    // 3. 非法护栏参数应明确返回错误，而非静默忽略导致刷新还原旧值
+    let bad = hci_svc
+        .update_cluster(
+            &cluster.id,
+            HCIClusterUpsertInput {
+                name: cluster.name.clone(),
+                provider_type: domain::HCI_PROVIDER_MOCK.into(),
+                base_url: base_url.into(),
+                boot_timeout_seconds: Some(5),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(bad.is_err(), "boot_timeout_seconds < 30 must return error");
+}
+
+#[tokio::test]
+async fn test_auto_clone_maintains_full_concurrency_window_across_rounds() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let fw_svc = testx::service::FrameworkService::new(Arc::clone(&repo));
+    fw_svc.ensure_default_frameworks().await.unwrap();
+
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "full-window-clone-secret",
+        None,
+        Duration::from_secs(60),
+    ));
+
+    let base_url = "mock://hci-full-concurrency-window-01";
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-src-win10".into(),
+            name: "win10-template".into(),
+            power_state: domain::HCI_POWER_STOPPED.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            mac_addresses: vec!["52:54:00:bb:00:01".into()],
+            ..Default::default()
+        },
+    );
+
+    let mut opts = BTreeMap::new();
+    opts.insert("mock_total_vcpu".into(), json!(200));
+    opts.insert("mock_total_memory_mb".into(), json!(409600));
+
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "满额并发克隆测试集群".into(),
+            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+            base_url: base_url.into(),
+            provider_options: Some(opts),
+            enabled: Some(true),
+            auto_schedule_enabled: Some(true),
+            min_free_vcpu_reserve: Some(4),
+            min_free_memory_mb_reserve: Some(4096),
+            ..Default::default()
+        })
+        .await
+        .expect("create cluster");
+
+    let proj = repo
+        .create_project(domain::Project {
+            id: "proj-full-win".into(),
+            name: "满额并发测试项目".into(),
+            framework_name: "pytest".into(),
+            support_distributed: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let tpl = hci_svc
+        .create_template(
+            &cluster.id,
+            testx::service::HCIVmTemplateUpsertInput {
+                name: "Win10并发克隆模板".into(),
+                source_vm_id: "vm-src-win10".into(),
+                os_type: "win10".into(),
+                clone_type: "link".into(),
+                name_prefix: "win10-auto".into(),
+                project_ids: Some(vec![proj.id.clone()]),
+                default_vcpu: Some(4),
+                default_memory_mb: Some(8192),
+                enabled: Some(true),
+                auto_scale_enabled: Some(true),
+                max_cloned_vms: Some(40),
+                max_concurrent_cloning: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create template");
+
+    // 需求 25 台执行机，模板并发克隆上限 = 10
+    let task = repo
+        .create_task(domain::Task {
+            id: "task-25-parallel".into(),
+            name: "25并发动态扩容任务".into(),
+            project_id: proj.id.clone(),
+            framework_name: "pytest".into(),
+            status: "queued".into(),
+            parallelism: 25,
+            target_os_types: vec!["win10".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 第 1 轮：应一次规划满额 10 台并发克隆
+    let r1 = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    assert_eq!(r1.planned_clones.len(), 10, "round 1 must plan full 10 clones");
+    let r1_ids: Vec<String> = r1
+        .planned_clones
+        .iter()
+        .map(|c| c.operation_id.clone())
+        .collect();
+
+    // 等待第 1 轮 10 台全部完成阶段 1 克隆并进入 waiting_claim
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut ready = 0usize;
+        for oid in &r1_ids {
+            let op = repo.get_hci_clone_operation(oid).await.unwrap();
+            assert_ne!(op.status, "failed", "r1 op failed: {}", op.error_message);
+            if op.status == "waiting_claim" {
+                ready += 1;
+            }
+        }
+        if ready == 10 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "timeout waiting r1 waiting_claim");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // 模拟其中仅 2 台先上线认领（仍有 8 台停留在 waiting_claim 等待 Agent 启动）
+    for oid in r1_ids.iter().take(2) {
+        let op = repo.get_hci_clone_operation(oid).await.unwrap();
+        let mac = op.new_mac_addresses[0].clone();
+        let code = format!("m-claimed-{}", &oid[..8]);
+        repo.upsert_machine(domain::Machine {
+            machine_code: code.clone(),
+            hostname: op.target_vm_name.clone(),
+            os_type: "win10".into(),
+            agent_status: "online".into(),
+            execution_status: "idle".into(),
+            mac_address: mac.clone(),
+            mac_addresses: vec![mac],
+            last_heartbeat_at: Utc::now(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let claimed = hci_svc
+            .clone_service()
+            .claim_cloned_machine(&code)
+            .await
+            .unwrap();
+        assert!(claimed);
+    }
+
+    // 第 2 轮：旧实现因把 8 台 waiting_claim 算作“克隆中”，此处只能克隆 2 台；
+    // 修复后阶段 1 克隆槽位已全部释放，第 2 轮必须依然满额规划 10 台！
+    let r2 = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    assert_eq!(
+        r2.planned_clones.len(),
+        10,
+        "round 2 must plan FULL 10 clones even while 8 prior VMs are in waiting_claim; blocked={:?}",
+        r2.blocked_reasons
+    );
+    let r2_ids: Vec<String> = r2
+        .planned_clones
+        .iter()
+        .map(|c| c.operation_id.clone())
+        .collect();
+
+    // 等待第 2 轮 10 台进入 waiting_claim（此时已供 2 台已认领 + 18 台 waiting_claim = 20 台）
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut ready = 0usize;
+        for oid in &r2_ids {
+            let op = repo.get_hci_clone_operation(oid).await.unwrap();
+            assert_ne!(op.status, "failed", "r2 op failed: {}", op.error_message);
+            if op.status == "waiting_claim" {
+                ready += 1;
+            }
+        }
+        if ready == 10 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline2, "timeout waiting r2 waiting_claim");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // 第 3 轮：剩余缺口 = 25 - 20 = 5 台（若未正确扣减全部 18 台在途 waiting_claim 则会超克隆）
+    // 注意：此处将那 2 台已认领机器分配给任务，以模拟它们正在执行任务（否则它们处于空闲会被调度占用）
+    let r3 = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    // 2 台已认领在线机目前空闲尚未被 Dispatcher 分配，shortfall=25，扣减 18 台在途 = 7（不超过并发 10）
+    assert_eq!(r3.planned_clones.len(), 7);
+
+    // 模拟有 1 台处于阶段 1 cloning 时（源模板机锁被占），巡检不得穿插规划零星小批次
+    let r3_ids: Vec<String> = r3
+        .planned_clones
+        .iter()
+        .map(|c| c.operation_id.clone())
+        .collect();
+    let deadline3 = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut ready = 0usize;
+        for oid in &r3_ids {
+            let op = repo.get_hci_clone_operation(oid).await.unwrap();
+            if op.status == "waiting_claim" {
+                ready += 1;
+            }
+        }
+        if ready == r3_ids.len() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline3);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // 把任务并行度扩到 35，并手工插入 1 条同源模板的 cloning 操作，验证本轮不会碎片化补克隆
+    let mut t_more = repo.get_task(&task.id).await.unwrap();
+    t_more.parallelism = 35;
+    repo.update_task(t_more).await.unwrap();
+    repo.create_hci_clone_operation(domain::HCICloneOperation {
+        id: "op-stage1-busy-guard".into(),
+        cluster_id: cluster.id.clone(),
+        template_id: tpl.id.clone(),
+        action: "clone".into(),
+        status: "cloning".into(),
+        trigger_source: "auto_demand".into(),
+        trigger_task_id: task.id.clone(),
+        source_vm_id: "vm-src-win10".into(),
+        target_vm_name: "win10-auto-busy".into(),
+        target_vcpu: 4,
+        target_memory_mb: 8192,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let r4 = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    assert!(
+        r4.planned_clones.is_empty(),
+        "must NOT spawn fragmented mini-batch while source VM still has stage-1 cloning op in flight"
+    );
+}

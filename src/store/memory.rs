@@ -398,6 +398,27 @@ impl Store for MemoryStore {
         Ok(c)
     }
 
+    async fn update_hci_cluster_sync_state(
+        &self,
+        id: &str,
+        capacity_snapshot: Option<domain::HCICapacitySnapshot>,
+        update_capacity: bool,
+        last_synced_at: Option<chrono::DateTime<chrono::Utc>>,
+        last_error: String,
+    ) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        let entry = st.hci_clusters.get_mut(id).ok_or(StoreError::NotFound)?;
+        if update_capacity {
+            entry.last_capacity_snapshot = capacity_snapshot;
+        }
+        if let Some(ts) = last_synced_at {
+            entry.last_synced_at = Some(ts);
+        }
+        entry.last_error = last_error;
+        entry.updated_at = Utc::now();
+        Ok(())
+    }
+
     async fn get_hci_cluster(&self, id: &str) -> StoreResult<domain::HCICluster> {
         let st = self.state.read().unwrap();
         st.hci_clusters

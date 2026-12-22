@@ -625,6 +625,41 @@ impl PostgresStore {
         Ok(c)
     }
 
+    pub(crate) async fn pg_update_hci_cluster_sync_state(
+        &self,
+        id: &str,
+        capacity_snapshot: Option<domain::HCICapacitySnapshot>,
+        update_capacity: bool,
+        last_synced_at: Option<chrono::DateTime<chrono::Utc>>,
+        last_error: String,
+    ) -> StoreResult<()> {
+        let cap = capacity_snapshot
+            .as_ref()
+            .map(|s| Json(to_json_value(s)));
+        let res = sqlx::query(
+            r#"
+            UPDATE hci_clusters SET
+                last_capacity_snapshot = CASE WHEN $2 THEN $3 ELSE last_capacity_snapshot END,
+                last_synced_at = COALESCE($4, last_synced_at),
+                last_error = $5,
+                updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(update_capacity)
+        .bind(cap)
+        .bind(last_synced_at)
+        .bind(&last_error)
+        .execute(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn pg_get_hci_cluster(&self, id: &str) -> StoreResult<domain::HCICluster> {
         let sql = format!("SELECT {HCI_CLUSTER_SELECT_COLUMNS} FROM hci_clusters WHERE id = $1");
         let row = sqlx::query(&sql)

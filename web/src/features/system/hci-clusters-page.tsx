@@ -284,8 +284,18 @@ export default function HciClustersPage() {
       }
       return editing ? api.updateHCICluster(editing.id, payload) : api.createHCICluster(payload)
     },
-    onSuccess: () => {
+    onSuccess: (saved) => {
       toast.success(editing ? '超融合集群配置已更新' : '超融合集群已添加')
+      qc.setQueryData<HCICluster[]>(['hci-clusters'], (prev) => {
+        if (!prev) return [saved]
+        const idx = prev.findIndex((item) => item.id === saved.id)
+        if (idx >= 0) {
+          const next = [...prev]
+          next[idx] = saved
+          return next
+        }
+        return [saved, ...prev]
+      })
       setEditorOpen(false)
       void qc.invalidateQueries({ queryKey: ['hci-clusters'] })
     },

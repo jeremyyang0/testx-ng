@@ -35,6 +35,27 @@ const TEMPLATE_PRE_CLONE_OUTPUT_MAX_CHARS: usize = 8000;
 const TEMPLATE_PRE_CLONE_FAST_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const TEMPLATE_PRE_CLONE_SLOW_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// 处于克隆阶段 1（等待/执行模板机预命令/超融合存储克隆中）的状态。
+/// 一旦进入 `configuring` / `booting` / `waiting_claim`，存储克隆已完成且源模板机锁已释放，
+/// 不再占用 `max_concurrent_cloning` 并发窗口，避免后续轮次退化为按上线节奏零星补克隆。
+fn is_stage1_cloning_status(status: &str) -> bool {
+    matches!(status, "pending" | "preparing_template" | "cloning")
+}
+
+/// 传给自动克隆规划器的物理实盘与平台预算双口径余量快照。
+#[derive(Debug, Clone, Default)]
+pub struct AutoCloneCapacity {
+    pub phys_free_vcpu: i32,
+    pub phys_free_mem: i32,
+    pub budget_free_vcpu: i32,
+    pub budget_free_mem: i32,
+    pub budget_free_slots: i32,
+    /// 本轮同步在超融合实盘确认处于开机状态的 VM ID 集合，避免已开机 `waiting_claim` 克隆机被二次扣减物理余量。
+    pub running_vm_ids: HashSet<String>,
+    /// `running_vm_ids` 是否来自本轮实时同步（演练预览 `dry_run` 时为 `false`，按 `waiting_claim` 近似已开机）。
+    pub has_live_running_vm_ids: bool,
+}
+
 /// 集群动态克隆与改配核数/内存上限（单宿主机硬件上限 + 集群当前可配余量）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct CloneLimits {
@@ -183,6 +204,7 @@ pub struct CloneService {
     alerts: Option<Arc<dyn AlertRaiser>>,
     http_client: reqwest::Client,
     dispatch_wake: StdRwLock<Option<Arc<Notify>>>,
+    hci_wake: StdRwLock<Option<Arc<Notify>>>,
     task_pre_clone_locks: StdRwLock<HashMap<String, Arc<AsyncMutex<()>>>>,
     task_cancels: StdRwLock<HashMap<String, CancellationToken>>,
     source_vm_locks: StdRwLock<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -208,6 +230,7 @@ impl CloneService {
             alerts,
             http_client,
             dispatch_wake: StdRwLock::new(None),
+            hci_wake: StdRwLock::new(None),
             task_pre_clone_locks: StdRwLock::new(HashMap::new()),
             task_cancels: StdRwLock::new(HashMap::new()),
             source_vm_locks: StdRwLock::new(HashMap::new()),
@@ -221,8 +244,18 @@ impl CloneService {
         *self.dispatch_wake.write().unwrap() = Some(wake);
     }
 
+    pub fn set_hci_wake(&self, wake: Arc<Notify>) {
+        *self.hci_wake.write().unwrap() = Some(wake);
+    }
+
     fn notify_dispatcher(&self) {
         if let Some(w) = self.dispatch_wake.read().unwrap().as_ref() {
+            w.notify_one();
+        }
+    }
+
+    fn notify_hci(&self) {
+        if let Some(w) = self.hci_wake.read().unwrap().as_ref() {
             w.notify_one();
         }
     }
@@ -357,11 +390,16 @@ impl CloneService {
             .write()
             .unwrap()
             .insert(cluster.id.clone(), (Instant::now(), live.clone()));
-        let mut updated = cluster.clone();
-        updated.last_capacity_snapshot = Some(live.clone());
-        updated.last_synced_at = Some(Utc::now());
-        updated.last_error.clear();
-        let _ = self.repo.update_hci_cluster(updated).await;
+        let _ = self
+            .repo
+            .update_hci_cluster_sync_state(
+                &cluster.id,
+                Some(live.clone()),
+                true,
+                Some(Utc::now()),
+                String::new(),
+            )
+            .await;
         Ok(live)
     }
 
@@ -645,11 +683,28 @@ impl CloneService {
                 }
             })
             .sum();
+        // 已完成开机进入 waiting_claim 的克隆机已体现在超融合实盘 avail_vcpu/avail_mem 中，不再二次扣减物理余量
+        let unbooted_in_flight_vcpu: i32 = active_ops
+            .iter()
+            .filter(|op| op.status != "waiting_claim")
+            .map(|op| if op.target_vcpu > 0 { op.target_vcpu } else { 4 })
+            .sum();
+        let unbooted_in_flight_mem: i32 = active_ops
+            .iter()
+            .filter(|op| op.status != "waiting_claim")
+            .map(|op| {
+                if op.target_memory_mb > 0 {
+                    op.target_memory_mb
+                } else {
+                    8192
+                }
+            })
+            .sum();
 
         let mut cluster_free_vcpu =
-            (avail_vcpu - cluster.min_free_vcpu_reserve.max(0) - in_flight_clone_vcpu).max(0);
+            (avail_vcpu - cluster.min_free_vcpu_reserve.max(0) - unbooted_in_flight_vcpu).max(0);
         let mut cluster_free_mem =
-            (avail_mem - cluster.min_free_memory_mb_reserve.max(0) - in_flight_clone_mem).max(0);
+            (avail_mem - cluster.min_free_memory_mb_reserve.max(0) - unbooted_in_flight_mem).max(0);
 
         if let Some(budget) = cluster.max_vcpu_budget {
             if budget > 0 {
@@ -903,6 +958,14 @@ impl CloneService {
                 .iter()
                 .filter(|op| op.template_id == tpl.id && op.action == "clone")
                 .count();
+            let cloning_tpl_ops = active_ops
+                .iter()
+                .filter(|op| {
+                    op.template_id == tpl.id
+                        && op.action == "clone"
+                        && is_stage1_cloning_status(&op.status)
+                })
+                .count();
             let max_cloned = tpl.max_cloned_vms.max(1) as usize;
             let used_quota = existing_cloned + active_tpl_ops;
             let remaining_quota = max_cloned.saturating_sub(used_quota);
@@ -915,12 +978,12 @@ impl CloneService {
                 ));
             }
             let max_conc = tpl.max_concurrent_cloning.max(1) as usize;
-            let concurrent_free = max_conc.saturating_sub(active_tpl_ops);
+            let concurrent_free = max_conc.saturating_sub(cloning_tpl_ops);
             if target_count > concurrent_free {
                 return Err(anyhow!(
-                    "超出模板最大并发克隆限制（上限 {} 台，当前在途 {} 台，剩余并发槽位 {}）",
+                    "超出模板最大并发克隆限制（上限 {} 台，当前克隆中 {} 台，剩余并发槽位 {}）",
                     max_conc,
-                    active_tpl_ops,
+                    cloning_tpl_ops,
                     concurrent_free
                 ));
             }
@@ -1619,6 +1682,11 @@ impl CloneService {
             }
         } // 释放源模板机锁，后续批次可立刻开始阶段 1 克隆
         drop(_task_pre_clone_guard);
+
+        // 阶段 1 存储克隆已完成且所有操作已退出 cloning 状态：立即唤醒编排器，无缝接棒下一批满额并发克隆
+        if !phase2_items.is_empty() && aborted_phase1_targets.is_empty() {
+            self.notify_hci();
+        }
 
         // 若任务在阶段 1 克隆途中被取消/终止，释放模板机锁后立即批量彻底删除刚产出的克隆机（跳过阶段 2 开机）
         if !aborted_phase1_targets.is_empty() {
@@ -2832,6 +2900,7 @@ impl CloneService {
     async fn fail_clone_operations(&self, op_ids: &[String], error: &str) {
         let now = Utc::now();
         let err_msg: String = error.chars().take(4000).collect();
+        let mut changed = false;
         for oid in op_ids {
             if let Ok(mut op) = self.repo.get_hci_clone_operation(oid).await {
                 if !matches!(
@@ -2842,8 +2911,12 @@ impl CloneService {
                     op.completed_at = Some(now);
                     op.error_message = err_msg.clone();
                     let _ = self.repo.update_hci_clone_operation(op).await;
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            self.notify_hci();
         }
     }
 
@@ -4336,21 +4409,21 @@ impl CloneService {
         cluster: &domain::HCICluster,
         unfulfilled_demands: &[(domain::Task, i32)],
         cluster_machines: &[domain::Machine],
-        eff_free_vcpu: i32,
-        eff_free_mem: i32,
-        eff_free_slots: i32,
+        capacity: AutoCloneCapacity,
         cpu_overheated: bool,
         dry_run: bool,
     ) -> Result<(Vec<ReconcileClonePlanItem>, Vec<String>, i32, i32, i32)> {
         let mut planned_clones = Vec::new();
         let mut blocked_reasons = Vec::new();
+        let initial_eff_vcpu = capacity.phys_free_vcpu.min(capacity.budget_free_vcpu);
+        let initial_eff_mem = capacity.phys_free_mem.min(capacity.budget_free_mem);
         if unfulfilled_demands.is_empty() {
             return Ok((
                 planned_clones,
                 blocked_reasons,
-                eff_free_vcpu,
-                eff_free_mem,
-                eff_free_slots,
+                initial_eff_vcpu,
+                initial_eff_mem,
+                capacity.budget_free_slots,
             ));
         }
 
@@ -4366,9 +4439,9 @@ impl CloneService {
             return Ok((
                 planned_clones,
                 blocked_reasons,
-                eff_free_vcpu,
-                eff_free_mem,
-                eff_free_slots,
+                initial_eff_vcpu,
+                initial_eff_mem,
+                capacity.budget_free_slots,
             ));
         }
 
@@ -4412,13 +4485,25 @@ impl CloneService {
             }
         }
 
-        let mut active_by_tpl: HashMap<String, usize> = HashMap::new();
+        // total_active_by_tpl：全部未认领在途（含 booting/waiting_claim），用于扣减任务缺口、模板总额与平台人工预算
+        // cloning_by_tpl / stage1_busy_sources：仅阶段 1 存储克隆中，用于控制 max_concurrent_cloning 与整批满额克隆
+        let mut total_active_by_tpl: HashMap<String, usize> = HashMap::new();
+        let mut cloning_by_tpl: HashMap<String, usize> = HashMap::new();
+        let mut stage1_busy_sources: HashSet<String> = HashSet::new();
         for op in &active_clone_ops {
             if !op.template_id.is_empty() {
-                *active_by_tpl.entry(op.template_id.clone()).or_insert(0) += 1;
+                *total_active_by_tpl
+                    .entry(op.template_id.clone())
+                    .or_insert(0) += 1;
+                if is_stage1_cloning_status(&op.status) {
+                    *cloning_by_tpl.entry(op.template_id.clone()).or_insert(0) += 1;
+                }
+            }
+            if is_stage1_cloning_status(&op.status) && !op.source_vm_id.is_empty() {
+                stage1_busy_sources.insert(op.source_vm_id.clone());
             }
         }
-        let mut unclaimed_in_flight_by_tpl = active_by_tpl.clone();
+        let mut unclaimed_in_flight_by_tpl = total_active_by_tpl.clone();
 
         let mut succeeded_ops_by_task_tpl: HashMap<(String, String), Vec<&domain::HCICloneOperation>> =
             HashMap::new();
@@ -4436,26 +4521,42 @@ impl CloneService {
             }
         }
 
-        let in_flight_vcpu: i32 = active_clone_ops
-            .iter()
-            .map(|o| if o.target_vcpu > 0 { o.target_vcpu } else { 4 })
-            .sum();
-        let in_flight_mem: i32 = active_clone_ops
-            .iter()
-            .map(|o| {
-                if o.target_memory_mb > 0 {
-                    o.target_memory_mb
-                } else {
-                    8192
-                }
-            })
-            .sum();
-        let mut rem_vcpu = (eff_free_vcpu - in_flight_vcpu).max(0);
-        let mut rem_mem = (eff_free_mem - in_flight_mem).max(0);
-        let mut rem_slots = (eff_free_slots - active_clone_ops.len() as i32).max(0);
+        // 物理实盘余量仅扣减“尚未在超融合实盘开机”的在途克隆，避免已开机 waiting_claim VM 被重复扣减；
+        // 平台人工预算与最大运行 VM 槽位则扣减全部未认领在途克隆（因尚未入池绑定到 machines）
+        let mut unbooted_vcpu = 0i32;
+        let mut unbooted_mem = 0i32;
+        let mut all_in_flight_vcpu = 0i32;
+        let mut all_in_flight_mem = 0i32;
+        for o in &active_clone_ops {
+            let v = if o.target_vcpu > 0 { o.target_vcpu } else { 4 };
+            let m = if o.target_memory_mb > 0 {
+                o.target_memory_mb
+            } else {
+                8192
+            };
+            all_in_flight_vcpu += v;
+            all_in_flight_mem += m;
+            let already_running_in_provider = if capacity.has_live_running_vm_ids {
+                !o.new_vm_id.is_empty() && capacity.running_vm_ids.contains(&o.new_vm_id)
+            } else {
+                o.status == "waiting_claim"
+            };
+            if !already_running_in_provider {
+                unbooted_vcpu += v;
+                unbooted_mem += m;
+            }
+        }
+        let mut rem_phys_vcpu = (capacity.phys_free_vcpu - unbooted_vcpu).max(0);
+        let mut rem_phys_mem = (capacity.phys_free_mem - unbooted_mem).max(0);
+        let mut rem_budget_vcpu = (capacity.budget_free_vcpu - all_in_flight_vcpu).max(0);
+        let mut rem_budget_mem = (capacity.budget_free_mem - all_in_flight_mem).max(0);
+        let mut rem_vcpu = rem_phys_vcpu.min(rem_budget_vcpu);
+        let mut rem_mem = rem_phys_mem.min(rem_budget_mem);
+        let mut rem_slots = (capacity.budget_free_slots - active_clone_ops.len() as i32).max(0);
 
         let mut auto_batches_by_key: HashMap<(String, String, String, String, String), Vec<String>> =
             HashMap::new();
+        let mut planned_tpl_by_source: HashMap<String, String> = HashMap::new();
 
         for (task, orig_shortfall) in unfulfilled_demands {
             let mut shortfall = *orig_shortfall;
@@ -4567,9 +4668,27 @@ impl CloneService {
                     }
                 }
 
+                // 若同一源模板机当前已有上一轮阶段 1 克隆批次正在执行（持有 source_vm_lock），
+                // 或本轮已由另一模板占用该源模板机，则等待其释放锁后立即整批满额克隆，
+                // 避免在途中穿插规划零星小批次导致后续退化为 1~2 台逐批克隆（同模板多任务仍可合并进同一满额批次）
+                let other_tpl_claimed_source = !tpl.source_vm_id.is_empty()
+                    && planned_tpl_by_source
+                        .get(&tpl.source_vm_id)
+                        .is_some_and(|owner| owner != &tpl.id);
+                if !tpl.source_vm_id.is_empty()
+                    && (stage1_busy_sources.contains(&tpl.source_vm_id) || other_tpl_claimed_source)
+                {
+                    let cur_cloning = *cloning_by_tpl.get(&tpl.id).unwrap_or(&0);
+                    blocked_reasons.push(format!(
+                        "模板「{}」源模板机正在执行上一批克隆（当前克隆中 {} 台），完成后将立即接棒下一批满额并发克隆",
+                        tpl.name, cur_cloning
+                    ));
+                    continue;
+                }
+
                 while shortfall > 0 {
                     let used_total = *cloned_count_by_tpl.get(&tpl.id).unwrap_or(&0)
-                        + *active_by_tpl.get(&tpl.id).unwrap_or(&0);
+                        + *total_active_by_tpl.get(&tpl.id).unwrap_or(&0);
                     let max_vms = tpl.max_cloned_vms.max(1) as usize;
                     if used_total >= max_vms {
                         blocked_reasons.push(format!(
@@ -4579,7 +4698,7 @@ impl CloneService {
                         break;
                     }
                     let max_conc = tpl.max_concurrent_cloning.max(1) as usize;
-                    if *active_by_tpl.get(&tpl.id).unwrap_or(&0) >= max_conc {
+                    if *cloning_by_tpl.get(&tpl.id).unwrap_or(&0) >= max_conc {
                         blocked_reasons.push(format!(
                             "模板「{}」已达最大并发克隆限制 ({} 台)",
                             tpl.name, max_conc
@@ -4688,9 +4807,14 @@ impl CloneService {
                         }
                     }
 
-                    *active_by_tpl.entry(tpl.id.clone()).or_insert(0) += 1;
-                    rem_vcpu -= req_vcpu;
-                    rem_mem -= req_mem;
+                    *total_active_by_tpl.entry(tpl.id.clone()).or_insert(0) += 1;
+                    *cloning_by_tpl.entry(tpl.id.clone()).or_insert(0) += 1;
+                    rem_phys_vcpu = (rem_phys_vcpu - req_vcpu).max(0);
+                    rem_phys_mem = (rem_phys_mem - req_mem).max(0);
+                    rem_budget_vcpu = (rem_budget_vcpu - req_vcpu).max(0);
+                    rem_budget_mem = (rem_budget_mem - req_mem).max(0);
+                    rem_vcpu = rem_phys_vcpu.min(rem_budget_vcpu);
+                    rem_mem = rem_phys_mem.min(rem_budget_mem);
                     rem_slots -= 1;
                     shortfall -= 1;
                     planned_clones.push(ReconcileClonePlanItem {
@@ -4705,6 +4829,11 @@ impl CloneService {
                         for_task_id: task.id.clone(),
                         reason: clone_reason,
                     });
+                }
+                if planned_clones.len() > before_planned && !tpl.source_vm_id.is_empty() {
+                    planned_tpl_by_source
+                        .entry(tpl.source_vm_id.clone())
+                        .or_insert_with(|| tpl.id.clone());
                 }
                 // 若任务尚未完成「模板机执行」，首轮仅围绕首个命中的模板规划串行执行与克隆，
                 // 避免同时向多台不同源模板机并发建单。

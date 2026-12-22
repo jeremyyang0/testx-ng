@@ -381,49 +381,60 @@ impl HCIService {
         c.max_memory_mb_budget = positive_opt(input.max_memory_mb_budget);
         c.max_running_vms = positive_opt(input.max_running_vms);
         if let Some(v) = input.min_free_vcpu_reserve {
-            if v >= 0 {
-                c.min_free_vcpu_reserve = v;
+            if v < 0 {
+                return Err(ServiceError::InvalidInput("安全预留 vCPU 不能小于 0".into()));
             }
+            c.min_free_vcpu_reserve = v;
         }
         if let Some(v) = input.min_free_memory_mb_reserve {
-            if v >= 0 {
-                c.min_free_memory_mb_reserve = v;
+            if v < 0 {
+                return Err(ServiceError::InvalidInput("安全预留内存不能小于 0".into()));
             }
+            c.min_free_memory_mb_reserve = v;
         }
         if let Some(v) = input.max_cpu_usage_percent {
-            if v > 0.0 {
-                c.max_cpu_usage_percent = v;
+            if !(0.0..=100.0).contains(&v) {
+                return Err(ServiceError::InvalidInput(
+                    "物理 CPU 熔断阈值需在 0~100 之间（0 表示关闭熔断）".into(),
+                ));
             }
+            c.max_cpu_usage_percent = v;
         }
         if let Some(v) = input.max_concurrent_booting {
-            if v >= 1 {
-                c.max_concurrent_booting = v;
+            if v < 1 {
+                return Err(ServiceError::InvalidInput("最大并发开机数不能小于 1".into()));
             }
+            c.max_concurrent_booting = v;
         }
         if let Some(v) = input.idle_shutdown_minutes {
-            if v >= 0 {
-                c.idle_shutdown_minutes = v;
+            if v < 0 {
+                return Err(ServiceError::InvalidInput("空闲回收分钟数不能小于 0".into()));
             }
+            c.idle_shutdown_minutes = v;
         }
         if let Some(v) = input.min_boot_hold_minutes {
-            if v >= 0 {
-                c.min_boot_hold_minutes = v;
+            if v < 0 {
+                return Err(ServiceError::InvalidInput("最短开机驻留分钟数不能小于 0".into()));
             }
+            c.min_boot_hold_minutes = v;
         }
         if let Some(v) = input.boot_timeout_seconds {
-            if v >= 30 {
-                c.boot_timeout_seconds = v;
+            if v < 30 {
+                return Err(ServiceError::InvalidInput("开机就绪超时不能小于 30 秒".into()));
             }
+            c.boot_timeout_seconds = v;
         }
         if let Some(v) = input.graceful_shutdown_timeout_seconds {
-            if v >= 15 {
-                c.graceful_shutdown_timeout_seconds = v;
+            if v < 15 {
+                return Err(ServiceError::InvalidInput("优雅关机超时不能小于 15 秒".into()));
             }
+            c.graceful_shutdown_timeout_seconds = v;
         }
         if let Some(v) = input.warm_standby_count {
-            if v >= 0 {
-                c.warm_standby_count = v;
+            if v < 0 {
+                return Err(ServiceError::InvalidInput("温备常驻开机数不能小于 0".into()));
             }
+            c.warm_standby_count = v;
         }
         Ok(())
     }
@@ -495,24 +506,30 @@ impl HCIService {
         &self,
         id: &str,
     ) -> ServiceResult<(ClusterHealth, Option<domain::HCICapacitySnapshot>)> {
-        let mut cluster = self.repo.get_hci_cluster(id).await?;
+        let cluster = self.repo.get_hci_cluster(id).await?;
         let cfg = self.decrypt_cluster_config(&cluster)?;
         let prov = build_provider(cfg)?;
         let health = match prov.health().await {
             Ok(h) => h,
             Err(err) => {
-                cluster.last_error = err.to_string();
-                let _ = self.repo.update_hci_cluster(cluster).await;
+                let _ = self
+                    .repo
+                    .update_hci_cluster_sync_state(id, None, false, None, err.to_string())
+                    .await;
                 return Err(err.into());
             }
         };
         let cap_opt = prov.get_capacity().await.ok();
-        if let Some(ref snap) = cap_opt {
-            cluster.last_capacity_snapshot = Some(snap.clone());
-        }
-        cluster.last_synced_at = Some(Utc::now());
-        cluster.last_error.clear();
-        let _ = self.repo.update_hci_cluster(cluster).await;
+        let _ = self
+            .repo
+            .update_hci_cluster_sync_state(
+                id,
+                cap_opt.clone(),
+                cap_opt.is_some(),
+                Some(Utc::now()),
+                String::new(),
+            )
+            .await;
         Ok((health, cap_opt))
     }
 
@@ -521,7 +538,7 @@ impl HCIService {
         id: &str,
         refresh: bool,
     ) -> ServiceResult<domain::HCICapacitySnapshot> {
-        let mut cluster = self.repo.get_hci_cluster(id).await?;
+        let cluster = self.repo.get_hci_cluster(id).await?;
         if !refresh {
             if let Some(snap) = cluster.last_capacity_snapshot {
                 return Ok(snap);
@@ -530,10 +547,16 @@ impl HCIService {
         let cfg = self.decrypt_cluster_config(&cluster)?;
         let prov = build_provider(cfg)?;
         let snap = prov.get_capacity().await?;
-        cluster.last_capacity_snapshot = Some(snap.clone());
-        cluster.last_synced_at = Some(Utc::now());
-        cluster.last_error.clear();
-        let _ = self.repo.update_hci_cluster(cluster).await;
+        let _ = self
+            .repo
+            .update_hci_cluster_sync_state(
+                id,
+                Some(snap.clone()),
+                true,
+                Some(Utc::now()),
+                String::new(),
+            )
+            .await;
         Ok(snap)
     }
 
@@ -745,7 +768,7 @@ impl HCIService {
         tpl.max_memory_mb = tpl.max_memory_mb.max(tpl.default_memory_mb);
 
         if let Some(v) = input.max_cloned_vms {
-            tpl.max_cloned_vms = v.clamp(1, 200);
+            tpl.max_cloned_vms = v.clamp(1, 1000);
         }
         if let Some(v) = input.max_concurrent_cloning {
             tpl.max_concurrent_cloning = v.clamp(1, 20);

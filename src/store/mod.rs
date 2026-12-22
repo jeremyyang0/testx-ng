@@ -153,6 +153,15 @@ pub trait Store: Send + Sync + 'static {
         &self,
         cluster: domain::HCICluster,
     ) -> StoreResult<domain::HCICluster>;
+    /// 仅更新集群运行态同步字段（容量快照、同步时间、最近错误），绝不覆盖用户保存的算力预算与护栏配置。
+    async fn update_hci_cluster_sync_state(
+        &self,
+        id: &str,
+        capacity_snapshot: Option<domain::HCICapacitySnapshot>,
+        update_capacity: bool,
+        last_synced_at: Option<chrono::DateTime<chrono::Utc>>,
+        last_error: String,
+    ) -> StoreResult<()>;
     async fn get_hci_cluster(&self, id: &str) -> StoreResult<domain::HCICluster>;
     async fn list_hci_clusters(&self) -> StoreResult<Vec<domain::HCICluster>>;
     async fn delete_hci_cluster(&self, id: &str) -> StoreResult<()>;

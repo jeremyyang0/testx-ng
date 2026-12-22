@@ -793,7 +793,7 @@ export function HCICloneTemplatesDrawer({
                 <Input
                   type="number"
                   min={1}
-                  max={200}
+                  max={1000}
                   value={tplForm.max_cloned_vms}
                   onChange={(e) => setTplForm({ ...tplForm, max_cloned_vms: Number(e.target.value) })}
                 />

@@ -779,6 +779,24 @@ impl Store for PostgresStore {
         self.pg_update_hci_cluster(cluster).await
     }
 
+    async fn update_hci_cluster_sync_state(
+        &self,
+        id: &str,
+        capacity_snapshot: Option<domain::HCICapacitySnapshot>,
+        update_capacity: bool,
+        last_synced_at: Option<chrono::DateTime<chrono::Utc>>,
+        last_error: String,
+    ) -> StoreResult<()> {
+        self.pg_update_hci_cluster_sync_state(
+            id,
+            capacity_snapshot,
+            update_capacity,
+            last_synced_at,
+            last_error,
+        )
+        .await
+    }
+
     async fn get_hci_cluster(&self, id: &str) -> StoreResult<domain::HCICluster> {
         self.pg_get_hci_cluster(id).await
     }
