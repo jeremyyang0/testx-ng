@@ -788,5 +788,5 @@ pub fn raw_routes() -> Router<AppState> {
             "/api/v1/open/runs/{task_id}/shards/{shard_id}/download",
             get(download_open_shard),
         )
-        .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024))
 }

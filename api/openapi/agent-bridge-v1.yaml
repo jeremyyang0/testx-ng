@@ -710,6 +710,10 @@ components:
           type: string
           minLength: 1
           description: 核心执行命令（已按目标机器 OS 解析完毕；`batch_worker` 模式下每认领一个批次执行一次）
+        shard_artifact_kind:
+          type: string
+          nullable: true
+          description: 可选框架无关产物分片类别（如 `allure_results`）；设置后由 PZAgent 为每次运行/每个批次分配隔离目录并注入 `TESTX_SHARD_DIR`、`TESTX_SHARD_KIND`、`TESTX_AGENT_MANAGED_SHARDS=1`，进程退出（含崩溃/超时/看门狗强杀）后由 PZAgent 自动打包上传至 `POST /open/runs/{task_id}/shards`（带重试与补交队列）
         batch_config:
           $ref: '#/components/schemas/BatchWorkerConfig'
         timeout_seconds:

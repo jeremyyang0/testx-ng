@@ -2653,3 +2653,650 @@ async fn test_auto_clone_maintains_full_concurrency_window_across_rounds() {
         "must NOT spawn fragmented mini-batch while source VM still has stage-1 cloning op in flight"
     );
 }
+
+#[tokio::test]
+async fn test_stopped_cloned_vms_at_max_quota_heal_missing_project_binding_and_wake() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let fw_svc = testx::service::FrameworkService::new(Arc::clone(&repo));
+    fw_svc.ensure_default_frameworks().await.unwrap();
+
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "heal-stopped-clones-secret",
+        None,
+        Duration::from_secs(60),
+    ));
+
+    let base_url = "mock://hci-heal-stopped-clones-01";
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-src-tpl".into(),
+            name: "win10-tpl-src".into(),
+            power_state: domain::HCI_POWER_STOPPED.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            mac_addresses: vec!["52:54:00:dd:00:01".into()],
+            ..Default::default()
+        },
+    );
+    for (idx, vm_id, mac) in [
+        (1, "vm-clone-01", "52:54:00:dd:00:11"),
+        (2, "vm-clone-02", "52:54:00:dd:00:12"),
+    ] {
+        testx::hci::set_mock_vm(
+            base_url,
+            testx::hci::VMInfo {
+                vm_id: vm_id.into(),
+                name: format!("win10-clone-{idx:03}"),
+                power_state: domain::HCI_POWER_STOPPED.into(),
+                vcpu: 4,
+                memory_mb: 8192,
+                mac_addresses: vec![mac.into()],
+                ..Default::default()
+            },
+        );
+    }
+
+    let mut opts = BTreeMap::new();
+    opts.insert("mock_total_vcpu".into(), json!(128));
+    opts.insert("mock_total_memory_mb".into(), json!(262144));
+
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "满配额关机自愈唤醒集群".into(),
+            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+            base_url: base_url.into(),
+            provider_options: Some(opts),
+            enabled: Some(true),
+            auto_schedule_enabled: Some(true),
+            max_concurrent_booting: Some(10),
+            min_free_vcpu_reserve: Some(4),
+            min_free_memory_mb_reserve: Some(4096),
+            ..Default::default()
+        })
+        .await
+        .expect("create cluster");
+
+    // 项目机器池为空（模拟历史原因导致克隆机丢失项目关联）
+    let proj = repo
+        .create_project(domain::Project {
+            id: "proj-heal-wake".into(),
+            name: "满额克隆机自愈唤醒项目".into(),
+            framework_name: "pytest".into(),
+            support_distributed: true,
+            machine_codes: vec![],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 模板勾选了 proj，max_cloned_vms = 2（已达上限），回收模式为 24 小时后销毁（尚未到期）
+    let tpl = hci_svc
+        .create_template(
+            &cluster.id,
+            testx::service::HCIVmTemplateUpsertInput {
+                name: "Win10满额模板".into(),
+                source_vm_id: "vm-src-tpl".into(),
+                os_type: "win10".into(),
+                clone_type: "link".into(),
+                name_prefix: "win10-clone".into(),
+                project_ids: Some(vec![proj.id.clone()]),
+                default_vcpu: Some(4),
+                default_memory_mb: Some(8192),
+                enabled: Some(true),
+                auto_scale_enabled: Some(true),
+                max_cloned_vms: Some(2),
+                max_concurrent_cloning: Some(2),
+                reclaim_mode: domain::HCI_RECLAIM_DELETE_AFTER_IDLE.into(),
+                reclaim_idle_hours: Some(24),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create template");
+
+    // 预置 2 台已关机但未到销毁阶段的同模板克隆机（未关联 proj），外加 1 台关机模板源机
+    let stopped_recent = Utc::now() - ChronoDuration::hours(1);
+    for (code, vm_id, mac) in [
+        ("m-heal-clone-1", "vm-clone-01", "52:54:00:dd:00:11"),
+        ("m-heal-clone-2", "vm-clone-02", "52:54:00:dd:00:12"),
+    ] {
+        repo.upsert_machine(domain::Machine {
+            machine_code: code.into(),
+            name: code.into(),
+            os_type: "win10".into(),
+            agent_status: "offline".into(),
+            execution_status: "unknown".into(),
+            mac_address: mac.into(),
+            mac_addresses: vec![mac.into()],
+            hci_cluster_id: cluster.id.clone(),
+            hci_vm_id: vm_id.into(),
+            hci_vm_name: code.into(),
+            hci_is_cloned: true,
+            hci_template_id: tpl.id.clone(),
+            hci_power_policy: domain::HCI_POLICY_ELASTIC.into(),
+            hci_power_state: domain::HCI_POWER_STOPPED.into(),
+            hci_vcpu: 4,
+            hci_memory_mb: 8192,
+            hci_stopped_since: Some(stopped_recent),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-heal-tpl-src".into(),
+        name: "win10-tpl-src".into(),
+        os_type: "win10".into(),
+        agent_status: "offline".into(),
+        execution_status: "unknown".into(),
+        mac_address: "52:54:00:dd:00:01".into(),
+        mac_addresses: vec!["52:54:00:dd:00:01".into()],
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-src-tpl".into(),
+        hci_vm_name: "win10-tpl-src".into(),
+        hci_is_cloned: false,
+        hci_power_policy: domain::HCI_POLICY_ELASTIC.into(),
+        hci_power_state: domain::HCI_POWER_STOPPED.into(),
+        hci_vcpu: 4,
+        hci_memory_mb: 8192,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 重跑/入队一个并发 2 的任务
+    repo.create_task(domain::Task {
+        id: "task-rerun-deadlock".into(),
+        name: "满额停机重跑任务".into(),
+        project_id: proj.id.clone(),
+        framework_name: "pytest".into(),
+        status: "queued".into(),
+        parallelism: 2,
+        target_os_types: vec!["win10".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 1. 预演（dry_run=true）应能规划拉起 2 台存量关机克隆机，且不修改数据库项目关联
+    let dry = hci_svc.preview_reconcile(&cluster.id).await.unwrap();
+    assert_eq!(
+        dry.planned_boots.len(),
+        2,
+        "dry_run should plan waking both template-authorized stopped clones; blocked={:?}",
+        dry.blocked_reasons
+    );
+    assert!(dry.planned_clones.is_empty());
+    assert!(dry.planned_reclaims.is_empty());
+    assert!(
+        repo.get_project(&proj.id)
+            .await
+            .unwrap()
+            .machine_codes
+            .is_empty(),
+        "dry_run must NOT mutate project machine_codes"
+    );
+
+    // 2. 实际编排（dry_run=false）应自动补绑项目关联并直接拉起 2 台关机克隆机（不拉起模板源机、不触发克隆）
+    let res = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    assert_eq!(
+        res.planned_boots.len(),
+        2,
+        "reconcile must wake both stopped clones instead of deadlocking at max_cloned_vms; blocked={:?}",
+        res.blocked_reasons
+    );
+    assert!(res.planned_clones.is_empty());
+    assert!(res.planned_reclaims.is_empty());
+    let booted_codes: Vec<String> = res
+        .planned_boots
+        .iter()
+        .map(|b| b.machine_code.clone())
+        .collect();
+    assert!(booted_codes.contains(&"m-heal-clone-1".to_string()));
+    assert!(booted_codes.contains(&"m-heal-clone-2".to_string()));
+    assert!(!booted_codes.contains(&"m-heal-tpl-src".to_string()));
+
+    let updated_proj = repo.get_project(&proj.id).await.unwrap();
+    assert!(
+        updated_proj
+            .machine_codes
+            .contains(&"m-heal-clone-1".to_string())
+            && updated_proj
+                .machine_codes
+                .contains(&"m-heal-clone-2".to_string()),
+        "healed stopped clones must be bound back to project: {:?}",
+        updated_proj.machine_codes
+    );
+
+    // 3. 在线空闲但缺失项目绑定的同模板克隆机也应自动补绑，不额外开机/克隆
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-clone-online-03".into(),
+            name: "win10-clone-003".into(),
+            power_state: domain::HCI_POWER_RUNNING.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            mac_addresses: vec!["52:54:00:dd:00:13".into()],
+            ..Default::default()
+        },
+    );
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-heal-clone-online-3".into(),
+        name: "win10-clone-003".into(),
+        os_type: "win10".into(),
+        agent_status: "online".into(),
+        execution_status: "idle".into(),
+        mac_address: "52:54:00:dd:00:13".into(),
+        mac_addresses: vec!["52:54:00:dd:00:13".into()],
+        last_heartbeat_at: Utc::now(),
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-clone-online-03".into(),
+        hci_vm_name: "win10-clone-003".into(),
+        hci_is_cloned: true,
+        hci_template_id: tpl.id.clone(),
+        hci_power_policy: domain::HCI_POLICY_ELASTIC.into(),
+        hci_power_state: domain::HCI_POWER_RUNNING.into(),
+        hci_vcpu: 4,
+        hci_memory_mb: 8192,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.create_task(domain::Task {
+        id: "task-heal-online-idle".into(),
+        name: "在线空闲自愈补绑任务".into(),
+        project_id: proj.id.clone(),
+        framework_name: "pytest".into(),
+        status: "queued".into(),
+        parallelism: 1,
+        target_os_types: vec!["win10".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let res2 = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    assert!(res2.planned_boots.is_empty());
+    assert!(res2.planned_clones.is_empty());
+    let updated_proj2 = repo.get_project(&proj.id).await.unwrap();
+    assert!(
+        updated_proj2
+            .machine_codes
+            .contains(&"m-heal-clone-online-3".to_string()),
+        "online idle clone missing project binding must be auto-healed: {:?}",
+        updated_proj2.machine_codes
+    );
+}
+
+#[tokio::test]
+async fn test_unbound_clone_template_with_empty_project_ids_never_clones_or_wakes() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let fw_svc = testx::service::FrameworkService::new(Arc::clone(&repo));
+    fw_svc.ensure_default_frameworks().await.unwrap();
+
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "unbound-tpl-strict-secret",
+        None,
+        Duration::from_secs(60),
+    ));
+
+    let base_url = "mock://hci-unbound-tpl-strict-01";
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-src-unbound".into(),
+            name: "win10-unbound-tpl".into(),
+            power_state: domain::HCI_POWER_STOPPED.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            mac_addresses: vec!["52:54:00:ee:00:01".into()],
+            ..Default::default()
+        },
+    );
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-clone-unbound-01".into(),
+            name: "win10-unbound-clone-001".into(),
+            power_state: domain::HCI_POWER_STOPPED.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            mac_addresses: vec!["52:54:00:ee:00:11".into()],
+            ..Default::default()
+        },
+    );
+
+    let mut opts = BTreeMap::new();
+    opts.insert("mock_total_vcpu".into(), json!(64));
+    opts.insert("mock_total_memory_mb".into(), json!(131072));
+
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "未勾选项目模板严格拦截集群".into(),
+            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+            base_url: base_url.into(),
+            provider_options: Some(opts),
+            enabled: Some(true),
+            auto_schedule_enabled: Some(true),
+            min_free_vcpu_reserve: Some(4),
+            min_free_memory_mb_reserve: Some(4096),
+            ..Default::default()
+        })
+        .await
+        .expect("create cluster");
+
+    let proj = repo
+        .create_project(domain::Project {
+            id: "proj-strict-unbound".into(),
+            name: "未授权项目".into(),
+            framework_name: "pytest".into(),
+            support_distributed: true,
+            machine_codes: vec![],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 克隆模板未勾选任何项目（project_ids=[]）-> 严格视为不绑定任何项目，不参与自动克隆和模板授权唤醒
+    let tpl = hci_svc
+        .create_template(
+            &cluster.id,
+            testx::service::HCIVmTemplateUpsertInput {
+                name: "无绑定项目模板".into(),
+                source_vm_id: "vm-src-unbound".into(),
+                os_type: "win10".into(),
+                clone_type: "link".into(),
+                name_prefix: "win10-unbound".into(),
+                project_ids: Some(vec![]),
+                default_vcpu: Some(4),
+                default_memory_mb: Some(8192),
+                enabled: Some(true),
+                auto_scale_enabled: Some(true),
+                max_cloned_vms: Some(10),
+                max_concurrent_cloning: Some(4),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create unbound template");
+
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-unbound-clone-1".into(),
+        name: "win10-unbound-clone-001".into(),
+        os_type: "win10".into(),
+        agent_status: "offline".into(),
+        execution_status: "unknown".into(),
+        mac_address: "52:54:00:ee:00:11".into(),
+        mac_addresses: vec!["52:54:00:ee:00:11".into()],
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-clone-unbound-01".into(),
+        hci_vm_name: "win10-unbound-clone-001".into(),
+        hci_is_cloned: true,
+        hci_template_id: tpl.id.clone(),
+        hci_power_policy: domain::HCI_POLICY_ELASTIC.into(),
+        hci_power_state: domain::HCI_POWER_STOPPED.into(),
+        hci_vcpu: 4,
+        hci_memory_mb: 8192,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    repo.create_task(domain::Task {
+        id: "task-strict-unbound".into(),
+        name: "未授权模板不应触发任务".into(),
+        project_id: proj.id.clone(),
+        framework_name: "pytest".into(),
+        status: "queued".into(),
+        parallelism: 2,
+        target_os_types: vec!["win10".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let res = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    assert!(
+        res.planned_boots.is_empty(),
+        "template with empty project_ids must NOT wake unbound clones: {:?}",
+        res.planned_boots
+    );
+    assert!(
+        res.planned_clones.is_empty(),
+        "template with empty project_ids must NOT participate in auto-cloning: {:?}",
+        res.planned_clones
+    );
+    assert!(
+        repo.get_project(&proj.id)
+            .await
+            .unwrap()
+            .machine_codes
+            .is_empty(),
+        "project must remain unbound"
+    );
+}
+
+#[tokio::test]
+async fn test_update_template_syncs_projects_and_sync_auto_bind_skips_in_flight_clone() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "sync-tpl-and-guard-secret",
+        None,
+        Duration::from_secs(60),
+    ));
+
+    let base_url = "mock://hci-sync-tpl-and-guard-01";
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-src-sync".into(),
+            name: "win10-src-sync".into(),
+            power_state: domain::HCI_POWER_STOPPED.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            mac_addresses: vec!["52:54:00:ff:00:01".into()],
+            ..Default::default()
+        },
+    );
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-inflight-clone".into(),
+            name: "win10-sync-002".into(),
+            power_state: domain::HCI_POWER_RUNNING.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            mac_addresses: vec!["52:54:00:ff:00:22".into()],
+            ..Default::default()
+        },
+    );
+
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "模板同步与防抢绑集群".into(),
+            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+            base_url: base_url.into(),
+            enabled: Some(true),
+            auto_schedule_enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("create cluster");
+
+    let proj_a = repo
+        .create_project(domain::Project {
+            id: "proj-sync-a".into(),
+            name: "项目A".into(),
+            framework_name: "pytest".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let proj_b = repo
+        .create_project(domain::Project {
+            id: "proj-sync-b".into(),
+            name: "项目B".into(),
+            framework_name: "pytest".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let tpl = hci_svc
+        .create_template(
+            &cluster.id,
+            testx::service::HCIVmTemplateUpsertInput {
+                name: "Win10同步模板".into(),
+                source_vm_id: "vm-src-sync".into(),
+                os_type: "win10".into(),
+                clone_type: "link".into(),
+                name_prefix: "win10-sync".into(),
+                project_ids: Some(vec![proj_a.id.clone()]),
+                enabled: Some(true),
+                auto_scale_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create template");
+
+    // 1. 已有存量克隆机（目前只绑了 proj_a）+ 一台非克隆机 + 一台删除中克隆机
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-existing-clone".into(),
+        name: "win10-sync-001".into(),
+        os_type: "win10".into(),
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-existing-clone".into(),
+        hci_is_cloned: true,
+        hci_template_id: tpl.id.clone(),
+        hci_power_state: domain::HCI_POWER_STOPPED.into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.set_machine_projects("m-existing-clone", &[proj_a.id.clone()])
+        .await
+        .unwrap();
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-deleting-clone".into(),
+        name: "win10-sync-del".into(),
+        os_type: "win10".into(),
+        execution_status: "deleting".into(),
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-deleting-clone".into(),
+        hci_is_cloned: true,
+        hci_template_id: tpl.id.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 2. 更新模板：追加勾选 proj_b -> 存量克隆机立即增量补齐 proj_b 并保留 proj_a；删除中克隆机不受影响
+    hci_svc
+        .update_template(
+            &cluster.id,
+            &tpl.id,
+            testx::service::HCIVmTemplateUpsertInput {
+                name: tpl.name.clone(),
+                source_vm_id: tpl.source_vm_id.clone(),
+                os_type: tpl.os_type.clone(),
+                clone_type: tpl.clone_type.clone(),
+                name_prefix: tpl.name_prefix.clone(),
+                project_ids: Some(vec![proj_a.id.clone(), proj_b.id.clone()]),
+                enabled: Some(true),
+                auto_scale_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update template");
+
+    let proj_a_after = repo.get_project(&proj_a.id).await.unwrap();
+    let proj_b_after = repo.get_project(&proj_b.id).await.unwrap();
+    assert!(proj_a_after
+        .machine_codes
+        .contains(&"m-existing-clone".to_string()));
+    assert!(
+        proj_b_after
+            .machine_codes
+            .contains(&"m-existing-clone".to_string()),
+        "updating template must sync newly checked projects to existing cloned machines"
+    );
+    assert!(
+        !proj_b_after
+            .machine_codes
+            .contains(&"m-deleting-clone".to_string()),
+        "deleting clone must be skipped during template project sync"
+    );
+
+    // 3. 模拟在途克隆流水（创建时 target_project_ids 仅含 proj_a，等待认领），
+    // 新克隆机刚注册心跳但尚未 claim，此时触发 sync_cluster(auto_bind=true) 必须避让不抢绑
+    repo.create_hci_clone_operation(domain::HCICloneOperation {
+        id: "op-inflight-guard".into(),
+        cluster_id: cluster.id.clone(),
+        template_id: tpl.id.clone(),
+        action: "clone".into(),
+        status: "waiting_claim".into(),
+        source_vm_id: "vm-src-sync".into(),
+        target_vm_name: "win10-sync-002".into(),
+        new_vm_id: "vm-inflight-clone".into(),
+        new_mac_addresses: vec!["52:54:00:ff:00:22".into()],
+        target_project_ids: vec![proj_a.id.clone()],
+        target_vcpu: 4,
+        target_memory_mb: 8192,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-inflight-clone".into(),
+        hostname: "win10-sync-002".into(),
+        os_type: "win10".into(),
+        agent_status: "online".into(),
+        execution_status: "idle".into(),
+        mac_address: "52:54:00:ff:00:22".into(),
+        mac_addresses: vec!["52:54:00:ff:00:22".into()],
+        last_heartbeat_at: Utc::now(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let sync_res = hci_svc.sync_cluster(&cluster.id, true, None).await.unwrap();
+    assert!(
+        sync_res.auto_bound.is_empty(),
+        "generic auto_bind must skip in-flight clone VM/MAC: {:?}",
+        sync_res.auto_bound
+    );
+    let m_before_claim = repo.get_machine("m-inflight-clone").await.unwrap();
+    assert!(!m_before_claim.is_hci_managed());
+
+    // 4. 随后由 claim_cloned_machine 认领：应写齐 hci_is_cloned/template_id，并合并模板最新勾选的 proj_a + proj_b
+    let claimed = hci_svc
+        .clone_service()
+        .claim_cloned_machine("m-inflight-clone")
+        .await
+        .unwrap();
+    assert!(claimed);
+    let m_after_claim = repo.get_machine("m-inflight-clone").await.unwrap();
+    assert!(m_after_claim.hci_is_cloned);
+    assert_eq!(m_after_claim.hci_template_id, tpl.id);
+    assert_eq!(m_after_claim.hci_vm_id, "vm-inflight-clone");
+
+    let proj_a_final = repo.get_project(&proj_a.id).await.unwrap();
+    let proj_b_final = repo.get_project(&proj_b.id).await.unwrap();
+    assert!(proj_a_final
+        .machine_codes
+        .contains(&"m-inflight-clone".to_string()));
+    assert!(
+        proj_b_final
+            .machine_codes
+            .contains(&"m-inflight-clone".to_string()),
+        "claim_cloned_machine must merge latest template project_ids (proj_b)"
+    );
+}

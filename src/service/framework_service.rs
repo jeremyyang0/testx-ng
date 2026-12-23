@@ -214,6 +214,7 @@ pub struct ResolvedCommands {
     pub teardown_env: BTreeMap<String, String>,
     pub graceful_cancel_timeout: i32,
     pub batch_mode: String,
+    pub shard_artifact_kind: String,
     pub batch_config: domain::BatchWorkerConfig,
     pub setup_command: String,
     pub collect_command: String,
@@ -333,6 +334,22 @@ pub fn resolve_execution_commands_with_extra(
     } else {
         "oneshot".to_string()
     };
+    let shard_artifact_kind =
+        if matches!(stage, "aggregate" | "collect") || !fw.capabilities.shard_artifacts {
+        String::new()
+    } else if !spec.shard_artifact_kind.trim().is_empty() {
+        spec.shard_artifact_kind.trim().to_string()
+    } else if matches!(
+        spec.effective_aggregate_mode(),
+        domain::EffectiveAggregateMode::AllureServer { .. }
+    ) || matches!(
+        fw.name.trim().to_ascii_lowercase().as_str(),
+        "markrunner" | "pytest"
+    ) {
+        "allure_results".to_string()
+    } else {
+        String::new()
+    };
 
     Ok(ResolvedCommands {
         shell: base_shell.to_string(),
@@ -348,6 +365,7 @@ pub fn resolve_execution_commands_with_extra(
         teardown_env,
         graceful_cancel_timeout: grace,
         batch_mode,
+        shard_artifact_kind,
         batch_config: spec.batch_config,
         setup_command: render_command_template(&raw_setup, params, retry_targets, branch),
         collect_command: render_stage_command_template(

@@ -197,7 +197,7 @@ impl Orchestrator {
         self.wake.notify_one();
     }
 
-    fn notify_dispatcher(&self) {
+    pub(crate) fn notify_dispatcher(&self) {
         if let Some(w) = self.dispatch_wake.read().unwrap().as_ref() {
             w.notify_one();
         }
@@ -228,8 +228,23 @@ impl Orchestrator {
             if !c.enabled {
                 continue;
             }
-            if let Err(err) = self.reconcile_cluster(&c.id, false).await {
-                warn!(cluster_id = %c.id, cluster = %c.name, error = %err, "超融合集群巡检编排失败");
+            match self.reconcile_cluster(&c.id, false).await {
+                Ok(preview) => {
+                    if !preview.blocked_reasons.is_empty()
+                        && preview.planned_boots.is_empty()
+                        && preview.planned_clones.is_empty()
+                    {
+                        warn!(
+                            cluster_id = %c.id,
+                            cluster = %c.name,
+                            blocked_reasons = ?preview.blocked_reasons,
+                            "超融合集群巡检编排存在阻塞，本轮未能拉起或克隆机器"
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(cluster_id = %c.id, cluster = %c.name, error = %err, "超融合集群巡检编排失败");
+                }
             }
         }
     }
@@ -598,12 +613,42 @@ impl Orchestrator {
                 default_policy = domain::HCI_POLICY_ELASTIC.into();
             }
 
+            // 避让正在动态克隆流水中的 VM/MAC，避免通用 auto_bind 抢绑导致丢失 hci_is_cloned/template/项目关联
+            let active_clone_ops = self
+                .repo
+                .list_active_hci_clone_operations()
+                .await
+                .unwrap_or_default();
+            let mut in_flight_clone_vm_ids: HashSet<String> = HashSet::new();
+            let mut in_flight_clone_macs: HashSet<String> = HashSet::new();
+            for op in &active_clone_ops {
+                if op.cluster_id != cluster.id || op.action != "clone" {
+                    continue;
+                }
+                if !op.new_vm_id.trim().is_empty() {
+                    in_flight_clone_vm_ids.insert(op.new_vm_id.trim().to_string());
+                }
+                for raw_mac in &op.new_mac_addresses {
+                    let norm = domain::normalize_mac_address(raw_mac);
+                    if !norm.is_empty() {
+                        in_flight_clone_macs.insert(norm);
+                    }
+                }
+            }
+
             let mut mac_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
             let mut mac_md5_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
             let mut ip_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
             let mut host_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
             for vm in &vms {
-                if bound_vm_ids.contains_key(&vm.vm_id) {
+                if bound_vm_ids.contains_key(&vm.vm_id)
+                    || in_flight_clone_vm_ids.contains(&vm.vm_id)
+                    || vm
+                        .mac_addresses
+                        .iter()
+                        .map(|raw| domain::normalize_mac_address(raw))
+                        .any(|norm| !norm.is_empty() && in_flight_clone_macs.contains(&norm))
+                {
                     continue;
                 }
                 for raw_mac in &vm.mac_addresses {
@@ -959,6 +1004,14 @@ impl Orchestrator {
         }
 
         let demands = self.collect_task_demands(&active_count_by_task).await;
+        let cluster_templates: HashMap<String, domain::HCIVmTemplate> = self
+            .repo
+            .list_hci_vm_templates(&cluster.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (t.id.clone(), t))
+            .collect();
         let mut demanded_os: HashSet<String> = HashSet::new();
         for d in &demands {
             for os_name in &d.task.target_os_types {
@@ -968,144 +1021,249 @@ impl Orchestrator {
 
         let mut planned_boot_codes: HashSet<String> = HashSet::new();
         let mut planned_evict_codes: HashSet<String> = HashSet::new();
+        let mut healed_online_codes: HashSet<String> = HashSet::new();
         let mut unfulfilled_demands: Vec<(domain::Task, i32)> = Vec::new();
+        let mut healed_online_binding = false;
 
         for d in &demands {
             let mut remaining = d.shortfall;
-            for m in &cluster_machines {
+
+            // 先检查是否已有“在线空闲但因历史解绑缺失项目关联”的同模板授权克隆机，直接自愈补绑即可秒级派发
+            if !dry_run && remaining > 0 {
+                for m in &cluster_machines {
+                    if remaining <= 0 {
+                        break;
+                    }
+                    if busy_machines.contains(&m.machine_code)
+                        || healed_online_codes.contains(&m.machine_code)
+                        || active_op_by_machine.contains_key(&m.machine_code)
+                        || m.agent_status != "online"
+                        || m.execution_status != "idle"
+                        || m.hci_power_state != domain::HCI_POWER_RUNNING
+                        || d.project.machine_codes.iter().any(|c| c == &m.machine_code)
+                    {
+                        continue;
+                    }
+                    if let Some(tpl) = find_authorized_template(m, &d.task, &cluster_templates) {
+                        match self
+                            .ensure_machine_bound_to_project(&m.machine_code, &d.task.project_id)
+                            .await
+                        {
+                            Ok(true) => {
+                                healed_online_codes.insert(m.machine_code.clone());
+                                healed_online_binding = true;
+                                remaining -= 1;
+                                warn!(
+                                    task_id = %d.task.id,
+                                    machine_code = %m.machine_code,
+                                    template_id = %tpl.id,
+                                    project_id = %d.task.project_id,
+                                    "检测到在线空闲克隆机缺失模板授权项目关联，已自动补绑以承接任务"
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                warn!(
+                                    task_id = %d.task.id,
+                                    machine_code = %m.machine_code,
+                                    project_id = %d.task.project_id,
+                                    error = %err,
+                                    "自动补绑在线空闲克隆机关联项目失败"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pass 0：优先唤醒已在项目机器池内的关机机；
+            // Pass 1（仍有缺口时）：唤醒所属动态克隆模板显式勾选了当前项目的存量关机克隆机，并自动补齐项目关联，
+            // 打破“存量关机克隆机缺项目绑定既不拉起、又占满 max_cloned_vms 阻塞新克隆”的死锁。
+            for heal_from_template in [false, true] {
                 if remaining <= 0 {
                     break;
                 }
-                if planned_boot_codes.contains(&m.machine_code)
-                    || active_op_by_machine.contains_key(&m.machine_code)
-                    || busy_machines.contains(&m.machine_code)
-                    || m.hci_power_state != domain::HCI_POWER_STOPPED
-                {
-                    continue;
-                }
-                let policy = m.effective_hci_power_policy();
-                if policy != domain::HCI_POLICY_ELASTIC && policy != domain::HCI_POLICY_ALWAYS_ON {
-                    continue;
-                }
-                if m.hci_backoff_until.map_or(false, |u| u > now) {
-                    continue;
-                }
-                if !matches_task_machine_scope(m, &d.project, &d.task) {
-                    continue;
-                }
-
-                let need_vcpu = m.hci_vcpu.max(1);
-                let need_mem = m.hci_memory_mb.max(1024);
-
-                if booting_count >= cluster.max_concurrent_booting.max(1) {
-                    preview.blocked_reasons.push(format!(
-                        "已达单集群最大并发开机上限 ({})",
-                        cluster.max_concurrent_booting
-                    ));
-                    break;
-                }
-                if cpu_overheated {
-                    break;
-                }
-                let vm_cap_hit = cluster
-                    .max_running_vms
-                    .map(|cap| cap > 0 && (running_managed_count + booting_count) >= cap)
-                    .unwrap_or(false);
-                let resource_short = eff_free_vcpu < need_vcpu || eff_free_mem_mb < need_mem;
-
-                if vm_cap_hit || resource_short {
-                    if let Some(victim) = find_evictable_victim(
-                        &cluster,
-                        &cluster_machines,
-                        &busy_machines,
-                        &active_op_by_machine,
-                        &planned_evict_codes,
-                        &m.os_type,
-                        &demanded_os,
-                        now,
-                    ) {
-                        let reason = format!(
-                            "为任务「{}」({}) 腾出算力，安全关闭空闲异构机 {}",
-                            d.task.name,
-                            m.os_type,
-                            victim.display_name()
-                        );
-                        preview.planned_evictions.push(ReconcilePlanItem {
-                            machine_code: victim.machine_code.clone(),
-                            machine_name: victim.display_name().to_string(),
-                            vm_id: victim.hci_vm_id.clone(),
-                            os_type: victim.os_type.clone(),
-                            vcpu: victim.hci_vcpu,
-                            memory_mb: victim.hci_memory_mb,
-                            action: "power_off".into(),
-                            trigger_source: "auto_evict".into(),
-                            trigger_task_id: d.task.id.clone(),
-                            reason: reason.clone(),
-                        });
-                        planned_evict_codes.insert(victim.machine_code.clone());
-                        if !dry_run {
-                            let _ = self
-                                .dispatch_power_action_locked(
-                                    victim.clone(),
-                                    "power_off",
-                                    "auto_evict",
-                                    &d.task.id,
-                                    &reason,
-                                    "",
-                                )
-                                .await;
-                        }
-                    } else {
-                        preview.blocked_reasons.push(format!(
-                            "拉起 {} 需要 {} vCPU / {} MB，当前余量不足且无可安全置换的空闲机",
-                            m.display_name(),
-                            need_vcpu,
-                            need_mem
-                        ));
+                for m in &cluster_machines {
+                    if remaining <= 0 {
+                        break;
                     }
-                    continue;
-                }
+                    if planned_boot_codes.contains(&m.machine_code)
+                        || active_op_by_machine.contains_key(&m.machine_code)
+                        || busy_machines.contains(&m.machine_code)
+                        || m.hci_power_state != domain::HCI_POWER_STOPPED
+                    {
+                        continue;
+                    }
+                    let policy = m.effective_hci_power_policy();
+                    if policy != domain::HCI_POLICY_ELASTIC
+                        && policy != domain::HCI_POLICY_ALWAYS_ON
+                    {
+                        continue;
+                    }
+                    if m.hci_backoff_until.map_or(false, |u| u > now) {
+                        continue;
+                    }
+                    let healed_tpl = if !heal_from_template {
+                        if !matches_task_machine_scope(m, &d.project, &d.task) {
+                            continue;
+                        }
+                        None
+                    } else {
+                        if d.project.machine_codes.iter().any(|c| c == &m.machine_code) {
+                            continue;
+                        }
+                        let Some(tpl) = find_authorized_template(m, &d.task, &cluster_templates)
+                        else {
+                            continue;
+                        };
+                        Some(tpl)
+                    };
 
-                let reason = format!("响应任务「{}」算力需求按需唤醒虚拟机", d.task.name);
-                preview.planned_boots.push(ReconcilePlanItem {
-                    machine_code: m.machine_code.clone(),
-                    machine_name: m.display_name().to_string(),
-                    vm_id: m.hci_vm_id.clone(),
-                    os_type: m.os_type.clone(),
-                    vcpu: need_vcpu,
-                    memory_mb: need_mem,
-                    action: "power_on".into(),
-                    trigger_source: "auto_demand".into(),
-                    trigger_task_id: d.task.id.clone(),
-                    reason: reason.clone(),
-                });
-                planned_boot_codes.insert(m.machine_code.clone());
-                booting_count += 1;
-                phys_free_vcpu = (phys_free_vcpu - need_vcpu).max(0);
-                phys_free_mem_mb = (phys_free_mem_mb - need_mem).max(0);
-                budget_free_vcpu = (budget_free_vcpu - need_vcpu).max(0);
-                budget_free_mem_mb = (budget_free_mem_mb - need_mem).max(0);
-                eff_free_vcpu = phys_free_vcpu.min(budget_free_vcpu);
-                eff_free_mem_mb = phys_free_mem_mb.min(budget_free_mem_mb);
-                eff_free_slots = (eff_free_slots - 1).max(0);
-                remaining -= 1;
+                    let need_vcpu = m.hci_vcpu.max(1);
+                    let need_mem = m.hci_memory_mb.max(1024);
 
-                if !dry_run {
-                    let _ = self
-                        .dispatch_power_action_locked(
-                            m.clone(),
-                            "power_on",
-                            "auto_demand",
-                            &d.task.id,
-                            &reason,
-                            "",
+                    if booting_count >= cluster.max_concurrent_booting.max(1) {
+                        preview.blocked_reasons.push(format!(
+                            "已达单集群最大并发开机上限 ({})",
+                            cluster.max_concurrent_booting
+                        ));
+                        break;
+                    }
+                    if cpu_overheated {
+                        break;
+                    }
+                    let vm_cap_hit = cluster
+                        .max_running_vms
+                        .map(|cap| cap > 0 && (running_managed_count + booting_count) >= cap)
+                        .unwrap_or(false);
+                    let resource_short = eff_free_vcpu < need_vcpu || eff_free_mem_mb < need_mem;
+
+                    if vm_cap_hit || resource_short {
+                        if let Some(victim) = find_evictable_victim(
+                            &cluster,
+                            &cluster_machines,
+                            &busy_machines,
+                            &active_op_by_machine,
+                            &planned_evict_codes,
+                            &m.os_type,
+                            &demanded_os,
+                            now,
+                        ) {
+                            let reason = format!(
+                                "为任务「{}」({}) 腾出算力，安全关闭空闲异构机 {}",
+                                d.task.name,
+                                m.os_type,
+                                victim.display_name()
+                            );
+                            preview.planned_evictions.push(ReconcilePlanItem {
+                                machine_code: victim.machine_code.clone(),
+                                machine_name: victim.display_name().to_string(),
+                                vm_id: victim.hci_vm_id.clone(),
+                                os_type: victim.os_type.clone(),
+                                vcpu: victim.hci_vcpu,
+                                memory_mb: victim.hci_memory_mb,
+                                action: "power_off".into(),
+                                trigger_source: "auto_evict".into(),
+                                trigger_task_id: d.task.id.clone(),
+                                reason: reason.clone(),
+                            });
+                            planned_evict_codes.insert(victim.machine_code.clone());
+                            if !dry_run {
+                                let _ = self
+                                    .dispatch_power_action_locked(
+                                        victim.clone(),
+                                        "power_off",
+                                        "auto_evict",
+                                        &d.task.id,
+                                        &reason,
+                                        "",
+                                    )
+                                    .await;
+                            }
+                        } else {
+                            preview.blocked_reasons.push(format!(
+                                "拉起 {} 需要 {} vCPU / {} MB，当前余量不足且无可安全置换的空闲机",
+                                m.display_name(),
+                                need_vcpu,
+                                need_mem
+                            ));
+                        }
+                        continue;
+                    }
+
+                    if let Some(tpl) = healed_tpl {
+                        if !dry_run {
+                            if let Err(err) = self
+                                .ensure_machine_bound_to_project(
+                                    &m.machine_code,
+                                    &d.task.project_id,
+                                )
+                                .await
+                            {
+                                warn!(
+                                    task_id = %d.task.id,
+                                    machine_code = %m.machine_code,
+                                    template_id = %tpl.id,
+                                    project_id = %d.task.project_id,
+                                    error = %err,
+                                    "唤醒存量克隆机前自动补绑关联项目失败，跳过本台机器"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+
+                    let reason = if let Some(tpl) = healed_tpl {
+                        format!(
+                            "响应任务「{}」算力需求，自动补齐模板「{}」关联项目并唤醒存量克隆机",
+                            d.task.name, tpl.name
                         )
-                        .await;
+                    } else {
+                        format!("响应任务「{}」算力需求按需唤醒虚拟机", d.task.name)
+                    };
+                    preview.planned_boots.push(ReconcilePlanItem {
+                        machine_code: m.machine_code.clone(),
+                        machine_name: m.display_name().to_string(),
+                        vm_id: m.hci_vm_id.clone(),
+                        os_type: m.os_type.clone(),
+                        vcpu: need_vcpu,
+                        memory_mb: need_mem,
+                        action: "power_on".into(),
+                        trigger_source: "auto_demand".into(),
+                        trigger_task_id: d.task.id.clone(),
+                        reason: reason.clone(),
+                    });
+                    planned_boot_codes.insert(m.machine_code.clone());
+                    booting_count += 1;
+                    phys_free_vcpu = (phys_free_vcpu - need_vcpu).max(0);
+                    phys_free_mem_mb = (phys_free_mem_mb - need_mem).max(0);
+                    budget_free_vcpu = (budget_free_vcpu - need_vcpu).max(0);
+                    budget_free_mem_mb = (budget_free_mem_mb - need_mem).max(0);
+                    eff_free_vcpu = phys_free_vcpu.min(budget_free_vcpu);
+                    eff_free_mem_mb = phys_free_mem_mb.min(budget_free_mem_mb);
+                    eff_free_slots = (eff_free_slots - 1).max(0);
+                    remaining -= 1;
+
+                    if !dry_run {
+                        let _ = self
+                            .dispatch_power_action_locked(
+                                m.clone(),
+                                "power_on",
+                                "auto_demand",
+                                &d.task.id,
+                                &reason,
+                                "",
+                            )
+                            .await;
+                    }
                 }
             }
             if remaining > 0 {
                 unfulfilled_demands.push((d.task.clone(), remaining));
             }
+        }
+        if healed_online_binding {
+            self.notify_dispatcher();
         }
 
         // 3. 存量关机机唤醒后仍有缺口 → 按启用自动扩容的模板规划动态克隆
@@ -1219,6 +1377,25 @@ impl Orchestrator {
         }
 
         Ok(preview)
+    }
+
+    async fn ensure_machine_bound_to_project(
+        &self,
+        machine_code: &str,
+        project_id: &str,
+    ) -> Result<bool> {
+        let pid = project_id.trim();
+        if pid.is_empty() {
+            return Ok(false);
+        }
+        let proj_map = self.repo.list_machine_project_map().await.unwrap_or_default();
+        let mut merged = proj_map.get(machine_code).cloned().unwrap_or_default();
+        if merged.iter().any(|p| p == pid) {
+            return Ok(false);
+        }
+        merged.push(pid.to_string());
+        self.repo.set_machine_projects(machine_code, &merged).await?;
+        Ok(true)
     }
 
     async fn collect_task_demands(
@@ -1702,6 +1879,52 @@ fn find_evictable_victim<'a>(
         _ => b.hci_vcpu.cmp(&a.hci_vcpu),
     });
     candidates.first().copied()
+}
+
+fn find_authorized_template<'a>(
+    m: &domain::Machine,
+    task: &domain::Task,
+    templates: &'a HashMap<String, domain::HCIVmTemplate>,
+) -> Option<&'a domain::HCIVmTemplate> {
+    if !m.hci_is_cloned || m.hci_template_id.trim().is_empty() {
+        return None;
+    }
+    let pid = task.project_id.trim();
+    if pid.is_empty() {
+        return None;
+    }
+    let tpl = templates.get(m.hci_template_id.trim())?;
+    // 严格项目授权：克隆模板未勾选任何项目则不绑定任何项目，不参与自动唤醒复用与自动克隆
+    if !tpl.enabled || tpl.project_ids.is_empty() {
+        return None;
+    }
+    if !tpl.project_ids.iter().any(|p| p.trim() == pid) {
+        return None;
+    }
+    let pref = task.preferred_machine_code.trim();
+    if !pref.is_empty()
+        && task.parallelism.max(1) == 1
+        && !m.machine_code.eq_ignore_ascii_case(pref)
+    {
+        return None;
+    }
+    if !task.target_os_types.is_empty() {
+        let effective_os = if !m.os_type.trim().is_empty()
+            && !m.os_type.trim().eq_ignore_ascii_case("unknown")
+        {
+            m.os_type.trim()
+        } else {
+            tpl.os_type.trim()
+        };
+        if !task
+            .target_os_types
+            .iter()
+            .any(|os| os.trim().eq_ignore_ascii_case(effective_os))
+        {
+            return None;
+        }
+    }
+    Some(tpl)
 }
 
 fn matches_task_machine_scope(

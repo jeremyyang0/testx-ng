@@ -51,6 +51,7 @@ export interface ExecutionSpec {
   env?: Record<string, string>
   graceful_cancel_timeout?: number
   batch_mode?: string
+  shard_artifact_kind?: string
   batch_config?: BatchWorkerConfig
   setup?: OSCommandSet
   teardown?: OSCommandSet

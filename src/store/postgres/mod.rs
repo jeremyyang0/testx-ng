@@ -563,7 +563,10 @@ impl Store for PostgresStore {
         .fetch_one(&self.pool)
         .await
         .map_err(map_pg_err)?;
-        scan_project_row(&row)
+        let mut proj = scan_project_row(&row)?;
+        self.merge_project_machines_into_projects(std::slice::from_mut(&mut proj))
+            .await;
+        Ok(proj)
     }
 
     async fn list_projects(&self) -> StoreResult<Vec<domain::Project>> {
@@ -576,7 +579,12 @@ impl Store for PostgresStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_pg_err)?;
-        rows.iter().map(scan_project_row).collect()
+        let mut out: Vec<domain::Project> = rows
+            .iter()
+            .map(scan_project_row)
+            .collect::<StoreResult<Vec<_>>>()?;
+        self.merge_project_machines_into_projects(&mut out).await;
+        Ok(out)
     }
 
     // --- Machines & Favorites ---

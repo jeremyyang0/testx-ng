@@ -578,3 +578,454 @@ async fn test_http_retry_modes_and_strict_machine_options() {
     assert_eq!(upd_proj["name"], "strict-http-proj-renamed");
     assert_eq!(upd_proj["machine_codes"], json!(["m-bound"]));
 }
+
+#[tokio::test]
+async fn test_read_commands_pagination_filters_and_compact_projections() {
+    let (ts, _, fw_svc) = setup_command_bus_server(true, true).await;
+    let admin_token = ts.login("admin", "admin123").await;
+    fw_svc.ensure_default_frameworks().await.unwrap();
+
+    // 注册 30 台测试机（包含 windows / linux 与多条心跳历史采样）
+    let mut bound_codes = Vec::new();
+    for i in 0..30 {
+        let code = format!("m-pool-{i:03}");
+        if i < 12 {
+            bound_codes.push(code.clone());
+        }
+        let os_type = if i % 2 == 0 { "windows" } else { "linux" };
+        let resp = ts
+            .req(
+                Method::POST,
+                "/api/v1/agent/machines/register",
+                None,
+                Some(&json!({
+                    "machine_code": code,
+                    "agent_instance_id": format!("inst-{i}"),
+                    "hostname": format!("host-{i:03}"),
+                    "os_type": os_type,
+                    "arch": "amd64",
+                    "advertise_host": format!("10.0.0.{}", i + 1),
+                    "api_port": 18888,
+                    "mac_addresses": [format!("aa:bb:cc:dd:ee:{i:02x}")]
+                })),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        // 写入 5 次心跳，产生 resource_history
+        for step in 0..5 {
+            let hb = ts
+                .req(
+                    Method::POST,
+                    "/api/v1/agent/machines/heartbeat",
+                    None,
+                    Some(&json!({
+                        "machine_code": code,
+                        "agent_instance_id": format!("inst-{i}"),
+                        "resources": { "cpu_percent": 10.0 + step as f64, "memory_percent": 40.0 }
+                    })),
+                )
+                .await;
+            assert_eq!(hb.status().as_u16(), 200);
+        }
+    }
+
+    // 创建绑定 12 台机器的项目
+    let proj_resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(&admin_token),
+            Some(&json!({
+                "name": "large-pool-proj",
+                "framework_name": "pytest",
+                "machine_codes": bound_codes
+            })),
+        )
+        .await;
+    assert_eq!(proj_resp.status().as_u16(), 201);
+    let proj: Value = proj_resp.json().await.unwrap();
+    let proj_id = proj["id"].as_str().unwrap().to_string();
+
+    // 1. machine.list 默认分页为 20，带池级 summary，且不包含 resource_history / mac_addresses
+    let resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/machine.list/execute",
+            Some(&admin_token),
+            Some(&json!({ "payload": {} })),
+        )
+        .await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let ml: Value = resp.json().await.unwrap();
+    assert_eq!(ml["data"]["total"], json!(30));
+    assert_eq!(ml["data"]["has_more"], json!(true));
+    assert_eq!(ml["data"]["summary"]["total"], json!(30));
+    assert_eq!(ml["data"]["summary"]["online"], json!(30));
+    let items = ml["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 20);
+    assert!(items[0].get("resource_history").is_none());
+    assert!(items[0].get("mac_addresses").is_none());
+
+    // 2. machine.list 支持 project_id + os_type + 分页过滤
+    let resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/machine.list/execute",
+            Some(&admin_token),
+            Some(&json!({
+                "payload": { "project_id": proj_id, "os_type": "linux", "page": 1, "limit": 5 }
+            })),
+        )
+        .await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let ml_filtered: Value = resp.json().await.unwrap();
+    assert_eq!(ml_filtered["data"]["total"], json!(6));
+    assert_eq!(ml_filtered["data"]["has_more"], json!(true));
+    assert_eq!(ml_filtered["data"]["items"].as_array().unwrap().len(), 5);
+
+    // 3. machine.get 默认仅保留最近 3 条 resource_history，include_history=true 返回全部
+    let resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/machine.get/execute",
+            Some(&admin_token),
+            Some(&json!({ "payload": { "machine_code": "m-pool-000" } })),
+        )
+        .await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let mg: Value = resp.json().await.unwrap();
+    assert!(mg["data"]["resource_history"].as_array().unwrap().len() <= 3);
+
+    let resp_full = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/machine.get/execute",
+            Some(&admin_token),
+            Some(&json!({ "payload": { "machine_code": "m-pool-000", "include_history": true } })),
+        )
+        .await;
+    assert_eq!(resp_full.status().as_u16(), 200);
+    let mg_full: Value = resp_full.json().await.unwrap();
+    assert_eq!(mg_full["data"]["resource_history"].as_array().unwrap().len(), 5);
+
+    // 4. project.list 返回精简投影（machine_count=12，省略超长 machine_codes 与 execution_spec_override）
+    let resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/project.list/execute",
+            Some(&admin_token),
+            Some(&json!({ "payload": { "keyword": "large-pool" } })),
+        )
+        .await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let pl: Value = resp.json().await.unwrap();
+    assert_eq!(pl["data"]["total"], json!(1));
+    assert_eq!(pl["data"]["items"][0]["machine_count"], json!(12));
+    assert!(pl["data"]["items"][0].get("machine_codes").is_none());
+    assert!(pl["data"]["items"][0].get("execution_spec_override").is_none());
+
+    // 5. execution.get 默认省略长脚本正本，仅返回 has_setup_script 标志；传 include_scripts=true 返回正文
+    let task_resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/tasks",
+            Some(&admin_token),
+            Some(&json!({
+                "name": "script-task",
+                "project_id": proj_id,
+                "setup_script": "echo hello_world_setup"
+            })),
+        )
+        .await;
+    assert_eq!(task_resp.status().as_u16(), 201);
+    let task_id = task_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let eg: Value = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/execution.get/execute",
+            Some(&admin_token),
+            Some(&json!({ "payload": { "task_id": task_id } })),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(eg["data"]["has_setup_script"], json!(true));
+    assert!(eg["data"].get("setup_script").is_none());
+
+    let eg_scripts: Value = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/execution.get/execute",
+            Some(&admin_token),
+            Some(&json!({ "payload": { "task_id": task_id, "include_scripts": true } })),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(eg_scripts["data"]["setup_script"], json!("echo hello_world_setup"));
+}
+
+#[tokio::test]
+async fn test_machine_glob_grep_and_execution_logs_search() {
+    use axum::extract::Query;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::collections::HashMap;
+    use tokio::net::TcpListener;
+
+    // 1. 启动本地 Mock PZAgent，验证 machine.file_glob 与 machine.file_grep 命令透传与权限放行
+    let agent_router = Router::new()
+        .route(
+            "/api/v1/agent/files/glob",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                Json(json!({
+                    "root": "/workspace",
+                    "pattern": q.get("pattern").cloned().unwrap_or_default(),
+                    "total_matched": 2,
+                    "returned": 2,
+                    "scanned_entries": 15,
+                    "truncated": false,
+                    "entries": [
+                        { "name": "pytest.log", "relative_path": "runs/t1/pytest.log", "path": "/workspace/runs/t1/pytest.log", "is_dir": false, "size": 1024 },
+                        { "name": "agent.log", "relative_path": "runs/t2/agent.log", "path": "/workspace/runs/t2/agent.log", "is_dir": false, "size": 2048 }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/agent/files/grep",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                Json(json!({
+                    "root": "/workspace/runs",
+                    "pattern": q.get("pattern").cloned().unwrap_or_default(),
+                    "is_regex": q.get("is_regex").map(|s| s == "true").unwrap_or(false),
+                    "files_scanned": 2,
+                    "files_matched": 1,
+                    "files_skipped_binary": 0,
+                    "files_skipped_large": 0,
+                    "total_matches": 1,
+                    "returned_matches": 1,
+                    "truncated": false,
+                    "matches": [
+                        {
+                            "path": "/workspace/runs/t1/pytest.log",
+                            "relative_path": "t1/pytest.log",
+                            "line": 42,
+                            "text": "[ERROR] TimeoutError connecting to target"
+                        }
+                    ]
+                }))
+            }),
+        );
+    let agent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_port = agent_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(agent_listener, agent_router).await;
+    });
+
+    // 2. 启动带可访问 repo 的 CommandBus 服务器
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
+    let rbac_svc = Arc::new(RBACService::new(Arc::clone(&repo)).await.unwrap());
+    let auth_svc = Arc::new(AuthService::new(true, "admin", "admin123", "cmdbus-search-secret"));
+    auth_svc.set_rbac(Arc::clone(&rbac_svc));
+    let bridge_svc = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    let router = build_router(Dependencies {
+        frameworks: Some(Arc::clone(&fw_svc)),
+        bridge: Some(bridge_svc),
+        tokens: Some(tokens),
+        auth: Some(auth_svc),
+        rbac: Some(Arc::clone(&rbac_svc)),
+        ..Default::default()
+    })
+    .await;
+    let ts = common::TestServer::spawn(router).await;
+    let admin_token = ts.login("admin", "admin123").await;
+
+    // 注册指向 mock agent 的机器
+    let hb = ts
+        .req(
+            Method::POST,
+            "/api/v1/agent/machines/register",
+            None,
+            Some(&json!({
+                "machine_code": "m-search-01",
+                "agent_instance_id": "inst-search-01",
+                "hostname": "search-host",
+                "os_type": "linux",
+                "arch": "amd64",
+                "advertise_host": "127.0.0.1",
+                "api_port": agent_port
+            })),
+        )
+        .await;
+    assert_eq!(hb.status().as_u16(), 200);
+
+    // 验证 capability search 能检索到 machine.file_glob 与 machine.file_grep
+    let catalog: Value = ts
+        .req(Method::GET, "/api/v1/commands?domain=machine&mode=read", Some(&admin_token), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ids: HashSet<String> = catalog["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|it| it["id"].as_str().map(str::to_string))
+        .collect();
+    assert!(ids.contains("machine.file_glob"), "missing machine.file_glob in {ids:?}");
+    assert!(ids.contains("machine.file_grep"), "missing machine.file_grep in {ids:?}");
+
+    // 执行 machine.file_glob
+    let glob_resp: Value = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/machine.file_glob/execute",
+            Some(&admin_token),
+            Some(&json!({
+                "payload": { "machine_code": "m-search-01", "pattern": "**/*.log" }
+            })),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(glob_resp["data"]["pattern"], json!("**/*.log"));
+    assert_eq!(glob_resp["data"]["total_matched"], json!(2));
+
+    // 执行 machine.file_grep
+    let grep_resp: Value = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/machine.file_grep/execute",
+            Some(&admin_token),
+            Some(&json!({
+                "payload": { "machine_code": "m-search-01", "path": "runs", "pattern": "TimeoutError", "is_regex": true }
+            })),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(grep_resp["data"]["is_regex"], json!(true));
+    assert_eq!(grep_resp["data"]["total_matches"], json!(1));
+    assert_eq!(grep_resp["data"]["matches"][0]["line"], json!(42));
+
+    // 3. 验证 execution.logs 支持关键词字面量与正则检索（含 context_lines）
+    fw_svc
+        .register(domain::Framework {
+            name: "pytest".into(),
+            display_name: "Pytest".into(),
+            is_active: true,
+            execution_spec: domain::ExecutionSpec {
+                shell: "auto".into(),
+                commands: domain::StageCommands {
+                    run: domain::OSCommandSet {
+                        default: "pytest".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let proj: Value = ts
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(&admin_token),
+            Some(&json!({ "name": "log-search-proj", "framework_name": "pytest" })),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let task: Value = ts
+        .req(
+            Method::POST,
+            "/api/v1/tasks",
+            Some(&admin_token),
+            Some(&json!({ "name": "log-search-task", "project_id": proj["id"] })),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let task_id = task["id"].as_str().unwrap().to_string();
+
+    repo.append_log_batch(domain::LogBatch {
+        task_id: task_id.clone(),
+        execution_id: "exec-1".into(),
+        machine_code: "m-search-01".into(),
+        items: vec![domain::LogItem {
+            sequence: 1,
+            stream: "stdout".into(),
+            content: "boot ok\n[ERROR] TimeoutError on step 2\nretry scheduled\nall done\n".into(),
+            timestamp: chrono::Utc::now(),
+        }],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.append_log_batch(domain::LogBatch {
+        task_id: task_id.clone(),
+        execution_id: "exec-1".into(),
+        machine_code: "m-search-02".into(),
+        items: vec![domain::LogItem {
+            sequence: 2,
+            stream: "stderr".into(),
+            content: "worker start\nOOMKilled container exit 137\n".into(),
+            timestamp: chrono::Utc::now(),
+        }],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 字面量搜索 [ERROR] + 上下文
+    let log_lit: Value = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/execution.logs/execute",
+            Some(&admin_token),
+            Some(&json!({
+                "payload": { "task_id": task_id, "keyword": "[ERROR]", "context_lines": 1 }
+            })),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(log_lit["data"]["total_matches"], json!(1));
+    assert_eq!(log_lit["data"]["matches"][0]["machine_code"], json!("m-search-01"));
+    assert_eq!(log_lit["data"]["matches"][0]["before"][0]["text"], json!("boot ok"));
+    assert_eq!(log_lit["data"]["matches"][0]["after"][0]["text"], json!("retry scheduled"));
+
+    // 正则跨机器搜索 TimeoutError|OOMKilled
+    let log_re: Value = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/execution.logs/execute",
+            Some(&admin_token),
+            Some(&json!({
+                "payload": { "task_id": task_id, "keyword": "TimeoutError|OOMKilled", "is_regex": true, "context_lines": 0 }
+            })),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(log_re["data"]["total_matches"], json!(2));
+    assert_eq!(log_re["data"]["returned_matches"], json!(2));
+}

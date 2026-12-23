@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   ArrowDown,
   Download,
   ExternalLink,
@@ -556,24 +557,35 @@ export default function ExecutionDetailPage() {
         <span className="break-all text-xs text-muted-foreground">{task.id}</span>
       </div>
 
-      {/* 进度条 */}
+      {/* 进度条与执行/报告摘要 */}
       <div className="space-y-2">
         <div className="flex justify-between text-sm">
           <span>执行进度</span>
           <span className="tabular-nums">{Number(task.progress || 0).toFixed(0)}%</span>
         </div>
         <Progress value={Number(task.progress || 0)} />
-        {!caps?.case_results && (
+        {task.summary && /(报告合并失败|未生成报告|未收到 Allure 分片)/.test(task.summary) ? (
+          <div className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground">
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" />
+            <span className="break-all leading-relaxed">{task.summary}</span>
+          </div>
+        ) : task.status === 'aggregating' && task.summary ? (
+          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary" />
+            <span className="break-all">{task.summary}</span>
+          </p>
+        ) : task.summary ? (
+          <p className="break-all text-xs text-muted-foreground">{task.summary}</p>
+        ) : !caps?.case_results ? (
           <p className="text-xs text-muted-foreground">
-            {task.summary ||
-              task.error_message ||
+            {task.error_message ||
               (isTerminal
                 ? task.status === 'completed'
                   ? '进程正常完成（退出码 0）'
                   : '任务已结束'
                 : '执行中...')}
           </p>
-        )}
+        ) : null}
       </div>
 
       {/* 四列统计指标条 */}
@@ -990,6 +1002,21 @@ export default function ExecutionDetailPage() {
               </div>
               <pre className="whitespace-pre-wrap break-all rounded-md border bg-muted/40 p-3 font-mono text-xs">
                 {task.teardown_script}
+              </pre>
+            </div>
+          )}
+
+          {task.summary && (
+            <div className="space-y-2">
+              <h2 className="text-base font-medium">执行摘要</h2>
+              <pre
+                className={
+                  /(报告合并失败|未生成报告|未收到 Allure 分片)/.test(task.summary)
+                    ? 'whitespace-pre-wrap break-all rounded-md border border-warning/40 bg-warning/10 p-3 font-mono text-xs text-foreground'
+                    : 'whitespace-pre-wrap break-all rounded-md border bg-muted/40 p-3 font-mono text-xs'
+                }
+              >
+                {task.summary}
               </pre>
             </div>
           )}

@@ -2596,3 +2596,420 @@ async fn collect_command_failure_immediately_aborts_entire_distributed_task_and_
         "aborted task must never dispatch to remaining candidate machine m-col-3"
     );
 }
+
+#[tokio::test]
+async fn test_allure_server_backfills_missing_cases_and_dispatches_shard_artifact_kind() {
+    use axum::extract::Multipart;
+    use std::io::Read as _;
+
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
+    let bridge_svc = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    let open_svc = Arc::new(OpenRunService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+
+    let uploaded_zips: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let uploaded_zips_ref = Arc::clone(&uploaded_zips);
+    let mock_allure_router = Router::new()
+        .route(
+            "/api/result",
+            post(move |mut mp: Multipart| {
+                let store = Arc::clone(&uploaded_zips_ref);
+                async move {
+                    while let Ok(Some(field)) = mp.next_field().await {
+                        if field.name() == Some("allure_results") {
+                            let bytes = field.bytes().await.unwrap();
+                            store.lock().unwrap().push(bytes.to_vec());
+                        }
+                    }
+                    let idx = store.lock().unwrap().len();
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "uuid": format!("uuid-backfill-{idx}") })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/report",
+            post(|Json(body): Json<Value>| async move {
+                let uuid = body["uuid"].as_str().unwrap_or("unknown");
+                (
+                    StatusCode::OK,
+                    Json(json!({ "url": format!("http://10.0.10.121:8000/reports/{uuid}") })),
+                )
+            }),
+        );
+    let mock_allure = common::TestServer::spawn(mock_allure_router).await;
+
+    let dispatched: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let mock_agent_router = Router::new()
+        .route(
+            "/api/v1/agent/executions",
+            post(
+                |State(log): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                    log.lock().unwrap().push(body);
+                    (StatusCode::ACCEPTED, Json(json!({"accepted": true})))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&dispatched));
+    let mock_agent = common::TestServer::spawn(mock_agent_router).await;
+
+    let disp = Arc::new(Dispatcher::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+        "http://127.0.0.1:8080/api/v1/open",
+        Duration::from_secs(30),
+    ));
+    bridge_svc.set_dispatcher(Arc::clone(&disp));
+    open_svc.set_dispatcher(Arc::clone(&disp));
+
+    // 刻意不填 execution_spec.shard_artifact_kind，验证旧数据库配置自动回退为 "allure_results"
+    fw_svc
+        .register(domain::Framework {
+            name: "mr-legacy-db".to_string(),
+            display_name: "Legacy MarkRunner".to_string(),
+            is_active: true,
+            capabilities: domain::FrameworkCapabilities {
+                case_results: true,
+                case_retry: true,
+                report_link: true,
+                case_queue_distributed: true,
+                shard_artifacts: true,
+                ..Default::default()
+            },
+            execution_spec: domain::ExecutionSpec {
+                aggregate_config: domain::ReportAggregationConfig {
+                    mode: "allure_server".to_string(),
+                    allure_server_url: mock_allure.base_url.clone(),
+                    ..Default::default()
+                },
+                commands: domain::StageCommands {
+                    collect: domain::OSCommandSet {
+                        default: "markrunner run --testx-collect".to_string(),
+                        ..Default::default()
+                    },
+                    run: domain::OSCommandSet {
+                        default: "markrunner run --testx-allure-shard".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let proj = bridge_svc
+        .create_project(domain::Project {
+            name: "backfill-demo".to_string(),
+            framework_name: "mr-legacy-db".to_string(),
+            support_distributed: true,
+            machine_codes: vec!["m-bf-1".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    bridge_svc
+        .register_machine(domain::Machine {
+            machine_code: "m-bf-1".to_string(),
+            hostname: "host-bf-1".to_string(),
+            os_type: "windows".to_string(),
+            arch: "amd64".to_string(),
+            advertise_host: mock_agent.host.clone(),
+            api_port: mock_agent.port as i32,
+            execution_status: "idle".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 场景 1：分布式任务 3 条终态用例，仅 1 条有原生分片 -> 自动补齐 2 条 synthetic result
+    let task = bridge_svc
+        .create_task(CreateTaskInput {
+            name: "allure-backfill-dist".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    disp.reconcile_once().await;
+    let (w_tok_raw, w_alloc_id) = {
+        let log = dispatched.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(
+            log[0]["shard_artifact_kind"],
+            json!("allure_results"),
+            "worker payload must inherit shard_artifact_kind=allure_results"
+        );
+        (
+            log[0]["run_token"].as_str().unwrap().to_string(),
+            log[0]["execution_id"].as_str().unwrap().to_string(),
+        )
+    };
+    let w_tok = tokens
+        .verify(&format!("Bearer {w_tok_raw}"), &task.id)
+        .await
+        .unwrap();
+
+    open_svc
+        .register_cases(
+            &w_tok,
+            vec![
+                domain::CaseResult {
+                    case_key: "tests/test_mix.py::test_native_ok".to_string(),
+                    ..Default::default()
+                },
+                domain::CaseResult {
+                    case_key: "tests/test_mix.py::test_crashed_timeout".to_string(),
+                    ..Default::default()
+                },
+                domain::CaseResult {
+                    case_key: "tests/test_mix.py::TestCls::test_lost_shard_fail".to_string(),
+                    ..Default::default()
+                },
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+
+    open_svc
+        .batch_upsert_cases(
+            &w_tok,
+            "",
+            vec![
+                domain::CaseResult {
+                    case_key: "tests/test_mix.py::test_native_ok".to_string(),
+                    status: "passed".to_string(),
+                    execution_time: Some(1.2),
+                    ..Default::default()
+                },
+                domain::CaseResult {
+                    case_key: "tests/test_mix.py::test_crashed_timeout".to_string(),
+                    status: "error".to_string(),
+                    error_message: "TimeoutError: exceeded 300s\nline 2 trace".to_string(),
+                    execution_time: Some(300.0),
+                    ..Default::default()
+                },
+                domain::CaseResult {
+                    case_key: "tests/test_mix.py::TestCls::test_lost_shard_fail".to_string(),
+                    status: "failed".to_string(),
+                    error_message: "AssertionError: 1 != 2".to_string(),
+                    execution_time: Some(2.5),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    // 仅上传 1 条原生 Allure 结果（模拟其余 2 条因超时强杀/分片丢失未写入 Allure JSON）
+    let shard_zip = common::build_test_zip(&[(
+        "native-1-result.json",
+        r#"{"uuid":"native-1","name":"test_native_ok","fullName":"tests.test_mix#test_native_ok","status":"passed"}"#,
+    )]);
+    open_svc
+        .save_shard(&w_tok, "allure_results", "b1.zip", "b1", &shard_zip)
+        .await
+        .unwrap();
+
+    bridge_svc
+        .handle_execution_lifecycle(LifecycleInput {
+            execution_id: w_alloc_id,
+            task_id: task.id.clone(),
+            machine_code: "m-bf-1".to_string(),
+            phase: "exited".to_string(),
+            stage: "run".to_string(),
+            exit_code: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    disp.reconcile_once().await;
+
+    let mut final_task = bridge_svc.get_task(&task.id).await.unwrap();
+    for _ in 0..50 {
+        if domain::is_terminal_task_status(&final_task.status) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        final_task = bridge_svc.get_task(&task.id).await.unwrap();
+    }
+    assert_eq!(final_task.status, "completed");
+    assert_eq!(
+        final_task.result_url,
+        "http://10.0.10.121:8000/reports/uuid-backfill-1"
+    );
+    assert!(
+        final_task.summary.contains("自动补写 2 条缺失用例"),
+        "summary should report synthetic backfill count: {}",
+        final_task.summary
+    );
+
+    let merged_bytes = uploaded_zips.lock().unwrap()[0].clone();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(merged_bytes)).unwrap();
+    let mut result_files = Vec::new();
+    let mut synthetic_statuses = std::collections::HashMap::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().to_string();
+        if name.ends_with("-result.json") {
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            result_files.push(name);
+            synthetic_statuses.insert(
+                v["fullName"].as_str().unwrap_or_default().to_string(),
+                v["status"].as_str().unwrap_or_default().to_string(),
+            );
+        }
+    }
+    assert_eq!(result_files.len(), 3, "merged report must contain all 3 cases");
+    assert_eq!(
+        synthetic_statuses.get("tests.test_mix#test_native_ok").map(String::as_str),
+        Some("passed")
+    );
+    assert_eq!(
+        synthetic_statuses
+            .get("tests/test_mix.py::test_crashed_timeout")
+            .map(String::as_str),
+        Some("broken")
+    );
+    assert_eq!(
+        synthetic_statuses
+            .get("tests/test_mix.py::TestCls::test_lost_shard_fail")
+            .map(String::as_str),
+        Some("failed")
+    );
+
+    // 场景 2：纯单机框架（oneshot）在 run 阶段超时且 0 分片上传 -> 仍应通过终态用例补写生成 Allure 报告
+    fw_svc
+        .register(domain::Framework {
+            name: "pytest-standalone-srv".to_string(),
+            display_name: "Pytest Standalone Allure".to_string(),
+            is_active: true,
+            capabilities: domain::FrameworkCapabilities {
+                case_results: true,
+                report_link: true,
+                case_queue_distributed: false,
+                shard_artifacts: true,
+                ..Default::default()
+            },
+            execution_spec: domain::ExecutionSpec {
+                aggregate_config: domain::ReportAggregationConfig {
+                    mode: "allure_server".to_string(),
+                    allure_server_url: mock_allure.base_url.clone(),
+                    ..Default::default()
+                },
+                commands: domain::StageCommands {
+                    run: domain::OSCommandSet {
+                        default: "pytest --alluredir=allure-results".to_string(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let standalone_proj = bridge_svc
+        .create_project(domain::Project {
+            name: "backfill-standalone".to_string(),
+            framework_name: "pytest-standalone-srv".to_string(),
+            support_distributed: false,
+            machine_codes: vec!["m-bf-1".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let task2 = bridge_svc
+        .create_task(CreateTaskInput {
+            name: "allure-standalone-timeout".to_string(),
+            project_id: standalone_proj.id.clone(),
+            parallelism: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    disp.reconcile_once().await;
+    let (s_tok_raw, s_alloc_id) = {
+        let log = dispatched.lock().unwrap();
+        let last = log.last().unwrap();
+        assert_eq!(last["role"], json!("standalone"));
+        assert_eq!(last["shard_artifact_kind"], json!("allure_results"));
+        (
+            last["run_token"].as_str().unwrap().to_string(),
+            last["execution_id"].as_str().unwrap().to_string(),
+        )
+    };
+    let s_tok = tokens
+        .verify(&format!("Bearer {s_tok_raw}"), &task2.id)
+        .await
+        .unwrap();
+    open_svc
+        .batch_upsert_cases(
+            &s_tok,
+            "",
+            vec![
+                domain::CaseResult {
+                    case_key: "tests/test_s.py::test_1".to_string(),
+                    status: "passed".to_string(),
+                    ..Default::default()
+                },
+                domain::CaseResult {
+                    case_key: "tests/test_s.py::test_2".to_string(),
+                    status: "error".to_string(),
+                    error_message: "timed out".to_string(),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    // 不上传任何 shard，且 run 阶段超时退出
+    bridge_svc
+        .handle_execution_lifecycle(LifecycleInput {
+            execution_id: s_alloc_id,
+            task_id: task2.id.clone(),
+            machine_code: "m-bf-1".to_string(),
+            phase: "exited".to_string(),
+            stage: "run".to_string(),
+            exit_code: Some(124),
+            timed_out: true,
+            error_message: "框架执行超时 (30s)".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut final_task2 = bridge_svc.get_task(&task2.id).await.unwrap();
+    for _ in 0..50 {
+        if domain::is_terminal_task_status(&final_task2.status) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        final_task2 = bridge_svc.get_task(&task2.id).await.unwrap();
+    }
+    assert_eq!(
+        final_task2.result_url,
+        "http://10.0.10.121:8000/reports/uuid-backfill-2",
+        "standalone timeout task with terminal cases must still publish synthetic Allure report"
+    );
+    assert!(
+        final_task2.summary.contains("自动补写 2 条缺失用例"),
+        "summary2={}",
+        final_task2.summary
+    );
+}

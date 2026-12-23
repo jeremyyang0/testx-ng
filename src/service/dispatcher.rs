@@ -1178,18 +1178,25 @@ impl Dispatcher {
                     url,
                     shard_count,
                     file_count,
+                    synthetic_count,
                 }) => {
                     if task.framework_snapshot.capabilities.report_link {
                         task.result_url = url.clone();
                     }
+                    let synthetic_note = if synthetic_count > 0 {
+                        format!("，自动补写 {synthetic_count} 条缺失用例")
+                    } else {
+                        String::new()
+                    };
                     task.summary = format!(
-                        "{base_summary}（已聚合 {shard_count} 份分片 / {file_count} 个文件并生成 Allure 报告）"
+                        "{base_summary}（已聚合 {shard_count} 份分片 / {file_count} 个文件{synthetic_note}并生成 Allure 报告）"
                     );
                     info!(
                         task_id = %task_id,
                         result_url = %url,
                         shard_count,
                         file_count,
+                        synthetic_count,
                         "Allure 报告服务器聚合完成"
                     );
                 }
@@ -1361,6 +1368,7 @@ pub fn build_bridge_execution_payload(
         "collect_command": nullable_json_str(collect_cmd),
         "run_command": cmds.run_command,
         "teardown_command": nullable_json_str(&teardown_cmd),
+        "shard_artifact_kind": nullable_json_str(&cmds.shard_artifact_kind),
         "timeout_seconds": task.timeout_seconds,
         "graceful_cancel_timeout_seconds": cmds.graceful_cancel_timeout,
         "open_api_base_url": open_api_base_url,

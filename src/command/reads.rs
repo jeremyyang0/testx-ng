@@ -1,20 +1,34 @@
 use async_trait::async_trait;
 use base64::Engine as _;
-use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use regex::RegexBuilder;
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::command::ops_assets::get_pzagent;
 use crate::command::{
-    clamp_int, clip_text, int_val, map_service_error, require_fields, str_val, CmdResult, Command,
-    CommandContext, CommandError, CommandResult, Deps, JsonMap, Meta, Permission, MODE_READ,
+    bool_val, clamp_int, clip_text, int_val, map_service_error, require_fields, str_val,
+    CmdResult, Command, CommandContext, CommandError, CommandResult, Deps, JsonMap, Meta,
+    Permission, MODE_READ,
 };
+use crate::domain;
 use crate::service::SemanticQueryRequest;
 
 const READ_MAX_PAGE_SIZE: i32 = 50;
-const READ_MAX_LOG_CHARS: i32 = 8000;
+const READ_DEFAULT_PAGE_SIZE: i32 = 20;
+const READ_MAX_LOG_CHARS: i32 = 6000;
+const READ_HARD_MAX_LOG_CHARS: i32 = 16000;
 const READ_MAX_ERR_RUNES: usize = 300;
+const READ_FILE_LIST_DEFAULT_LIMIT: i32 = 100;
+const READ_FILE_LIST_MAX_LIMIT: i32 = 200;
+const READ_FILE_DEFAULT_LIMIT_LINES: i64 = 150;
+const READ_FILE_MAX_LIMIT_LINES: i64 = 500;
+const READ_FILE_DEFAULT_MAX_BYTES: i64 = 16384;
+const READ_FILE_MAX_BYTES: i64 = 65536;
+const READ_LOG_GREP_REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+const READ_LOG_GREP_LINE_CLIP: usize = 500;
+const READ_LOG_GREP_CTX_CLIP: usize = 300;
 
 fn read_meta(
     id: &str,
@@ -55,6 +69,342 @@ fn ok_data(v: Value) -> CommandResult {
     }
 }
 
+fn insert_non_empty(obj: &mut Map<String, Value>, key: &str, val: &str) {
+    let trimmed = val.trim();
+    if !trimmed.is_empty() {
+        obj.insert(key.to_string(), json!(trimmed));
+    }
+}
+
+fn insert_clipped(obj: &mut Map<String, Value>, key: &str, val: &str, max_chars: usize) {
+    let trimmed = val.trim();
+    if !trimmed.is_empty() {
+        obj.insert(key.to_string(), json!(clip_text(trimmed, max_chars)));
+    }
+}
+
+fn paginate_bounds(total: usize, page: usize, limit: usize) -> (usize, usize, bool) {
+    let start = ((page - 1) * limit).min(total);
+    let end = (start + limit).min(total);
+    (start, end, end < total)
+}
+
+fn project_task_list_item(t: &domain::Task) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(t.id));
+    obj.insert("name".into(), json!(t.name));
+    obj.insert("project_id".into(), json!(t.project_id));
+    obj.insert("framework_name".into(), json!(t.framework_name));
+    obj.insert("status".into(), json!(t.status));
+    insert_non_empty(&mut obj, "result", &t.result);
+    obj.insert("progress".into(), json!(t.progress));
+    obj.insert("total_cases".into(), json!(t.total_cases));
+    obj.insert("passed_cases".into(), json!(t.passed_cases));
+    obj.insert("failed_cases".into(), json!(t.failed_cases));
+    obj.insert("error_cases".into(), json!(t.error_cases));
+    if t.skipped_cases > 0 {
+        obj.insert("skipped_cases".into(), json!(t.skipped_cases));
+    }
+    insert_non_empty(&mut obj, "branch", &t.branch);
+    insert_non_empty(&mut obj, "result_url", &t.result_url);
+    obj.insert("created_at".into(), json!(t.created_at));
+    if let Some(ca) = t.completed_at {
+        obj.insert("completed_at".into(), json!(ca));
+    }
+    Value::Object(obj)
+}
+
+fn project_task_detail(t: &domain::Task, include_scripts: bool, include_retry_targets: bool) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(t.id));
+    obj.insert("name".into(), json!(t.name));
+    insert_clipped(&mut obj, "description", &t.description, 500);
+    insert_non_empty(&mut obj, "template_id", &t.template_id);
+    obj.insert("project_id".into(), json!(t.project_id));
+    obj.insert("framework_name".into(), json!(t.framework_name));
+    obj.insert("framework_snapshot".into(), json!(t.framework_snapshot));
+    obj.insert("status".into(), json!(t.status));
+    insert_non_empty(&mut obj, "queue_state", &t.queue_state);
+    insert_non_empty(&mut obj, "result", &t.result);
+    obj.insert("progress".into(), json!(t.progress));
+    insert_clipped(&mut obj, "summary", &t.summary, 1000);
+    insert_clipped(&mut obj, "error_message", &t.error_message, 1000);
+    insert_non_empty(&mut obj, "result_url", &t.result_url);
+    obj.insert("execution_mode".into(), json!(t.execution_mode));
+    obj.insert("parallelism".into(), json!(t.parallelism));
+    insert_non_empty(&mut obj, "preferred_machine_code", &t.preferred_machine_code);
+    if !t.target_os_types.is_empty() {
+        obj.insert("target_os_types".into(), json!(t.target_os_types));
+    }
+    insert_non_empty(&mut obj, "branch", &t.branch);
+    if !t.params.is_empty() {
+        obj.insert("params".into(), json!(t.params));
+    }
+    insert_clipped(&mut obj, "extra_cli_args", &t.extra_cli_args, 500);
+    obj.insert("timeout_seconds".into(), json!(t.timeout_seconds));
+    obj.insert("priority".into(), json!(t.priority));
+    obj.insert("total_cases".into(), json!(t.total_cases));
+    obj.insert("passed_cases".into(), json!(t.passed_cases));
+    obj.insert("failed_cases".into(), json!(t.failed_cases));
+    obj.insert("error_cases".into(), json!(t.error_cases));
+    obj.insert("skipped_cases".into(), json!(t.skipped_cases));
+    if let Some(sa) = t.started_at {
+        obj.insert("started_at".into(), json!(sa));
+    }
+    if let Some(ca) = t.completed_at {
+        obj.insert("completed_at".into(), json!(ca));
+    }
+    obj.insert("created_at".into(), json!(t.created_at));
+    obj.insert("updated_at".into(), json!(t.updated_at));
+
+    if !t.retry_targets.is_empty() {
+        obj.insert("retry_targets_count".into(), json!(t.retry_targets.len()));
+        if include_retry_targets {
+            let cap = 100usize;
+            let list: Vec<&str> = t
+                .retry_targets
+                .iter()
+                .take(cap)
+                .map(|rt| rt.case_key.as_str())
+                .collect();
+            obj.insert("retry_targets".into(), json!(list));
+            if t.retry_targets.len() > cap {
+                obj.insert("retry_targets_truncated".into(), json!(true));
+            }
+        } else {
+            let sample: Vec<&str> = t
+                .retry_targets
+                .iter()
+                .take(10)
+                .map(|rt| rt.case_key.as_str())
+                .collect();
+            obj.insert("retry_targets_sample".into(), json!(sample));
+        }
+    }
+
+    if include_scripts {
+        insert_non_empty(&mut obj, "setup_shell", &t.setup_shell);
+        insert_clipped(&mut obj, "setup_script", &t.setup_script, 4000);
+        insert_non_empty(&mut obj, "teardown_shell", &t.teardown_shell);
+        insert_clipped(&mut obj, "teardown_script", &t.teardown_script, 4000);
+        insert_non_empty(
+            &mut obj,
+            "template_pre_clone_shell",
+            &t.template_pre_clone_shell,
+        );
+        insert_clipped(
+            &mut obj,
+            "template_pre_clone_script",
+            &t.template_pre_clone_script,
+            4000,
+        );
+        insert_non_empty(
+            &mut obj,
+            "template_pre_clone_status",
+            &t.template_pre_clone_status,
+        );
+        insert_clipped(
+            &mut obj,
+            "template_pre_clone_output",
+            &t.template_pre_clone_output,
+            4000,
+        );
+    } else {
+        if !t.setup_script.trim().is_empty() {
+            obj.insert("has_setup_script".into(), json!(true));
+        }
+        if !t.teardown_script.trim().is_empty() {
+            obj.insert("has_teardown_script".into(), json!(true));
+        }
+        if !t.template_pre_clone_script.trim().is_empty() {
+            obj.insert("has_template_pre_clone_script".into(), json!(true));
+        }
+        insert_non_empty(
+            &mut obj,
+            "template_pre_clone_status",
+            &t.template_pre_clone_status,
+        );
+        insert_clipped(
+            &mut obj,
+            "template_pre_clone_output",
+            &t.template_pre_clone_output,
+            500,
+        );
+    }
+
+    Value::Object(obj)
+}
+
+fn project_machine_list_item(m: &domain::Machine) -> Value {
+    let mut obj = Map::new();
+    obj.insert("machine_code".into(), json!(m.machine_code));
+    if !m.name.trim().is_empty() && m.name.trim() != m.hostname.trim() {
+        obj.insert("name".into(), json!(m.name.trim()));
+    }
+    insert_non_empty(&mut obj, "hostname", &m.hostname);
+    obj.insert("os_type".into(), json!(m.os_type));
+    insert_non_empty(&mut obj, "arch", &m.arch);
+    insert_non_empty(&mut obj, "advertise_host", &m.advertise_host);
+    if m.api_port > 0 {
+        obj.insert("api_port".into(), json!(m.api_port));
+    }
+    obj.insert("agent_status".into(), json!(m.agent_status));
+    obj.insert("execution_status".into(), json!(m.execution_status));
+    insert_non_empty(&mut obj, "current_task_id", &m.current_task_id);
+    insert_non_empty(&mut obj, "agent_version", &m.agent_version);
+    if m.screen_available {
+        obj.insert("screen_available".into(), json!(true));
+    }
+    insert_non_empty(&mut obj, "hci_power_state", &m.hci_power_state);
+    insert_non_empty(&mut obj, "hci_power_policy", &m.hci_power_policy);
+    insert_non_empty(&mut obj, "hci_cluster_name", &m.hci_cluster_name);
+    if m.hci_is_cloned {
+        obj.insert("hci_is_cloned".into(), json!(true));
+    }
+    if m.resources.cpu_percent.is_some()
+        || m.resources.memory_percent.is_some()
+        || m.resources.disk_percent.is_some()
+    {
+        let mut res = Map::new();
+        if let Some(v) = m.resources.cpu_percent {
+            res.insert("cpu".into(), json!(v));
+        }
+        if let Some(v) = m.resources.memory_percent {
+            res.insert("mem".into(), json!(v));
+        }
+        if let Some(v) = m.resources.disk_percent {
+            res.insert("disk".into(), json!(v));
+        }
+        obj.insert("resources".into(), Value::Object(res));
+    }
+    if !m.project_ids.is_empty() {
+        obj.insert("project_count".into(), json!(m.project_ids.len()));
+        if m.project_ids.len() <= 5 {
+            obj.insert("project_ids".into(), json!(m.project_ids));
+        }
+    }
+    obj.insert("last_heartbeat_at".into(), json!(m.last_heartbeat_at));
+    Value::Object(obj)
+}
+
+fn project_project_list_item(p: &domain::Project) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(p.id));
+    obj.insert("name".into(), json!(p.name));
+    insert_clipped(&mut obj, "description", &p.description, 200);
+    insert_non_empty(&mut obj, "repository", &p.repository);
+    if !p.project_types.is_empty() {
+        obj.insert("project_types".into(), json!(p.project_types));
+    }
+    obj.insert("framework_name".into(), json!(p.framework_name));
+    obj.insert("support_distributed".into(), json!(p.support_distributed));
+    obj.insert(
+        "require_failure_handling".into(),
+        json!(p.require_failure_handling),
+    );
+    obj.insert("automation_coverage".into(), json!(p.automation_coverage));
+    obj.insert("machine_count".into(), json!(p.machine_codes.len()));
+    if !p.machine_codes.is_empty() && p.machine_codes.len() <= 5 {
+        obj.insert("machine_codes".into(), json!(p.machine_codes));
+    }
+    Value::Object(obj)
+}
+
+fn project_framework_list_item(fw: &domain::Framework, include_params: bool) -> Value {
+    let mut obj = Map::new();
+    obj.insert("name".into(), json!(fw.name));
+    obj.insert("display_name".into(), json!(fw.display_name));
+    insert_clipped(&mut obj, "description", &fw.description, 200);
+    obj.insert("is_active".into(), json!(fw.is_active));
+    obj.insert("capabilities".into(), json!(fw.capabilities));
+    obj.insert("param_count".into(), json!(fw.params.len()));
+    if include_params && !fw.params.is_empty() {
+        let params: Vec<Value> = fw
+            .params
+            .iter()
+            .map(|p| {
+                let mut po = Map::new();
+                po.insert("key".into(), json!(p.key));
+                po.insert("label".into(), json!(p.label));
+                po.insert("field_type".into(), json!(p.field_type));
+                if p.required {
+                    po.insert("required".into(), json!(true));
+                }
+                insert_non_empty(&mut po, "apply_stage", &p.apply_stage);
+                if let Some(ref dv) = p.default_value {
+                    if !dv.is_null() {
+                        po.insert("default_value".into(), dv.clone());
+                    }
+                }
+                if !p.options.is_empty() {
+                    po.insert("options_count".into(), json!(p.options.len()));
+                    let sample: Vec<&Value> = p.options.iter().take(10).collect();
+                    po.insert("options_sample".into(), json!(sample));
+                }
+                Value::Object(po)
+            })
+            .collect();
+        obj.insert("params".into(), json!(params));
+    }
+    Value::Object(obj)
+}
+
+fn project_template_list_item(tpl: &domain::TaskTemplate) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(tpl.id));
+    obj.insert("name".into(), json!(tpl.name));
+    insert_clipped(&mut obj, "description", &tpl.description, 200);
+    obj.insert("project_id".into(), json!(tpl.project_id));
+    insert_non_empty(&mut obj, "branch", &tpl.branch);
+    obj.insert("parallelism".into(), json!(tpl.parallelism));
+    insert_non_empty(&mut obj, "preferred_machine_code", &tpl.preferred_machine_code);
+    if !tpl.target_os_types.is_empty() {
+        obj.insert("target_os_types".into(), json!(tpl.target_os_types));
+    }
+    obj.insert("schedule_type".into(), json!(tpl.schedule_type));
+    insert_non_empty(&mut obj, "cron_expr", &tpl.cron_expr);
+    if tpl.interval_minutes > 0 {
+        obj.insert("interval_minutes".into(), json!(tpl.interval_minutes));
+    }
+    obj.insert("cron_enabled".into(), json!(tpl.cron_enabled));
+    if let Some(nr) = tpl.next_run_at {
+        obj.insert("next_run_at".into(), json!(nr));
+    }
+    if let Some(lt) = tpl.last_triggered_at {
+        obj.insert("last_triggered_at".into(), json!(lt));
+    }
+    Value::Object(obj)
+}
+
+fn project_failure_triage_item(item: &domain::FailureTriageItem) -> Value {
+    let t = &item.task;
+    let mut obj = Map::new();
+    obj.insert("task_id".into(), json!(t.id));
+    obj.insert("task_name".into(), json!(t.name));
+    obj.insert("project_id".into(), json!(t.project_id));
+    obj.insert("framework_name".into(), json!(t.framework_name));
+    obj.insert("task_status".into(), json!(t.status));
+    insert_non_empty(&mut obj, "task_result", &t.result);
+    obj.insert("total_cases".into(), json!(t.total_cases));
+    obj.insert("passed_cases".into(), json!(t.passed_cases));
+    obj.insert("failed_cases".into(), json!(t.failed_cases));
+    obj.insert("error_cases".into(), json!(t.error_cases));
+    obj.insert("created_at".into(), json!(t.created_at));
+    if let Some(ca) = t.completed_at {
+        obj.insert("completed_at".into(), json!(ca));
+    }
+    if let Some(ref fa) = item.analysis {
+        obj.insert("triage_status".into(), json!(fa.status));
+        insert_non_empty(&mut obj, "category", &fa.category);
+        insert_non_empty(&mut obj, "owner", &fa.owner);
+        insert_clipped(&mut obj, "root_cause", &fa.root_cause, READ_MAX_ERR_RUNES);
+        insert_non_empty(&mut obj, "issue_url", &fa.issue_url);
+    } else {
+        obj.insert("triage_status".into(), json!("pending"));
+    }
+    Value::Object(obj)
+}
+
 struct ExecutionListCmd(Deps);
 #[async_trait]
 impl Command for ExecutionListCmd {
@@ -63,13 +413,14 @@ impl Command for ExecutionListCmd {
             "execution.list",
             "execution",
             "查询测试任务列表",
-            "按项目、状态或关键词检索最近的测试执行任务",
+            "按项目、状态或关键词分页检索最近的测试执行任务摘要",
             "/api/v1/tasks",
             &["任务列表", "最近任务", "测试记录", "tasks"],
             json!({
                 "project_id": { "type": "string" },
                 "status": { "type": "string" },
                 "keyword": { "type": "string" },
+                "page": { "type": "integer", "minimum": 1, "default": 1 },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
             }),
             &[],
@@ -77,52 +428,54 @@ impl Command for ExecutionListCmd {
     }
 
     async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
-        let items = self
-            .0
-            .bridge
-            .as_ref()
-            .unwrap()
-            .list_tasks()
-            .await
-            .map_err(|e| CommandError::new(500, format!("查询任务列表失败: {e}")))?;
+        let bridge = self.0.bridge.as_ref().unwrap();
         let pf = str_val(p, "project_id");
         let sf = str_val(p, "status").to_ascii_lowercase();
-        let kw = str_val(p, "keyword").to_ascii_lowercase();
-        let limit = clamp_int(int_val(p, "limit", 20), 1, READ_MAX_PAGE_SIZE, 20) as usize;
+        let kw = str_val(p, "keyword");
+        let page = clamp_int(int_val(p, "page", 1), 1, 10000, 1) as usize;
+        let limit = clamp_int(
+            int_val(p, "limit", READ_DEFAULT_PAGE_SIZE),
+            1,
+            READ_MAX_PAGE_SIZE,
+            READ_DEFAULT_PAGE_SIZE,
+        ) as usize;
 
-        let mut filtered = Vec::with_capacity(limit);
-        let mut total = 0usize;
-        for t in items {
-            if (!pf.is_empty() && t.project_id != pf)
-                || (!sf.is_empty() && t.status.to_ascii_lowercase() != sf)
-                || (!kw.is_empty()
-                    && !format!("{} {}", t.name, t.id)
-                        .to_ascii_lowercase()
-                        .contains(&kw))
-            {
-                continue;
-            }
-            total += 1;
-            if filtered.len() < limit {
-                filtered.push(json!({
-                    "id": t.id,
-                    "name": t.name,
-                    "project_id": t.project_id,
-                    "framework_name": t.framework_name,
-                    "status": t.status,
-                    "result": t.result,
-                    "progress": t.progress,
-                    "total_cases": t.total_cases,
-                    "passed_cases": t.passed_cases,
-                    "failed_cases": t.failed_cases,
-                    "error_cases": t.error_cases,
-                    "result_url": t.result_url,
-                    "created_at": t.created_at,
-                    "completed_at": t.completed_at,
-                }));
+        let res = bridge
+            .list_tasks_page(&domain::TaskPageQuery {
+                page,
+                page_size: limit,
+                project_id: pf.clone(),
+                status: sf.clone(),
+                keyword: kw.clone(),
+                compact: true,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| CommandError::new(500, format!("查询任务列表失败: {e}")))?;
+
+        let mut total = res.total;
+        let mut items: Vec<Value> = res.items.iter().map(project_task_list_item).collect();
+
+        // 若按精确 task_id 搜索且名称关键词未命中，回退按主键查一次避免全表扫
+        if items.is_empty() && page == 1 && !kw.is_empty() {
+            if let Ok(t) = bridge.get_task(&kw).await {
+                let proj_ok = pf.is_empty() || t.project_id == pf;
+                let status_ok = sf.is_empty() || t.status.eq_ignore_ascii_case(&sf);
+                if proj_ok && status_ok {
+                    total = 1;
+                    items.push(project_task_list_item(&t));
+                }
             }
         }
-        Ok(ok_data(json!({ "total": total, "items": filtered })))
+
+        let has_more = (page * limit) < total;
+        Ok(ok_data(json!({
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "has_more": has_more,
+            "items": items,
+        })))
     }
 }
 
@@ -134,10 +487,14 @@ impl Command for ExecutionGetCmd {
             "execution.get",
             "execution",
             "查看任务详情",
-            "获取单个测试任务的完整状态、统计计数、框架能力快照和报告链接",
+            "获取单个测试任务的状态、统计计数、框架能力快照和报告链接（默认精简长脚本与大批次重跑目标列表）",
             "/api/v1/tasks/{task_id}",
             &["任务详情", "查看任务", "task detail"],
-            json!({ "task_id": { "type": "string" } }),
+            json!({
+                "task_id": { "type": "string" },
+                "include_scripts": { "type": "boolean", "default": false, "description": "是否返回任务前后置脚本与模板预执行输出" },
+                "include_retry_targets": { "type": "boolean", "default": false, "description": "是否返回重跑目标用例列表（最多 100 条）" }
+            }),
             &["task_id"],
         )
     }
@@ -155,7 +512,13 @@ impl Command for ExecutionGetCmd {
             .get_task(&str_val(p, "task_id"))
             .await
             .map_err(|e| map_service_error(e, "任务不存在", ""))?;
-        Ok(ok_data(json!(t)))
+        let include_scripts = bool_val(p, "include_scripts", false);
+        let include_retry_targets = bool_val(p, "include_retry_targets", false);
+        Ok(ok_data(project_task_detail(
+            &t,
+            include_scripts,
+            include_retry_targets,
+        )))
     }
 }
 
@@ -167,13 +530,14 @@ impl Command for ExecutionCasesCmd {
             "execution.cases",
             "execution",
             "查看任务用例明细",
-            "列出某个任务的用例执行结果与失败报错，支持按状态和 NodeID 过滤与分页",
+            "分页列出某个任务的用例执行结果与失败报错，支持按状态、机器码与用例关键词过滤（大批量失败统计请优先用 analytics_query 查 task_cases 聚合）",
             "/api/v1/tasks/{task_id}/cases",
             &["用例", "失败用例", "报错", "失败原因", "nodeid", "case"],
             json!({
                 "task_id": { "type": "string" },
-                "status": { "type": "string" },
-                "case_key": { "type": "string" },
+                "status": { "type": "string", "description": "可选：pending / running / passed / failed / error / skipped" },
+                "machine_code": { "type": "string", "description": "可选：按执行测试机过滤" },
+                "case_key": { "type": "string", "description": "可选：按用例标识/名称关键词过滤" },
                 "page": { "type": "integer", "minimum": 1, "default": 1 },
                 "page_size": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
             }),
@@ -192,52 +556,82 @@ impl Command for ExecutionCasesCmd {
             .get_task(&tid)
             .await
             .map_err(|e| map_service_error(e, "任务不存在", ""))?;
-        let cases = bridge
-            .list_cases_by_task(&tid)
-            .await
-            .map_err(|e| CommandError::new(500, format!("查询用例明细失败: {e}")))?;
 
         let sf = str_val(p, "status").to_ascii_lowercase();
+        let mc = str_val(p, "machine_code");
         let kf = {
             let ck = str_val(p, "case_key");
             if ck.is_empty() {
-                str_val(p, "nodeid")
+                let nid = str_val(p, "nodeid");
+                if nid.is_empty() {
+                    str_val(p, "keyword")
+                } else {
+                    nid
+                }
             } else {
                 ck
             }
-        }
-        .to_ascii_lowercase();
+        };
         let page = clamp_int(int_val(p, "page", 1), 1, 10000, 1) as usize;
-        let ps = clamp_int(int_val(p, "page_size", 20), 1, READ_MAX_PAGE_SIZE, 20) as usize;
+        let ps = clamp_int(
+            int_val(p, "page_size", READ_DEFAULT_PAGE_SIZE),
+            1,
+            READ_MAX_PAGE_SIZE,
+            READ_DEFAULT_PAGE_SIZE,
+        ) as usize;
 
-        let mut matched = Vec::new();
-        for cs in cases {
-            if (!sf.is_empty() && cs.status.to_ascii_lowercase() != sf)
-                || (!kf.is_empty() && !cs.case_key.to_ascii_lowercase().contains(&kf))
-            {
-                continue;
-            }
-            matched.push(json!({
-                "case_id": cs.case_id,
-                "case_key": cs.case_key,
-                "display_name": cs.display_name,
-                "status": cs.status,
-                "machine_code": cs.machine_code,
-                "execution_time": cs.execution_time,
-                "error_type": cs.error_type,
-                "error_message": clip_text(&cs.error_message, READ_MAX_ERR_RUNES),
-            }));
-        }
-        let total = matched.len();
-        let start = ((page - 1) * ps).min(total);
-        let end = (start + ps).min(total);
-        Ok(ok_data(json!({
+        let res = bridge
+            .list_cases_by_task_page(
+                &tid,
+                &domain::CasePageQuery {
+                    page,
+                    page_size: ps,
+                    machine_code: mc,
+                    status: sf,
+                    keyword: kf,
+                },
+            )
+            .await
+            .map_err(|e| CommandError::new(500, format!("查询用例明细失败: {e}")))?;
+
+        let items: Vec<Value> = res
+            .items
+            .into_iter()
+            .map(|cs| {
+                let mut obj = Map::new();
+                obj.insert("case_id".into(), json!(cs.case_id));
+                obj.insert("case_key".into(), json!(cs.case_key));
+                if !cs.display_name.trim().is_empty() && cs.display_name.trim() != cs.case_key.trim() {
+                    obj.insert("display_name".into(), json!(cs.display_name.trim()));
+                }
+                obj.insert("status".into(), json!(cs.status));
+                insert_non_empty(&mut obj, "machine_code", &cs.machine_code);
+                if let Some(et) = cs.execution_time {
+                    obj.insert("execution_time".into(), json!(et));
+                }
+                insert_non_empty(&mut obj, "error_type", &cs.error_type);
+                insert_clipped(&mut obj, "error_message", &cs.error_message, READ_MAX_ERR_RUNES);
+                Value::Object(obj)
+            })
+            .collect();
+
+        let has_more = (page * ps) < res.total;
+        let machine_count = res.machine_codes.len();
+        let machines_sample: Vec<String> = res.machine_codes.into_iter().take(20).collect();
+
+        let mut payload = json!({
             "task_id": tid,
-            "total": total,
+            "total": res.total,
             "page": page,
             "page_size": ps,
-            "items": &matched[start..end],
-        })))
+            "has_more": has_more,
+            "items": items,
+        });
+        if machine_count > 0 {
+            payload["machine_count"] = json!(machine_count);
+            payload["machines"] = json!(machines_sample);
+        }
+        Ok(ok_data(payload))
     }
 }
 
@@ -248,14 +642,20 @@ impl Command for ExecutionLogsCmd {
         read_meta(
             "execution.logs",
             "execution",
-            "查看任务机器日志",
-            "读取任务在某台机器上最近的输出日志（自动裁剪长度，便于快速定位失败原因）",
+            "查看或检索任务机器日志",
+            "读取任务最近输出日志，或传入 keyword/is_regex 直接在历史日志批次中检索报错行及前后上下文（避免拉取整段长日志）",
             "/api/v1/tasks/{task_id}/logs",
-            &["日志", "输出", "log", "排查"],
+            &["日志", "输出", "log", "grep", "检索日志", "排查"],
             json!({
                 "task_id": { "type": "string" },
-                "machine_code": { "type": "string" },
-                "max_chars": { "type": "integer", "minimum": 500, "maximum": 20000, "default": 8000 }
+                "machine_code": { "type": "string", "description": "可选：只查看或检索指定机器的日志" },
+                "keyword": { "type": "string", "description": "可选：按关键词或正则检索日志命中行及上下文（默认字面量匹配，正则需设 is_regex=true）" },
+                "is_regex": { "type": "boolean", "default": false, "description": "配合 keyword：是否按正则表达式解析" },
+                "case_insensitive": { "type": "boolean", "default": true, "description": "配合 keyword：是否忽略大小写（默认 true）" },
+                "context_lines": { "type": "integer", "minimum": 0, "maximum": 5, "default": 1, "description": "配合 keyword：每条命中前后附带的上下文行数" },
+                "max_matches": { "type": "integer", "minimum": 1, "maximum": 100, "default": 30, "description": "配合 keyword：最多返回命中条数" },
+                "tail_batches": { "type": "integer", "minimum": 50, "maximum": 2000, "description": "可选：扫描最近多少个日志批次（无 keyword 默认 200，有 keyword 默认 1000）" },
+                "max_chars": { "type": "integer", "minimum": 500, "maximum": 16000, "default": 6000, "description": "无 keyword 时的尾部日志字符上限" }
             }),
             &["task_id"],
         )
@@ -272,41 +672,150 @@ impl Command for ExecutionLogsCmd {
             .get_task(&tid)
             .await
             .map_err(|e| map_service_error(e, "任务不存在", ""))?;
-        let batches = bridge
-            .list_logs_by_task(&tid)
+
+        let cf = str_val(p, "machine_code");
+        let kw = str_val(p, "keyword");
+        let has_kw = !kw.is_empty();
+        let default_batches = if has_kw { 1000 } else { 200 };
+        let tail_batches =
+            clamp_int(int_val(p, "tail_batches", default_batches), 50, 2000, default_batches)
+                as usize;
+
+        let log_page = bridge
+            .query_logs_by_task(
+                &tid,
+                &domain::LogQuery {
+                    tail: Some(tail_batches),
+                    machine_code: cf.clone(),
+                    ..Default::default()
+                },
+            )
             .await
             .map_err(|e| CommandError::new(500, format!("查询任务日志失败: {e}")))?;
 
-        let cf = str_val(p, "machine_code");
+        let machine_count = log_page.machine_codes.len();
+        let machines: Vec<String> = log_page.machine_codes.into_iter().take(30).collect();
+
+        if has_kw {
+            let is_regex = bool_val(p, "is_regex", false);
+            let case_insensitive = bool_val(p, "case_insensitive", true);
+            let context_lines = clamp_int(int_val(p, "context_lines", 1), 0, 5, 1) as usize;
+            let max_matches = clamp_int(int_val(p, "max_matches", 30), 1, 100, 30) as usize;
+
+            let expr = if is_regex {
+                kw.clone()
+            } else {
+                regex::escape(&kw)
+            };
+            let re = RegexBuilder::new(&expr)
+                .size_limit(READ_LOG_GREP_REGEX_SIZE_LIMIT)
+                .case_insensitive(case_insensitive)
+                .build()
+                .map_err(|e| CommandError::new(422, format!("日志检索正则表达式不合法: {e}")))?;
+
+            let mut all_lines: Vec<(String, String)> = Vec::new();
+            for b in log_page.items {
+                let mc = b.machine_code;
+                let mut batch_buf = String::new();
+                for it in b.items {
+                    batch_buf.push_str(&it.content);
+                }
+                for line in batch_buf.lines() {
+                    all_lines.push((mc.clone(), line.to_string()));
+                }
+            }
+
+            let total_lines_scanned = all_lines.len();
+            let mut total_matches = 0usize;
+            let mut matches = Vec::new();
+            for idx in 0..total_lines_scanned {
+                let (ref mc, ref line_text) = all_lines[idx];
+                if !re.is_match(line_text) {
+                    continue;
+                }
+                total_matches += 1;
+                if matches.len() >= max_matches {
+                    continue;
+                }
+                let mut obj = Map::new();
+                obj.insert("line".into(), json!(idx + 1));
+                if !mc.is_empty() {
+                    obj.insert("machine_code".into(), json!(mc));
+                }
+                obj.insert("text".into(), json!(clip_text(line_text, READ_LOG_GREP_LINE_CLIP)));
+                if context_lines > 0 {
+                    let lo = idx.saturating_sub(context_lines);
+                    let before: Vec<Value> = (lo..idx)
+                        .map(|i| {
+                            json!({
+                                "line": i + 1,
+                                "text": clip_text(&all_lines[i].1, READ_LOG_GREP_CTX_CLIP),
+                            })
+                        })
+                        .collect();
+                    let hi = (idx + 1 + context_lines).min(total_lines_scanned);
+                    let after: Vec<Value> = ((idx + 1)..hi)
+                        .map(|i| {
+                            json!({
+                                "line": i + 1,
+                                "text": clip_text(&all_lines[i].1, READ_LOG_GREP_CTX_CLIP),
+                            })
+                        })
+                        .collect();
+                    if !before.is_empty() {
+                        obj.insert("before".into(), Value::Array(before));
+                    }
+                    if !after.is_empty() {
+                        obj.insert("after".into(), Value::Array(after));
+                    }
+                }
+                matches.push(Value::Object(obj));
+            }
+
+            return Ok(ok_data(json!({
+                "task_id": tid,
+                "machine_code": cf,
+                "keyword": kw,
+                "is_regex": is_regex,
+                "tail_batches": tail_batches,
+                "has_more_before": log_page.has_more_before,
+                "machine_count": machine_count,
+                "machines": machines,
+                "total_lines_scanned": total_lines_scanned,
+                "total_matches": total_matches,
+                "returned_matches": matches.len(),
+                "truncated": total_matches > matches.len() || log_page.has_more_before,
+                "matches": matches,
+            })));
+        }
+
         let max_chars = clamp_int(
             int_val(p, "max_chars", READ_MAX_LOG_CHARS),
             500,
-            20000,
+            READ_HARD_MAX_LOG_CHARS,
             READ_MAX_LOG_CHARS,
         ) as usize;
-        let mut mset = BTreeSet::new();
+
         let mut buf = String::new();
-        for b in batches {
-            if !b.machine_code.is_empty() {
-                mset.insert(b.machine_code.clone());
-            }
-            if cf.is_empty() || b.machine_code == cf {
-                for it in b.items {
-                    buf.push_str(&it.content);
-                }
+        for b in log_page.items {
+            for it in b.items {
+                buf.push_str(&it.content);
             }
         }
-        let machines: Vec<String> = mset.into_iter().collect();
+
         let chars: Vec<char> = buf.chars().collect();
         let (text, truncated) = if chars.len() > max_chars {
             let tail: String = chars[chars.len() - max_chars..].iter().collect();
             (format!("…（已省略前部日志）…\n{tail}"), true)
+        } else if log_page.has_more_before {
+            (format!("…（仅加载最近日志批次）…\n{buf}"), true)
         } else {
             (buf, false)
         };
         Ok(ok_data(json!({
             "task_id": tid,
             "machine_code": cf,
+            "machine_count": machine_count,
             "machines": machines,
             "truncated": truncated,
             "content": text,
@@ -322,15 +831,20 @@ impl Command for ProjectListCmd {
             "project.list",
             "project",
             "查询项目列表",
-            "列出所有自动化测试项目及其绑定的测试框架和代码仓库",
+            "按关键词或测试框架分页列出自动化测试项目摘要（含绑定机器数量，查具体机器请用 machine.list 并传 project_id）",
             "/api/v1/projects",
             &["项目列表", "projects"],
-            json!({}),
+            json!({
+                "keyword": { "type": "string", "description": "按项目名、ID 或仓库地址关键词过滤" },
+                "framework_name": { "type": "string", "description": "按绑定测试框架过滤" },
+                "page": { "type": "integer", "minimum": 1, "default": 1 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+            }),
             &[],
         )
     }
 
-    async fn execute(&self, _cctx: &CommandContext, _p: &JsonMap) -> CmdResult<CommandResult> {
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
         let items = self
             .0
             .bridge
@@ -339,7 +853,48 @@ impl Command for ProjectListCmd {
             .list_projects()
             .await
             .map_err(|e| CommandError::new(500, format!("查询项目列表失败: {e}")))?;
-        Ok(ok_data(json!({ "items": items })))
+
+        let kw = str_val(p, "keyword").to_ascii_lowercase();
+        let fw = str_val(p, "framework_name").to_ascii_lowercase();
+        let page = clamp_int(int_val(p, "page", 1), 1, 10000, 1) as usize;
+        let limit = clamp_int(
+            int_val(p, "limit", READ_DEFAULT_PAGE_SIZE),
+            1,
+            READ_MAX_PAGE_SIZE,
+            READ_DEFAULT_PAGE_SIZE,
+        ) as usize;
+
+        let matched: Vec<domain::Project> = items
+            .into_iter()
+            .filter(|proj| {
+                if !fw.is_empty() && !proj.framework_name.eq_ignore_ascii_case(&fw) {
+                    return false;
+                }
+                if !kw.is_empty() {
+                    let hay = format!("{} {} {}", proj.name, proj.id, proj.repository)
+                        .to_ascii_lowercase();
+                    if !hay.contains(&kw) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let total = matched.len();
+        let (start, end, has_more) = paginate_bounds(total, page, limit);
+        let projected: Vec<Value> = matched[start..end]
+            .iter()
+            .map(project_project_list_item)
+            .collect();
+
+        Ok(ok_data(json!({
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "has_more": has_more,
+            "items": projected,
+        })))
     }
 }
 
@@ -351,24 +906,130 @@ impl Command for MachineListCmd {
             "machine.list",
             "machine",
             "查询测试机池列表",
-            "列出已注册测试机的在线状态、执行状态、超融合电源状态、OS 类型与资源占用",
+            "按状态、系统、项目或关键词分页列出测试机摘要及池级汇总计数（不附带历史采样；查单机完整详情请用 machine.get，查聚合分布请用 analytics_query）",
             "/api/v1/machines",
             &["机器列表", "测试机", "资源池", "machines"],
-            json!({}),
+            json!({
+                "keyword": { "type": "string", "description": "按机器码、展示名、主机名、IP 或虚拟机名过滤" },
+                "agent_status": { "type": "string", "description": "在线状态：online / offline" },
+                "execution_status": { "type": "string", "description": "执行状态：idle / busy / maintenance / deleting" },
+                "os_type": { "type": "string", "description": "操作系统关键词（如 windows / linux / win10）" },
+                "project_id": { "type": "string", "description": "仅查看绑定到指定项目的测试机" },
+                "hci_power_state": { "type": "string", "description": "超融合电源状态：running / stopped" },
+                "page": { "type": "integer", "minimum": 1, "default": 1 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+            }),
             &[],
         )
     }
 
-    async fn execute(&self, _cctx: &CommandContext, _p: &JsonMap) -> CmdResult<CommandResult> {
-        let items = self
-            .0
-            .bridge
-            .as_ref()
-            .unwrap()
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let bridge = self.0.bridge.as_ref().unwrap();
+        let items = bridge
             .list_machines()
             .await
             .map_err(|e| CommandError::new(500, format!("查询测试机池列表失败: {e}")))?;
-        Ok(ok_data(json!({ "items": items })))
+
+        let kw = str_val(p, "keyword").to_ascii_lowercase();
+        let agent_st = str_val(p, "agent_status").to_ascii_lowercase();
+        let exec_st = str_val(p, "execution_status").to_ascii_lowercase();
+        let os_f = str_val(p, "os_type").to_ascii_lowercase();
+        let hci_st = str_val(p, "hci_power_state").to_ascii_lowercase();
+        let proj_f = str_val(p, "project_id");
+        let page = clamp_int(int_val(p, "page", 1), 1, 10000, 1) as usize;
+        let limit = clamp_int(
+            int_val(p, "limit", READ_DEFAULT_PAGE_SIZE),
+            1,
+            READ_MAX_PAGE_SIZE,
+            READ_DEFAULT_PAGE_SIZE,
+        ) as usize;
+
+        let allowed_codes: Option<HashSet<String>> = if !proj_f.is_empty() {
+            match bridge.get_project(&proj_f).await {
+                Ok(proj) => Some(proj.machine_codes.into_iter().collect()),
+                Err(_) => Some(HashSet::new()),
+            }
+        } else {
+            None
+        };
+
+        let mut matched: Vec<domain::Machine> = Vec::new();
+        let mut online = 0usize;
+        let mut offline = 0usize;
+        let mut idle = 0usize;
+        let mut busy = 0usize;
+        let mut maintenance = 0usize;
+        let mut hci_stopped = 0usize;
+
+        for m in items {
+            if let Some(ref set) = allowed_codes {
+                if !set.contains(&m.machine_code) {
+                    continue;
+                }
+            }
+            if !agent_st.is_empty() && !m.agent_status.eq_ignore_ascii_case(&agent_st) {
+                continue;
+            }
+            if !exec_st.is_empty() && !m.execution_status.eq_ignore_ascii_case(&exec_st) {
+                continue;
+            }
+            if !os_f.is_empty() && !m.os_type.to_ascii_lowercase().contains(&os_f) {
+                continue;
+            }
+            if !hci_st.is_empty() && !m.hci_power_state.eq_ignore_ascii_case(&hci_st) {
+                continue;
+            }
+            if !kw.is_empty() {
+                let hay = format!(
+                    "{} {} {} {} {}",
+                    m.machine_code, m.name, m.hostname, m.advertise_host, m.hci_vm_name
+                )
+                .to_ascii_lowercase();
+                if !hay.contains(&kw) {
+                    continue;
+                }
+            }
+
+            if m.agent_status.eq_ignore_ascii_case("online") {
+                online += 1;
+            } else {
+                offline += 1;
+            }
+            match m.execution_status.to_ascii_lowercase().as_str() {
+                "idle" => idle += 1,
+                "busy" => busy += 1,
+                "maintenance" => maintenance += 1,
+                _ => {}
+            }
+            if m.is_managed_stopped() {
+                hci_stopped += 1;
+            }
+            matched.push(m);
+        }
+
+        let total = matched.len();
+        let (start, end, has_more) = paginate_bounds(total, page, limit);
+        let projected: Vec<Value> = matched[start..end]
+            .iter()
+            .map(project_machine_list_item)
+            .collect();
+
+        Ok(ok_data(json!({
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "has_more": has_more,
+            "summary": {
+                "total": total,
+                "online": online,
+                "offline": offline,
+                "idle": idle,
+                "busy": busy,
+                "maintenance": maintenance,
+                "hci_stopped": hci_stopped,
+            },
+            "items": projected,
+        })))
     }
 }
 
@@ -380,10 +1041,13 @@ impl Command for MachineGetCmd {
             "machine.get",
             "machine",
             "查看测试机详情",
-            "查看单台测试机的三维度状态、MAC、资源趋势、所属项目及超融合绑定详情",
+            "查看单台测试机的三维度状态、MAC、所属项目及超融合绑定详情（默认仅保留最近 3 条资源采样）",
             "/api/v1/machines/{machine_code}",
             &["机器详情", "查看机器", "machine detail"],
-            json!({ "machine_code": { "type": "string" } }),
+            json!({
+                "machine_code": { "type": "string" },
+                "include_history": { "type": "boolean", "default": false, "description": "是否返回完整资源历史采样" }
+            }),
             &["machine_code"],
         )
     }
@@ -402,7 +1066,11 @@ impl Command for MachineGetCmd {
             .get_machine(&str_val(p, "machine_code"))
             .await
             .map_err(|e| map_service_error(e, "机器不存在", ""))?;
-        let enriched = bridge.enrich_machine("", m.clone()).await.unwrap_or(m);
+        let mut enriched = bridge.enrich_machine("", m.clone()).await.unwrap_or(m);
+        if !bool_val(p, "include_history", false) && enriched.resource_history.len() > 3 {
+            let keep_from = enriched.resource_history.len() - 3;
+            enriched.resource_history = enriched.resource_history.split_off(keep_from);
+        }
         Ok(ok_data(json!(enriched)))
     }
 }
@@ -415,15 +1083,21 @@ impl Command for FrameworkListCmd {
             "framework.list",
             "framework",
             "查询测试框架列表",
-            "列出平台已注册测试框架及其能力清单与动态参数定义",
+            "分页列出平台已注册测试框架及其能力声明摘要（默认省略执行配方脚本）",
             "/api/v1/frameworks",
             &["框架列表", "frameworks"],
-            json!({}),
+            json!({
+                "keyword": { "type": "string" },
+                "active_only": { "type": "boolean", "default": false },
+                "include_params": { "type": "boolean", "default": false, "description": "是否附带动态参数定义摘要" },
+                "page": { "type": "integer", "minimum": 1, "default": 1 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+            }),
             &[],
         )
     }
 
-    async fn execute(&self, _cctx: &CommandContext, _p: &JsonMap) -> CmdResult<CommandResult> {
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
         let items = self
             .0
             .frameworks
@@ -432,7 +1106,49 @@ impl Command for FrameworkListCmd {
             .list()
             .await
             .map_err(|e| CommandError::new(500, format!("查询测试框架列表失败: {e}")))?;
-        Ok(ok_data(json!({ "items": items })))
+
+        let kw = str_val(p, "keyword").to_ascii_lowercase();
+        let active_only = bool_val(p, "active_only", false);
+        let include_params = bool_val(p, "include_params", false);
+        let page = clamp_int(int_val(p, "page", 1), 1, 10000, 1) as usize;
+        let limit = clamp_int(
+            int_val(p, "limit", READ_DEFAULT_PAGE_SIZE),
+            1,
+            READ_MAX_PAGE_SIZE,
+            READ_DEFAULT_PAGE_SIZE,
+        ) as usize;
+
+        let matched: Vec<domain::Framework> = items
+            .into_iter()
+            .filter(|fw| {
+                if active_only && !fw.is_active {
+                    return false;
+                }
+                if !kw.is_empty() {
+                    let hay = format!("{} {} {}", fw.name, fw.display_name, fw.description)
+                        .to_ascii_lowercase();
+                    if !hay.contains(&kw) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let total = matched.len();
+        let (start, end, has_more) = paginate_bounds(total, page, limit);
+        let projected: Vec<Value> = matched[start..end]
+            .iter()
+            .map(|fw| project_framework_list_item(fw, include_params))
+            .collect();
+
+        Ok(ok_data(json!({
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "has_more": has_more,
+            "items": projected,
+        })))
     }
 }
 
@@ -444,15 +1160,21 @@ impl Command for TemplateListCmd {
             "template.list",
             "template",
             "查询任务模板列表",
-            "列出平台已配置的可复用任务模板与定时状态",
+            "按项目、关键词或定时开关分页列出可复用任务模板摘要（查脚本和参数详情请用 template.get）",
             "/api/v1/templates",
             &["模板列表", "定时任务列表", "templates"],
-            json!({}),
+            json!({
+                "project_id": { "type": "string" },
+                "keyword": { "type": "string" },
+                "cron_enabled": { "type": "boolean", "description": "可选：仅看已启用或未启用定时调度的模板" },
+                "page": { "type": "integer", "minimum": 1, "default": 1 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+            }),
             &[],
         )
     }
 
-    async fn execute(&self, _cctx: &CommandContext, _p: &JsonMap) -> CmdResult<CommandResult> {
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
         let items = self
             .0
             .templates
@@ -461,7 +1183,54 @@ impl Command for TemplateListCmd {
             .list()
             .await
             .map_err(|e| CommandError::new(500, format!("查询任务模板列表失败: {e}")))?;
-        Ok(ok_data(json!({ "items": items })))
+
+        let pf = str_val(p, "project_id");
+        let kw = str_val(p, "keyword").to_ascii_lowercase();
+        let cron_filter = p.get("cron_enabled").and_then(Value::as_bool);
+        let page = clamp_int(int_val(p, "page", 1), 1, 10000, 1) as usize;
+        let limit = clamp_int(
+            int_val(p, "limit", READ_DEFAULT_PAGE_SIZE),
+            1,
+            READ_MAX_PAGE_SIZE,
+            READ_DEFAULT_PAGE_SIZE,
+        ) as usize;
+
+        let matched: Vec<domain::TaskTemplate> = items
+            .into_iter()
+            .filter(|tpl| {
+                if !pf.is_empty() && tpl.project_id != pf {
+                    return false;
+                }
+                if let Some(ce) = cron_filter {
+                    if tpl.cron_enabled != ce {
+                        return false;
+                    }
+                }
+                if !kw.is_empty() {
+                    let hay = format!("{} {} {}", tpl.name, tpl.id, tpl.description)
+                        .to_ascii_lowercase();
+                    if !hay.contains(&kw) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let total = matched.len();
+        let (start, end, has_more) = paginate_bounds(total, page, limit);
+        let projected: Vec<Value> = matched[start..end]
+            .iter()
+            .map(project_template_list_item)
+            .collect();
+
+        Ok(ok_data(json!({
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "has_more": has_more,
+            "items": projected,
+        })))
     }
 }
 
@@ -490,7 +1259,7 @@ impl Command for TemplateGetCmd {
     }
 
     async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
-        let tpl = self
+        let mut tpl = self
             .0
             .templates
             .as_ref()
@@ -498,6 +1267,9 @@ impl Command for TemplateGetCmd {
             .get(&str_val(p, "template_id"))
             .await
             .map_err(|e| map_service_error(e, "模板不存在", ""))?;
+        tpl.setup_script = clip_text(&tpl.setup_script, 6000);
+        tpl.teardown_script = clip_text(&tpl.teardown_script, 6000);
+        tpl.template_pre_clone_script = clip_text(&tpl.template_pre_clone_script, 6000);
         Ok(ok_data(json!(tpl)))
     }
 }
@@ -543,12 +1315,15 @@ impl Command for FailureListCmd {
             "failure.list",
             "execution",
             "查询待处理失败任务清单",
-            "列出待归因或历史失败任务及其当前分析状态",
+            "按归因状态、项目或关键词分页列出失败任务及归因摘要（查完整任务详情请用 execution.get）",
             "/api/v1/failure-analyses",
             &["失败列表", "待处理失败", "failures", "triage"],
             json!({
-                "status": { "type": "string" },
-                "project_id": { "type": "string" }
+                "status": { "type": "string", "description": "归因状态：pending / in_progress / resolved / ignored / all" },
+                "project_id": { "type": "string" },
+                "keyword": { "type": "string", "description": "按任务名、ID、根因或责任人过滤" },
+                "page": { "type": "integer", "minimum": 1, "default": 1 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
             }),
             &[],
         )
@@ -563,7 +1338,48 @@ impl Command for FailureListCmd {
             .list_failure_triage_items(&str_val(p, "status"), &str_val(p, "project_id"))
             .await
             .map_err(|e| CommandError::new(500, format!("查询失败任务清单失败: {e}")))?;
-        Ok(ok_data(json!({ "items": items })))
+
+        let kw = str_val(p, "keyword").to_ascii_lowercase();
+        let page = clamp_int(int_val(p, "page", 1), 1, 10000, 1) as usize;
+        let limit = clamp_int(
+            int_val(p, "limit", READ_DEFAULT_PAGE_SIZE),
+            1,
+            READ_MAX_PAGE_SIZE,
+            READ_DEFAULT_PAGE_SIZE,
+        ) as usize;
+
+        let matched: Vec<domain::FailureTriageItem> = if kw.is_empty() {
+            items
+        } else {
+            items
+                .into_iter()
+                .filter(|it| {
+                    let (owner, rc) = it
+                        .analysis
+                        .as_ref()
+                        .map(|a| (a.owner.as_str(), a.root_cause.as_str()))
+                        .unwrap_or(("", ""));
+                    format!("{} {} {} {}", it.task.name, it.task.id, owner, rc)
+                        .to_ascii_lowercase()
+                        .contains(&kw)
+                })
+                .collect()
+        };
+
+        let total = matched.len();
+        let (start, end, has_more) = paginate_bounds(total, page, limit);
+        let projected: Vec<Value> = matched[start..end]
+            .iter()
+            .map(project_failure_triage_item)
+            .collect();
+
+        Ok(ok_data(json!({
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "has_more": has_more,
+            "items": projected,
+        })))
     }
 }
 
@@ -575,12 +1391,15 @@ impl Command for MachineFileListCmd {
             "machine.file_list",
             "machine",
             "浏览测试机目录文件",
-            "列出目标测试机指定目录（默认 PZAgent 工作区）下的文件与子目录",
+            "列出目标测试机指定目录（默认 PZAgent 工作区）下的文件与子目录，支持关键词过滤与分段返回",
             "/api/v1/machines/{machine_code}/files/list",
             &["目录", "文件列表", "测试机文件", "ls", "dir", "file list"],
             json!({
                 "machine_code": { "type": "string", "description": "目标测试机机器码" },
-                "path": { "type": "string", "description": "目录路径（留空表示默认工作区）" }
+                "path": { "type": "string", "description": "目录路径（留空表示默认工作区）" },
+                "keyword": { "type": "string", "description": "可选：按文件名关键词过滤" },
+                "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "可选：起始偏移量" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 100, "description": "最多返回条目数" }
             }),
             &["machine_code"],
         )
@@ -593,6 +1412,15 @@ impl Command for MachineFileListCmd {
     async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
         let code = str_val(p, "machine_code");
         let path = str_val(p, "path");
+        let kw = str_val(p, "keyword").to_ascii_lowercase();
+        let offset = clamp_int(int_val(p, "offset", 0), 0, 100_000, 0) as usize;
+        let limit = clamp_int(
+            int_val(p, "limit", READ_FILE_LIST_DEFAULT_LIMIT),
+            1,
+            READ_FILE_LIST_MAX_LIMIT,
+            READ_FILE_LIST_DEFAULT_LIMIT,
+        ) as usize;
+
         let mut query = Vec::new();
         if !path.is_empty() {
             query.push(("path", path));
@@ -613,8 +1441,36 @@ impl Command for MachineFileListCmd {
                 format!("浏览测试机目录失败: {}", text.trim()),
             ));
         }
-        let parsed: Value = serde_json::from_str(&text)
+        let mut parsed: Value = serde_json::from_str(&text)
             .map_err(|e| CommandError::new(502, format!("解析 PZAgent 返回失败: {e}")))?;
+
+        if let Some(entries) = parsed.get("entries").and_then(Value::as_array).cloned() {
+            let filtered: Vec<Value> = entries
+                .into_iter()
+                .filter(|entry| {
+                    if kw.is_empty() {
+                        return true;
+                    }
+                    entry["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .contains(&kw)
+                })
+                .collect();
+            let total = filtered.len();
+            let start = offset.min(total);
+            let end = (start + limit).min(total);
+            let truncated = end < total;
+            let sliced: Vec<Value> = filtered[start..end].to_vec();
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.insert("total".into(), json!(total));
+                obj.insert("offset".into(), json!(start));
+                obj.insert("limit".into(), json!(limit));
+                obj.insert("truncated".into(), json!(truncated));
+                obj.insert("entries".into(), Value::Array(sliced));
+            }
+        }
         Ok(ok_data(parsed))
     }
 }
@@ -634,9 +1490,9 @@ impl Command for MachineFileReadCmd {
                 "machine_code": { "type": "string", "description": "目标测试机机器码" },
                 "path": { "type": "string", "description": "待读取的文件路径" },
                 "offset_line": { "type": "integer", "minimum": 1, "description": "起始行号（1-based）" },
-                "limit_lines": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200, "description": "最多读取行数" },
-                "tail_lines": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "仅读取末尾 N 行（与 offset_line 互斥）" },
-                "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144, "description": "返回文本字节上限" }
+                "limit_lines": { "type": "integer", "minimum": 1, "maximum": 500, "default": 150, "description": "最多读取行数" },
+                "tail_lines": { "type": "integer", "minimum": 1, "maximum": 500, "description": "仅读取末尾 N 行（与 offset_line 互斥）" },
+                "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 65536, "default": 16384, "description": "返回文本字节上限" }
             }),
             &["machine_code", "path"],
         )
@@ -660,15 +1516,27 @@ impl Command for MachineFileReadCmd {
         if let Some(v) = p.get("offset_line").and_then(|v| v.as_i64()) {
             query.push(("offset_line", v.max(1).to_string()));
         }
-        if let Some(v) = p.get("limit_lines").and_then(|v| v.as_i64()) {
-            query.push(("limit_lines", v.clamp(1, 1000).to_string()));
+        let tail_set = p.get("tail_lines").and_then(|v| v.as_i64());
+        if let Some(v) = tail_set {
+            query.push((
+                "tail_lines",
+                v.clamp(1, READ_FILE_MAX_LIMIT_LINES).to_string(),
+            ));
+        } else {
+            let lim = p
+                .get("limit_lines")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(READ_FILE_DEFAULT_LIMIT_LINES)
+                .clamp(1, READ_FILE_MAX_LIMIT_LINES);
+            query.push(("limit_lines", lim.to_string()));
         }
-        if let Some(v) = p.get("tail_lines").and_then(|v| v.as_i64()) {
-            query.push(("tail_lines", v.clamp(1, 1000).to_string()));
-        }
-        if let Some(v) = p.get("max_bytes").and_then(|v| v.as_i64()) {
-            query.push(("max_bytes", v.clamp(1024, 262144).to_string()));
-        }
+        let max_bytes = p
+            .get("max_bytes")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(READ_FILE_DEFAULT_MAX_BYTES)
+            .clamp(1024, READ_FILE_MAX_BYTES);
+        query.push(("max_bytes", max_bytes.to_string()));
+
         let resp = get_pzagent(
             &self.0,
             &code,
@@ -683,6 +1551,188 @@ impl Command for MachineFileReadCmd {
             return Err(CommandError::new(
                 status.as_u16(),
                 format!("读取测试机文件失败: {}", text.trim()),
+            ));
+        }
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| CommandError::new(502, format!("解析 PZAgent 返回失败: {e}")))?;
+        Ok(ok_data(parsed))
+    }
+}
+
+struct MachineFileGlobCmd(Deps);
+#[async_trait]
+impl Command for MachineFileGlobCmd {
+    fn meta(&self) -> Meta {
+        read_meta(
+            "machine.file_glob",
+            "machine",
+            "递归通配符查找测试机文件",
+            "在目标测试机指定目录（默认 PZAgent 工作区）按 glob 通配符（如 **/*.log、*.json）递归查找文件，按修改时间倒序返回，免审批直达",
+            "/api/v1/machines/{machine_code}/files/glob",
+            &["找文件", "通配符", "递归查找", "glob", "find", "日志文件"],
+            json!({
+                "machine_code": { "type": "string", "description": "目标测试机机器码" },
+                "pattern": { "type": "string", "description": "通配符模式，例如 **/*.log、*.json、**/allure-results/*.json" },
+                "path": { "type": "string", "description": "可选：搜索起始目录（留空为默认工作区）" },
+                "include_dirs": { "type": "boolean", "default": false, "description": "是否包含目录本身" },
+                "case_insensitive": { "type": "boolean", "default": true, "description": "是否忽略大小写（默认 true）" },
+                "max_depth": { "type": "integer", "minimum": 1, "maximum": 20, "default": 8, "description": "最大递归目录深度" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "最多返回条目数" },
+                "sort": { "type": "string", "enum": ["mtime", "path"], "default": "mtime", "description": "排序方式：mtime（最新修改优先）或 path" }
+            }),
+            &["machine_code", "pattern"],
+        )
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            p,
+            "缺少必填查询参数",
+            &[
+                ("machine_code", "请填写 machine_code"),
+                ("pattern", "请填写通配符 pattern"),
+            ],
+        )
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let code = str_val(p, "machine_code");
+        let pattern = str_val(p, "pattern");
+        let path = str_val(p, "path");
+        let include_dirs = bool_val(p, "include_dirs", false);
+        let case_insensitive = bool_val(p, "case_insensitive", true);
+        let max_depth = clamp_int(int_val(p, "max_depth", 8), 1, 20, 8);
+        let limit = clamp_int(int_val(p, "limit", 50), 1, 200, 50);
+        let sort = str_val(p, "sort");
+
+        let mut query = vec![
+            ("pattern", pattern),
+            ("include_dirs", include_dirs.to_string()),
+            ("case_insensitive", case_insensitive.to_string()),
+            ("max_depth", max_depth.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        if !path.is_empty() {
+            query.push(("path", path));
+        }
+        if !sort.is_empty() {
+            query.push(("sort", sort));
+        }
+
+        let resp = get_pzagent(
+            &self.0,
+            &code,
+            "/api/v1/agent/files/glob",
+            &query,
+            Duration::from_secs(20),
+        )
+        .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            if status == reqwest::StatusCode::NOT_FOUND && text.trim().is_empty() {
+                return Err(CommandError::new(
+                    501,
+                    "目标测试机 PZAgent 版本暂不支持 files/glob，请升级该测试机 PZAgent，或改用 machine.file_list 分层浏览",
+                ));
+            }
+            return Err(CommandError::new(
+                status.as_u16(),
+                format!("查找测试机文件失败: {}", text.trim()),
+            ));
+        }
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| CommandError::new(502, format!("解析 PZAgent 返回失败: {e}")))?;
+        Ok(ok_data(parsed))
+    }
+}
+
+struct MachineFileGrepCmd(Deps);
+#[async_trait]
+impl Command for MachineFileGrepCmd {
+    fn meta(&self) -> Meta {
+        read_meta(
+            "machine.file_grep",
+            "machine",
+            "在测试机文件或目录中检索内容",
+            "在目标测试机的单个文件或目录下按关键词/正则搜索命中行及上下文（自动跳过二进制、支持 UTF-8/GB18030），免审批直达",
+            "/api/v1/machines/{machine_code}/files/grep",
+            &["搜索日志", "查报错", "文本检索", "grep", "search", "regex"],
+            json!({
+                "machine_code": { "type": "string", "description": "目标测试机机器码" },
+                "pattern": { "type": "string", "description": "搜索关键词或正则表达式（默认字面量匹配，正则需设 is_regex=true）" },
+                "path": { "type": "string", "description": "可选：目标文件路径或搜索目录（留空为默认工作区）" },
+                "glob": { "type": "string", "description": "可选：目录检索时按文件名通配符过滤（如 *.log、**/*.json）" },
+                "is_regex": { "type": "boolean", "default": false, "description": "是否按正则表达式解析 pattern" },
+                "case_insensitive": { "type": "boolean", "default": true, "description": "是否忽略大小写（默认 true）" },
+                "context_lines": { "type": "integer", "minimum": 0, "maximum": 5, "default": 1, "description": "每条命中前后附带的上下文行数" },
+                "max_matches": { "type": "integer", "minimum": 1, "maximum": 100, "default": 30, "description": "最多返回命中条数" },
+                "max_files": { "type": "integer", "minimum": 1, "maximum": 500, "default": 200, "description": "目录检索最多扫描文件数" },
+                "max_depth": { "type": "integer", "minimum": 1, "maximum": 20, "default": 8, "description": "目录最大递归深度" }
+            }),
+            &["machine_code", "pattern"],
+        )
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            p,
+            "缺少必填查询参数",
+            &[
+                ("machine_code", "请填写 machine_code"),
+                ("pattern", "请填写搜索词 pattern"),
+            ],
+        )
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let code = str_val(p, "machine_code");
+        let pattern = str_val(p, "pattern");
+        let path = str_val(p, "path");
+        let glob = str_val(p, "glob");
+        let is_regex = bool_val(p, "is_regex", false);
+        let case_insensitive = bool_val(p, "case_insensitive", true);
+        let context_lines = clamp_int(int_val(p, "context_lines", 1), 0, 5, 1);
+        let max_matches = clamp_int(int_val(p, "max_matches", 30), 1, 100, 30);
+        let max_files = clamp_int(int_val(p, "max_files", 200), 1, 500, 200);
+        let max_depth = clamp_int(int_val(p, "max_depth", 8), 1, 20, 8);
+
+        let mut query = vec![
+            ("pattern", pattern),
+            ("is_regex", is_regex.to_string()),
+            ("case_insensitive", case_insensitive.to_string()),
+            ("context_lines", context_lines.to_string()),
+            ("max_matches", max_matches.to_string()),
+            ("max_files", max_files.to_string()),
+            ("max_depth", max_depth.to_string()),
+        ];
+        if !path.is_empty() {
+            query.push(("path", path));
+        }
+        if !glob.is_empty() {
+            query.push(("glob", glob));
+        }
+
+        let resp = get_pzagent(
+            &self.0,
+            &code,
+            "/api/v1/agent/files/grep",
+            &query,
+            Duration::from_secs(25),
+        )
+        .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            if status == reqwest::StatusCode::NOT_FOUND && text.trim().is_empty() {
+                return Err(CommandError::new(
+                    501,
+                    "目标测试机 PZAgent 版本暂不支持 files/grep，请升级该测试机 PZAgent，或改用 machine.file_read 尾部读取",
+                ));
+            }
+            return Err(CommandError::new(
+                status.as_u16(),
+                format!("检索测试机文件内容失败: {}", text.trim()),
             ));
         }
         let parsed: Value = serde_json::from_str(&text)
@@ -827,7 +1877,7 @@ impl Command for AnalyticsQueryCmd {
                 "filters": { "type": "array", "items": { "type": "object" } },
                 "time_range": { "type": "object" },
                 "order_by": { "type": "array", "items": { "type": "object" } },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
             }),
             &["dataset"],
         );
@@ -863,6 +1913,8 @@ pub fn read_commands(deps: &Deps) -> Vec<Arc<dyn Command>> {
             Arc::new(MachineListCmd(deps.clone())),
             Arc::new(MachineGetCmd(deps.clone())),
             Arc::new(MachineFileListCmd(deps.clone())),
+            Arc::new(MachineFileGlobCmd(deps.clone())),
+            Arc::new(MachineFileGrepCmd(deps.clone())),
             Arc::new(MachineFileReadCmd(deps.clone())),
             Arc::new(MachineScreenshotCmd(deps.clone())),
         ]);

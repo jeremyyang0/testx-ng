@@ -39,6 +39,7 @@ pub fn default_framework_seeds() -> Vec<domain::Framework> {
                 shell: "auto".to_string(),
                 workdir: ".".to_string(),
                 env: BTreeMap::from([("PYTHONUNBUFFERED".to_string(), "1".to_string())]),
+                shard_artifact_kind: "allure_results".to_string(),
                 aggregate_config: domain::ReportAggregationConfig {
                     mode: "allure_server".to_string(),
                     allure_server_url: default_allure_url.clone(),
@@ -171,9 +172,9 @@ pub fn default_framework_seeds() -> Vec<domain::Framework> {
                 domain::ParamSpec {
                     key: "--zentao-testtask-id".into(),
                     label: "禅道测试单 ID".into(),
-                    description: "关联禅道测试单 ID 用于用例结果回填".into(),
+                    description: "关联禅道测试单 ID 用于用例筛选与结果回填".into(),
                     field_type: "string".into(),
-                    apply_stage: "run".into(),
+                    apply_stage: "both".into(),
                     clear_on_retry: true,
                     sort_order: 12,
                     ..Default::default()
@@ -218,6 +219,7 @@ pub fn default_framework_seeds() -> Vec<domain::Framework> {
                 shell: "auto".to_string(),
                 workdir: ".".to_string(),
                 env: BTreeMap::from([("PYTHONUNBUFFERED".to_string(), "1".to_string())]),
+                shard_artifact_kind: "allure_results".to_string(),
                 aggregate_config: domain::ReportAggregationConfig {
                     mode: "allure_server".to_string(),
                     allure_server_url: default_allure_url.clone(),

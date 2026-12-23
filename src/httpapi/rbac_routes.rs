@@ -260,6 +260,18 @@ pub fn collect_managed_apis(openapi: &OpenApi) -> Vec<domain::APIRoute> {
         ),
         (
             "GET",
+            "/api/v1/machines/{machine_code}/files/glob",
+            "递归通配符查找测试机文件",
+            "Machines",
+        ),
+        (
+            "GET",
+            "/api/v1/machines/{machine_code}/files/grep",
+            "按关键词或正则检索测试机文件内容",
+            "Machines",
+        ),
+        (
+            "GET",
             "/api/v1/machines/{machine_code}/files/read",
             "分页读取测试机文本与日志文件",
             "Machines",

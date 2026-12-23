@@ -173,6 +173,7 @@ impl PostgresStore {
         &self,
         mut proj: domain::Project,
     ) -> StoreResult<domain::Project> {
+        let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
         let row = sqlx::query(
             r#"
             UPDATE projects
@@ -196,13 +197,34 @@ impl PostgresStore {
         .bind(Json(to_json_value(&proj.execution_spec_override)))
         .bind(Json(to_json_value(&proj.machine_codes)))
         .bind(&proj.git_credential_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_pg_err)?;
         proj.created_at = row.try_get("created_at").map_err(map_pg_err)?;
         proj.updated_at = row.try_get("updated_at").map_err(map_pg_err)?;
-        self.sync_project_machines_from_project(&proj.id, &proj.machine_codes)
+
+        let _ = sqlx::query("DELETE FROM project_machines WHERE project_id = $1")
+            .bind(&proj.id)
+            .execute(&mut *tx)
             .await;
+        for raw in &proj.machine_codes {
+            let code = raw.trim();
+            if code.is_empty() {
+                continue;
+            }
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO project_machines (project_id, machine_code)
+                SELECT $1, m.machine_code FROM machines m WHERE m.machine_code = $2
+                ON CONFLICT (project_id, machine_code) DO NOTHING
+                "#,
+            )
+            .bind(&proj.id)
+            .bind(code)
+            .execute(&mut *tx)
+            .await;
+        }
+        tx.commit().await.map_err(map_pg_err)?;
         Ok(proj)
     }
 

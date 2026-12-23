@@ -216,7 +216,7 @@ export interface DisplayMessage {
   tool_calls?: Array<{ id: string; name: string; arguments: unknown }>
   details?: Record<string, unknown>
   timestamp: number
-  usage?: { input: number; output: number; total_tokens: number }
+  usage?: { input: number; output: number; context_tokens?: number; total_tokens: number }
   data?: Record<string, unknown>
 }
 
@@ -424,11 +424,21 @@ export interface AskUserRequestPayload {
   allow_custom?: boolean
 }
 
+export interface ContextUsageSummary {
+  used_tokens: number
+  context_window: number
+  reserve_tokens: number
+  compaction_threshold: number
+  usage_percent: number
+  measured: boolean
+}
+
 export interface SessionDetailResponse {
   session: AiSessionRecord
   running: boolean
   pending_steers?: Array<{ entry_id: string; text: string }>
   active_leaf_id: string | null
+  context_usage?: ContextUsageSummary
   messages: DisplayMessage[]
   tree: SessionTreeNode[]
   audits: ActionAuditRecord[]

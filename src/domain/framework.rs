@@ -329,6 +329,8 @@ pub struct ExecutionSpec {
     pub graceful_cancel_timeout: i32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub batch_mode: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shard_artifact_kind: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub batch_config: BatchWorkerConfig,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -403,6 +405,9 @@ impl ExecutionSpec {
         }
         if !override_spec.batch_mode.trim().is_empty() {
             out.batch_mode = override_spec.batch_mode.clone();
+        }
+        if !override_spec.shard_artifact_kind.trim().is_empty() {
+            out.shard_artifact_kind = override_spec.shard_artifact_kind.trim().to_string();
         }
         out.batch_config = self.batch_config.merge_with(&override_spec.batch_config);
         if !override_spec.env.is_empty() {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -113,7 +114,9 @@ class OpenRunClient:
         zip_path: Path,
         shard_name: str,
         batch_id: str = "",
-        timeout: float = 60.0,
+        timeout: float = 300.0,
+        max_retries: int = 3,
+        retry_delay: float = 1.0,
     ) -> bool:
         if self.revoked or not zip_path.is_file():
             return False
@@ -135,21 +138,43 @@ class OpenRunClient:
         )
         chunks.append(zip_path.read_bytes())
         chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
-        req = urllib.request.Request(
-            f"{self.base_url}/runs/{self.task_id}/shards",
-            data=b"".join(chunks),
-            method="POST",
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout):
-                return True
-        except Exception as exc:
-            print(f"[pytest-testx] 上传分片产物失败: {exc}", file=sys.stderr)
-            return False
+        body = b"".join(chunks)
+        url = f"{self.base_url}/runs/{self.task_id}/shards"
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        }
+        attempts = max(1, int(max_retries))
+        for attempt in range(1, attempts + 1):
+            if self.revoked:
+                return False
+            req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout):
+                    return True
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 409):
+                    self.revoked = True
+                    print(
+                        f"[pytest-testx] 上传分片时 run_token 已吊销或过期 (HTTP {exc.code})，停止重试。",
+                        file=sys.stderr,
+                    )
+                    return False
+                detail = exc.read().decode("utf-8", "ignore")
+                print(
+                    f"[pytest-testx] 上传分片产物失败 (第 {attempt}/{attempts} 次, HTTP {exc.code}): {detail}",
+                    file=sys.stderr,
+                )
+                if exc.code != 429 and exc.code < 500:
+                    return False
+            except Exception as exc:
+                print(
+                    f"[pytest-testx] 上传分片产物异常 (第 {attempt}/{attempts} 次): {exc}",
+                    file=sys.stderr,
+                )
+            if attempt < attempts and retry_delay > 0:
+                time.sleep(retry_delay * attempt)
+        return False
 
     def upload_report_archive(
         self,

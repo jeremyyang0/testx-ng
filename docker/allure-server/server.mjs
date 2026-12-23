@@ -19,9 +19,10 @@ const REPORTS_DIR = path.resolve(process.env.ALLURE_REPORTS_DIR || '/data/report
 const PUBLIC_BASE_URL = (process.env.ALLURE_PUBLIC_BASE_URL || '').trim().replace(/\/+$/, (m, offset) => (offset === 0 ? '/' : ''))
 const MAX_CONCURRENCY = parsePositiveInt(process.env.ALLURE_MAX_CONCURRENCY, 2, 1, 16)
 const MAX_QUEUE_SIZE = parsePositiveInt(process.env.ALLURE_MAX_QUEUE, 32, 1, 256)
-const GENERATE_TIMEOUT_MS = parsePositiveInt(process.env.ALLURE_GENERATE_TIMEOUT_SECS, 180, 10, 3600) * 1000
-const MAX_UPLOAD_BYTES = parsePositiveInt(process.env.ALLURE_MAX_UPLOAD_MB, 512, 1, 4096) * 1024 * 1024
-const MAX_EXTRACTED_BYTES = parsePositiveInt(process.env.ALLURE_MAX_EXTRACTED_MB, 512, 1, 4096) * 1024 * 1024
+const GENERATE_TIMEOUT_MS = parsePositiveInt(process.env.ALLURE_GENERATE_TIMEOUT_SECS, 600, 10, 7200) * 1000
+const MAX_UPLOAD_BYTES = parsePositiveInt(process.env.ALLURE_MAX_UPLOAD_MB, 4096, 1, 16384) * 1024 * 1024
+const MAX_EXTRACTED_BYTES = parsePositiveInt(process.env.ALLURE_MAX_EXTRACTED_MB, 8192, 1, 32768) * 1024 * 1024
+const NODE_MAX_OLD_SPACE_MB = parsePositiveInt(process.env.ALLURE_NODE_MAX_OLD_SPACE_MB, 4096, 512, 32768)
 const REPORT_TTL_DAYS = parseNonNegativeInt(process.env.ALLURE_REPORT_TTL_DAYS, 30)
 const STALE_RESULTS_HOURS = parsePositiveInt(process.env.ALLURE_STALE_RESULTS_HOURS, 6, 1, 720)
 const KEEP_RESULTS = /^(1|true|yes)$/i.test((process.env.ALLURE_KEEP_RESULTS || '').trim())
@@ -334,12 +335,17 @@ async function handleUploadResult(req, res) {
 function runAllureGenerate(resultDirs, outputDir) {
   return new Promise((resolve, reject) => {
     const args = [ALLURE_CLI_PATH, 'generate', ...resultDirs, '--output', outputDir]
+    const existingNodeOpts = (process.env.NODE_OPTIONS || '').trim()
+    const nodeOpts = existingNodeOpts.includes('--max-old-space-size')
+      ? existingNodeOpts
+      : `${existingNodeOpts} --max-old-space-size=${NODE_MAX_OLD_SPACE_MB}`.trim()
     const child = spawn(process.execPath, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       env: {
         ...process.env,
         NO_COLOR: '1',
+        NODE_OPTIONS: nodeOpts,
       },
     })
 

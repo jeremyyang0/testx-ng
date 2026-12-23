@@ -3014,16 +3014,15 @@ impl CloneService {
                     return Ok(false);
                 }
 
-                let tpl_os_type = if !op.template_id.is_empty() {
-                    self.repo
-                        .get_hci_vm_template(&op.template_id)
-                        .await
-                        .ok()
-                        .map(|t| t.os_type.trim().to_string())
-                        .unwrap_or_default()
+                let tpl_opt = if !op.template_id.is_empty() {
+                    self.repo.get_hci_vm_template(&op.template_id).await.ok()
                 } else {
-                    String::new()
+                    None
                 };
+                let tpl_os_type = tpl_opt
+                    .as_ref()
+                    .map(|t| t.os_type.trim().to_string())
+                    .unwrap_or_default();
 
                 let now = Utc::now();
                 machine.hci_cluster_id = op.cluster_id.clone();
@@ -3058,21 +3057,48 @@ impl CloneService {
                 let is_online = machine.agent_status == "online";
                 self.repo.upsert_machine(machine.clone()).await?;
 
-                if !op.target_project_ids.is_empty() {
+                // 合并下单快照与模板当前勾选的关联项目（模板未勾选且下单未指定则不绑定任何项目）
+                let mut desired_project_ids: Vec<String> = Vec::new();
+                for pid in &op.target_project_ids {
+                    let trimmed = pid.trim();
+                    if !trimmed.is_empty() && !desired_project_ids.iter().any(|p| p == trimmed) {
+                        desired_project_ids.push(trimmed.to_string());
+                    }
+                }
+                if let Some(ref tpl) = tpl_opt {
+                    for pid in &tpl.project_ids {
+                        let trimmed = pid.trim();
+                        if !trimmed.is_empty()
+                            && !desired_project_ids.iter().any(|p| p == trimmed)
+                        {
+                            desired_project_ids.push(trimmed.to_string());
+                        }
+                    }
+                }
+                if !desired_project_ids.is_empty() {
                     let proj_map = self.repo.list_machine_project_map().await.unwrap_or_default();
                     let mut merged: Vec<String> = proj_map
                         .get(&machine.machine_code)
                         .cloned()
                         .unwrap_or_default();
-                    for pid in &op.target_project_ids {
-                        if !pid.trim().is_empty() && !merged.contains(pid) {
+                    for pid in &desired_project_ids {
+                        if !merged.iter().any(|p| p == pid) {
                             merged.push(pid.clone());
                         }
                     }
-                    let _ = self
+                    if let Err(err) = self
                         .repo
                         .set_machine_projects(&machine.machine_code, &merged)
-                        .await;
+                        .await
+                    {
+                        warn!(
+                            machine_code = %machine.machine_code,
+                            template_id = %op.template_id,
+                            project_ids = ?merged,
+                            error = %err,
+                            "动态克隆机认领后绑定关联项目失败"
+                        );
+                    }
                 }
 
                 op.claimed_machine_code = machine.machine_code.clone();
@@ -4600,8 +4626,13 @@ impl CloneService {
                 .filter(|tpl| {
                     let os_ok = target_os_list.is_empty()
                         || target_os_list.contains(&tpl.os_type.trim().to_ascii_lowercase());
-                    let proj_ok =
-                        tpl.project_ids.is_empty() || tpl.project_ids.contains(&task.project_id);
+                    // 严格项目授权：克隆模板未勾选任何项目则代表不绑定任何项目，不参与自动克隆
+                    let proj_ok = !task.project_id.trim().is_empty()
+                        && !tpl.project_ids.is_empty()
+                        && tpl
+                            .project_ids
+                            .iter()
+                            .any(|pid| pid.trim() == task.project_id.trim());
                     os_ok && proj_ok
                 })
                 .collect();

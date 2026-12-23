@@ -879,7 +879,10 @@ export function HCICloneTemplatesDrawer({
             </div>
 
             <div className="space-y-1.5">
-              <Label>默认关联项目（认领后自动授权给勾选项目）</Label>
+              <Label className="inline-flex items-center gap-1">
+                默认关联项目（认领后自动授权给勾选项目）
+                <HelpTip content="仅勾选的项目会使用该模板自动扩容与复用存量关机克隆机；未勾选任何项目则代表不绑定任何项目，不参与自动克隆。" />
+              </Label>
               <div className="grid max-h-28 grid-cols-2 gap-1.5 overflow-y-auto rounded-md border p-2">
                 {projects.map((p) => (
                   <label key={p.id} className="flex cursor-pointer items-center gap-2">

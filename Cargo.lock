@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "testx"
-version = "1.5.7"
+version = "1.5.10"
 dependencies = [
  "aes-gcm",
  "anyhow",

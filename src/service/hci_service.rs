@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::warn;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -863,7 +864,64 @@ impl HCIService {
             return Err(ServiceError::NotFound("克隆模板不存在".to_string()));
         }
         self.apply_template_input(&mut tpl, input)?;
-        Ok(self.repo.update_hci_vm_template(tpl).await?)
+        let saved = self.repo.update_hci_vm_template(tpl).await?;
+        self.sync_template_projects_to_cloned_machines(&saved).await;
+        Ok(saved)
+    }
+
+    /// 模板勾选了关联项目并保存后，将勾选项目增量补齐到该模板已克隆的存量机器，
+    /// 避免“模板已勾选项目但旧克隆机未绑该项目，导致既不唤醒又占满 max_cloned_vms 阻塞新克隆”。
+    async fn sync_template_projects_to_cloned_machines(&self, tpl: &domain::HCIVmTemplate) {
+        let checked_projects: Vec<String> = tpl
+            .project_ids
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if checked_projects.is_empty() {
+            return;
+        }
+        let Ok(machines) = self.repo.list_machines().await else {
+            return;
+        };
+        let proj_map = self.repo.list_machine_project_map().await.unwrap_or_default();
+        let mut updated_any = false;
+        for m in machines {
+            if !m.hci_is_cloned
+                || m.hci_cluster_id != tpl.cluster_id
+                || m.hci_template_id != tpl.id
+                || m.execution_status == "deleting"
+            {
+                continue;
+            }
+            let mut merged = proj_map.get(&m.machine_code).cloned().unwrap_or_default();
+            let before_len = merged.len();
+            for pid in &checked_projects {
+                if !merged.iter().any(|existing| existing == pid) {
+                    merged.push(pid.clone());
+                }
+            }
+            if merged.len() == before_len {
+                continue;
+            }
+            match self.repo.set_machine_projects(&m.machine_code, &merged).await {
+                Ok(()) => {
+                    updated_any = true;
+                }
+                Err(err) => {
+                    warn!(
+                        machine_code = %m.machine_code,
+                        template_id = %tpl.id,
+                        error = %err,
+                        "更新动态克隆模板后同步存量克隆机关联项目失败"
+                    );
+                }
+            }
+        }
+        if updated_any {
+            self.orchestrator.notify_dispatcher();
+            self.orchestrator.notify();
+        }
     }
 
     pub async fn delete_template(&self, cluster_id: &str, template_id: &str) -> ServiceResult<()> {

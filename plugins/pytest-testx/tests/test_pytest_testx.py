@@ -17,11 +17,13 @@ from typing import Any, Dict, List, Tuple
 
 
 class _MockOpenRunState:
-    def __init__(self, revoke_after_batch: bool = False) -> None:
+    def __init__(self, revoke_after_batch: bool = False, fail_shard_attempts: int = 0) -> None:
         self.registered: List[Dict[str, Any]] = []
         self.batches: List[Dict[str, Any]] = []
         self.finishes: List[Dict[str, Any]] = []
         self.shards: List[Tuple[str, str, str, bytes]] = []
+        self.shard_attempts: int = 0
+        self.fail_shard_attempts: int = fail_shard_attempts
         self.hosted_reports: List[Tuple[str, bytes]] = []
         self.allure_server_uploads: List[bytes] = []
         self.revoke_after_batch = revoke_after_batch
@@ -59,6 +61,10 @@ def _start_mock_server(state: _MockOpenRunState) -> Tuple[HTTPServer, str]:
                 self._write_json(200, {"ok": True})
                 return
             if self.path.endswith("/shards"):
+                state.shard_attempts += 1
+                if state.shard_attempts <= state.fail_shard_attempts:
+                    self._write_json(500, {"error": "transient_shard_error"})
+                    return
                 # 提取 multipart 中的 ZIP 负载（以 PK\x03\x04 定位到尾 boundary）
                 pk_idx = raw.find(b"PK\x03\x04")
                 end_idx = raw.rfind(b"\r\n------PytestTestX")
@@ -355,6 +361,203 @@ class TestPytestTestXPackage(unittest.TestCase):
                     0,
                     f"收集出错时绝不能向平台注册部分用例: registered={state.registered}",
                 )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_05_agent_managed_shards_redirects_alluredir_skips_upload_and_defers_finish(self) -> None:
+        state = _MockOpenRunState()
+        server, base_url = _start_mock_server(state)
+        try:
+            with tempfile.TemporaryDirectory(prefix="pytest-testx-agent-shard-") as td:
+                root = Path(td)
+                self._create_sample_suite(root)
+                agent_shard_dir = root / "agent-managed-shard"
+                ignored_allure_dir = root / "ignored-rel-allure"
+
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "TESTX_API_URL": base_url,
+                        "TESTX_RUN_TOKEN": "tok-agent-shard",
+                        "TESTX_TASK_ID": "task-105",
+                        "TESTX_ROLE": "standalone",
+                        "TESTX_SHARD_DIR": str(agent_shard_dir),
+                        "TESTX_SHARD_KIND": "allure_results",
+                        "TESTX_AGENT_MANAGED_SHARDS": "1",
+                    }
+                )
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        f"--alluredir={ignored_allure_dir.name}",
+                        "--testx-allure-shard",
+                        "-q",
+                    ],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                # 1) pzagent 托管时，插件不得重复上传分片，也不得在 standalone 提前调 /finish 吊销 token
+                self.assertEqual(len(state.shards), 0, "agent 托管模式下插件不应重复上传分片")
+                self.assertEqual(len(state.finishes), 0, "agent 托管模式下 standalone 不应提前调 /finish")
+                # 2) 若环境已安装 allure-pytest，结果文件应直接重定向落盘到 TESTX_SHARD_DIR 而非原 --alluredir
+                try:
+                    import allure_pytest  # noqa: F401
+
+                    has_allure = True
+                except Exception:
+                    has_allure = False
+                if has_allure:
+                    result_jsons = list(agent_shard_dir.glob("*-result.json"))
+                    self.assertEqual(len(result_jsons), 3, f"expected 3 result jsons in {agent_shard_dir}")
+                    self.assertFalse(
+                        ignored_allure_dir.exists() and any(ignored_allure_dir.iterdir()),
+                        "原始 --alluredir 不应被写入",
+                    )
+                # 3) pytest_runtest_logfinish 立即刷盘：3 条用例的终态均已上报
+                terminals = {}
+                for batch in state.batches:
+                    for item in batch.get("cases", []):
+                        if item.get("status") in ("passed", "failed", "error", "skipped"):
+                            terminals[item["case_key"]] = item["status"]
+                self.assertEqual(
+                    terminals,
+                    {
+                        "test_demo.py::test_pass": "passed",
+                        "test_demo.py::test_fail": "failed",
+                        "test_demo.py::test_skip": "skipped",
+                    },
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_06_fallback_upload_survives_chdir_and_retries_transient_500(self) -> None:
+        state = _MockOpenRunState(fail_shard_attempts=1)
+        server, base_url = _start_mock_server(state)
+        try:
+            with tempfile.TemporaryDirectory(prefix="pytest-testx-chdir-") as td:
+                root = Path(td)
+                other_dir = root / "other_cwd"
+                other_dir.mkdir()
+                rel_allure = root / "rel-allure"
+                rel_allure.mkdir()
+                (rel_allure / "case-1-result.json").write_text(
+                    '{"name":"test_chdir","status":"passed"}', encoding="utf-8"
+                )
+                (root / "test_chdir.py").write_text(
+                    "import os\n"
+                    f"def test_chdir():\n"
+                    f"    os.chdir({str(other_dir)!r})\n"
+                    "    assert True\n",
+                    encoding="utf-8",
+                )
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "TESTX_API_URL": base_url,
+                        "TESTX_RUN_TOKEN": "tok-chdir",
+                        "TESTX_TASK_ID": "task-106",
+                        "TESTX_ROLE": "worker",
+                        "TESTX_BATCH_ID": "batch-chdir",
+                        "TESTX_ENABLE_SHARDS": "1",
+                        "TESTX_ALLURE_SHARD_DIR": "rel-allure",
+                    }
+                )
+                env.pop("TESTX_AGENT_MANAGED_SHARDS", None)
+                env.pop("TESTX_SHARD_DIR", None)
+                res = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q"],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertGreaterEqual(state.shard_attempts, 2, "首次 500 应触发重试")
+                self.assertEqual(len(state.shards), 1, "os.chdir 后仍应解析绝对路径并重试上传成功")
+                self.assertTrue(state.shards[0][3].startswith(b"PK\x03\x04"))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_07_xdist_worker_redirects_alluredir_without_double_reporting_or_uploading(self) -> None:
+        try:
+            import xdist  # noqa: F401
+        except Exception:
+            self.skipTest("pytest-xdist not installed in test environment")
+
+        state = _MockOpenRunState()
+        server, base_url = _start_mock_server(state)
+        try:
+            with tempfile.TemporaryDirectory(prefix="pytest-testx-xdist-") as td:
+                root = Path(td)
+                self._create_sample_suite(root)
+                xdist_shard_dir = root / "xdist-shard"
+
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "TESTX_API_URL": base_url,
+                        "TESTX_RUN_TOKEN": "tok-xdist",
+                        "TESTX_TASK_ID": "task-107",
+                        "TESTX_ROLE": "worker",
+                        "TESTX_BATCH_ID": "batch-xdist",
+                        "TESTX_SHARD_DIR": str(xdist_shard_dir),
+                        "TESTX_SHARD_KIND": "allure_results",
+                        "TESTX_AGENT_MANAGED_SHARDS": "1",
+                    }
+                )
+                res = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-n", "2", "-q"],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertEqual(len(state.shards), 0)
+                self.assertEqual(len(state.finishes), 0)
+
+                terminal_events: List[Tuple[str, str]] = []
+                for batch in state.batches:
+                    for item in batch.get("cases", []):
+                        if item.get("status") in ("passed", "failed", "error", "skipped"):
+                            terminal_events.append((item["case_key"], item["status"]))
+                self.assertEqual(
+                    len(terminal_events),
+                    3,
+                    f"xdist worker 不得与 controller 重复上报终态: {terminal_events}",
+                )
+                self.assertEqual(
+                    dict(terminal_events),
+                    {
+                        "test_demo.py::test_pass": "passed",
+                        "test_demo.py::test_fail": "failed",
+                        "test_demo.py::test_skip": "skipped",
+                    },
+                )
+                try:
+                    import allure_pytest  # noqa: F401
+
+                    has_allure = True
+                except Exception:
+                    has_allure = False
+                if has_allure:
+                    result_jsons = list(xdist_shard_dir.glob("*-result.json"))
+                    self.assertEqual(
+                        len(result_jsons),
+                        3,
+                        f"xdist workers 应将 Allure 结果重定向至 {xdist_shard_dir}",
+                    )
         finally:
             server.shutdown()
             server.server_close()

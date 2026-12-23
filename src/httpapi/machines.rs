@@ -722,6 +722,22 @@ pub fn raw_ops_proxy_routes() -> Router<AppState> {
             ),
         )
         .route(
+            "/api/v1/machines/{machine_code}/files/glob",
+            get(
+                |State(state): State<AppState>, Path(code): Path<String>, req: Request| async move {
+                    proxy_to_agent(&state, &code, "/api/v1/agent/files/glob", false, req).await
+                },
+            ),
+        )
+        .route(
+            "/api/v1/machines/{machine_code}/files/grep",
+            get(
+                |State(state): State<AppState>, Path(code): Path<String>, req: Request| async move {
+                    proxy_to_agent(&state, &code, "/api/v1/agent/files/grep", false, req).await
+                },
+            ),
+        )
+        .route(
             "/api/v1/machines/{machine_code}/files/read",
             get(
                 |State(state): State<AppState>, Path(code): Path<String>, req: Request| async move {

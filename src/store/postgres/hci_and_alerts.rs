@@ -208,6 +208,49 @@ fn scan_system_alert(row: &PgRow) -> StoreResult<domain::SystemAlert> {
 }
 
 impl PostgresStore {
+    pub(crate) async fn merge_project_machines_into_projects(&self, projects: &mut [domain::Project]) {
+        if projects.is_empty() {
+            return;
+        }
+        let pids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
+        let Ok(rows) = sqlx::query(
+            "SELECT project_id, machine_code FROM project_machines WHERE project_id = ANY($1) ORDER BY machine_code ASC",
+        )
+        .bind(&pids)
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return;
+        };
+        let mut by_proj: HashMap<String, Vec<String>> = HashMap::new();
+        for r in &rows {
+            if let (Ok(pid), Ok(code)) = (
+                r.try_get::<String, _>("project_id"),
+                r.try_get::<String, _>("machine_code"),
+            ) {
+                let c = code.trim();
+                if !c.is_empty() {
+                    by_proj.entry(pid).or_default().push(c.to_string());
+                }
+            }
+        }
+        for proj in projects {
+            if let Some(extra) = by_proj.remove(&proj.id) {
+                let mut seen: HashSet<String> = proj
+                    .machine_codes
+                    .iter()
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                for code in extra {
+                    if seen.insert(code.clone()) {
+                        proj.machine_codes.push(code);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) async fn sync_project_machines_from_project(
         &self,
         project_id: &str,
@@ -251,7 +294,7 @@ impl PostgresStore {
             return Err(StoreError::NotFound);
         }
 
-        if let Ok(rows) = sqlx::query("SELECT id, machine_codes FROM projects")
+        if let Ok(rows) = sqlx::query("SELECT id, machine_codes FROM projects ORDER BY id FOR UPDATE")
             .fetch_all(&mut *tx)
             .await
         {
@@ -309,7 +352,7 @@ impl PostgresStore {
             .await;
         }
 
-        let rows = sqlx::query("SELECT id, machine_codes FROM projects")
+        let rows = sqlx::query("SELECT id, machine_codes FROM projects ORDER BY id FOR UPDATE")
             .fetch_all(&mut *tx)
             .await
             .map_err(map_pg_err)?;

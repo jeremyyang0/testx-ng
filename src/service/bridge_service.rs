@@ -1670,8 +1670,10 @@ impl BridgeService {
 
                         // 单机模式启用了 shard_artifacts 且配置为 Allure Server 时，异步由平台推送报告且不阻断执行机释放
                         let allure_srv_cfg = if !input.cancelled
-                            && !matches!(status.as_str(), "error" | "timeout")
-                            && !input.stage.eq_ignore_ascii_case("collect")
+                            && !matches!(
+                                input.stage.trim().to_ascii_lowercase().as_str(),
+                                "git" | "setup" | "collect"
+                            )
                             && task.framework_snapshot.capabilities.shard_artifacts
                             && task.result_url.is_empty()
                         {
@@ -1729,9 +1731,23 @@ impl BridgeService {
                                     t.progress = 100;
                                 }
                                 match outcome {
-                                    Ok(AllureServerOutcome::Published { url, .. }) => {
+                                    Ok(AllureServerOutcome::Published {
+                                        url,
+                                        synthetic_count,
+                                        ..
+                                    }) => {
                                         if t.framework_snapshot.capabilities.report_link {
                                             t.result_url = url;
+                                        }
+                                        if synthetic_count > 0 {
+                                            let note = format!(
+                                                "自动补写 {synthetic_count} 条缺失用例结果"
+                                            );
+                                            t.summary = if t.summary.trim().is_empty() {
+                                                note
+                                            } else {
+                                                format!("{}（{note}）", t.summary.trim())
+                                            };
                                         }
                                     }
                                     Ok(AllureServerOutcome::NoShards) => {}

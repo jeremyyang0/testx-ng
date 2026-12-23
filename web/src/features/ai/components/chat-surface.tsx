@@ -211,6 +211,37 @@ type RenderedBlock =
   | { kind: 'compaction'; id: string; text: string; tokensBefore?: number }
   | { kind: 'status'; id: string; text: string; failed?: boolean }
 
+function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0'
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`
+  if (tokens >= 10_000) return `${Math.round(tokens / 1000)}k`
+  if (tokens >= 1_000) return `${(tokens / 1000).toFixed(1)}k`
+  return String(Math.round(tokens))
+}
+
+function ContextRing({ percent, className }: { percent: number; className?: string }) {
+  const clamped = Math.max(0, Math.min(100, percent))
+  const r = 5
+  const c = 2 * Math.PI * r
+  const offset = c * (1 - clamped / 100)
+  return (
+    <svg viewBox="0 0 14 14" className={cn('size-3.5 shrink-0 -rotate-90', className)} aria-hidden="true">
+      <circle cx="7" cy="7" r={r} fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="1.6" />
+      <circle
+        cx="7"
+        cy="7"
+        r={r}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeDasharray={c}
+        strokeDashoffset={offset}
+      />
+    </svg>
+  )
+}
+
 function CompactionSummaryCard({ text, tokensBefore }: { text: string; tokensBefore?: number }) {
   const [expanded, setExpanded] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -752,6 +783,7 @@ export function ChatSurface({
   )
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const [compacting, setCompacting] = useState(false)
+  const [liveContextTokens, setLiveContextTokens] = useState<number | null>(null)
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameValue, setRenameValue] = useState('')
   const [pendingAttachments, setPendingAttachments] = useState<AttachmentRecord[]>([])
@@ -837,6 +869,9 @@ export function ChatSurface({
       if (detailQuery.data.session.permission_mode) {
         setPermissionMode(normalizePermissionMode(detailQuery.data.session.permission_mode))
       }
+      if (!detailQuery.data.running) {
+        setLiveContextTokens(null)
+      }
     }
   }, [detailQuery.data])
 
@@ -874,6 +909,7 @@ export function ChatSurface({
     setQueuePaused(false)
     setSteeringId(null)
     setStreamError(null)
+    setLiveContextTokens(null)
     if (!sessionId) return
 
     const nextLiveId = (prefix: string) => `__draft_${prefix}_${++liveBlockSeqRef.current}__`
@@ -887,9 +923,20 @@ export function ChatSurface({
           setStreamError(null)
           setLiveBlocks((prev) => closeLiveTurn(prev))
           break
-        case 'turn_end':
+        case 'turn_end': {
           setLiveBlocks((prev) => closeLiveTurn(prev))
+          const u = payload.usage as { context_tokens?: number; input?: number } | undefined
+          const ctxTok =
+            typeof u?.context_tokens === 'number' && u.context_tokens > 0
+              ? u.context_tokens
+              : typeof u?.input === 'number' && u.input > 0
+                ? u.input
+                : null
+          if (ctxTok !== null) {
+            setLiveContextTokens(ctxTok)
+          }
           break
+        }
         case 'thinking_delta': {
           const delta = String(payload.delta || '')
           if (delta) setLiveBlocks((prev) => appendLiveThinking(prev, delta, nextLiveId))
@@ -965,6 +1012,7 @@ export function ChatSurface({
           break
         }
         case 'session_compacted':
+          setLiveContextTokens(null)
           void qc.invalidateQueries({ queryKey: ['ai-session-detail', sessionId] })
           break
         case 'data_view':
@@ -2564,6 +2612,93 @@ export function ChatSurface({
               </DropdownMenu>
 
               <div className="flex-1" />
+
+              {/* 活跃上下文占用指示器（超过阈值前可随时一键 /compact） */}
+              {(() => {
+                const cu = detailQuery.data?.context_usage
+                const ctxWindow = effectiveModel?.context_window || cu?.context_window || 0
+                const usedTokens = liveContextTokens ?? cu?.used_tokens ?? 0
+                if (!sessionId || ctxWindow <= 0 || usedTokens <= 0) return null
+                const percent = Math.min(100, Math.round((usedTokens / ctxWindow) * 1000) / 10)
+                const threshold = cu?.compaction_threshold || Math.max(0, Math.round(ctxWindow * 0.78))
+                const isDanger = percent >= 78
+                const isWarning = !isDanger && percent >= 60
+                return (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        aria-label="查看上下文窗口占用"
+                        data-testid="context-usage-trigger"
+                        className={cn(
+                          COMPOSER_TOOL,
+                          'shrink-0 gap-1.5 font-mono tabular-nums',
+                          isDanger &&
+                            'border-red-500/30 bg-red-500/10 text-red-700 hover:bg-red-500/15 hover:text-red-800 dark:text-red-400 dark:hover:text-red-300',
+                          isWarning &&
+                            'border-amber-500/30 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 hover:text-amber-900 dark:text-amber-300 dark:hover:text-amber-200',
+                        )}
+                      >
+                        <ContextRing percent={percent} />
+                        <span>
+                          {isDock
+                            ? `${Math.round(percent)}%`
+                            : `${formatCompactTokens(usedTokens)} / ${formatCompactTokens(ctxWindow)}`}
+                        </span>
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent
+                      side="top"
+                      align="end"
+                      className="w-64 rounded-xl p-2"
+                      data-testid="context-usage-menu"
+                    >
+                      <div className="space-y-2 px-1.5 py-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium text-foreground">上下文窗口</span>
+                          <span className="font-mono tabular-nums text-muted-foreground">{percent.toFixed(1)}%</span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                          <div
+                            className={cn(
+                              'h-full rounded-full transition-all',
+                              isDanger
+                                ? 'bg-red-500'
+                                : isWarning
+                                  ? 'bg-amber-500'
+                                  : 'bg-foreground/70',
+                            )}
+                            style={{ width: `${Math.max(2, Math.min(100, percent))}%` }}
+                          />
+                        </div>
+                        <div className="space-y-1 text-[11px] text-muted-foreground">
+                          <div className="flex items-center justify-between font-mono tabular-nums">
+                            <span>当前活跃</span>
+                            <span className="text-foreground">
+                              {usedTokens.toLocaleString()} / {ctxWindow.toLocaleString()}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between font-mono tabular-nums">
+                            <span>自动压缩线</span>
+                            <span>约 {threshold.toLocaleString()}</span>
+                          </div>
+                        </div>
+                      </div>
+                      <DropdownMenuSeparator className="my-1.5" />
+                      <DropdownMenuItem
+                        disabled={running || compacting || archived}
+                        className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs"
+                        onSelect={() => void handleCompact()}
+                      >
+                        <Minimize2 className="size-3.5 shrink-0" />
+                        <span>{compacting ? '正在压缩上下文…' : '立即压缩上下文 (/compact)'}</span>
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )
+              })()}
 
               {/* Agent 权限模式切换：Request Review / Bypass */}
               <DropdownMenu>
