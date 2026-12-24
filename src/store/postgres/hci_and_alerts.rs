@@ -40,7 +40,7 @@ const HCI_CLONE_OP_SELECT_COLUMNS: &str = r#"
 	source_vm_id, source_snapshot_id, clone_type, target_vm_name,
 	target_vcpu, target_memory_mb, target_project_ids, target_power_policy,
 	new_vm_id, new_mac_addresses, claimed_machine_code, provider_task_id,
-	requested_by_user_id, reason, error_message, started_at, completed_at, created_at, updated_at
+	requested_by_user_id, reason, error_message, started_at, completed_at, auto_destroy_at, created_at, updated_at
 "#;
 
 fn scan_hci_cluster(row: &PgRow) -> StoreResult<domain::HCICluster> {
@@ -184,6 +184,7 @@ fn scan_hci_clone_op(row: &PgRow) -> StoreResult<domain::HCICloneOperation> {
         error_message: row.try_get("error_message").map_err(map_pg_err)?,
         started_at: row.try_get("started_at").map_err(map_pg_err)?,
         completed_at: row.try_get("completed_at").map_err(map_pg_err)?,
+        auto_destroy_at: row.try_get("auto_destroy_at").map_err(map_pg_err)?,
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
         updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
         ..Default::default()
@@ -1037,13 +1038,13 @@ impl PostgresStore {
                 source_vm_id, source_snapshot_id, clone_type, target_vm_name,
                 target_vcpu, target_memory_mb, target_project_ids, target_power_policy,
                 new_vm_id, new_mac_addresses, claimed_machine_code, provider_task_id,
-                requested_by_user_id, reason, error_message, started_at, completed_at
+                requested_by_user_id, reason, error_message, started_at, completed_at, auto_destroy_at
             ) VALUES (
                 $1,$2,$3,$4,$5,$6,$7,
                 $8,$9,$10,$11,
                 $12,$13,$14,$15,
                 $16,$17,$18,$19,
-                $20,$21,$22,$23,$24
+                $20,$21,$22,$23,$24,$25
             )
             RETURNING created_at, updated_at
             "#,
@@ -1072,6 +1073,7 @@ impl PostgresStore {
         .bind(&op.error_message)
         .bind(op.started_at)
         .bind(op.completed_at)
+        .bind(op.auto_destroy_at)
         .fetch_one(&self.pool)
         .await
         .map_err(map_pg_err)?;
@@ -1090,7 +1092,7 @@ impl PostgresStore {
                 status = $2, target_vcpu = $3, target_memory_mb = $4,
                 new_vm_id = $5, new_mac_addresses = $6, claimed_machine_code = $7,
                 provider_task_id = $8, reason = $9, error_message = $10,
-                started_at = $11, completed_at = $12, updated_at = NOW()
+                started_at = $11, completed_at = $12, auto_destroy_at = $13, updated_at = NOW()
             WHERE id = $1
             "#,
         )
@@ -1106,6 +1108,7 @@ impl PostgresStore {
         .bind(&op.error_message)
         .bind(op.started_at)
         .bind(op.completed_at)
+        .bind(op.auto_destroy_at)
         .execute(&self.pool)
         .await
         .map_err(map_pg_err)?;

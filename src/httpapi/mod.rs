@@ -658,6 +658,7 @@ fn is_streaming_or_passthrough_path(path: &str) -> bool {
         || path.ends_with("/screenshot")
         || path.contains("/console-proxy/")
         || path.contains("/debug/commands")
+        || path.contains("/terminal/sessions")
         || path.ends_with("/self-update")
         || path.ends_with("/upgrade")
 }

@@ -140,6 +140,10 @@ pub struct Machine {
     pub hci_is_cloned: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub hci_name_locked: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hci_clone_purpose: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hci_auto_destroy_at: Option<DateTime<Utc>>,
 
     // 聚合展示字段（由服务/API层按上下文填充）
     #[serde(default, skip_serializing_if = "String::is_empty")]

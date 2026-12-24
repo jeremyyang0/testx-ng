@@ -117,7 +117,8 @@ const MACHINE_SELECT_COLUMNS: &str = r#"
 	hci_cluster_id, hci_vm_id, hci_vm_name, hci_power_policy, hci_power_state,
 	hci_vcpu, hci_memory_mb, hci_power_updated_at, hci_last_boot_at,
 	hci_idle_since, hci_stopped_since, hci_boot_failures, hci_backoff_until,
-	hci_last_error, hci_console_active_until, hci_template_id, hci_is_cloned, hci_name_locked
+	hci_last_error, hci_console_active_until, hci_template_id, hci_is_cloned, hci_name_locked,
+	hci_clone_purpose, hci_auto_destroy_at
 "#;
 
 pub(crate) const TASK_SELECT_COLUMNS: &str = r#"
@@ -277,6 +278,11 @@ fn scan_machine_row(row: &PgRow) -> StoreResult<domain::Machine> {
             .unwrap_or_default(),
         hci_is_cloned: row.try_get("hci_is_cloned").map_err(map_pg_err)?,
         hci_name_locked: row.try_get("hci_name_locked").map_err(map_pg_err)?,
+        hci_clone_purpose: row
+            .try_get::<Option<String>, _>("hci_clone_purpose")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
+        hci_auto_destroy_at: row.try_get("hci_auto_destroy_at").map_err(map_pg_err)?,
         ..Default::default()
     };
     m.hci_power_policy = m.effective_hci_power_policy().to_string();
@@ -607,7 +613,8 @@ impl Store for PostgresStore {
                 hci_cluster_id, hci_vm_id, hci_vm_name, hci_power_policy, hci_power_state,
                 hci_vcpu, hci_memory_mb, hci_power_updated_at, hci_last_boot_at,
                 hci_idle_since, hci_stopped_since, hci_boot_failures, hci_backoff_until,
-                hci_last_error, hci_console_active_until, hci_template_id, hci_is_cloned, hci_name_locked
+                hci_last_error, hci_console_active_until, hci_template_id, hci_is_cloned, hci_name_locked,
+                hci_clone_purpose, hci_auto_destroy_at
             ) VALUES (
                 $1,$2,$3,$4,$5,$6,$7,$8,$9,
                 $10,$11,
@@ -617,7 +624,8 @@ impl Store for PostgresStore {
                 $25,$26,$27,$28,$29,
                 $30,$31,$32,$33,
                 $34,$35,$36,$37,
-                $38,$39,$40,$41,$42
+                $38,$39,$40,$41,$42,
+                $43,$44
             )
             ON CONFLICT (machine_code) DO UPDATE SET
                 name = EXCLUDED.name,
@@ -661,6 +669,8 @@ impl Store for PostgresStore {
                 hci_template_id = EXCLUDED.hci_template_id,
                 hci_is_cloned = EXCLUDED.hci_is_cloned,
                 hci_name_locked = EXCLUDED.hci_name_locked,
+                hci_clone_purpose = EXCLUDED.hci_clone_purpose,
+                hci_auto_destroy_at = EXCLUDED.hci_auto_destroy_at,
                 updated_at = NOW()
             RETURNING updated_at
             "#,
@@ -707,6 +717,8 @@ impl Store for PostgresStore {
         .bind(&m.hci_template_id)
         .bind(m.hci_is_cloned)
         .bind(m.hci_name_locked)
+        .bind(&m.hci_clone_purpose)
+        .bind(m.hci_auto_destroy_at)
         .fetch_one(&self.pool)
         .await
         .map_err(map_pg_err)?;

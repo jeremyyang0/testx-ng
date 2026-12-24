@@ -35,6 +35,20 @@ const TEMPLATE_PRE_CLONE_OUTPUT_MAX_CHARS: usize = 8000;
 const TEMPLATE_PRE_CLONE_FAST_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const TEMPLATE_PRE_CLONE_SLOW_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+pub const HCI_CLONE_PURPOSE_AI_DIAGNOSTIC: &str = "ai_diagnostic";
+pub const AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES: i32 = 60;
+pub const AI_DIAGNOSTIC_MIN_TTL_MINUTES: i32 = 10;
+pub const AI_DIAGNOSTIC_MAX_TTL_MINUTES: i32 = 240;
+
+#[derive(Debug, Clone, Default)]
+pub struct AiDiagnosticCloneInput {
+    pub task_id: String,
+    pub ttl_minutes: Option<i32>,
+    pub user_id: String,
+    pub reason: String,
+    pub project_ids: Option<Vec<String>>,
+}
+
 /// 处于克隆阶段 1（等待/执行模板机预命令/超融合存储克隆中）的状态。
 /// 一旦进入 `configuring` / `booting` / `waiting_claim`，存储克隆已完成且源模板机锁已释放，
 /// 不再占用 `max_concurrent_cloning` 并发窗口，避免后续轮次退化为按上线节奏零星补克隆。
@@ -798,11 +812,19 @@ impl CloneService {
         for tpl in templates {
             let tpl_machines: Vec<&domain::Machine> = machines
                 .iter()
-                .filter(|m| m.hci_is_cloned && m.hci_template_id == tpl.id)
+                .filter(|m| {
+                    m.hci_is_cloned
+                        && m.hci_template_id == tpl.id
+                        && m.hci_clone_purpose != HCI_CLONE_PURPOSE_AI_DIAGNOSTIC
+                })
                 .collect();
             let tpl_active_ops = active_ops
                 .iter()
-                .filter(|op| op.template_id == tpl.id && op.action == "clone")
+                .filter(|op| {
+                    op.template_id == tpl.id
+                        && op.action == "clone"
+                        && op.trigger_source != HCI_CLONE_PURPOSE_AI_DIAGNOSTIC
+                })
                 .count();
             let cloned_running = tpl_machines
                 .iter()
@@ -947,7 +969,11 @@ impl CloneService {
             let all_machines = self.repo.list_machines().await.unwrap_or_default();
             let existing_cloned = all_machines
                 .iter()
-                .filter(|m| m.hci_is_cloned && m.hci_template_id == tpl.id)
+                .filter(|m| {
+                    m.hci_is_cloned
+                        && m.hci_template_id == tpl.id
+                        && m.hci_clone_purpose != HCI_CLONE_PURPOSE_AI_DIAGNOSTIC
+                })
                 .count();
             let active_ops = self
                 .repo
@@ -956,7 +982,11 @@ impl CloneService {
                 .unwrap_or_default();
             let active_tpl_ops = active_ops
                 .iter()
-                .filter(|op| op.template_id == tpl.id && op.action == "clone")
+                .filter(|op| {
+                    op.template_id == tpl.id
+                        && op.action == "clone"
+                        && op.trigger_source != HCI_CLONE_PURPOSE_AI_DIAGNOSTIC
+                })
                 .count();
             let cloning_tpl_ops = active_ops
                 .iter()
@@ -1046,6 +1076,159 @@ impl CloneService {
         let op_ids: Vec<String> = created_ops.iter().map(|o| o.id.clone()).collect();
         self.spawn_clone_batches(cluster.id.clone(), op_ids);
         Ok(created_ops)
+    }
+
+    /// 为 AI 排障按指定模板克隆 1 台临时诊断测试机：
+    /// - **不受模板最大克隆数上限（`max_cloned_vms`）限制**；
+    /// - **严格受超融合集群资源墙限制**（CPU 使用率红线、物理保留余量与 vCPU/内存预算上限）；
+    /// - **强制绑定到期自动销毁时间（`auto_destroy_at`）**，防止 AI 忘记释放造成资源泄漏；
+    /// - 认领上线后自动置入维护模式，不参与普通测试任务调度。
+    pub async fn request_ai_diagnostic_clone(
+        self: &Arc<Self>,
+        template_id: &str,
+        input: AiDiagnosticCloneInput,
+    ) -> Result<domain::HCICloneOperation> {
+        let tpl = self.repo.get_hci_vm_template(template_id).await?;
+        if !tpl.enabled {
+            return Err(anyhow!("该克隆模板已停用，无法克隆排障机"));
+        }
+        let cluster = self.repo.get_hci_cluster(&tpl.cluster_id).await?;
+        if !cluster.enabled {
+            return Err(anyhow!("所属超融合集群已停用，无法克隆排障机"));
+        }
+
+        let resolved_clone_type = if tpl.clone_type.trim().is_empty() {
+            domain::HCI_CLONE_TYPE_LINK.to_string()
+        } else {
+            tpl.clone_type.trim().to_ascii_lowercase()
+        };
+        let target_vcpu = tpl.default_vcpu.max(1);
+        let target_mem = tpl.default_memory_mb.max(512);
+        let ttl_minutes = input
+            .ttl_minutes
+            .unwrap_or(AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES)
+            .clamp(AI_DIAGNOSTIC_MIN_TTL_MINUTES, AI_DIAGNOSTIC_MAX_TTL_MINUTES);
+
+        // 严格校验超融合集群资源墙（含 CPU 使用率红线、物理保留余量与预算上限），绕过模板 max_cloned_vms 上限
+        let limits = match self
+            .compute_cluster_clone_limits_inner(&cluster, None, true, Duration::from_secs(15), None)
+            .await
+        {
+            Ok(l) => l,
+            Err(_) => {
+                self.compute_cluster_clone_limits_inner(&cluster, None, false, Duration::ZERO, None)
+                    .await?
+            }
+        };
+        if limits.cpu_usage_blocked {
+            return Err(anyhow!(
+                "触发超融合资源墙拦截：集群「{}」当前 CPU 使用率 {:.1}% 已达或超过上限 {:.1}%，禁止克隆排障机",
+                cluster.name,
+                limits.cpu_usage_percent.unwrap_or(0.0),
+                limits.max_cpu_usage_percent.unwrap_or(0.0)
+            ));
+        }
+        if limits.has_capacity_snapshot {
+            if target_vcpu > limits.cluster_free_vcpu {
+                return Err(anyhow!(
+                    "触发超融合资源墙拦截：集群「{}」可配 vCPU 余量不足（本次需 {} 核，当前可配余量仅 {} 核）",
+                    cluster.name,
+                    target_vcpu,
+                    limits.cluster_free_vcpu
+                ));
+            }
+            if target_mem > limits.cluster_free_memory_mb {
+                return Err(anyhow!(
+                    "触发超融合资源墙拦截：集群「{}」可配内存余量不足（本次需 {} MB，当前可配余量仅 {} MB）",
+                    cluster.name,
+                    target_mem,
+                    limits.cluster_free_memory_mb
+                ));
+            }
+        }
+
+        let resolved_project_ids = input
+            .project_ids
+            .unwrap_or_else(|| tpl.project_ids.clone())
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>();
+        let base_prefix = if !tpl.name_prefix.trim().is_empty() {
+            tpl.name_prefix.as_str()
+        } else {
+            tpl.os_type.as_str()
+        };
+        let resolved_prefix = sanitize_name_prefix(&format!("ai-diag-{base_prefix}"));
+        let auto_destroy_at = Utc::now() + ChronoDuration::minutes(ttl_minutes as i64);
+        let op_reason = if !input.reason.trim().is_empty() {
+            input.reason.trim().to_string()
+        } else {
+            format!(
+                "AI 排障按模板「{}」临时克隆（限时 {} 分钟自动销毁）",
+                tpl.name, ttl_minutes
+            )
+        };
+
+        let created = {
+            let _guard = self.claim_mu.lock().await;
+            let all_machines = self.repo.list_machines().await.unwrap_or_default();
+            let cluster_ops = self
+                .repo
+                .list_hci_clone_operations(&cluster.id, 500)
+                .await
+                .unwrap_or_default();
+            let mut existing_names = HashSet::new();
+            for m in &all_machines {
+                if m.hci_cluster_id == cluster.id {
+                    if !m.name.is_empty() {
+                        existing_names.insert(m.name.clone());
+                    }
+                    if !m.hci_vm_name.is_empty() {
+                        existing_names.insert(m.hci_vm_name.clone());
+                    }
+                }
+            }
+            for op in &cluster_ops {
+                if !op.target_vm_name.is_empty() {
+                    existing_names.insert(op.target_vm_name.clone());
+                }
+            }
+            let vm_name = next_clone_vm_names(&resolved_prefix, 1, &existing_names)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| format!("{resolved_prefix}-1"));
+
+            let op = domain::HCICloneOperation {
+                id: Uuid::new_v4().to_string(),
+                cluster_id: cluster.id.clone(),
+                template_id: tpl.id.clone(),
+                action: "clone".into(),
+                status: "pending".into(),
+                trigger_source: HCI_CLONE_PURPOSE_AI_DIAGNOSTIC.into(),
+                trigger_task_id: input.task_id.trim().to_string(),
+                source_vm_id: tpl.source_vm_id.clone(),
+                source_snapshot_id: tpl.source_snapshot_id.clone(),
+                clone_type: resolved_clone_type,
+                target_vm_name: vm_name,
+                target_vcpu,
+                target_memory_mb: target_mem,
+                target_project_ids: resolved_project_ids,
+                target_power_policy: domain::HCI_POLICY_MANUAL.into(),
+                new_vm_id: String::new(),
+                new_mac_addresses: Vec::new(),
+                claimed_machine_code: String::new(),
+                provider_task_id: String::new(),
+                requested_by_user_id: input.user_id,
+                reason: op_reason,
+                error_message: String::new(),
+                auto_destroy_at: Some(auto_destroy_at),
+                ..Default::default()
+            };
+            self.repo.create_hci_clone_operation(op).await?
+        };
+
+        self.spawn_clone_batches(cluster.id.clone(), vec![created.id.clone()]);
+        Ok(created)
     }
 
     pub fn spawn_clone_batches(self: &Arc<Self>, cluster_id: String, op_ids: Vec<String>) {
@@ -1338,7 +1521,10 @@ impl CloneService {
                         }
                     }
                 }
-                if leader.trigger_source == "manual" {
+                if matches!(
+                    leader.trigger_source.as_str(),
+                    "manual" | HCI_CLONE_PURPOSE_AI_DIAGNOSTIC
+                ) {
                     match self
                         .compute_cluster_clone_limits_inner(
                             &cluster,
@@ -1349,33 +1535,43 @@ impl CloneService {
                         )
                         .await
                     {
-                        Ok(live_limits) if live_limits.has_capacity_snapshot => {
-                            let total_req_vcpu = verified_vcpu * batch_count as i32;
-                            let total_req_mem = verified_mem * batch_count as i32;
-                            if total_req_vcpu > live_limits.cluster_free_vcpu {
+                        Ok(live_limits) => {
+                            if live_limits.cpu_usage_blocked {
                                 let msg = format!(
-                                    "后台实盘复核失败：集群当前可配 vCPU 余量不足，本次需 {} 核（{} 台 × {} 核），实盘可配余量仅 {} 核",
-                                    total_req_vcpu,
-                                    batch_count,
-                                    verified_vcpu,
-                                    live_limits.cluster_free_vcpu
+                                    "后台实盘复核失败：触发超融合资源墙拦截，集群当前 CPU 使用率 {:.1}% 已达上限 {:.1}%",
+                                    live_limits.cpu_usage_percent.unwrap_or(0.0),
+                                    live_limits.max_cpu_usage_percent.unwrap_or(0.0)
                                 );
                                 self.fail_clone_operations(&phase1_ids, &msg).await;
                                 return Err(anyhow!(msg));
                             }
-                            if total_req_mem > live_limits.cluster_free_memory_mb {
-                                let msg = format!(
-                                    "后台实盘复核失败：集群当前可配内存余量不足，本次需 {} MB（{} 台 × {} MB），实盘可配余量仅 {} MB",
-                                    total_req_mem,
-                                    batch_count,
-                                    verified_mem,
-                                    live_limits.cluster_free_memory_mb
-                                );
-                                self.fail_clone_operations(&phase1_ids, &msg).await;
-                                return Err(anyhow!(msg));
+                            if live_limits.has_capacity_snapshot {
+                                let total_req_vcpu = verified_vcpu * batch_count as i32;
+                                let total_req_mem = verified_mem * batch_count as i32;
+                                if total_req_vcpu > live_limits.cluster_free_vcpu {
+                                    let msg = format!(
+                                        "后台实盘复核失败：集群当前可配 vCPU 余量不足，本次需 {} 核（{} 台 × {} 核），实盘可配余量仅 {} 核",
+                                        total_req_vcpu,
+                                        batch_count,
+                                        verified_vcpu,
+                                        live_limits.cluster_free_vcpu
+                                    );
+                                    self.fail_clone_operations(&phase1_ids, &msg).await;
+                                    return Err(anyhow!(msg));
+                                }
+                                if total_req_mem > live_limits.cluster_free_memory_mb {
+                                    let msg = format!(
+                                        "后台实盘复核失败：集群当前可配内存余量不足，本次需 {} MB（{} 台 × {} MB），实盘可配余量仅 {} MB",
+                                        total_req_mem,
+                                        batch_count,
+                                        verified_mem,
+                                        live_limits.cluster_free_memory_mb
+                                    );
+                                    self.fail_clone_operations(&phase1_ids, &msg).await;
+                                    return Err(anyhow!(msg));
+                                }
                             }
                         }
-                        Ok(_) => {}
                         Err(err) => {
                             warn!(
                                 cluster_id = %cluster.id,
@@ -2923,6 +3119,7 @@ impl CloneService {
     /// 在机器注册或心跳时按 MAC（兼容未升级旧 Agent 的 4 格式 MAC-MD5）自动认领动态克隆机。
     pub async fn claim_cloned_machine(self: &Arc<Self>, machine_code: &str) -> Result<bool> {
         let mut stale_destroy_target: Option<BatchDestroyTarget> = None;
+        let mut ai_diag_maint_target: Option<(String, String, i32)> = None;
         let claimed = {
             let _guard = self.claim_mu.lock().await;
             let Ok(mut machine) = self.repo.get_machine(machine_code).await else {
@@ -3025,6 +3222,7 @@ impl CloneService {
                     .unwrap_or_default();
 
                 let now = Utc::now();
+                let is_ai_diag = op.trigger_source == HCI_CLONE_PURPOSE_AI_DIAGNOSTIC;
                 machine.hci_cluster_id = op.cluster_id.clone();
                 machine.hci_vm_id = op.new_vm_id.clone();
                 machine.hci_vm_name = op.target_vm_name.clone();
@@ -3032,6 +3230,13 @@ impl CloneService {
                 machine.hci_name_locked = true;
                 machine.hci_is_cloned = true;
                 machine.hci_template_id = op.template_id.clone();
+                if is_ai_diag {
+                    machine.hci_clone_purpose = HCI_CLONE_PURPOSE_AI_DIAGNOSTIC.into();
+                    machine.hci_auto_destroy_at = op.auto_destroy_at.or_else(|| {
+                        Some(now + ChronoDuration::minutes(AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES as i64))
+                    });
+                    machine.execution_status = "maintenance".into();
+                }
                 machine.hci_power_policy = if op.target_power_policy.is_empty() {
                     domain::HCI_POLICY_ELASTIC.into()
                 } else {
@@ -3055,6 +3260,13 @@ impl CloneService {
                     machine.os_type = tpl_os_type;
                 }
                 let is_online = machine.agent_status == "online";
+                if is_ai_diag && !machine.advertise_host.trim().is_empty() && machine.api_port > 0 {
+                    ai_diag_maint_target = Some((
+                        machine.machine_code.clone(),
+                        machine.advertise_host.trim().to_string(),
+                        machine.api_port,
+                    ));
+                }
                 self.repo.upsert_machine(machine.clone()).await?;
 
                 // 合并下单快照与模板当前勾选的关联项目（模板未勾选且下单未指定则不绑定任何项目）
@@ -3115,14 +3327,37 @@ impl CloneService {
                     target_vm_name = %op.target_vm_name,
                     vm_id = %op.new_vm_id,
                     machine_code = %machine.machine_code,
+                    ai_diagnostic = is_ai_diag,
                     "动态克隆机已通过 MAC 自动认领入池"
                 );
-                if is_online {
+                if is_online && !is_ai_diag {
                     self.notify_dispatcher();
                 }
                 true
             }
         };
+
+        if let Some((mc, host, port)) = ai_diag_maint_target {
+            tokio::spawn(async move {
+                let url = format!("{}/api/v1/agent/maintenance", format_agent_base_url(&host, port));
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+                if let Err(err) = client
+                    .post(&url)
+                    .json(&serde_json::json!({
+                        "enabled": true,
+                        "reason": "AI 排障专用克隆机（自动进入维护模式，到期自动销毁）",
+                    }))
+                    .send()
+                    .await
+                {
+                    warn!(machine_code = %mc, error = %err, "AI 排障克隆机认领后自动通知 PZAgent 进入维护模式失败");
+                }
+            });
+        }
 
         if let Some(target) = stale_destroy_target {
             let svc = Arc::clone(self);
@@ -4504,7 +4739,10 @@ impl CloneService {
         let mut machines_by_code: HashMap<String, &domain::Machine> = HashMap::new();
         for m in cluster_machines {
             machines_by_code.insert(m.machine_code.clone(), m);
-            if m.hci_is_cloned && !m.hci_template_id.is_empty() {
+            if m.hci_is_cloned
+                && !m.hci_template_id.is_empty()
+                && m.hci_clone_purpose != HCI_CLONE_PURPOSE_AI_DIAGNOSTIC
+            {
                 *cloned_count_by_tpl
                     .entry(m.hci_template_id.clone())
                     .or_insert(0) += 1;
@@ -4517,7 +4755,7 @@ impl CloneService {
         let mut cloning_by_tpl: HashMap<String, usize> = HashMap::new();
         let mut stage1_busy_sources: HashSet<String> = HashSet::new();
         for op in &active_clone_ops {
-            if !op.template_id.is_empty() {
+            if !op.template_id.is_empty() && op.trigger_source != HCI_CLONE_PURPOSE_AI_DIAGNOSTIC {
                 *total_active_by_tpl
                     .entry(op.template_id.clone())
                     .or_insert(0) += 1;
@@ -5002,6 +5240,140 @@ impl CloneService {
         }
 
         Ok(planned)
+    }
+
+    /// 强制销毁已超过 `hci_auto_destroy_at` 时限的 AI 排障克隆机与超时未认领的孤儿排障克隆 VM，
+    /// 防止 AI 忘记释放造成超融合资源泄漏。返回本次发起销毁的目标数量。
+    pub async fn reap_expired_ai_diagnostic_clones(self: &Arc<Self>) -> usize {
+        let now = Utc::now();
+        let mut targets: Vec<BatchDestroyTarget> = Vec::new();
+        let mut seen_vms: HashSet<(String, String)> = HashSet::new();
+
+        let mut source_vm_ids: HashSet<(String, String)> = HashSet::new();
+        if let Ok(clusters) = self.repo.list_hci_clusters().await {
+            for c in clusters {
+                if let Ok(tpls) = self.repo.list_hci_vm_templates(&c.id).await {
+                    for t in tpls {
+                        if !t.source_vm_id.is_empty() {
+                            source_vm_ids.insert((t.cluster_id, t.source_vm_id));
+                        }
+                    }
+                }
+            }
+        }
+
+        let active_alloc_machines: HashSet<String> = self
+            .repo
+            .list_active_allocations()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.machine_code)
+            .collect();
+
+        let active_ops = self
+            .repo
+            .list_active_hci_clone_operations()
+            .await
+            .unwrap_or_default();
+        let active_del_codes: HashSet<String> = active_ops
+            .iter()
+            .filter(|op| op.action == "delete")
+            .map(|op| op.claimed_machine_code.clone())
+            .collect();
+
+        // 1) 扫描已认领上线、但超过强制自动销毁截止时间的 AI 排障克隆机
+        let machines = self.repo.list_machines().await.unwrap_or_default();
+        for m in machines {
+            if !m.hci_is_cloned || !m.is_hci_managed() {
+                continue;
+            }
+            let Some(exp) = m.hci_auto_destroy_at else {
+                continue;
+            };
+            if exp > now {
+                continue;
+            }
+            if m.execution_status == "deleting"
+                || active_del_codes.contains(&m.machine_code)
+                || active_alloc_machines.contains(&m.machine_code)
+                || !m.current_task_id.is_empty()
+                || !m.current_execution_id.is_empty()
+            {
+                continue;
+            }
+            if source_vm_ids.contains(&(m.hci_cluster_id.clone(), m.hci_vm_id.clone())) {
+                continue;
+            }
+            if seen_vms.insert((m.hci_cluster_id.clone(), m.hci_vm_id.clone())) {
+                self.mark_machine_deleting(&m).await;
+                let (_, macs) = domain::normalize_mac_list(&m.mac_address, &m.mac_addresses);
+                let vm_name = m.display_name().to_string();
+                targets.push(BatchDestroyTarget {
+                    cluster_id: m.hci_cluster_id,
+                    vm_id: m.hci_vm_id,
+                    vm_name,
+                    template_id: m.hci_template_id,
+                    machine_code: m.machine_code,
+                    mac_addresses: macs,
+                    vcpu: m.hci_vcpu,
+                    memory_mb: m.hci_memory_mb,
+                    trigger_task_id: String::new(),
+                });
+            }
+        }
+
+        // 2) 扫描已过期但尚未认领入池的 AI 排障克隆操作（防止开机失败/Agent 未上线形成孤儿 VM）
+        for mut op in active_ops {
+            if op.action != "clone" || op.trigger_source != HCI_CLONE_PURPOSE_AI_DIAGNOSTIC {
+                continue;
+            }
+            let Some(exp) = op.auto_destroy_at else {
+                continue;
+            };
+            if exp > now {
+                continue;
+            }
+            op.status = "cancelled".into();
+            op.completed_at = Some(now);
+            op.error_message = "AI 排障克隆机已到达最大使用期限，自动取消并回收虚拟机".into();
+            let _ = self.repo.update_hci_clone_operation(op.clone()).await;
+
+            if !op.new_vm_id.is_empty()
+                && !source_vm_ids.contains(&(op.cluster_id.clone(), op.new_vm_id.clone()))
+                && seen_vms.insert((op.cluster_id.clone(), op.new_vm_id.clone()))
+            {
+                targets.push(BatchDestroyTarget {
+                    cluster_id: op.cluster_id,
+                    vm_id: op.new_vm_id,
+                    vm_name: op.target_vm_name,
+                    template_id: op.template_id,
+                    machine_code: op.claimed_machine_code,
+                    mac_addresses: op.new_mac_addresses,
+                    vcpu: op.target_vcpu,
+                    memory_mb: op.target_memory_mb,
+                    trigger_task_id: op.trigger_task_id,
+                });
+            }
+        }
+
+        let count = targets.len();
+        if count > 0 {
+            info!(
+                count,
+                "检测到已超过使用期限的 AI 排障克隆机，开始自动强制销毁释放资源"
+            );
+            let _ = self
+                .destroy_targets_batch(
+                    targets,
+                    true,
+                    "AI 排障克隆机超过最大使用期限，自动强制销毁释放超融合资源",
+                    "system",
+                    "ai_ttl_expired",
+                )
+                .await;
+        }
+        count
     }
 }
 

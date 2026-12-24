@@ -417,6 +417,21 @@ export interface ScreenshotCardPayload {
   compressed_bytes?: number
 }
 
+export interface GeneratedFileCardPayload {
+  attachment_id: string
+  filename: string
+  description?: string
+  mime_type?: string
+  extension?: string
+  size_bytes: number
+  line_count: number
+  preview?: string
+  preview_truncated?: boolean
+  content_url?: string
+  download_url?: string
+  expires_at?: string
+}
+
 export interface AskUserRequestPayload {
   request_id: string
   question: string

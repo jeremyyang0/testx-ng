@@ -1217,6 +1217,12 @@ pub struct MachineTerminalCreateRequest {
     /// 初始行数（5~200）
     #[serde(default)]
     pub rows: Option<u16>,
+    /// 可选：附着到目标机已存在的托管交互终端会话 ID（用于只读围观或接管 AI 终端）
+    #[serde(default)]
+    pub attach_session_id: Option<String>,
+    /// 可选：附着模式是否为只读围观（默认 false）
+    #[serde(default)]
+    pub readonly: Option<bool>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1282,7 +1288,7 @@ async fn open_machine_terminal(
     let sess = state
         .hci()?
         .console_proxy()
-        .create_agent_terminal_session(
+        .create_agent_terminal_session_with_attach(
             &m,
             &console_token,
             &uid,
@@ -1290,6 +1296,8 @@ async fn open_machine_terminal(
             body.cwd.as_deref(),
             body.cols,
             body.rows,
+            body.attach_session_id.as_deref(),
+            body.readonly.unwrap_or(false),
         )
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;

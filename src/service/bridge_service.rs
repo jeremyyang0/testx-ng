@@ -1888,6 +1888,8 @@ fn merge_existing_machine_fields(
     target.hci_template_id = existing.hci_template_id.clone();
     target.hci_is_cloned = existing.hci_is_cloned;
     target.hci_name_locked = existing.hci_name_locked;
+    target.hci_clone_purpose = existing.hci_clone_purpose.clone();
+    target.hci_auto_destroy_at = existing.hci_auto_destroy_at;
 
     if existing.hci_name_locked || !existing.name.trim().is_empty() {
         target.name = existing.name.clone();

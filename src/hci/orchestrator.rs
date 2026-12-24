@@ -221,6 +221,7 @@ impl Orchestrator {
     }
 
     pub async fn reconcile_all(&self) {
+        let _ = self.clone_service.reap_expired_ai_diagnostic_clones().await;
         let Ok(clusters) = self.repo.list_hci_clusters().await else {
             return;
         };
@@ -306,6 +307,12 @@ impl Orchestrator {
             target.screen_reason = fresh.screen_reason;
             target.resources = fresh.resources;
             target.resource_history = fresh.resource_history;
+            if target.hci_clone_purpose.is_empty() && !fresh.hci_clone_purpose.is_empty() {
+                target.hci_clone_purpose = fresh.hci_clone_purpose;
+            }
+            if target.hci_auto_destroy_at.is_none() && fresh.hci_auto_destroy_at.is_some() {
+                target.hci_auto_destroy_at = fresh.hci_auto_destroy_at;
+            }
             if !force_offline {
                 target.agent_status = fresh.agent_status;
                 target.execution_status = fresh.execution_status;

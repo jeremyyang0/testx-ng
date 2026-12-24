@@ -103,6 +103,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0015_high_concurrency_indexes.sql",
         include_str!("../../migrations/0015_high_concurrency_indexes.sql"),
     ),
+    (
+        "0016_ai_diagnostic_clone_ttl.sql",
+        include_str!("../../migrations/0016_ai_diagnostic_clone_ttl.sql"),
+    ),
 ];
 
 /// 平台核心领域仓储抽象（PostgreSQL 与 Memory 双实现）。

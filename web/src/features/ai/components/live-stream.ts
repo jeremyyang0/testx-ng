@@ -1,6 +1,7 @@
 import type {
   ActionCardPayload,
   DataViewPayload,
+  GeneratedFileCardPayload,
   ScreenshotCardPayload,
 } from '../types'
 import type { ActivityItem, SkillLoadedInfo } from './message-parts'
@@ -16,6 +17,7 @@ export type LiveStreamBlock =
   | { kind: 'action'; id: string; auditId: string; card: ActionCardPayload }
   | { kind: 'data_view'; id: string; data: DataViewPayload }
   | { kind: 'screenshot'; id: string; shotKey: string; shot: ScreenshotCardPayload }
+  | { kind: 'generated_file'; id: string; file: GeneratedFileCardPayload }
   | { kind: 'assistant'; id: string; text: string }
   | { kind: 'user'; id: string; text: string }
 
@@ -246,6 +248,18 @@ export function appendLiveDataView(
   if (blocks.some((b) => b.kind === 'data_view' && b.data.id === data.id)) return blocks
   const closed = closePendingThinking(blocks)
   return [...closed, { kind: 'data_view', id: `dv-${data.id}`, data }]
+}
+
+export function appendLiveGeneratedFile(
+  blocks: LiveStreamBlock[],
+  file: GeneratedFileCardPayload,
+): LiveStreamBlock[] {
+  if (!file?.attachment_id) return blocks
+  if (blocks.some((b) => b.kind === 'generated_file' && b.file.attachment_id === file.attachment_id)) {
+    return blocks
+  }
+  const closed = closePendingThinking(blocks)
+  return [...closed, { kind: 'generated_file', id: `file-${file.attachment_id}`, file }]
 }
 
 export function appendLiveSteerUser(

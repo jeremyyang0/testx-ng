@@ -58,6 +58,15 @@ const MACHINE_COMMAND_SUMMARY: Record<string, { icon: ToolIcon; verb: string }> 
   'machine.file_edit': { icon: 'edit', verb: '编辑测试机文件' },
   'machine.screenshot': { icon: 'camera', verb: '采集测试机截屏' },
   'machine.exec': { icon: 'bash', verb: '测试机执行命令' },
+  'machine.terminal_open': { icon: 'bash', verb: '打开测试机交互终端' },
+  'machine.terminal_exec': { icon: 'bash', verb: '交互终端执行命令' },
+  'machine.terminal_send': { icon: 'bash', verb: '交互终端发送输入' },
+  'machine.terminal_read': { icon: 'read', verb: '读取交互终端输出' },
+  'machine.terminal_list': { icon: 'list', verb: '查看活跃交互终端' },
+  'machine.terminal_close': { icon: 'bash', verb: '关闭交互终端' },
+  'machine.diagnostic_acquire': { icon: 'bash', verb: '获取并锁定排障测试机' },
+  'machine.diagnostic_release': { icon: 'bash', verb: '释放排障测试机' },
+  'machine.diagnostic_status': { icon: 'read', verb: '查询排障机状态' },
 }
 
 export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSummary {
@@ -99,14 +108,33 @@ export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSumm
       const path = typeof payload?.path === 'string' ? payload.path : undefined
       const pattern = typeof payload?.pattern === 'string' ? payload.pattern : undefined
       const cmd = typeof payload?.command === 'string' ? payload.command : undefined
+      const input = typeof payload?.input === 'string' ? payload.input : undefined
+      const signal = typeof payload?.signal === 'string' ? payload.signal : undefined
+      const shell = typeof payload?.shell === 'string' ? payload.shell : undefined
+      const cwd = typeof payload?.cwd === 'string' ? payload.cwd : undefined
+      const sessionId = typeof payload?.session_id === 'string' ? payload.session_id : undefined
       if (cid && MACHINE_COMMAND_SUMMARY[cid]) {
         const meta = MACHINE_COMMAND_SUMMARY[cid]
-        const target = pattern ? oneLine(pattern) : path ? baseName(path) : cmd ? oneLine(cmd) : machine
-        const full = pattern || path || cmd || machine
+        const termTarget =
+          cmd
+            ? oneLine(cmd)
+            : input
+              ? oneLine(input)
+              : signal
+                ? signal
+                : shell
+                  ? cwd
+                    ? `${shell} · ${baseName(cwd)}`
+                    : shell
+                  : sessionId
+                    ? sessionId.slice(0, 8)
+                    : undefined
+        const target = pattern ? oneLine(pattern) : path ? baseName(path) : termTarget ?? machine
+        const full = pattern || path || cmd || input || signal || cwd || sessionId || machine
         return {
           icon: meta.icon,
           verb: meta.verb,
-          ...(target ? { target, full, code: Boolean(cmd || pattern) } : {}),
+          ...(target ? { target, full, code: Boolean(cmd || pattern || input || signal) } : {}),
           ...(machine && target !== machine ? { note: machine } : {}),
         }
       }
@@ -118,6 +146,10 @@ export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSumm
     }
     case 'analytics_meta':
       return { icon: 'data', verb: '查询指标目录' }
+    case 'create_downloadable_file': {
+      const fn = str('filename')
+      return { icon: 'write', verb: '生成可下载文件', ...(fn ? { target: baseName(fn), full: fn, code: true } : {}) }
+    }
     case 'analytics_query': {
       const title = str('title')
       const ds = str('dataset')

@@ -411,6 +411,8 @@ pub struct HCICloneOperation {
     pub started_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_destroy_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub created_at: DateTime<Utc>,
     #[serde(default)]

@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::command::ops_assets::get_pzagent;
+use crate::command::ops_assets::{get_pzagent, map_pzagent_terminal_http_error};
 use crate::command::{
-    bool_val, clamp_int, clip_text, int_val, map_service_error, require_fields, str_val,
-    CmdResult, Command, CommandContext, CommandError, CommandResult, Deps, JsonMap, Meta,
+    bool_val, clamp_int, clip_text, int_val, map_service_error, parse_number, require_fields,
+    str_val, CmdResult, Command, CommandContext, CommandError, CommandResult, Deps, JsonMap, Meta,
     Permission, MODE_READ,
 };
 use crate::domain;
@@ -613,6 +613,10 @@ fn project_machine_brief(m: &domain::Machine) -> Value {
         obj.insert("hci_is_cloned".into(), json!(true));
     }
     insert_non_empty(&mut obj, "hci_template_id", &m.hci_template_id);
+    insert_non_empty(&mut obj, "hci_clone_purpose", &m.hci_clone_purpose);
+    if let Some(exp) = m.hci_auto_destroy_at {
+        obj.insert("hci_auto_destroy_at".into(), json!(exp));
+    }
     Value::Object(obj)
 }
 
@@ -2408,6 +2412,127 @@ impl Command for MachineScreenshotCmd {
     }
 }
 
+struct MachineTerminalListCmd(Deps);
+#[async_trait]
+impl Command for MachineTerminalListCmd {
+    fn meta(&self) -> Meta {
+        read_meta(
+            "machine.terminal_list",
+            "machine",
+            "查看测试机活跃交互终端会话",
+            "列出目标测试机上当前活跃的托管持久化交互终端会话（含 session_id、shell、cwd、运行状态与输出游标），免审批直达",
+            "/api/v1/machines/{machine_code}",
+            &["终端列表", "活跃终端", "terminal list", "pty sessions"],
+            json!({
+                "machine_code": { "type": "string", "description": "目标测试机机器码" }
+            }),
+            &["machine_code"],
+        )
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(p, "缺少必填查询参数", &[("machine_code", "请填写 machine_code")])
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let code = str_val(p, "machine_code");
+        let resp = get_pzagent(
+            &self.0,
+            &code,
+            "/api/v1/agent/terminal/sessions",
+            &[],
+            Duration::from_secs(15),
+        )
+        .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_pzagent_terminal_http_error(status, &text, "列出交互终端会话"));
+        }
+        let mut parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| CommandError::new(502, format!("解析 PZAgent 返回失败: {e}")))?;
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.insert("machine_code".into(), json!(code));
+        }
+        Ok(ok_data(parsed))
+    }
+}
+
+struct MachineTerminalReadCmd(Deps);
+#[async_trait]
+impl Command for MachineTerminalReadCmd {
+    fn meta(&self) -> Meta {
+        read_meta(
+            "machine.terminal_read",
+            "machine",
+            "读取测试机交互终端增量输出",
+            "按游标读取测试机托管交互终端会话的最新输出（自动清洗 ANSI 转义），适用于观察长跑命令、后台服务或交互提示的后续输出，免审批直达",
+            "/api/v1/machines/{machine_code}",
+            &["读取终端", "终端输出", "拉取输出", "terminal read", "pty output"],
+            json!({
+                "machine_code": { "type": "string", "description": "目标测试机机器码" },
+                "session_id": { "type": "string", "description": "交互终端会话 ID" },
+                "cursor": { "type": "integer", "minimum": 0, "description": "可选：上次返回的 next_cursor，用于只读增量输出（默认 0）" },
+                "wait_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "default": 1000, "description": "可选：若当前无新输出，最多阻塞等待的毫秒数（默认 1000）" },
+                "max_chars": { "type": "integer", "minimum": 512, "maximum": 100000, "default": 20000, "description": "可选：最大返回字符数" },
+                "raw": { "type": "boolean", "default": false, "description": "可选：是否保留原始 ANSI 转义序列（默认 false）" }
+            }),
+            &["machine_code", "session_id"],
+        )
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            p,
+            "缺少必填查询参数",
+            &[
+                ("machine_code", "请填写 machine_code"),
+                ("session_id", "请填写 session_id"),
+            ],
+        )
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let code = str_val(p, "machine_code");
+        let sid = str_val(p, "session_id");
+        let wait_ms = clamp_int(int_val(p, "wait_ms", 1000), 0, 30000, 1000);
+        let mut q: Vec<(&str, String)> = vec![("wait_ms", wait_ms.to_string())];
+        if let Some(cur) = p.get("cursor").and_then(parse_number) {
+            if cur >= 0.0 {
+                q.push(("cursor", (cur as u64).to_string()));
+            }
+        }
+        if let Some(mc) = p.get("max_chars").and_then(parse_number) {
+            q.push(("max_chars", clamp_int(mc as i32, 512, 100000, 20000).to_string()));
+        }
+        if bool_val(p, "raw", false) {
+            q.push(("raw", "true".to_string()));
+        }
+        let encoded_sid: String =
+            url::form_urlencoded::byte_serialize(sid.trim().as_bytes()).collect();
+        let path = format!("/api/v1/agent/terminal/sessions/{encoded_sid}/output");
+        let resp = get_pzagent(
+            &self.0,
+            &code,
+            &path,
+            &q,
+            Duration::from_secs(((wait_ms as u64) / 1000) + 15),
+        )
+        .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_pzagent_terminal_http_error(status, &text, "读取交互终端输出"));
+        }
+        let mut parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| CommandError::new(502, format!("解析 PZAgent 返回失败: {e}")))?;
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.insert("machine_code".into(), json!(code));
+        }
+        Ok(ok_data(parsed))
+    }
+}
+
 struct AnalyticsMetaCmd(Deps);
 #[async_trait]
 impl Command for AnalyticsMetaCmd {
@@ -2480,6 +2605,102 @@ impl Command for AnalyticsQueryCmd {
     }
 }
 
+struct MachineDiagnosticStatusCmd(Deps);
+#[async_trait]
+impl Command for MachineDiagnosticStatusCmd {
+    fn meta(&self) -> Meta {
+        read_meta(
+            "machine.diagnostic_status",
+            "machine",
+            "查询 AI 排障克隆进度或排障机租期状态",
+            "查询 AI 排障克隆操作（operation_id）的实时进度与认领机器码，或查看指定机器的维护状态、是否克隆机与强制销毁倒计时，免审批直达",
+            "/api/v1/machines",
+            &["排障进度", "克隆进度", "排障租期", "diagnostic status", "clone status"],
+            json!({
+                "operation_id": { "type": "string", "description": "可选：machine.diagnostic_acquire 返回的克隆操作 ID" },
+                "machine_code": { "type": "string", "description": "可选：机器码" }
+            }),
+            &[],
+        )
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        if str_val(p, "operation_id").is_empty() && str_val(p, "machine_code").is_empty() {
+            return Err(CommandError::new(
+                422,
+                "至少需要提供 operation_id 或 machine_code 之一",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let op_id = str_val(p, "operation_id");
+        let mut mc = str_val(p, "machine_code");
+        let mut out = Map::new();
+
+        if !op_id.is_empty() {
+            let Some(ref hci) = self.0.hci else {
+                return Err(CommandError::new(501, "未启用超融合（HCI）服务"));
+            };
+            let op = hci
+                .get_clone_operation(&op_id)
+                .await
+                .map_err(|e| map_service_error(e, "克隆操作不存在", ""))?;
+            if mc.is_empty() && !op.claimed_machine_code.is_empty() {
+                mc = op.claimed_machine_code.clone();
+            }
+            out.insert(
+                "operation".into(),
+                json!({
+                    "id": op.id,
+                    "status": op.status,
+                    "trigger_source": op.trigger_source,
+                    "template_id": op.template_id,
+                    "target_vm_name": op.target_vm_name,
+                    "claimed_machine_code": op.claimed_machine_code,
+                    "auto_destroy_at": op.auto_destroy_at,
+                    "error_message": op.error_message,
+                    "created_at": op.created_at,
+                    "completed_at": op.completed_at,
+                }),
+            );
+        }
+
+        if !mc.is_empty() {
+            if let Some(ref bridge) = self.0.bridge {
+                match bridge.get_machine(&mc).await {
+                    Ok(m) => {
+                        let remaining_secs = m.hci_auto_destroy_at.map(|exp| {
+                            (exp - chrono::Utc::now()).num_seconds().max(0)
+                        });
+                        out.insert(
+                            "machine".into(),
+                            json!({
+                                "machine_code": m.machine_code,
+                                "name": m.display_name(),
+                                "os_type": m.os_type,
+                                "agent_status": m.agent_status,
+                                "execution_status": m.execution_status,
+                                "hci_is_cloned": m.hci_is_cloned,
+                                "hci_clone_purpose": m.hci_clone_purpose,
+                                "hci_auto_destroy_at": m.hci_auto_destroy_at,
+                                "remaining_seconds": remaining_secs,
+                                "release_behavior": if m.hci_is_cloned { "destroy_cloned_vm" } else { "exit_maintenance" },
+                            }),
+                        );
+                    }
+                    Err(_) => {
+                        out.insert("machine".into(), Value::Null);
+                    }
+                }
+            }
+        }
+
+        Ok(ok_data(Value::Object(out)))
+    }
+}
+
 pub fn read_commands(deps: &Deps) -> Vec<Arc<dyn Command>> {
     let mut cmds: Vec<Arc<dyn Command>> = Vec::new();
     if deps.bridge.is_some() {
@@ -2496,6 +2717,9 @@ pub fn read_commands(deps: &Deps) -> Vec<Arc<dyn Command>> {
             Arc::new(MachineFileGrepCmd(deps.clone())),
             Arc::new(MachineFileReadCmd(deps.clone())),
             Arc::new(MachineScreenshotCmd(deps.clone())),
+            Arc::new(MachineTerminalListCmd(deps.clone())),
+            Arc::new(MachineTerminalReadCmd(deps.clone())),
+            Arc::new(MachineDiagnosticStatusCmd(deps.clone())),
         ]);
     }
     if deps.frameworks.is_some() {
@@ -2723,5 +2947,216 @@ mod tests {
         let fdata = fres.data.unwrap();
         assert_eq!(fdata["execution_spec"]["commands"]["run"]["windows"], "markrunner run {{cli_args}}");
         assert_eq!(fdata["merged_project"]["workspace_subdir"], "Demo Suite");
+    }
+
+    #[test]
+    fn terminal_commands_registered_and_404_distinguishes_old_agent_vs_missing_session() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let tokens = Arc::new(TokenService::new(Arc::clone(&store)));
+        let bridge = Arc::new(BridgeService::new(Arc::clone(&store), tokens));
+        let deps = Deps {
+            bridge: Some(bridge),
+            ..Default::default()
+        };
+        let reads = read_commands(&deps);
+        let read_ids: HashSet<String> = reads.iter().map(|c| c.meta().id).collect();
+        assert!(read_ids.contains("machine.terminal_list"));
+        assert!(read_ids.contains("machine.terminal_read"));
+
+        let writes = crate::command::ops_assets::machine_commands(&deps);
+        let write_ids: HashSet<String> = writes.iter().map(|c| c.meta().id).collect();
+        for id in [
+            "machine.terminal_open",
+            "machine.terminal_exec",
+            "machine.terminal_send",
+            "machine.terminal_close",
+        ] {
+            assert!(write_ids.contains(id), "missing write command {id}");
+        }
+
+        // 旧版 pzagent 无路由返回空白 404 -> 升级提示 501
+        let err_old =
+            map_pzagent_terminal_http_error(reqwest::StatusCode::NOT_FOUND, "", "打开交互终端");
+        assert_eq!(err_old.status_code, 501);
+        assert!(err_old.message.contains("升级"));
+
+        // 新版 pzagent 返回 JSON 404（session 不存在）-> 保留 404 与原信息
+        let err_missing = map_pzagent_terminal_http_error(
+            reqwest::StatusCode::NOT_FOUND,
+            r#"{"ok":false,"message":"交互终端会话不存在或已过期: sid-1"}"#,
+            "交互终端执行命令",
+        );
+        assert_eq!(err_missing.status_code, 404);
+        assert!(err_missing.message.contains("sid-1"));
+    }
+
+    #[tokio::test]
+    async fn ai_diagnostic_clone_bypasses_template_cap_enforces_resource_wall_and_reaps_ttl() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let hci = Arc::new(HCIService::new(
+            Arc::clone(&store),
+            "test-secret",
+            None,
+            Duration::from_secs(60),
+        ));
+
+        // 构造一个使用 mock provider 的集群，设置 32 vCPU / 65536 MB 可用容量、模板上限 max_cloned_vms = 1
+        let mut cluster = domain::HCICluster {
+            id: "cluster-diag".into(),
+            name: "Diag-Cluster".into(),
+            provider_type: "mock".into(),
+            enabled: true,
+            min_free_vcpu_reserve: 4,
+            min_free_memory_mb_reserve: 4096,
+            max_cpu_usage_percent: 85.0,
+            last_capacity_snapshot: Some(domain::HCICapacitySnapshot {
+                total_vcpu: 32,
+                allocated_vcpu: 8,
+                available_vcpu: 24,
+                total_memory_mb: 65536,
+                allocated_memory_mb: 16384,
+                allocatable_memory_mb: 65536,
+                available_memory_mb: 49152,
+                cpu_usage_percent: Some(40.0),
+                memory_usage_percent: Some(30.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cluster = store.create_hci_cluster(cluster).await.unwrap();
+
+        let tpl = store
+            .create_hci_vm_template(domain::HCIVmTemplate {
+                id: "tpl-diag-win".into(),
+                cluster_id: cluster.id.clone(),
+                name: "Win10 排障模板".into(),
+                os_type: "windows".into(),
+                source_vm_id: "vm-src-1".into(),
+                default_vcpu: 4,
+                default_memory_mb: 8192,
+                max_cloned_vms: 1,
+                max_concurrent_cloning: 1,
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 已存在 1 台普通克隆机 -> 模板 max_cloned_vms=1 已满
+        store
+            .upsert_machine(domain::Machine {
+                machine_code: "existing-clone-1".into(),
+                hci_cluster_id: cluster.id.clone(),
+                hci_vm_id: "vm-existing-1".into(),
+                hci_template_id: tpl.id.clone(),
+                hci_is_cloned: true,
+                hci_power_state: domain::HCI_POWER_RUNNING.into(),
+                hci_vcpu: 4,
+                hci_memory_mb: 8192,
+                agent_status: "online".into(),
+                execution_status: "idle".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 1) 普通手工克隆应被模板上限拦截
+        let manual_err = hci
+            .manual_clone_from_template(
+                &cluster.id,
+                &tpl.id,
+                crate::hci::ManualCloneInput {
+                    count: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            manual_err.to_string().contains("超出模板最大克隆数上限"),
+            "manual_err={manual_err}"
+        );
+
+        // 2) AI 排障克隆绕过模板 max_cloned_vms=1 上限，在资源墙余量充足时放行并带 auto_destroy_at
+        let op = hci
+            .request_ai_diagnostic_clone(
+                &tpl.id,
+                crate::hci::AiDiagnosticCloneInput {
+                    task_id: "task-99".into(),
+                    ttl_minutes: Some(30),
+                    user_id: "u1".into(),
+                    reason: "AI 复现失败用例".into(),
+                    project_ids: None,
+                },
+            )
+            .await
+            .expect("AI diagnostic clone should bypass template max_cloned_vms");
+        assert_eq!(op.trigger_source, crate::hci::HCI_CLONE_PURPOSE_AI_DIAGNOSTIC);
+        assert!(op.auto_destroy_at.is_some());
+        assert_eq!(op.target_power_policy, domain::HCI_POLICY_MANUAL);
+
+        // 3) 调紧集群资源墙（max_vcpu_budget = 8，而已占 4 + 在途 4 = 8，剩余 0）-> AI 克隆必须被资源墙拦截
+        let mut tight = store.get_hci_cluster(&cluster.id).await.unwrap();
+        tight.max_vcpu_budget = Some(8);
+        store.update_hci_cluster(tight).await.unwrap();
+        let wall_err = hci
+            .request_ai_diagnostic_clone(
+                &tpl.id,
+                crate::hci::AiDiagnosticCloneInput {
+                    ttl_minutes: Some(30),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            wall_err.to_string().contains("超融合资源墙拦截"),
+            "wall_err={wall_err}"
+        );
+
+        // 4) 认领 AI 排障克隆机自动进维护模式并记录用途和截止时间
+        let mut pending_op = store.get_hci_clone_operation(&op.id).await.unwrap();
+        pending_op.status = "waiting_claim".into();
+        pending_op.new_vm_id = "vm-ai-diag-1".into();
+        pending_op.new_mac_addresses = vec!["AA:BB:CC:DD:EE:01".into()];
+        store.update_hci_clone_operation(pending_op).await.unwrap();
+
+        store
+            .upsert_machine(domain::Machine {
+                machine_code: "ai-cloned-m1".into(),
+                mac_address: "AA:BB:CC:DD:EE:01".into(),
+                mac_addresses: vec!["AA:BB:CC:DD:EE:01".into()],
+                agent_status: "online".into(),
+                execution_status: "idle".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let claimed = hci
+            .clone_service()
+            .claim_cloned_machine("ai-cloned-m1")
+            .await
+            .unwrap();
+        assert!(claimed);
+        let claimed_m = store.get_machine("ai-cloned-m1").await.unwrap();
+        assert!(claimed_m.hci_is_cloned);
+        assert_eq!(claimed_m.hci_clone_purpose, crate::hci::HCI_CLONE_PURPOSE_AI_DIAGNOSTIC);
+        assert_eq!(claimed_m.execution_status, "maintenance");
+        assert!(claimed_m.hci_auto_destroy_at.is_some());
+
+        // 5) 未到期时不销毁；把 hci_auto_destroy_at 调到过去后，reap_expired_ai_diagnostic_clones 自动强制销毁
+        let reaped_before = hci.clone_service().reap_expired_ai_diagnostic_clones().await;
+        assert_eq!(reaped_before, 0);
+
+        let mut expired_m = store.get_machine("ai-cloned-m1").await.unwrap();
+        expired_m.hci_auto_destroy_at = Some(chrono::Utc::now() - chrono::Duration::minutes(5));
+        store.upsert_machine(expired_m).await.unwrap();
+
+        let reaped_after = hci.clone_service().reap_expired_ai_diagnostic_clones().await;
+        assert_eq!(reaped_after, 1);
+        assert!(store.get_machine("ai-cloned-m1").await.is_err());
+        // 原普通克隆机不受影响
+        assert!(store.get_machine("existing-clone-1").await.is_ok());
     }
 }

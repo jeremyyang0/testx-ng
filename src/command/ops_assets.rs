@@ -13,6 +13,10 @@ use crate::command::{
     MODE_WRITE, WIDGET_MULTISELECT, WIDGET_RADIO, WIDGET_SELECT,
 };
 use crate::domain;
+use crate::hci::{
+    AiDiagnosticCloneInput, AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES, AI_DIAGNOSTIC_MAX_TTL_MINUTES,
+    AI_DIAGNOSTIC_MIN_TTL_MINUTES, HCI_CLONE_PURPOSE_AI_DIAGNOSTIC,
+};
 use crate::service::{MachineHCIBindingInput, UpdateMachineInput};
 
 const MACHINE_EXEC_DEFAULT_TIMEOUT: i32 = 60;
@@ -1279,6 +1283,65 @@ pub(crate) async fn post_pzagent(
         .map_err(|e| CommandError::new(502, format!("连接目标 PZAgent 失败: {e}")))
 }
 
+pub(crate) async fn delete_pzagent(
+    deps: &Deps,
+    code: &str,
+    path: &str,
+    timeout: Duration,
+) -> CmdResult<reqwest::Response> {
+    let m = deps
+        .bridge
+        .as_ref()
+        .unwrap()
+        .get_machine(code)
+        .await
+        .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+    check_agent_ready(&m)?;
+    let url = format!("http://{}:{}{}", m.advertise_host.trim(), m.api_port, path);
+    let mut req = deps.client().delete(&url);
+    if !timeout.is_zero() {
+        req = req.timeout(timeout);
+    }
+    req.send()
+        .await
+        .map_err(|e| CommandError::new(502, format!("连接目标 PZAgent 失败: {e}")))
+}
+
+pub(crate) fn map_pzagent_terminal_http_error(
+    status: reqwest::StatusCode,
+    text: &str,
+    action_label: &str,
+) -> CommandError {
+    let json_msg = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| {
+            v.get("message")
+                .or_else(|| v.get("detail"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|s| !s.trim().is_empty());
+    if status == reqwest::StatusCode::NOT_FOUND && json_msg.is_none() {
+        return CommandError::new(
+            501,
+            "目标测试机 PZAgent 版本暂不支持托管交互终端会话，请升级该测试机 PZAgent，或改用 machine.exec 执行单次命令",
+        );
+    }
+    let detail = json_msg.unwrap_or_else(|| text.trim().to_owned());
+    CommandError::new(
+        status.as_u16(),
+        if detail.is_empty() {
+            format!("{action_label}失败 (HTTP {})", status.as_u16())
+        } else {
+            format!("{action_label}失败: {detail}")
+        },
+    )
+}
+
+fn encode_uri_segment(seg: &str) -> String {
+    url::form_urlencoded::byte_serialize(seg.trim().as_bytes()).collect()
+}
+
 fn machine_target_info(m: &domain::Machine, notice: &str) -> TargetInfo {
     let mut refs = JsonMap::new();
     refs.insert("machine_code".to_string(), json!(m.machine_code));
@@ -2496,10 +2559,1404 @@ impl Command for MachineFileEditCmd {
     }
 }
 
+struct MachineTerminalOpenCmd(Deps);
+#[async_trait]
+impl Command for MachineTerminalOpenCmd {
+    fn meta(&self) -> Meta {
+        Meta {
+            id: "machine.terminal_open".into(),
+            domain: "machine".into(),
+            label: "打开测试机持久化交互终端".into(),
+            summary: "通过 PZAgent 在目标测试机启动持久化伪终端（Windows ConPTY / Win7 兼容 Pipe / Linux POSIX PTY），支持跨命令保留 cd、环境变量、虚拟环境与实时按键交互".into(),
+            keywords: [
+                "打开终端",
+                "交互终端",
+                "伪终端",
+                "pty",
+                "conpty",
+                "terminal",
+                "shell",
+                "持续会话",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            mode: MODE_WRITE.into(),
+            danger: true,
+            permission: Permission::new("POST", "/api/v1/machines/{machine_code}/terminal"),
+            form_title: "打开测试机交互终端".into(),
+            submit_label: "打开终端".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn fields(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<Vec<FormField>> {
+        let mut def_sh = "auto";
+        let mut sh_opts = vec![
+            opt("auto", "自动（Windows 默认 PowerShell，Linux 默认 Bash）"),
+            opt("powershell", "PowerShell"),
+            opt("cmd", "CMD"),
+            opt("pwsh", "PowerShell Core (pwsh)"),
+            opt("bash", "Bash"),
+            opt("sh", "sh"),
+        ];
+        if let Ok(m) = self
+            .0
+            .bridge
+            .as_ref()
+            .unwrap()
+            .get_machine(&str_val(v, "machine_code"))
+            .await
+        {
+            let lower = m.os_type.trim().to_ascii_lowercase();
+            if lower.starts_with("win") {
+                def_sh = "powershell";
+                sh_opts = vec![
+                    opt("powershell", "PowerShell"),
+                    opt("cmd", "CMD"),
+                    opt("pwsh", "PowerShell Core (pwsh)"),
+                    opt("auto", "自动"),
+                ];
+            } else if !lower.is_empty() {
+                def_sh = "bash";
+                sh_opts = vec![
+                    opt("bash", "Bash"),
+                    opt("sh", "sh"),
+                    opt("auto", "自动"),
+                ];
+            }
+        }
+        Ok(vec![
+            f_readonly("machine_code", "机器码"),
+            f_choice(
+                "shell",
+                "终端 Shell",
+                WIDGET_SELECT,
+                "终端配置",
+                false,
+                Some(json!(def_sh)),
+                sh_opts,
+                "",
+            ),
+            f_text("cwd", "初始工作目录（可选）", "终端配置", false, None, 500, ""),
+            f_num(
+                "cols",
+                "列宽（可选）",
+                "终端配置",
+                false,
+                Some(json!(220)),
+                true,
+                Some(20.0),
+                Some(500.0),
+                "",
+            ),
+            f_num(
+                "rows",
+                "行数（可选）",
+                "终端配置",
+                false,
+                Some(json!(48)),
+                true,
+                Some(5.0),
+                Some(200.0),
+                "",
+            ),
+            f_num(
+                "idle_timeout_secs",
+                "空闲自动回收秒数（默认 1800）",
+                "终端配置",
+                false,
+                Some(json!(1800)),
+                true,
+                Some(60.0),
+                Some(7200.0),
+                "",
+            ),
+        ])
+    }
+
+    async fn precheck(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<()> {
+        require_fields(v, "请指定机器码", &[("machine_code", "请填写机器码")])?;
+        let m = self
+            .0
+            .bridge
+            .as_ref()
+            .unwrap()
+            .get_machine(&str_val(v, "machine_code"))
+            .await
+            .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+        check_agent_ready(&m)
+    }
+
+    async fn target_info(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<TargetInfo> {
+        let code = str_val(v, "machine_code");
+        if code.is_empty() {
+            return Ok(TargetInfo::default());
+        }
+        let m = self
+            .0
+            .bridge
+            .as_ref()
+            .unwrap()
+            .get_machine(&code)
+            .await
+            .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+        let mut ti = machine_target_info(
+            &m,
+            "将在目标测试机启动常驻交互式终端会话，闲置超时后自动回收进程树。",
+        );
+        if m.execution_status.eq_ignore_ascii_case("busy") {
+            ti.notices.push(
+                "注意：目标测试机当前正在运行测试任务（busy），开启终端操作可能影响正在运行的测试现场。"
+                    .to_string(),
+            );
+        }
+        Ok(ti)
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(p, "缺少机器码", &[("machine_code", "请填写机器码")])
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let code = str_val(p, "machine_code");
+        let mut body = json!({});
+        let shell = str_val(p, "shell");
+        if !shell.is_empty() {
+            body["shell"] = json!(shell);
+        }
+        let cwd = str_val(p, "cwd");
+        if !cwd.is_empty() {
+            body["cwd"] = json!(cwd);
+        }
+        if let Some(cols) = p.get("cols").and_then(parse_number) {
+            body["cols"] = json!(clamp_int(cols as i32, 20, 500, 220));
+        }
+        if let Some(rows) = p.get("rows").and_then(parse_number) {
+            body["rows"] = json!(clamp_int(rows as i32, 5, 200, 48));
+        }
+        if let Some(idle) = p.get("idle_timeout_secs").and_then(parse_number) {
+            body["idle_timeout_secs"] = json!(clamp_int(idle as i32, 60, 7200, 1800));
+        }
+
+        let resp = post_pzagent(
+            &self.0,
+            &code,
+            "/api/v1/agent/terminal/sessions",
+            &body,
+            Duration::from_secs(20),
+        )
+        .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_pzagent_terminal_http_error(status, &text, "打开交互终端"));
+        }
+        let mut parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| CommandError::new(502, format!("解析 PZAgent 返回失败: {e}")))?;
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.insert("machine_code".into(), json!(code));
+        }
+        let sid = parsed
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut summary = JsonMap::new();
+        summary.insert("machine_code".into(), json!(code));
+        summary.insert("session_id".into(), json!(sid));
+        if let Some(sh) = parsed.get("shell") {
+            summary.insert("shell".into(), sh.clone());
+        }
+        if let Some(mode) = parsed.get("mode") {
+            summary.insert("mode".into(), mode.clone());
+        }
+        Ok(CommandResult {
+            data: Some(parsed),
+            message: format!("交互终端会话已打开 (session_id={sid})"),
+            summary,
+        })
+    }
+}
+
+struct MachineTerminalExecCmd(Deps);
+#[async_trait]
+impl Command for MachineTerminalExecCmd {
+    fn meta(&self) -> Meta {
+        Meta {
+            id: "machine.terminal_exec".into(),
+            domain: "machine".into(),
+            label: "在交互终端中执行命令".into(),
+            summary: "在已打开的持久化交互终端会话中执行命令（完整保留 cd、环境变量、虚拟环境与真 TTY 行为），自动清洗 ANSI 转义并返回退出码与最新工作目录；超时不杀进程，可继续用 machine.terminal_send 交互或 machine.terminal_read 读取输出".into(),
+            keywords: [
+                "终端执行",
+                "交互终端命令",
+                "持久shell",
+                "terminal exec",
+                "pty exec",
+                "复现用例",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            mode: MODE_WRITE.into(),
+            danger: true,
+            permission: Permission::new("POST", "/api/v1/machines/{machine_code}/terminal"),
+            form_title: "在交互终端中执行命令".into(),
+            submit_label: "确认执行".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn fields(&self, _cctx: &CommandContext, _v: &JsonMap) -> CmdResult<Vec<FormField>> {
+        Ok(vec![
+            f_readonly("machine_code", "机器码"),
+            f_text("session_id", "交互终端会话 ID", "终端参数", true, None, 128, ""),
+            f_area("command", "待执行命令 / 多行脚本", "终端参数", true, None, 16384, ""),
+            f_num(
+                "timeout_seconds",
+                "等待结束超时秒数（超时不杀会话）",
+                "终端参数",
+                false,
+                Some(json!(MACHINE_EXEC_DEFAULT_TIMEOUT)),
+                true,
+                Some(1.0),
+                Some(MACHINE_EXEC_MAX_TIMEOUT as f64),
+                "",
+            ),
+            f_num(
+                "max_chars",
+                "返回文本最大字符数（可选）",
+                "终端参数",
+                false,
+                Some(json!(MACHINE_EXEC_MAX_OUTPUT_RUNES)),
+                true,
+                Some(512.0),
+                Some(100000.0),
+                "",
+            ),
+        ])
+    }
+
+    async fn precheck(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            v,
+            "缺少必填参数",
+            &[
+                ("machine_code", "请填写机器码"),
+                ("session_id", "请填写交互终端 session_id"),
+            ],
+        )?;
+        let m = self
+            .0
+            .bridge
+            .as_ref()
+            .unwrap()
+            .get_machine(&str_val(v, "machine_code"))
+            .await
+            .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+        check_agent_ready(&m)
+    }
+
+    async fn target_info(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<TargetInfo> {
+        let code = str_val(v, "machine_code");
+        if code.is_empty() {
+            return Ok(TargetInfo::default());
+        }
+        let m = self
+            .0
+            .bridge
+            .as_ref()
+            .unwrap()
+            .get_machine(&code)
+            .await
+            .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+        let mut ti = machine_target_info(
+            &m,
+            "将在目标测试机的持久化交互终端内真实执行该命令，并保留其目录与环境变更。",
+        );
+        let sid = str_val(v, "session_id");
+        if !sid.is_empty() {
+            ti.items.push(SummaryItem {
+                label: "终端会话".to_string(),
+                value: json!(sid),
+            });
+        }
+        if m.execution_status.eq_ignore_ascii_case("busy") {
+            ti.notices.push(
+                "注意：目标测试机当前正在运行测试任务（busy），执行命令可能影响正在运行的测试现场。"
+                    .to_string(),
+            );
+        }
+        Ok(ti)
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            p,
+            "交互终端命令参数不合法",
+            &[
+                ("machine_code", "请填写机器码"),
+                ("session_id", "请填写 session_id"),
+                ("command", "请填写执行命令"),
+            ],
+        )
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let code = str_val(p, "machine_code");
+        let sid = str_val(p, "session_id");
+        let timeout_secs = clamp_int(
+            int_val(p, "timeout_seconds", MACHINE_EXEC_DEFAULT_TIMEOUT),
+            1,
+            MACHINE_EXEC_MAX_TIMEOUT,
+            MACHINE_EXEC_DEFAULT_TIMEOUT,
+        );
+        let mut body = json!({
+            "command": raw_str_val(p, "command"),
+            "timeout_seconds": timeout_secs,
+        });
+        if let Some(mc) = p.get("max_chars").and_then(parse_number) {
+            body["max_chars"] = json!(clamp_int(mc as i32, 512, 100000, MACHINE_EXEC_MAX_OUTPUT_RUNES as i32));
+        }
+
+        let path = format!("/api/v1/agent/terminal/sessions/{}/exec", encode_uri_segment(&sid));
+        let resp = post_pzagent(
+            &self.0,
+            &code,
+            &path,
+            &body,
+            Duration::from_secs((timeout_secs + 15) as u64),
+        )
+        .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_pzagent_terminal_http_error(status, &text, "交互终端执行命令"));
+        }
+        let mut parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| CommandError::new(502, format!("解析 PZAgent 返回失败: {e}")))?;
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.insert("machine_code".into(), json!(code));
+        }
+        let completed = parsed.get("completed").and_then(Value::as_bool).unwrap_or(false);
+        let succeeded = parsed.get("succeeded").and_then(Value::as_bool).unwrap_or(false);
+        let rc = parsed.get("return_code").cloned().unwrap_or(Value::Null);
+        let mut summary = JsonMap::new();
+        summary.insert("machine_code".into(), json!(code));
+        summary.insert("session_id".into(), json!(sid));
+        summary.insert("completed".into(), json!(completed));
+        summary.insert("succeeded".into(), json!(succeeded));
+        summary.insert("return_code".into(), rc);
+        Ok(CommandResult {
+            data: Some(parsed),
+            message: if completed {
+                format!("交互终端命令执行完成（succeeded={succeeded}）")
+            } else {
+                "交互终端命令仍在运行或等待交互输入（会话保持存活）".to_string()
+            },
+            summary,
+        })
+    }
+}
+
+struct MachineTerminalSendCmd(Deps);
+#[async_trait]
+impl Command for MachineTerminalSendCmd {
+    fn meta(&self) -> Meta {
+        Meta {
+            id: "machine.terminal_send".into(),
+            domain: "machine".into(),
+            label: "向交互终端发送输入或控制信号".into(),
+            summary: "向正在运行或等待交互的持久化终端会话发送实时按键输入（如 y/N 确认、REPL 代码、密码输入）或控制信号（ctrl_c / ctrl_d / enter / tab / esc / 方向键），并返回最新清洗输出".into(),
+            keywords: [
+                "终端输入",
+                "交互输入",
+                "发送按键",
+                "ctrl_c",
+                "中断命令",
+                "terminal send",
+                "stdin",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            mode: MODE_WRITE.into(),
+            danger: true,
+            permission: Permission::new("POST", "/api/v1/machines/{machine_code}/terminal"),
+            form_title: "向交互终端发送输入".into(),
+            submit_label: "发送输入".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn fields(&self, _cctx: &CommandContext, _v: &JsonMap) -> CmdResult<Vec<FormField>> {
+        Ok(vec![
+            f_readonly("machine_code", "机器码"),
+            f_text("session_id", "交互终端会话 ID", "输入参数", true, None, 128, ""),
+            f_area("input", "发送文本（可选）", "输入参数", false, None, 8192, ""),
+            f_switch("append_newline", "末尾自动追加回车（Enter）", "输入参数", false, ""),
+            f_choice(
+                "signal",
+                "控制信号 / 特殊按键（可选）",
+                WIDGET_SELECT,
+                "输入参数",
+                false,
+                None,
+                vec![
+                    opt("", "无"),
+                    opt("ctrl_c", "Ctrl+C (中断当前前景进程)"),
+                    opt("ctrl_d", "Ctrl+D (EOF)"),
+                    opt("ctrl_z", "Ctrl+Z"),
+                    opt("enter", "Enter (回车)"),
+                    opt("tab", "Tab"),
+                    opt("esc", "Esc"),
+                    opt("up", "方向键 Up"),
+                    opt("down", "方向键 Down"),
+                    opt("left", "方向键 Left"),
+                    opt("right", "方向键 Right"),
+                ],
+                "",
+            ),
+            f_num(
+                "wait_ms",
+                "等待响应毫秒数（默认 800，最大 30000）",
+                "输入参数",
+                false,
+                Some(json!(800)),
+                true,
+                Some(0.0),
+                Some(30000.0),
+                "",
+            ),
+        ])
+    }
+
+    async fn precheck(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            v,
+            "缺少必填参数",
+            &[
+                ("machine_code", "请填写机器码"),
+                ("session_id", "请填写 session_id"),
+            ],
+        )?;
+        let m = self
+            .0
+            .bridge
+            .as_ref()
+            .unwrap()
+            .get_machine(&str_val(v, "machine_code"))
+            .await
+            .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+        check_agent_ready(&m)
+    }
+
+    async fn target_info(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<TargetInfo> {
+        let code = str_val(v, "machine_code");
+        if code.is_empty() {
+            return Ok(TargetInfo::default());
+        }
+        let m = self
+            .0
+            .bridge
+            .as_ref()
+            .unwrap()
+            .get_machine(&code)
+            .await
+            .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+        let mut ti = machine_target_info(
+            &m,
+            "将向目标测试机的持久化交互终端写入实时按键或控制信号。",
+        );
+        let sid = str_val(v, "session_id");
+        if !sid.is_empty() {
+            ti.items.push(SummaryItem {
+                label: "终端会话".to_string(),
+                value: json!(sid),
+            });
+        }
+        let sig = str_val(v, "signal");
+        if !sig.is_empty() {
+            ti.items.push(SummaryItem {
+                label: "控制信号".to_string(),
+                value: json!(sig),
+            });
+        }
+        Ok(ti)
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            p,
+            "交互终端输入参数不合法",
+            &[
+                ("machine_code", "请填写机器码"),
+                ("session_id", "请填写 session_id"),
+            ],
+        )?;
+        let has_input = !raw_str_val(p, "input").is_empty();
+        let has_nl = bool_val(p, "append_newline", false);
+        let has_sig = !str_val(p, "signal").is_empty();
+        if !has_input && !has_nl && !has_sig {
+            return Err(CommandError::new(
+                422,
+                "至少需要提供 input、append_newline=true 或 signal 之一",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let code = str_val(p, "machine_code");
+        let sid = str_val(p, "session_id");
+        let wait_ms = clamp_int(int_val(p, "wait_ms", 800), 0, 30000, 800);
+        let mut body = json!({
+            "append_newline": bool_val(p, "append_newline", false),
+            "wait_ms": wait_ms,
+        });
+        let input = raw_str_val(p, "input");
+        if !input.is_empty() {
+            body["input"] = json!(input);
+        }
+        let signal = str_val(p, "signal");
+        if !signal.is_empty() {
+            body["signal"] = json!(signal);
+        }
+        let path = format!("/api/v1/agent/terminal/sessions/{}/input", encode_uri_segment(&sid));
+        let resp = post_pzagent(
+            &self.0,
+            &code,
+            &path,
+            &body,
+            Duration::from_secs(((wait_ms as u64) / 1000) + 15),
+        )
+        .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_pzagent_terminal_http_error(status, &text, "向交互终端发送输入"));
+        }
+        let mut parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| CommandError::new(502, format!("解析 PZAgent 返回失败: {e}")))?;
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.insert("machine_code".into(), json!(code));
+        }
+        let mut summary = JsonMap::new();
+        summary.insert("machine_code".into(), json!(code));
+        summary.insert("session_id".into(), json!(sid));
+        Ok(CommandResult {
+            data: Some(parsed),
+            message: "已向交互终端发送输入并获取最新输出".to_string(),
+            summary,
+        })
+    }
+}
+
+struct MachineTerminalCloseCmd(Deps);
+#[async_trait]
+impl Command for MachineTerminalCloseCmd {
+    fn meta(&self) -> Meta {
+        Meta {
+            id: "machine.terminal_close".into(),
+            domain: "machine".into(),
+            label: "关闭测试机交互终端会话".into(),
+            summary: "关闭指定的持久化交互终端会话并彻底回收其子进程树".into(),
+            keywords: ["关闭终端", "退出终端", "回收终端", "terminal close", "close pty"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            mode: MODE_WRITE.into(),
+            danger: false,
+            permission: Permission::new(
+                "DELETE",
+                "/api/v1/machines/{machine_code}/terminal/{session_id}",
+            ),
+            form_title: "关闭交互终端会话".into(),
+            submit_label: "确认关闭".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn fields(&self, _cctx: &CommandContext, _v: &JsonMap) -> CmdResult<Vec<FormField>> {
+        Ok(vec![
+            f_readonly("machine_code", "机器码"),
+            f_text("session_id", "交互终端会话 ID", "终端参数", true, None, 128, ""),
+        ])
+    }
+
+    async fn precheck(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            v,
+            "缺少必填参数",
+            &[
+                ("machine_code", "请填写机器码"),
+                ("session_id", "请填写 session_id"),
+            ],
+        )?;
+        let m = self
+            .0
+            .bridge
+            .as_ref()
+            .unwrap()
+            .get_machine(&str_val(v, "machine_code"))
+            .await
+            .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+        check_agent_ready(&m)
+    }
+
+    async fn target_info(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<TargetInfo> {
+        let code = str_val(v, "machine_code");
+        if code.is_empty() {
+            return Ok(TargetInfo::default());
+        }
+        let m = self
+            .0
+            .bridge
+            .as_ref()
+            .unwrap()
+            .get_machine(&code)
+            .await
+            .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+        let mut ti = machine_target_info(&m, "将关闭指定交互终端会话并结束其子进程树。");
+        let sid = str_val(v, "session_id");
+        if !sid.is_empty() {
+            ti.items.push(SummaryItem {
+                label: "终端会话".to_string(),
+                value: json!(sid),
+            });
+        }
+        Ok(ti)
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            p,
+            "关闭终端参数不合法",
+            &[
+                ("machine_code", "请填写机器码"),
+                ("session_id", "请填写 session_id"),
+            ],
+        )
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let code = str_val(p, "machine_code");
+        let sid = str_val(p, "session_id");
+        let path = format!("/api/v1/agent/terminal/sessions/{}", encode_uri_segment(&sid));
+        let resp = delete_pzagent(&self.0, &code, &path, Duration::from_secs(15)).await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_pzagent_terminal_http_error(status, &text, "关闭交互终端"));
+        }
+        let mut parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
+            json!({ "ok": true, "session_id": sid, "closed": true })
+        });
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.insert("machine_code".into(), json!(code));
+        }
+        let mut summary = JsonMap::new();
+        summary.insert("machine_code".into(), json!(code));
+        summary.insert("session_id".into(), json!(sid));
+        Ok(CommandResult {
+            data: Some(parsed),
+            message: "交互终端会话已关闭".to_string(),
+            summary,
+        })
+    }
+}
+
+fn diag_os_matches(template_os: &str, target_os: &str) -> bool {
+    let a = template_os.trim().to_ascii_lowercase();
+    let b = target_os.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    if a == b || a.contains(&b) || b.contains(&a) {
+        return true;
+    }
+    if b == "windows" && a.starts_with("win") {
+        return true;
+    }
+    if b == "linux" && !a.starts_with("win") {
+        return true;
+    }
+    false
+}
+
+async fn set_agent_maintenance_best_effort(
+    deps: &Deps,
+    code: &str,
+    enabled: bool,
+    reason: &str,
+) -> CmdResult<()> {
+    let resp = post_pzagent(
+        deps,
+        code,
+        "/api/v1/agent/maintenance",
+        &json!({ "enabled": enabled, "reason": reason }),
+        Duration::from_secs(15),
+    )
+    .await?;
+    let status_code = resp.status();
+    if !status_code.is_success() {
+        let rb = resp.text().await.unwrap_or_default();
+        return Err(CommandError::new(
+            502,
+            format!(
+                "PZAgent 维护模式切换失败 (HTTP {}): {}",
+                status_code.as_u16(),
+                rb.trim()
+            ),
+        ));
+    }
+    let exec_status = if enabled { "maintenance" } else { "idle" };
+    let _ = deps
+        .bridge
+        .as_ref()
+        .unwrap()
+        .update_machine_status(code, exec_status)
+        .await;
+    Ok(())
+}
+
+struct MachineDiagnosticAcquireCmd(Deps);
+#[async_trait]
+impl Command for MachineDiagnosticAcquireCmd {
+    fn meta(&self) -> Meta {
+        Meta {
+            id: "machine.diagnostic_acquire".into(),
+            domain: "machine".into(),
+            label: "获取并锁定 AI 排障专用测试机".into(),
+            summary: "AI 排查任务问题前调用：若目标任务对应机器仍在线且空闲，自动锁定并置入维护模式；若对应机器已销毁/离线或忙碌且允许克隆，则按任务/任务模板对应的超融合模板机自动克隆 1 台限时排障机（不受模板克隆数上限限制，仍严格受超融合资源墙限制，超时自动强制销毁，上线后自动进维护模式）".into(),
+            keywords: [
+                "排障机",
+                "锁定机器",
+                "诊断克隆",
+                "临时克隆",
+                "维护模式",
+                "diagnostic acquire",
+                "ai clone",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            mode: MODE_WRITE.into(),
+            danger: true,
+            permission: Permission::new("POST", "/api/v1/machines/{machine_code}/debug/commands"),
+            form_title: "获取并锁定 AI 排障专用测试机".into(),
+            submit_label: "确认获取".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn fields(&self, _cctx: &CommandContext, _v: &JsonMap) -> CmdResult<Vec<FormField>> {
+        Ok(vec![
+            f_text("task_id", "关联任务 ID（可选，自动识别原机器与对应模板）", "排障目标", false, None, 128, ""),
+            f_text("machine_code", "指定机器码（可选，优先复用该机进入维护模式）", "排障目标", false, None, 128, ""),
+            f_text("task_template_id", "关联任务模板 ID（可选）", "排障目标", false, None, 128, ""),
+            f_text("vm_template_id", "指定超融合克隆模板 ID（可选，留空自动推断）", "克隆策略", false, None, 128, ""),
+            f_switch("allow_clone", "目标机不在/离线时按模板自动克隆排障机", "克隆策略", true, ""),
+            f_num(
+                "ttl_minutes",
+                "克隆机强制自动销毁时限（分钟，10~240，默认 60）",
+                "克隆策略",
+                false,
+                Some(json!(AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES)),
+                true,
+                Some(AI_DIAGNOSTIC_MIN_TTL_MINUTES as f64),
+                Some(AI_DIAGNOSTIC_MAX_TTL_MINUTES as f64),
+                "",
+            ),
+            f_num(
+                "wait_ready_seconds",
+                "克隆时同步等待就绪秒数（0~900，默认 300）",
+                "克隆策略",
+                false,
+                Some(json!(300)),
+                true,
+                Some(0.0),
+                Some(900.0),
+                "",
+            ),
+            f_text("reason", "排障说明（可选）", "排障目标", false, None, 300, ""),
+        ])
+    }
+
+    async fn precheck(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<()> {
+        if str_val(v, "task_id").is_empty()
+            && str_val(v, "machine_code").is_empty()
+            && str_val(v, "task_template_id").is_empty()
+            && str_val(v, "vm_template_id").is_empty()
+        {
+            return Err(CommandError::new(
+                422,
+                "至少需要提供 task_id、machine_code、task_template_id 或 vm_template_id 之一",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn target_info(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<TargetInfo> {
+        let mut ti = TargetInfo {
+            items: Vec::new(),
+            refs: JsonMap::new(),
+            notices: vec![
+                "若原机器仍在且可用，将自动置入维护模式；若已销毁或离线，将按模板克隆限时排障机（不受模板上限影响，受超融合资源墙限制，到期自动强制销毁）。".to_string(),
+            ],
+        };
+        let tid = str_val(v, "task_id");
+        if !tid.is_empty() {
+            ti.items.push(SummaryItem {
+                label: "任务 ID".into(),
+                value: json!(tid),
+            });
+            ti.refs.insert("task_id".into(), json!(tid));
+        }
+        let mc = str_val(v, "machine_code");
+        if !mc.is_empty() {
+            ti.items.push(SummaryItem {
+                label: "目标机器".into(),
+                value: json!(mc),
+            });
+            ti.refs.insert("machine_code".into(), json!(mc));
+        }
+        let ttl = clamp_int(
+            int_val(v, "ttl_minutes", AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES),
+            AI_DIAGNOSTIC_MIN_TTL_MINUTES,
+            AI_DIAGNOSTIC_MAX_TTL_MINUTES,
+            AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES,
+        );
+        ti.items.push(SummaryItem {
+            label: "克隆最长存活".into(),
+            value: json!(format!("{ttl} 分钟（超期强制销毁）")),
+        });
+        Ok(ti)
+    }
+
+    async fn validate(&self, cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        self.precheck(cctx, p).await
+    }
+
+    async fn execute(&self, cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let bridge = self.0.bridge.as_ref().unwrap();
+        let tid = str_val(p, "task_id");
+        let explicit_mc = str_val(p, "machine_code");
+        let explicit_task_tpl_id = str_val(p, "task_template_id");
+        let explicit_vm_tpl_id = str_val(p, "vm_template_id");
+        let allow_clone = bool_val(p, "allow_clone", true);
+        let ttl_minutes = clamp_int(
+            int_val(p, "ttl_minutes", AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES),
+            AI_DIAGNOSTIC_MIN_TTL_MINUTES,
+            AI_DIAGNOSTIC_MAX_TTL_MINUTES,
+            AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES,
+        );
+        let wait_ready_secs = clamp_int(int_val(p, "wait_ready_seconds", 300), 0, 900, 300) as u64;
+        let reason = {
+            let r = str_val(p, "reason");
+            if r.is_empty() {
+                if !tid.is_empty() {
+                    format!("AI 排查任务 {tid} 占用维护模式")
+                } else {
+                    "AI 排查问题占用维护模式".to_string()
+                }
+            } else {
+                r
+            }
+        };
+
+        let task_opt = if !tid.is_empty() {
+            Some(
+                bridge
+                    .get_task(&tid)
+                    .await
+                    .map_err(|e| map_service_error(e, "任务不存在", ""))?,
+            )
+        } else {
+            None
+        };
+
+        let resolved_task_tpl_id = if !explicit_task_tpl_id.is_empty() {
+            explicit_task_tpl_id.clone()
+        } else {
+            task_opt
+                .as_ref()
+                .map(|t| t.template_id.clone())
+                .unwrap_or_default()
+        };
+        let task_tpl_opt = if !resolved_task_tpl_id.is_empty() {
+            if let Some(ref tsvc) = self.0.templates {
+                tsvc.get(&resolved_task_tpl_id).await.ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let all_vm_templates = if let Some(ref hci) = self.0.hci {
+            hci.list_all_vm_templates().await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let source_vm_keys: HashSet<(String, String)> = all_vm_templates
+            .iter()
+            .filter(|t| !t.source_vm_id.is_empty())
+            .map(|t| (t.cluster_id.clone(), t.source_vm_id.clone()))
+            .collect();
+
+        // 1) 收集候选现有机器：显式 machine_code > 任务历史 allocations > 任务模板 preferred_machine_code
+        let mut candidate_codes: Vec<String> = Vec::new();
+        if !explicit_mc.is_empty() {
+            candidate_codes.push(explicit_mc.clone());
+        } else {
+            if !tid.is_empty() {
+                if let Ok(allocs) = bridge.list_allocations_by_task(&tid).await {
+                    for a in allocs {
+                        if !a.machine_code.trim().is_empty()
+                            && !candidate_codes.contains(&a.machine_code)
+                        {
+                            candidate_codes.push(a.machine_code);
+                        }
+                    }
+                }
+            }
+            if let Some(ref tt) = task_tpl_opt {
+                if !tt.preferred_machine_code.trim().is_empty()
+                    && !candidate_codes.contains(&tt.preferred_machine_code)
+                {
+                    candidate_codes.push(tt.preferred_machine_code.clone());
+                }
+            }
+        }
+
+        let mut skipped_notes: Vec<String> = Vec::new();
+        let mut inferred_vm_tpl_from_machine: Option<String> = None;
+
+        for code in &candidate_codes {
+            match bridge.get_machine(code).await {
+                Ok(m) => {
+                    if !m.hci_template_id.trim().is_empty() && inferred_vm_tpl_from_machine.is_none()
+                    {
+                        inferred_vm_tpl_from_machine = Some(m.hci_template_id.clone());
+                    }
+                    let is_source_vm = !m.hci_vm_id.is_empty()
+                        && source_vm_keys.contains(&(m.hci_cluster_id.clone(), m.hci_vm_id.clone()));
+                    if is_source_vm {
+                        skipped_notes.push(format!("{code} 为模板源机，跳过直接占用"));
+                        continue;
+                    }
+                    if m.agent_status != "online"
+                        || m.advertise_host.trim().is_empty()
+                        || m.api_port <= 0
+                    {
+                        skipped_notes.push(format!("{code} 当前离线 ({})", m.agent_status));
+                        continue;
+                    }
+                    if !matches!(m.execution_status.as_str(), "idle" | "maintenance") {
+                        skipped_notes.push(format!(
+                            "{code} 当前不可占用 (execution_status={})",
+                            m.execution_status
+                        ));
+                        continue;
+                    }
+                    // 命中可用现有机器 -> 置入维护模式并返回
+                    set_agent_maintenance_best_effort(&self.0, &m.machine_code, true, &reason)
+                        .await?;
+                    let release_behavior = if m.hci_is_cloned {
+                        "destroy_cloned_vm"
+                    } else {
+                        "exit_maintenance"
+                    };
+                    let mut summary = JsonMap::new();
+                    summary.insert("action".into(), json!("acquired_existing"));
+                    summary.insert("machine_code".into(), json!(m.machine_code));
+                    summary.insert("hci_is_cloned".into(), json!(m.hci_is_cloned));
+                    summary.insert("release_behavior".into(), json!(release_behavior));
+                    return Ok(CommandResult {
+                        data: Some(json!({
+                            "action": "acquired_existing",
+                            "machine_code": m.machine_code,
+                            "machine_name": m.display_name(),
+                            "os_type": m.os_type,
+                            "hci_is_cloned": m.hci_is_cloned,
+                            "hci_template_id": m.hci_template_id,
+                            "hci_auto_destroy_at": m.hci_auto_destroy_at,
+                            "maintenance": true,
+                            "execution_status": "maintenance",
+                            "release_behavior": release_behavior,
+                            "skipped_candidates": skipped_notes,
+                            "hint": if m.hci_is_cloned {
+                                "已将原克隆机器置入维护模式供 AI 排查。排查完成后务必调用 machine.diagnostic_release(machine_code=...) 销毁该克隆机。"
+                            } else {
+                                "已将原常驻机器置入维护模式供 AI 排查。排查完成后务必调用 machine.diagnostic_release(machine_code=...) 退出维护模式。"
+                            },
+                        })),
+                        message: format!(
+                            "已锁定测试机 {} 进入维护模式（release_behavior={release_behavior}）",
+                            m.machine_code
+                        ),
+                        summary,
+                    });
+                }
+                Err(_) => {
+                    skipped_notes.push(format!("{code} 已不存在/已销毁"));
+                }
+            }
+        }
+
+        if !allow_clone {
+            return Err(CommandError::new(
+                409,
+                format!(
+                    "未找到可用的现有排障机器，且 allow_clone=false（详情：{}）",
+                    if skipped_notes.is_empty() {
+                        "无候选机器".to_string()
+                    } else {
+                        skipped_notes.join("；")
+                    }
+                ),
+            ));
+        }
+
+        // 2) 对应机器不在或不可用 -> 按任务/任务模板解析超融合 VM 模板并克隆 1 台限时排障机
+        let Some(ref hci) = self.0.hci else {
+            return Err(CommandError::new(
+                501,
+                "当前平台未启用超融合（HCI）服务，无法按模板克隆排障机",
+            ));
+        };
+
+        let mut target_vm_tpl_id = explicit_vm_tpl_id.clone();
+        if target_vm_tpl_id.is_empty() && !tid.is_empty() {
+            if let Ok(ops) = hci.list_clone_operations_by_task(&tid).await {
+                if let Some(op) = ops.into_iter().find(|o| !o.template_id.trim().is_empty()) {
+                    target_vm_tpl_id = op.template_id;
+                }
+            }
+        }
+        if target_vm_tpl_id.is_empty() {
+            if let Some(id) = inferred_vm_tpl_from_machine {
+                target_vm_tpl_id = id;
+            }
+        }
+        let target_project_id = task_opt
+            .as_ref()
+            .map(|t| t.project_id.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| task_tpl_opt.as_ref().map(|tt| tt.project_id.clone()))
+            .unwrap_or_default();
+        let target_os_types: Vec<String> = task_opt
+            .as_ref()
+            .filter(|t| !t.target_os_types.is_empty())
+            .map(|t| t.target_os_types.clone())
+            .or_else(|| task_tpl_opt.as_ref().map(|tt| tt.target_os_types.clone()))
+            .unwrap_or_default();
+
+        if target_vm_tpl_id.is_empty() {
+            // 优先匹配已启用、绑定该项目且 OS 匹配的模板
+            let pick = all_vm_templates
+                .iter()
+                .filter(|t| t.enabled)
+                .find(|t| {
+                    let proj_ok = !target_project_id.is_empty()
+                        && t.project_ids.iter().any(|p| p == &target_project_id);
+                    let os_ok = target_os_types.is_empty()
+                        || target_os_types
+                            .iter()
+                            .any(|os| diag_os_matches(&t.os_type, os));
+                    proj_ok && os_ok
+                })
+                .or_else(|| {
+                    all_vm_templates.iter().filter(|t| t.enabled).find(|t| {
+                        let proj_ok = t.project_ids.is_empty()
+                            || (!target_project_id.is_empty()
+                                && t.project_ids.iter().any(|p| p == &target_project_id));
+                        let os_ok = target_os_types.is_empty()
+                            || target_os_types
+                                .iter()
+                                .any(|os| diag_os_matches(&t.os_type, os));
+                        proj_ok && os_ok
+                    })
+                });
+            if let Some(tpl) = pick {
+                target_vm_tpl_id = tpl.id.clone();
+            }
+        }
+
+        if target_vm_tpl_id.is_empty() {
+            return Err(CommandError::new(
+                404,
+                format!(
+                    "原机器不可用（{}），且未找到与该任务/任务模板匹配的可用超融合克隆模板，请显式传入 vm_template_id",
+                    if skipped_notes.is_empty() {
+                        "无可用原机".to_string()
+                    } else {
+                        skipped_notes.join("；")
+                    }
+                ),
+            ));
+        }
+
+        let uid = cctx.user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
+        let op = hci
+            .request_ai_diagnostic_clone(
+                &target_vm_tpl_id,
+                AiDiagnosticCloneInput {
+                    task_id: tid.clone(),
+                    ttl_minutes: Some(ttl_minutes),
+                    user_id: uid.to_string(),
+                    reason: reason.clone(),
+                    project_ids: if target_project_id.is_empty() {
+                        None
+                    } else {
+                        Some(vec![target_project_id.clone()])
+                    },
+                },
+            )
+            .await
+            .map_err(|e| map_service_error(e, "超融合克隆模板不存在", ""))?;
+
+        // 可选同步等待克隆机开机、认领并进入维护模式
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_ready_secs);
+        let mut latest_op = op.clone();
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(cur) = hci.get_clone_operation(&op.id).await {
+                latest_op = cur;
+            }
+            match latest_op.status.as_str() {
+                "failed" | "cancelled" => {
+                    return Err(CommandError::new(
+                        502,
+                        format!(
+                            "AI 排障克隆失败 ({}): {}",
+                            latest_op.status,
+                            if latest_op.error_message.is_empty() {
+                                "未知原因"
+                            } else {
+                                &latest_op.error_message
+                            }
+                        ),
+                    ));
+                }
+                "succeeded" if !latest_op.claimed_machine_code.is_empty() => {
+                    if let Ok(m) = bridge.get_machine(&latest_op.claimed_machine_code).await {
+                        if m.agent_status == "online"
+                            && !m.advertise_host.trim().is_empty()
+                            && m.api_port > 0
+                        {
+                            let _ = set_agent_maintenance_best_effort(
+                                &self.0,
+                                &m.machine_code,
+                                true,
+                                &reason,
+                            )
+                            .await;
+                            let mut summary = JsonMap::new();
+                            summary.insert("action".into(), json!("cloned_new"));
+                            summary.insert("machine_code".into(), json!(m.machine_code));
+                            summary.insert("operation_id".into(), json!(latest_op.id));
+                            summary.insert("auto_destroy_at".into(), json!(latest_op.auto_destroy_at));
+                            return Ok(CommandResult {
+                                data: Some(json!({
+                                    "action": "cloned_new",
+                                    "operation_id": latest_op.id,
+                                    "vm_template_id": target_vm_tpl_id,
+                                    "machine_code": m.machine_code,
+                                    "machine_name": m.display_name(),
+                                    "os_type": m.os_type,
+                                    "hci_is_cloned": true,
+                                    "hci_clone_purpose": HCI_CLONE_PURPOSE_AI_DIAGNOSTIC,
+                                    "maintenance": true,
+                                    "execution_status": "maintenance",
+                                    "ttl_minutes": ttl_minutes,
+                                    "auto_destroy_at": m.hci_auto_destroy_at.or(latest_op.auto_destroy_at),
+                                    "release_behavior": "destroy_cloned_vm",
+                                    "skipped_candidates": skipped_notes,
+                                    "hint": "已按模板克隆并锁定排障专用机（不受模板上限影响，超时将强制自动销毁）。排查完成后务必立即调用 machine.diagnostic_release(machine_code=...) 销毁该克隆机释放资源。",
+                                })),
+                                message: format!(
+                                    "AI 排障克隆机 {} 已就绪并进入维护模式（限时 {} 分钟自动销毁）",
+                                    m.machine_code, ttl_minutes
+                                ),
+                                summary,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+
+        let mut summary = JsonMap::new();
+        summary.insert("action".into(), json!("cloning_in_progress"));
+        summary.insert("operation_id".into(), json!(latest_op.id));
+        summary.insert("status".into(), json!(latest_op.status));
+        summary.insert("auto_destroy_at".into(), json!(latest_op.auto_destroy_at));
+        Ok(CommandResult {
+            data: Some(json!({
+                "action": "cloning_in_progress",
+                "operation_id": latest_op.id,
+                "vm_template_id": target_vm_tpl_id,
+                "target_vm_name": latest_op.target_vm_name,
+                "status": latest_op.status,
+                "ttl_minutes": ttl_minutes,
+                "auto_destroy_at": latest_op.auto_destroy_at,
+                "skipped_candidates": skipped_notes,
+                "hint": "排障克隆机仍在克隆/启动中，上线后将自动进入维护模式。请调用只读能力 machine.diagnostic_status(operation_id=...) 轮询直到 status=succeeded 并拿到 machine_code。",
+            })),
+            message: format!(
+                "已发起 AI 排障克隆（operation_id={}，当前状态={}，限时 {} 分钟自动销毁）",
+                latest_op.id, latest_op.status, ttl_minutes
+            ),
+            summary,
+        })
+    }
+}
+
+struct MachineDiagnosticReleaseCmd(Deps);
+#[async_trait]
+impl Command for MachineDiagnosticReleaseCmd {
+    fn meta(&self) -> Meta {
+        Meta {
+            id: "machine.diagnostic_release".into(),
+            domain: "machine".into(),
+            label: "释放 AI 排障测试机（克隆机销毁 / 常驻机退维护）".into(),
+            summary: "AI 排查完成后调用：若目标机是动态克隆机（hci_is_cloned=true），自动彻底销毁超融合虚拟机并删除机器记录；若为常驻机，则退出维护模式恢复正常调度".into(),
+            keywords: [
+                "释放排障机",
+                "销毁克隆机",
+                "退出维护",
+                "释放机器",
+                "diagnostic release",
+                "cleanup machine",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            mode: MODE_WRITE.into(),
+            danger: false,
+            permission: Permission::new("POST", "/api/v1/machines/{machine_code}/debug/commands"),
+            form_title: "释放 AI 排障测试机".into(),
+            submit_label: "确认释放".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn fields(&self, _cctx: &CommandContext, _v: &JsonMap) -> CmdResult<Vec<FormField>> {
+        Ok(vec![
+            f_readonly("machine_code", "机器码"),
+            f_text("reason", "释放说明（可选）", "释放配置", false, None, 300, ""),
+        ])
+    }
+
+    async fn precheck(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<()> {
+        require_fields(v, "请指定机器码", &[("machine_code", "请填写机器码")])?;
+        let _ = self
+            .0
+            .bridge
+            .as_ref()
+            .unwrap()
+            .get_machine(&str_val(v, "machine_code"))
+            .await
+            .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+        Ok(())
+    }
+
+    async fn target_info(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<TargetInfo> {
+        let code = str_val(v, "machine_code");
+        if code.is_empty() {
+            return Ok(TargetInfo::default());
+        }
+        let m = self
+            .0
+            .bridge
+            .as_ref()
+            .unwrap()
+            .get_machine(&code)
+            .await
+            .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+        let notice = if m.hci_is_cloned {
+            "该机器为超融合动态克隆机，释放后将立即断电并彻底销毁超融合虚拟机（不进回收站）。"
+        } else {
+            "该机器为常驻测试机，释放后将退出维护模式并恢复正常任务调度。"
+        };
+        Ok(machine_target_info(&m, notice))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(p, "缺少机器码", &[("machine_code", "请填写机器码")])
+    }
+
+    async fn execute(&self, cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let code = str_val(p, "machine_code");
+        let reason = {
+            let r = str_val(p, "reason");
+            if r.is_empty() {
+                "AI 排查完成释放机器".to_string()
+            } else {
+                r
+            }
+        };
+        let bridge = self.0.bridge.as_ref().unwrap();
+        let m = bridge
+            .get_machine(&code)
+            .await
+            .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+
+        if m.hci_is_cloned {
+            let uid = cctx.user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
+            let destroyed_vm = bridge
+                .delete_machine_with_actor(&code, uid)
+                .await
+                .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+            let mut summary = JsonMap::new();
+            summary.insert("action".into(), json!("destroyed_cloned_machine"));
+            summary.insert("machine_code".into(), json!(code));
+            summary.insert("destroyed_vm".into(), json!(destroyed_vm));
+            return Ok(CommandResult {
+                data: Some(json!({
+                    "action": "destroyed_cloned_machine",
+                    "machine_code": code,
+                    "hci_is_cloned": true,
+                    "destroyed_vm": destroyed_vm,
+                })),
+                message: format!("克隆测试机 {code} 已彻底销毁并释放超融合资源"),
+                summary,
+            });
+        }
+
+        set_agent_maintenance_best_effort(&self.0, &code, false, &reason).await?;
+        let mut summary = JsonMap::new();
+        summary.insert("action".into(), json!("exited_maintenance"));
+        summary.insert("machine_code".into(), json!(code));
+        summary.insert("maintenance".into(), json!(false));
+        Ok(CommandResult {
+            data: Some(json!({
+                "action": "exited_maintenance",
+                "machine_code": code,
+                "hci_is_cloned": false,
+                "maintenance": false,
+                "execution_status": "idle",
+            })),
+            message: format!("常驻测试机 {code} 已退出维护模式并恢复正常调度"),
+            summary,
+        })
+    }
+}
+
 pub fn machine_commands(deps: &Deps) -> Vec<Arc<dyn Command>> {
     vec![
         Arc::new(MachineMaintenanceCmd(deps.clone())),
+        Arc::new(MachineDiagnosticAcquireCmd(deps.clone())),
+        Arc::new(MachineDiagnosticReleaseCmd(deps.clone())),
         Arc::new(MachineExecCmd(deps.clone())),
+        Arc::new(MachineTerminalOpenCmd(deps.clone())),
+        Arc::new(MachineTerminalExecCmd(deps.clone())),
+        Arc::new(MachineTerminalSendCmd(deps.clone())),
+        Arc::new(MachineTerminalCloseCmd(deps.clone())),
         Arc::new(MachineFileWriteCmd(deps.clone())),
         Arc::new(MachineFileEditCmd(deps.clone())),
         Arc::new(MachineUpdateCmd(deps.clone())),

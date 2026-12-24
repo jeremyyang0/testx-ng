@@ -1,6 +1,6 @@
 [package]
 name = "testx"
-version = "1.5.11"
+version = "1.5.12"
 edition = "2021"
 license = "MIT"
 description = "TestX NG execution core: centralized framework registry, Open Run v1.2 protocol, distributed case queue, HCI orchestrator, RBAC, and unified CommandBus."

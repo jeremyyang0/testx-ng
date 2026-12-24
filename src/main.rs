@@ -208,6 +208,24 @@ async fn main() {
             orch.run(orch_cancel).await;
         });
     }
+    // 独立的 AI 排障克隆机到期强制销毁看门狗（30s 周期，不依赖集群巡检间隔，防止 AI 忘记释放）
+    {
+        let clone_svc = hci_svc.clone_service();
+        let reap_cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = reap_cancel.cancelled() => return,
+                    _ = ticker.tick() => {
+                        let _ = clone_svc.reap_expired_ai_diagnostic_clones().await;
+                    }
+                }
+            }
+        });
+    }
 
     let app = build_router(Dependencies {
         frameworks: Some(framework_svc),

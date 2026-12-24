@@ -11,9 +11,10 @@ use uuid::Uuid;
 use crate::crypto::Cipher;
 use crate::domain;
 use crate::hci::{
-    self, build_provider, reset_sangfor_scp_caches, CloneLimits, CloneService, ClusterConfig,
-    ClusterHealth, ConsoleProxyManager, ManualCloneInput, Orchestrator, ReconcilePreviewResult,
-    ServerGroup, SyncResult, TemplateWithStats, VMInfo, VMSnapshotInfo,
+    self, build_provider, reset_sangfor_scp_caches, AiDiagnosticCloneInput, CloneLimits,
+    CloneService, ClusterConfig, ClusterHealth, ConsoleProxyManager, ManualCloneInput,
+    Orchestrator, ReconcilePreviewResult, ServerGroup, SyncResult, TemplateWithStats, VMInfo,
+    VMSnapshotInfo,
 };
 use crate::serde_helpers::is_false;
 use crate::service::{AlertService, ServiceError, ServiceResult};
@@ -963,6 +964,21 @@ impl HCIService {
             .request_manual_clone_from_template(cluster_id, template_id, input)
             .await
             .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+    }
+
+    pub async fn request_ai_diagnostic_clone(
+        &self,
+        template_id: &str,
+        input: AiDiagnosticCloneInput,
+    ) -> ServiceResult<domain::HCICloneOperation> {
+        self.clone_service()
+            .request_ai_diagnostic_clone(template_id, input)
+            .await
+            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+    }
+
+    pub async fn get_clone_operation(&self, id: &str) -> ServiceResult<domain::HCICloneOperation> {
+        Ok(self.repo.get_hci_clone_operation(id).await?)
     }
 
     pub async fn list_clone_operations(

@@ -287,6 +287,7 @@ impl ConsoleProxyManager {
     }
 
     /// 创建指向目标机 `pzagent-ng` 内置交互式远程终端 WebSocket 的同源代理会话。
+    /// 当传入 `attach_session_id` 时，旁路附着到该机已打开的托管交互终端（支持只读围观或接管）。
     #[allow(clippy::too_many_arguments)]
     pub async fn create_agent_terminal_session(
         &self,
@@ -297,6 +298,33 @@ impl ConsoleProxyManager {
         cwd: Option<&str>,
         cols: Option<u16>,
         rows: Option<u16>,
+    ) -> Result<ConsoleProxySession> {
+        self.create_agent_terminal_session_with_attach(
+            machine,
+            console_token,
+            user_id,
+            shell,
+            cwd,
+            cols,
+            rows,
+            None,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_agent_terminal_session_with_attach(
+        &self,
+        machine: &domain::Machine,
+        console_token: &str,
+        user_id: &str,
+        shell: Option<&str>,
+        cwd: Option<&str>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        attach_session_id: Option<&str>,
+        readonly: bool,
     ) -> Result<ConsoleProxySession> {
         let host = machine.advertise_host.trim();
         if host.is_empty() || machine.api_port <= 0 {
@@ -309,17 +337,24 @@ impl ConsoleProxyManager {
             .map_err(|e| anyhow!("构造目标机终端 WebSocket 地址失败: {e}"))?;
         {
             let mut qp = target_url.query_pairs_mut();
-            if let Some(sh) = shell.map(str::trim).filter(|s| !s.is_empty()) {
-                qp.append_pair("shell", sh);
-            }
-            if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
-                qp.append_pair("cwd", dir);
-            }
-            if let Some(c) = cols {
-                qp.append_pair("cols", &c.clamp(20, 500).to_string());
-            }
-            if let Some(r) = rows {
-                qp.append_pair("rows", &r.clamp(5, 200).to_string());
+            if let Some(sid) = attach_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                qp.append_pair("session_id", sid);
+                if readonly {
+                    qp.append_pair("readonly", "true");
+                }
+            } else {
+                if let Some(sh) = shell.map(str::trim).filter(|s| !s.is_empty()) {
+                    qp.append_pair("shell", sh);
+                }
+                if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+                    qp.append_pair("cwd", dir);
+                }
+                if let Some(c) = cols {
+                    qp.append_pair("cols", &c.clamp(20, 500).to_string());
+                }
+                if let Some(r) = rows {
+                    qp.append_pair("rows", &r.clamp(5, 200).to_string());
+                }
             }
         }
         let mut entry_path_query = target_url.path().to_string();
@@ -1509,5 +1544,22 @@ mod tests {
             sess.upstream_headers.get(AGENT_CONSOLE_TOKEN_HEADER).map(String::as_str),
             Some("secret-token-123")
         );
+
+        let attached = mgr
+            .create_agent_terminal_session_with_attach(
+                &machine,
+                "secret-token-123",
+                "u1",
+                None,
+                None,
+                None,
+                None,
+                Some("ai-sess-42"),
+                true,
+            )
+            .await
+            .expect("attach terminal session");
+        assert!(attached.entry_path_query.contains("session_id=ai-sess-42"));
+        assert!(attached.entry_path_query.contains("readonly=true"));
     }
 }

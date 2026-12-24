@@ -106,6 +106,7 @@ import type {
   ContextMention,
   DataViewPayload,
   DisplayMessage,
+  GeneratedFileCardPayload,
   McpServerRecord,
   PermissionMode,
   ScreenshotCardPayload,
@@ -123,8 +124,10 @@ import {
   type MentionCategory,
 } from './context-mention-picker'
 import { DataViewCard } from './data-view-card'
+import { GeneratedFileCard } from './generated-file-card'
 import {
   appendLiveDataView,
+  appendLiveGeneratedFile,
   appendLiveScreenshot,
   appendLiveSkill,
   appendLiveSteerUser,
@@ -208,6 +211,7 @@ type RenderedBlock =
   | { kind: 'action'; id: string; card: ActionCardPayload }
   | { kind: 'data_view'; id: string; data: DataViewPayload }
   | { kind: 'screenshot'; id: string; shot: ScreenshotCardPayload }
+  | { kind: 'generated_file'; id: string; file: GeneratedFileCardPayload }
   | { kind: 'assistant'; id: string; text: string; entryId?: string; streaming?: boolean; isTurnEnd?: boolean }
   | { kind: 'compaction'; id: string; text: string; tokensBefore?: number }
   | { kind: 'status'; id: string; text: string; failed?: boolean }
@@ -408,6 +412,32 @@ function extractScreenshotFromDetails(details: Record<string, unknown>): Screens
   }
 }
 
+function extractGeneratedFileFromDetails(
+  details: Record<string, unknown>,
+): GeneratedFileCardPayload | null {
+  const raw =
+    details.file_card && typeof details.file_card === 'object'
+      ? (details.file_card as Record<string, unknown>)
+      : details
+  const aid = typeof raw.attachment_id === 'string' ? raw.attachment_id.trim() : ''
+  const filename = typeof raw.filename === 'string' ? raw.filename.trim() : ''
+  if (!aid || !filename) return null
+  return {
+    attachment_id: aid,
+    filename,
+    description: typeof raw.description === 'string' ? raw.description : undefined,
+    mime_type: typeof raw.mime_type === 'string' ? raw.mime_type : undefined,
+    extension: typeof raw.extension === 'string' ? raw.extension : undefined,
+    size_bytes: Number(raw.size_bytes || 0),
+    line_count: Number(raw.line_count || 0),
+    preview: typeof raw.preview === 'string' ? raw.preview : undefined,
+    preview_truncated: Boolean(raw.preview_truncated),
+    content_url: typeof raw.content_url === 'string' ? raw.content_url : undefined,
+    download_url: typeof raw.download_url === 'string' ? raw.download_url : undefined,
+    expires_at: typeof raw.expires_at === 'string' ? raw.expires_at : undefined,
+  }
+}
+
 interface QueuedMessage {
   id: number
   text: string
@@ -445,6 +475,7 @@ function buildRenderedBlocks(
     | { kind: 'action'; id: string; card: ActionCardPayload }
     | { kind: 'data_view'; id: string; data: DataViewPayload }
     | { kind: 'screenshot'; id: string; shot: ScreenshotCardPayload }
+    | { kind: 'generated_file'; id: string; file: GeneratedFileCardPayload }
   > = []
 
   const auditsById = new Map<string, ActionAuditRecord>()
@@ -467,6 +498,7 @@ function buildRenderedBlocks(
   const placedAuditIds = new Set<string>()
   const placedDataViewIds = new Set<string>()
   const placedShotKeys = new Set<string>()
+  const placedFileIds = new Set<string>()
 
   const flushActivity = (keyPrefix: string) => {
     if (pendingActivity.length > 0) {
@@ -557,6 +589,16 @@ function buildRenderedBlocks(
           if (dv && !placedDataViewIds.has(dv.id)) {
             placedDataViewIds.add(dv.id)
             pendingCards.push({ kind: 'data_view', id: `dv-${dv.id}`, data: dv })
+          }
+        } else if (!m.is_error && m.tool_name === 'create_downloadable_file') {
+          const fileCard = extractGeneratedFileFromDetails(details)
+          if (fileCard && !placedFileIds.has(fileCard.attachment_id)) {
+            placedFileIds.add(fileCard.attachment_id)
+            pendingCards.push({
+              kind: 'generated_file',
+              id: `file-${fileCard.attachment_id}`,
+              file: fileCard,
+            })
           }
         }
       }
@@ -688,6 +730,11 @@ function buildRenderedBlocks(
             if (placedDataViewIds.has(blk.data.id)) break
             placedDataViewIds.add(blk.data.id)
             blocks.push({ kind: 'data_view', id: blk.id, data: blk.data })
+            break
+          case 'generated_file':
+            if (placedFileIds.has(blk.file.attachment_id)) break
+            placedFileIds.add(blk.file.attachment_id)
+            blocks.push({ kind: 'generated_file', id: blk.id, file: blk.file })
             break
           case 'assistant':
             blocks.push({
@@ -1076,6 +1123,9 @@ export function ChatSurface({
           break
         case 'screenshot_captured':
           setLiveBlocks((prev) => appendLiveScreenshot(prev, data as ScreenshotCardPayload))
+          break
+        case 'file_generated':
+          setLiveBlocks((prev) => appendLiveGeneratedFile(prev, data as GeneratedFileCardPayload))
           break
         case 'knowledge_evidences': {
           const arr = Array.isArray(payload.evidences) ? (payload.evidences as KbEvidenceItem[]) : []
@@ -1964,6 +2014,13 @@ export function ChatSurface({
                     return (
                       <MessageScrollerItem key={block.id} messageId={block.id} className="-mt-2">
                         <DataViewCard data={block.data} />
+                      </MessageScrollerItem>
+                    )
+                  }
+                  if (block.kind === 'generated_file') {
+                    return (
+                      <MessageScrollerItem key={block.id} messageId={block.id} className="-mt-2">
+                        <GeneratedFileCard file={block.file} />
                       </MessageScrollerItem>
                     )
                   }
