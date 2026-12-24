@@ -183,7 +183,7 @@ impl AuthService {
         ttl_secs: i64,
     ) -> ServiceResult<String> {
         let now = Utc::now();
-        let ttl = ttl_secs.clamp(30, 900);
+        let ttl = ttl_secs.clamp(30, 14_400);
         let claims = if let Some(u) = user {
             let role_label = if u.is_superuser {
                 "admin".to_string()

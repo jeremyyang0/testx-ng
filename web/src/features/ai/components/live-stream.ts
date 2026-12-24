@@ -132,6 +132,33 @@ export function startLiveTool(
   ]
 }
 
+export function updateLiveTool(
+  blocks: LiveStreamBlock[],
+  callId: string | null,
+  updateItem: (cur: ActivityItem) => ActivityItem,
+): LiveStreamBlock[] {
+  for (let bIdx = blocks.length - 1; bIdx >= 0; bIdx -= 1) {
+    const blk = blocks[bIdx]
+    if (blk.kind !== 'activity') continue
+    let targetIdx = -1
+    if (callId) {
+      targetIdx = blk.items.findIndex((t) => t.id === callId)
+    } else {
+      for (let j = blk.items.length - 1; j >= 0; j -= 1) {
+        if (blk.items[j].role === 'tool' && blk.items[j].pending) {
+          targetIdx = j
+          break
+        }
+      }
+    }
+    if (targetIdx === -1) continue
+    const updated = updateItem(blk.items[targetIdx])
+    const nextItems = [...blk.items.slice(0, targetIdx), updated, ...blk.items.slice(targetIdx + 1)]
+    return [...blocks.slice(0, bIdx), { ...blk, items: nextItems }, ...blocks.slice(bIdx + 1)]
+  }
+  return blocks
+}
+
 export function finishLiveTool(
   blocks: LiveStreamBlock[],
   callId: string | null,

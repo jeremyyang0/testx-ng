@@ -193,6 +193,7 @@ function DocumentViewerCore({
       return (
         <Suspense fallback={<ViewerFallback label="正在加载 PDF 引擎…" />}>
           <PdfViewer
+            key={doc.id}
             url={fileUrl}
             initialPage={evPageNo}
             navigationSeq={navSeq}
@@ -205,6 +206,7 @@ function DocumentViewerCore({
       return (
         <Suspense fallback={<ViewerFallback label="正在加载 Word 引擎…" />}>
           <DocxViewer
+            key={doc.id}
             docId={doc.id}
             url={fileUrl}
             fileSize={doc.file_size}
@@ -222,6 +224,7 @@ function DocumentViewerCore({
       return (
         <Suspense fallback={<ViewerFallback label="正在加载表格预览器…" />}>
           <SpreadsheetViewer
+            key={doc.id}
             docId={doc.id}
             quote={evQuote}
             navigationSeq={navSeq}
@@ -234,6 +237,7 @@ function DocumentViewerCore({
       return (
         <Suspense fallback={<ViewerFallback label="正在加载幻灯片预览器…" />}>
           <PptxViewer
+            key={doc.id}
             docId={doc.id}
             url={fileUrl}
             fileName={doc.file_name}
@@ -248,13 +252,14 @@ function DocumentViewerCore({
     if (ext === 'epub') {
       return (
         <Suspense fallback={<ViewerFallback label="正在加载 EPUB 电子书…" />}>
-          <EpubViewer url={fileUrl} fillHeight={isPanel} />
+          <EpubViewer key={doc.id} url={fileUrl} fillHeight={isPanel} />
         </Suspense>
       )
     }
     if (IMAGE_EXTS.has(ext) || doc.mime_type.startsWith('image/')) {
       return (
         <ImagePreviewViewer
+          key={doc.id}
           url={fileUrl}
           fileName={doc.file_name}
           vlmCaption={assets[0]?.vlm_caption}
@@ -262,11 +267,12 @@ function DocumentViewerCore({
       )
     }
     if (MEDIA_EXTS.has(ext) || doc.mime_type.startsWith('audio/') || doc.mime_type.startsWith('video/')) {
-      return <MediaStreamViewer url={fileUrl} fileName={doc.file_name} fileExt={ext} />
+      return <MediaStreamViewer key={doc.id} url={fileUrl} fileName={doc.file_name} fileExt={ext} />
     }
     if (MARKDOWN_EXTS.has(ext)) {
       return hasParsedMarkdown ? (
         <SlicedMarkdownViewer
+          key={`md:${doc.id}`}
           docId={doc.id}
           currentPath={currentPath}
           documents={siblingDocs}
@@ -281,6 +287,7 @@ function DocumentViewerCore({
         />
       ) : (
         <SlicedTextViewer
+          key={`txt:${doc.id}`}
           docId={doc.id}
           fileExt={ext}
           quote={evQuote}
@@ -292,6 +299,7 @@ function DocumentViewerCore({
     if (TEXT_EXTS.has(ext) || doc.mime_type.startsWith('text/')) {
       return (
         <SlicedTextViewer
+          key={`txt:${doc.id}`}
           docId={doc.id}
           fileExt={ext}
           quote={evQuote}
@@ -303,6 +311,7 @@ function DocumentViewerCore({
     if (hasParsedMarkdown) {
       return (
         <SlicedMarkdownViewer
+          key={`md:${doc.id}`}
           docId={doc.id}
           currentPath={currentPath}
           documents={siblingDocs}
@@ -361,9 +370,10 @@ function DocumentViewerCore({
     </span>
   )
 
-  const bodySection = detailQ.isPending ? (
-    <ViewerFallback label="加载文档详情…" />
-  ) : detailQ.isError ? (
+  const bodySection =
+    detailQ.isPending || (doc && doc.id !== activeDocId) ? (
+      <ViewerFallback label="加载文档详情…" />
+    ) : detailQ.isError ? (
     <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive">
       {(detailQ.error as Error).message}
     </div>
@@ -455,6 +465,7 @@ function DocumentViewerCore({
         )}
         {previewMode === 'markdown' ? (
           <SlicedMarkdownViewer
+            key={`parsed-md:${doc!.id}`}
             docId={doc!.id}
             currentPath={currentPath}
             documents={siblingDocs}
@@ -476,6 +487,7 @@ function DocumentViewerCore({
         {tab === 'chunks' && doc && (
           <Suspense fallback={<ViewerFallback label="加载分块列表…" />}>
             <ChunksPanel
+              key={doc.id}
               docId={doc.id}
               canEdit={canEdit}
               highlightChunkIndex={evChunkIndex}

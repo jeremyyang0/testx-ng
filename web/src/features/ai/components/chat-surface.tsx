@@ -133,6 +133,7 @@ import {
   closeLiveTurn,
   finishLiveTool,
   startLiveTool,
+  updateLiveTool,
   upsertLiveAction,
   type LiveStreamBlock,
 } from './live-stream'
@@ -210,6 +211,27 @@ type RenderedBlock =
   | { kind: 'assistant'; id: string; text: string; entryId?: string; streaming?: boolean; isTurnEnd?: boolean }
   | { kind: 'compaction'; id: string; text: string; tokensBefore?: number }
   | { kind: 'status'; id: string; text: string; failed?: boolean }
+
+function formatToolArgs(raw: unknown): string | undefined {
+  if (raw == null) return undefined
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed === '{}') return undefined
+    return trimmed.slice(0, 2000)
+  }
+  if (typeof raw === 'object') {
+    if (!Array.isArray(raw) && Object.keys(raw as Record<string, unknown>).length === 0) {
+      return undefined
+    }
+    try {
+      const serialized = JSON.stringify(raw, null, 2)
+      return serialized && serialized !== '{}' ? serialized.slice(0, 2000) : undefined
+    } catch {
+      return undefined
+    }
+  }
+  return String(raw).slice(0, 2000)
+}
 
 function formatCompactTokens(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return '0'
@@ -342,6 +364,7 @@ function extractDataViewFromDetails(
   idFallback: string,
   details: Record<string, unknown>,
 ): DataViewPayload | null {
+  if (details.show_to_user === false) return null
   const nested = details.data_view
   if (nested && typeof nested === 'object') {
     const dv = nested as Record<string, unknown>
@@ -432,6 +455,14 @@ function buildRenderedBlocks(
   for (const c of live.actions) {
     if (c?.audit?.id) liveActionsById.set(c.audit.id, c)
   }
+  const toolCallArgsById = new Map<string, unknown>()
+  for (const m of messages) {
+    if (m.role === 'assistant' && m.tool_calls?.length) {
+      for (const tc of m.tool_calls) {
+        if (tc.id) toolCallArgsById.set(tc.id, tc.arguments)
+      }
+    }
+  }
 
   const placedAuditIds = new Set<string>()
   const placedDataViewIds = new Set<string>()
@@ -462,7 +493,8 @@ function buildRenderedBlocks(
       })
     } else if (m.role === 'tool') {
       const details = (m.details && typeof m.details === 'object' ? m.details : {}) as Record<string, unknown>
-      const summary = describeWorkspaceTool(m.tool_name || 'tool')
+      const matchedArgs = m.tool_call_id ? toolCallArgsById.get(m.tool_call_id) : undefined
+      const summary = describeWorkspaceTool(m.tool_name || 'tool', matchedArgs)
       const state = m.is_error ? 'failed' : 'done'
       if (m.tool_name === 'load_skill' && !m.is_error) {
         flushActivity(m.id)
@@ -486,6 +518,7 @@ function buildRenderedBlocks(
           role: 'tool',
           title: toolTitle(summary, state),
           text: m.text || '',
+          args: formatToolArgs(matchedArgs),
           tool: { ...summary, state },
         })
 
@@ -553,13 +586,20 @@ function buildRenderedBlocks(
         for (const tc of m.tool_calls) {
           const summary = describeWorkspaceTool(tc.name, tc.arguments)
           // 仅做参数补充，真正工具结果行由后续 role=tool 提供；若紧跟没有结果行则仍保留摘要
-          const hasResultLater = messages.slice(i + 1, i + 8).some((x) => x.role === 'tool' && x.tool_name === tc.name)
+          const hasResultLater = messages
+            .slice(i + 1, i + 16)
+            .some(
+              (x) =>
+                x.role === 'tool' &&
+                ((x.tool_call_id && x.tool_call_id === tc.id) || x.tool_name === tc.name),
+            )
           if (!hasResultLater) {
             pendingActivity.push({
               id: `${m.id}-tc-${tc.id}`,
               role: 'tool',
               title: toolTitle(summary, 'done'),
-              text: typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments ?? {}, null, 2),
+              text: '',
+              args: formatToolArgs(tc.arguments),
               tool: { ...summary, state: 'done' },
             })
           }
@@ -949,7 +989,8 @@ export function ChatSurface({
         }
         case 'tool_start': {
           const toolName = String(payload.tool_name || 'tool')
-          const summary = describeWorkspaceTool(toolName, payload.args ?? payload.arguments)
+          const rawArgs = payload.args ?? payload.arguments
+          const summary = describeWorkspaceTool(toolName, rawArgs)
           const id = String(payload.tool_call_id || nextLiveId('tool'))
           setLiveBlocks((prev) =>
             startLiveTool(
@@ -959,12 +1000,26 @@ export function ChatSurface({
                 role: 'tool',
                 title: toolTitle(summary, 'running'),
                 text: '',
+                args: formatToolArgs(rawArgs),
                 pending: true,
                 tool: { ...summary, state: 'running' },
               },
               nextLiveId,
             ),
           )
+          break
+        }
+        case 'tool_update': {
+          const callId = payload.tool_call_id ? String(payload.tool_call_id) : null
+          const preview = typeof payload.preview === 'string' ? payload.preview : ''
+          if (preview) {
+            setLiveBlocks((prev) =>
+              updateLiveTool(prev, callId, (cur) => ({
+                ...cur,
+                text: preview,
+              })),
+            )
+          }
           break
         }
         case 'tool_end': {
@@ -975,11 +1030,12 @@ export function ChatSurface({
             finishLiveTool(prev, callId, toolName, isErr, (cur) => {
               const summary = cur.tool ?? describeWorkspaceTool(toolName)
               const nextState = isErr ? 'failed' : 'done'
+              const preview = typeof payload.preview === 'string' ? payload.preview : ''
               return {
                 ...cur,
                 pending: false,
                 title: toolTitle(summary, nextState),
-                text: typeof payload.preview === 'string' ? payload.preview : cur.text,
+                text: preview || cur.text,
                 tool: { ...summary, state: nextState },
               }
             }),

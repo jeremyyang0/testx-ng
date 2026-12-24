@@ -112,7 +112,7 @@ export const PERMISSION_MODE_META: Record<
   bypass: {
     label: 'Bypass',
     badge: '写方法免审批',
-    description: '读写方法全部免审批直接执行（包括写文件、改配置、远程 Shell 命令与批量任务），保留审计记录。',
+    description: '读写方法全部免审批直接作为工具执行（不生成审批卡片，包括写文件、改配置、远程 Shell 命令与批量任务）。',
   },
 }
 

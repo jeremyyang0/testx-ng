@@ -143,7 +143,7 @@ export function AgentSection({
               <Input
                 type="number"
                 min={1}
-                max={40}
+                max={500}
                 value={form.max_tool_turns}
                 onChange={(e) => setForm({ ...form, max_tool_turns: Number(e.target.value) })}
               />
@@ -153,7 +153,7 @@ export function AgentSection({
               <Input
                 type="number"
                 min={10}
-                max={600}
+                max={3600}
                 value={form.tool_timeout_secs}
                 onChange={(e) => setForm({ ...form, tool_timeout_secs: Number(e.target.value) })}
               />
@@ -641,7 +641,7 @@ export function McpSection({
                   <Input
                     type="number"
                     min={5}
-                    max={300}
+                    max={3600}
                     value={timeoutSecs}
                     onChange={(e) => setTimeoutSecs(Number(e.target.value))}
                   />

@@ -230,7 +230,7 @@ export default function AiConfigPage() {
             <span className="ai-overview-label">默认 Agent</span>
             <p className="truncate text-base leading-8 font-semibold">{agentQ.data?.name || '小测'}</p>
             <p className="text-xs text-muted-foreground">
-              单轮最多 {agentQ.data?.max_tool_turns ?? 16} 次工具调用 · 技能 {skills.length} · MCP {mcps.length}
+              单轮最多 {agentQ.data?.max_tool_turns ?? 500} 次工具调用 · 技能 {skills.length} · MCP {mcps.length}
             </p>
           </CardContent>
         </Card>

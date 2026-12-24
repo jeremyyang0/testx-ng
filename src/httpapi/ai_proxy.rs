@@ -126,8 +126,18 @@ async fn proxy_ai_request(
             if is_super { "true" } else { "false" },
         );
 
+    // AI 多步长对话（单轮最多 500 次工具调用 / 单次工具最长 3600s）期间需持续回调 testx-ng，
+    // 对话触发/交互接口签发 4 小时委托令牌，其余短接口保持 5 分钟。
+    let delegated_ttl = if path.ends_with("/prompt")
+        || path.ends_with("/steer")
+        || path.ends_with("/ui-response")
+    {
+        14_400
+    } else {
+        300
+    };
     if let Some(ref auth) = state.auth {
-        if let Ok(delegated) = auth.sign_delegated_token(user.as_ref(), 300) {
+        if let Ok(delegated) = auth.sign_delegated_token(user.as_ref(), delegated_ttl) {
             out_req = out_req.header("X-TestX-Delegated-Auth", format!("Bearer {delegated}"));
         }
     }

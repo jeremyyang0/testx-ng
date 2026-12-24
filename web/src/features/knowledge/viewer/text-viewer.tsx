@@ -57,6 +57,8 @@ export function SlicedMarkdownViewer({
   const containerRef = useRef<HTMLDivElement | null>(null)
   const sentinelRef = useRef<HTMLDivElement | null>(null)
   const loadingMoreRef = useRef(false)
+  const loadedDocIdRef = useRef<string>('')
+  const requestSeqRef = useRef(0)
   const [chunks, setChunks] = useState<SliceBlock[]>([])
   const [startOffset, setStartOffset] = useState(0)
   const [nextOffset, setNextOffset] = useState(0)
@@ -86,17 +88,21 @@ export function SlicedMarkdownViewer({
       } else if (mode === 'prepend') {
         setLoadingPrev(true)
       } else {
+        loadingMoreRef.current = false
         setLoading(true)
       }
+      const reqSeq = mode === 'replace' ? ++requestSeqRef.current : requestSeqRef.current
+      const targetDocId = docId
       setError(null)
       try {
         const res = await knowledgeApi.getDocumentContent(
-          docId,
+          targetDocId,
           'markdown',
           offset,
           MD_SLICE_LIMIT,
           alignStart,
         )
+        if (reqSeq !== requestSeqRef.current) return null
         if (mode === 'append') {
           if (res.text) {
             setChunks((prev) => [...prev, { offset: res.offset, text: res.text }])
@@ -114,15 +120,19 @@ export function SlicedMarkdownViewer({
             })
           }
         } else {
+          loadedDocIdRef.current = targetDocId
           setStartOffset(res.offset)
           setChunks(res.text ? [{ offset: res.offset, text: res.text }] : [])
           setNextOffset(res.next_offset)
           setHasMore(res.has_more)
+          if (containerRef.current) containerRef.current.scrollTop = 0
         }
         setTotal(res.total)
         return res
       } catch (e) {
-        setError((e as Error).message || '读取 Markdown 内容失败')
+        if (reqSeq === requestSeqRef.current) {
+          setError((e as Error).message || '读取 Markdown 内容失败')
+        }
         return null
       } finally {
         if (mode === 'append') {
@@ -130,7 +140,7 @@ export function SlicedMarkdownViewer({
           setLoadingMore(false)
         } else if (mode === 'prepend') {
           setLoadingPrev(false)
-        } else {
+        } else if (reqSeq === requestSeqRef.current) {
           setLoading(false)
         }
       }
@@ -212,7 +222,15 @@ export function SlicedMarkdownViewer({
       }
 
       if (cancelled) return
+      const isSameDoc = loadedDocIdRef.current === docId
+      if (!isSameDoc) {
+        setChunks([])
+        setStartOffset(0)
+        setNextOffset(0)
+        setHasMore(false)
+      }
       const alreadyLoaded =
+        isSameDoc &&
         chunks.length > 0 &&
         targetOffset >= startOffset &&
         targetOffset < Math.max(startOffset + 1, nextOffset - 512)
@@ -474,6 +492,7 @@ export default function SlicedTextViewer({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const sentinelRef = useRef<HTMLDivElement | null>(null)
   const loadingMoreRef = useRef(false)
+  const requestSeqRef = useRef(0)
 
   useEffect(() => {
     setHtmlRendered(isHtml)
@@ -486,22 +505,28 @@ export default function SlicedTextViewer({
         loadingMoreRef.current = true
         setLoadingMore(true)
       } else {
+        loadingMoreRef.current = false
         setLoading(true)
       }
+      const reqSeq = append ? requestSeqRef.current : ++requestSeqRef.current
       setError(null)
       try {
         const res = await knowledgeApi.getDocumentContent(docId, 'raw', offset, RAW_SLICE_LIMIT)
+        if (reqSeq !== requestSeqRef.current) return
         setChunks((prev) => (append ? [...prev, res.text] : [res.text]))
         setNextOffset(res.next_offset)
         setTotal(res.total)
         setHasMore(res.has_more && res.next_offset > offset)
+        if (!append && scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0
       } catch (e) {
-        setError((e as Error).message || '读取文件原文失败')
+        if (reqSeq === requestSeqRef.current) {
+          setError((e as Error).message || '读取文件原文失败')
+        }
       } finally {
         if (append) {
           loadingMoreRef.current = false
           setLoadingMore(false)
-        } else {
+        } else if (reqSeq === requestSeqRef.current) {
           setLoading(false)
         }
       }

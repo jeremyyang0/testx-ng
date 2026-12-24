@@ -129,15 +129,7 @@ export default function PptxViewer({
     })
   }, [slides, quote, navigationSeq, visibleCount])
 
-  if (loading) {
-    return (
-      <div className="flex h-64 items-center justify-center gap-2 text-sm text-muted-foreground">
-        <LoaderCircle className="size-4 animate-spin" /> 正在解析幻灯片…
-      </div>
-    )
-  }
-
-  const hasMoreSlides = Boolean(slides && visibleCount < slides.length)
+  const hasMoreSlides = Boolean(!loading && slides && visibleCount < slides.length)
 
   useEffect(() => {
     const root = containerRef.current
@@ -155,6 +147,14 @@ export default function PptxViewer({
     observer.observe(sentinel)
     return () => observer.disconnect()
   }, [hasMoreSlides, slides, visibleCount])
+
+  if (loading) {
+    return (
+      <div className="flex h-64 items-center justify-center gap-2 text-sm text-muted-foreground">
+        <LoaderCircle className="size-4 animate-spin" /> 正在解析幻灯片…
+      </div>
+    )
+  }
 
   if (fallbackMd || !slides) {
     return (

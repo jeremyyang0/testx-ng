@@ -16,7 +16,7 @@ use crate::domain;
 use crate::service::{MachineHCIBindingInput, UpdateMachineInput};
 
 const MACHINE_EXEC_DEFAULT_TIMEOUT: i32 = 60;
-const MACHINE_EXEC_MAX_TIMEOUT: i32 = 120;
+const MACHINE_EXEC_MAX_TIMEOUT: i32 = 3600;
 const MACHINE_EXEC_MAX_OUTPUT_RUNES: usize = 20000;
 
 fn project_type_options() -> Vec<OptionItem> {

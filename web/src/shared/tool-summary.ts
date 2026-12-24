@@ -52,6 +52,8 @@ const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim().slice(0, MAX_
 const MACHINE_COMMAND_SUMMARY: Record<string, { icon: ToolIcon; verb: string }> = {
   'machine.file_list': { icon: 'list', verb: '浏览测试机目录' },
   'machine.file_read': { icon: 'read', verb: '读取测试机文件' },
+  'machine.file_glob': { icon: 'find', verb: '搜索测试机文件' },
+  'machine.file_grep': { icon: 'search', verb: '检索测试机文件内容' },
   'machine.file_write': { icon: 'write', verb: '写入测试机文件' },
   'machine.file_edit': { icon: 'edit', verb: '编辑测试机文件' },
   'machine.screenshot': { icon: 'camera', verb: '采集测试机截屏' },
@@ -64,7 +66,7 @@ export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSumm
 
   switch (name) {
     case 'capability_search': {
-      const q = str('query') || str('domain')
+      const q = str('keyword') || str('query') || str('domain')
       return { icon: 'capability', verb: '检索平台能力', ...(q ? { target: oneLine(q), code: true } : {}) }
     }
     case 'capability_describe': {
@@ -95,15 +97,16 @@ export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSumm
       const payload = parseArgs(args?.payload ?? args?.values)
       const machine = typeof payload?.machine_code === 'string' ? payload.machine_code : undefined
       const path = typeof payload?.path === 'string' ? payload.path : undefined
+      const pattern = typeof payload?.pattern === 'string' ? payload.pattern : undefined
       const cmd = typeof payload?.command === 'string' ? payload.command : undefined
       if (cid && MACHINE_COMMAND_SUMMARY[cid]) {
         const meta = MACHINE_COMMAND_SUMMARY[cid]
-        const target = path ? baseName(path) : cmd ? oneLine(cmd) : machine
-        const full = path || cmd || machine
+        const target = pattern ? oneLine(pattern) : path ? baseName(path) : cmd ? oneLine(cmd) : machine
+        const full = pattern || path || cmd || machine
         return {
           icon: meta.icon,
           verb: meta.verb,
-          ...(target ? { target, full, code: Boolean(cmd) } : {}),
+          ...(target ? { target, full, code: Boolean(cmd || pattern) } : {}),
           ...(machine && target !== machine ? { note: machine } : {}),
         }
       }
@@ -139,6 +142,18 @@ export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSumm
       const q = str('question')
       return { icon: 'ask', verb: '询问用户', ...(q ? { target: oneLine(q), full: q } : {}) }
     }
+    case 'list_attachments': {
+      const pat = str('pattern')
+      return { icon: 'attachment', verb: '列举会话附件', ...(pat ? { target: oneLine(pat), code: true } : {}) }
+    }
+    case 'grep_attachment': {
+      const pat = str('pattern')
+      return { icon: 'search', verb: '检索附件内容', ...(pat ? { target: oneLine(pat), full: pat, code: true } : {}) }
+    }
+    case 'query_attachment_json': {
+      const p = str('path') || str('group_by')
+      return { icon: 'data', verb: '查询附件 JSON', ...(p ? { target: oneLine(p), code: true } : {}) }
+    }
     case 'read_attachment': {
       const id = str('attachment_id')
       return { icon: 'attachment', verb: '读取会话附件', ...(id ? { target: id.slice(0, 8), code: true } : {}) }
@@ -171,6 +186,18 @@ export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSumm
         icon: 'camera',
         verb: '查看文档插图',
         ...(idx !== undefined ? { target: `#${idx}` } : {}),
+      }
+    }
+    case 'subagent': {
+      const role = str('role')
+      const task = str('task')
+      const mode = str('mode')
+      const target = role ? oneLine(role) : task ? oneLine(task) : undefined
+      return {
+        icon: 'agent',
+        verb: '派遣子 Agent',
+        ...(target ? { target, full: task || role } : {}),
+        ...(mode === 'full' ? { note: '全权限' } : mode === 'readonly' ? { note: '只读' } : {}),
       }
     }
     default: {

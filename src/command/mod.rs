@@ -568,6 +568,7 @@ impl Bus {
         let (cmd, fields, expanded) = self
             .resolve_form(command_id, values, cctx, "提交数据包含不支持的字段：")
             .await?;
+        cmd.precheck(cctx, &expanded).await?;
         let merged = fill_defaults(&fields, &expanded);
         let errs = validate_form(&fields, &merged);
         if !errs.is_empty() {

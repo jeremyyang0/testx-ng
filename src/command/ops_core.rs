@@ -748,7 +748,7 @@ impl Command for ExecRetryCmd {
             id: "execution.retry".into(),
             domain: "execution".into(),
             label: "重跑任务".into(),
-            summary: "支持整任务重跑、仅重跑失败/错误用例或重跑选中用例；用例级重跑需框架启用 case_retry 能力".into(),
+            summary: "支持整任务重跑（full）、仅重跑失败/错误用例（failed）或重跑选中用例（selected）；用例级重跑需框架启用 case_retry 能力。注意：默认 mode=full 会重跑整个任务，除非用户明确要求，排查分析任务时禁止整任务重跑".into(),
             keywords: ["重跑", "重试", "失败重跑", "retry", "rerun"]
                 .into_iter()
                 .map(String::from)

@@ -211,6 +211,7 @@ export interface DisplayMessage {
   has_image?: boolean
   images?: UserMessageImage[]
   context_tags?: UserContextTag[]
+  tool_call_id?: string
   tool_name?: string
   is_error?: boolean
   tool_calls?: Array<{ id: string; name: string; arguments: unknown }>

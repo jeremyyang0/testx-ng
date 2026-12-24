@@ -671,6 +671,17 @@ impl HCIService {
             .map_err(|e| ServiceError::Internal(e.to_string()))
     }
 
+    pub async fn list_all_vm_templates(&self) -> ServiceResult<Vec<domain::HCIVmTemplate>> {
+        Ok(self.repo.list_hci_vm_templates("").await?)
+    }
+
+    pub async fn list_clone_operations_by_task(
+        &self,
+        task_id: &str,
+    ) -> ServiceResult<Vec<domain::HCICloneOperation>> {
+        Ok(self.repo.list_hci_clone_operations_by_task(task_id).await?)
+    }
+
     fn apply_template_input(
         &self,
         tpl: &mut domain::HCIVmTemplate,

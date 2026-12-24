@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use regex::RegexBuilder;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +13,9 @@ use crate::command::{
     Permission, MODE_READ,
 };
 use crate::domain;
+use crate::service::framework_service::{
+    render_command_template, resolve_execution_commands_with_extra,
+};
 use crate::service::SemanticQueryRequest;
 
 const READ_MAX_PAGE_SIZE: i32 = 50;
@@ -479,6 +482,491 @@ impl Command for ExecutionListCmd {
     }
 }
 
+fn sanitize_project_workspace_subdir(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "default-project".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_sensitive_env_key(key: &str) -> bool {
+    let up = key.to_ascii_uppercase();
+    up.contains("SECRET")
+        || up.contains("TOKEN")
+        || up.contains("PASSWORD")
+        || up.contains("PASSWD")
+        || up.contains("API_KEY")
+        || up.contains("PRIVATE_KEY")
+        || up.contains("CREDENTIAL")
+}
+
+fn sanitize_env_map(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.iter()
+        .map(|(k, v)| {
+            let safe_v = if is_sensitive_env_key(k) && !v.is_empty() {
+                "***".to_string()
+            } else {
+                v.clone()
+            };
+            (k.clone(), safe_v)
+        })
+        .collect()
+}
+
+fn project_os_command_set(set: &domain::OSCommandSet) -> Option<Value> {
+    if set.is_empty() && set.env.is_empty() {
+        return None;
+    }
+    let mut obj = Map::new();
+    insert_clipped(&mut obj, "default", &set.default, 2000);
+    insert_clipped(&mut obj, "windows", &set.windows, 2000);
+    insert_clipped(&mut obj, "linux", &set.linux, 2000);
+    insert_non_empty(&mut obj, "default_shell", &set.default_shell);
+    insert_non_empty(&mut obj, "windows_shell", &set.windows_shell);
+    insert_non_empty(&mut obj, "linux_shell", &set.linux_shell);
+    if !set.env.is_empty() {
+        obj.insert("env".into(), json!(sanitize_env_map(&set.env)));
+    }
+    Some(Value::Object(obj))
+}
+
+fn project_execution_spec(spec: &domain::ExecutionSpec) -> Value {
+    let mut obj = Map::new();
+    insert_non_empty(&mut obj, "shell", &spec.shell);
+    insert_non_empty(&mut obj, "workdir", &spec.workdir);
+    insert_non_empty(&mut obj, "batch_mode", &spec.batch_mode);
+    insert_non_empty(&mut obj, "shard_artifact_kind", &spec.shard_artifact_kind);
+    if !spec.env.is_empty() {
+        obj.insert("env".into(), json!(sanitize_env_map(&spec.env)));
+    }
+    if let Some(v) = project_os_command_set(&spec.setup) {
+        obj.insert("setup".into(), v);
+    }
+    if let Some(v) = project_os_command_set(&spec.teardown) {
+        obj.insert("teardown".into(), v);
+    }
+    let mut cmds = Map::new();
+    if let Some(v) = project_os_command_set(&spec.commands.collect) {
+        cmds.insert("collect".into(), v);
+    }
+    if let Some(v) = project_os_command_set(&spec.commands.run) {
+        cmds.insert("run".into(), v);
+    }
+    if let Some(v) = project_os_command_set(&spec.commands.aggregate) {
+        cmds.insert("aggregate".into(), v);
+    }
+    if let Some(v) = project_os_command_set(&spec.commands.master) {
+        cmds.insert("master".into(), v);
+    }
+    if let Some(v) = project_os_command_set(&spec.commands.worker) {
+        cmds.insert("worker".into(), v);
+    }
+    if !cmds.is_empty() {
+        obj.insert("commands".into(), Value::Object(cmds));
+    }
+    Value::Object(obj)
+}
+
+fn template_os_matches(template_os: &str, target_os: &str) -> bool {
+    let a = template_os.trim().to_ascii_lowercase();
+    let b = target_os.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    if a == b || a.contains(&b) || b.contains(&a) {
+        return true;
+    }
+    if b == "windows" && a.starts_with("win") {
+        return true;
+    }
+    if b == "linux" && !a.starts_with("win") {
+        return true;
+    }
+    false
+}
+
+fn project_machine_brief(m: &domain::Machine) -> Value {
+    let mut obj = Map::new();
+    obj.insert("machine_code".into(), json!(m.machine_code));
+    let display = m.display_name();
+    if !display.is_empty() && display != m.machine_code {
+        obj.insert("name".into(), json!(display));
+    }
+    insert_non_empty(&mut obj, "os_type", &m.os_type);
+    obj.insert("agent_status".into(), json!(m.agent_status));
+    obj.insert("execution_status".into(), json!(m.execution_status));
+    insert_non_empty(&mut obj, "hci_power_state", &m.hci_power_state);
+    if m.hci_is_cloned {
+        obj.insert("hci_is_cloned".into(), json!(true));
+    }
+    insert_non_empty(&mut obj, "hci_template_id", &m.hci_template_id);
+    Value::Object(obj)
+}
+
+fn build_framework_execution_context(
+    fw: &domain::Framework,
+    proj: Option<&domain::Project>,
+    task: &domain::Task,
+    candidate_os_types: &[String],
+    workspace_subdir: &str,
+) -> Value {
+    let fallback_proj = domain::Project {
+        id: task.project_id.clone(),
+        framework_name: task.framework_name.clone(),
+        ..Default::default()
+    };
+    let effective_proj = proj.unwrap_or(&fallback_proj);
+    let merged_spec = fw
+        .execution_spec
+        .merge_with(&effective_proj.execution_spec_override);
+
+    let mut os_list: Vec<String> = Vec::new();
+    let mut seen_os = HashSet::new();
+    for raw in candidate_os_types {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !norm.is_empty() && seen_os.insert(norm.clone()) {
+            os_list.push(norm);
+        }
+    }
+    if os_list.is_empty() {
+        if !merged_spec.commands.run.windows.trim().is_empty()
+            || !merged_spec.commands.run.default.trim().is_empty()
+        {
+            os_list.push("windows".to_string());
+        }
+        if !merged_spec.commands.run.linux.trim().is_empty()
+            || (os_list.is_empty() && !merged_spec.commands.run.default.trim().is_empty())
+        {
+            os_list.push("linux".to_string());
+        }
+    }
+
+    let rendered_task_setup = render_command_template(
+        &task.setup_script,
+        &task.params,
+        &task.retry_targets,
+        &task.branch,
+    );
+    let rendered_task_teardown = render_command_template(
+        &task.teardown_script,
+        &task.params,
+        &task.retry_targets,
+        &task.branch,
+    );
+
+    let mut resolved_commands = Vec::new();
+    for os in &os_list {
+        if let Ok(rc) = resolve_execution_commands_with_extra(
+            fw,
+            effective_proj,
+            "run",
+            os,
+            &task.params,
+            &task.retry_targets,
+            &task.branch,
+            &task.extra_cli_args,
+        ) {
+            let mut item = Map::new();
+            item.insert("os_type".into(), json!(os));
+            item.insert("workdir".into(), json!(rc.workdir));
+            item.insert("shell".into(), json!(rc.shell));
+            insert_non_empty(&mut item, "run_shell", &rc.run_shell);
+            insert_clipped(&mut item, "run_command", &rc.run_command, 2000);
+            insert_clipped(&mut item, "run_cli_args", &rc.run_cli_args, 1000);
+            insert_clipped(&mut item, "collect_command", &rc.collect_command, 1500);
+            let eff_setup = if !rendered_task_setup.trim().is_empty() {
+                rendered_task_setup.as_str()
+            } else {
+                rc.setup_command.as_str()
+            };
+            insert_clipped(&mut item, "setup_command", eff_setup, 1500);
+            let eff_teardown = if !rendered_task_teardown.trim().is_empty() {
+                rendered_task_teardown.as_str()
+            } else {
+                rc.teardown_command.as_str()
+            };
+            insert_clipped(&mut item, "teardown_command", eff_teardown, 1500);
+            if !rc.env.is_empty() {
+                item.insert("env".into(), json!(sanitize_env_map(&rc.env)));
+            }
+            if !rc.run_env.is_empty() {
+                item.insert("run_env".into(), json!(sanitize_env_map(&rc.run_env)));
+            }
+            resolved_commands.push(Value::Object(item));
+        }
+    }
+
+    let mut out = Map::new();
+    out.insert("framework_name".into(), json!(fw.name));
+    insert_non_empty(&mut out, "display_name", &fw.display_name);
+    let workdir = if merged_spec.workdir.trim().is_empty() {
+        "."
+    } else {
+        merged_spec.workdir.trim()
+    };
+    out.insert("workdir".into(), json!(workdir));
+    insert_non_empty(&mut out, "shell", &merged_spec.shell);
+    insert_non_empty(&mut out, "batch_mode", &merged_spec.batch_mode);
+    out.insert("capabilities".into(), json!(fw.capabilities));
+
+    if !fw.retry_config.target_param.trim().is_empty()
+        || !fw.retry_config.clear_params.is_empty()
+        || !fw.retry_config.override_params.is_empty()
+    {
+        out.insert("retry_config".into(), json!(fw.retry_config));
+    }
+
+    let spec_view = project_execution_spec(&merged_spec);
+    if let Some(cmds) = spec_view.get("commands") {
+        out.insert("command_templates".into(), cmds.clone());
+    }
+    if !resolved_commands.is_empty() {
+        out.insert("resolved_commands".into(), json!(resolved_commands));
+    }
+
+    let target_param_hint = if !fw.retry_config.target_param.trim().is_empty() {
+        format!(
+            "单用例/指定用例复现优先使用框架参数 `{}`（或框架自身用例筛选参数）",
+            fw.retry_config.target_param.trim()
+        )
+    } else {
+        "单用例复现请基于 `resolved_commands[].run_command` 结合框架自身的用例筛选参数执行"
+            .to_string()
+    };
+    let subdir_note = if !workspace_subdir.is_empty() {
+        format!(
+            "测试机项目工作目录位于 PZAgent workspace 下的 `{workspace_subdir}`（子目录 workdir=`{workdir}`）"
+        )
+    } else {
+        format!("项目相对工作目录 workdir=`{workdir}`")
+    };
+    out.insert(
+        "reproduce_hint".into(),
+        json!(format!(
+            "{subdir_note}；复现与排查用例时请严格使用 `resolved_commands[].run_command`（配合对应 `run_shell`、`env`/`run_env` 与任务参数），{target_param_hint}。"
+        )),
+    );
+    Value::Object(out)
+}
+
+async fn enrich_task_detail_context(deps: &Deps, task: &domain::Task, detail: &mut Value) {
+    let Some(obj) = detail.as_object_mut() else {
+        return;
+    };
+    let Some(bridge) = deps.bridge.as_ref() else {
+        return;
+    };
+
+    let proj_opt = if !task.project_id.trim().is_empty() {
+        bridge.get_project(&task.project_id).await.ok()
+    } else {
+        None
+    };
+
+    let workspace_subdir = proj_opt
+        .as_ref()
+        .map(|p| sanitize_project_workspace_subdir(&p.name))
+        .unwrap_or_default();
+
+    if let Some(ref p) = proj_opt {
+        let mut po = Map::new();
+        po.insert("id".into(), json!(p.id));
+        po.insert("name".into(), json!(p.name));
+        insert_non_empty(&mut po, "repository", &p.repository);
+        insert_non_empty(&mut po, "framework_name", &p.framework_name);
+        po.insert("support_distributed".into(), json!(p.support_distributed));
+        po.insert("workspace_subdir".into(), json!(workspace_subdir));
+        po.insert("machine_count".into(), json!(p.machine_codes.len()));
+        if !p.machine_codes.is_empty() {
+            let sample: Vec<&str> = p.machine_codes.iter().take(20).map(String::as_str).collect();
+            po.insert("machine_codes".into(), json!(sample));
+            if p.machine_codes.len() > 20 {
+                po.insert("machine_codes_truncated".into(), json!(true));
+            }
+        }
+        obj.insert("project".into(), Value::Object(po));
+    }
+
+    let allocations = bridge
+        .list_allocations_by_task(&task.id)
+        .await
+        .unwrap_or_default();
+    let all_machines = bridge.list_machines().await.unwrap_or_default();
+    let machine_by_code: HashMap<&str, &domain::Machine> = all_machines
+        .iter()
+        .map(|m| (m.machine_code.as_str(), m))
+        .collect();
+
+    let mut candidate_os_types: Vec<String> = Vec::new();
+    let mut used_template_ids: HashSet<String> = HashSet::new();
+
+    if !allocations.is_empty() {
+        let mut alloc_items = Vec::with_capacity(allocations.len().min(30));
+        for a in allocations.iter().take(30) {
+            let mut ao = Map::new();
+            ao.insert("allocation_id".into(), json!(a.id));
+            ao.insert("machine_code".into(), json!(a.machine_code));
+            ao.insert("role".into(), json!(a.role));
+            ao.insert("status".into(), json!(a.status));
+            if a.batches_completed > 0 {
+                ao.insert("batches_completed".into(), json!(a.batches_completed));
+            }
+            insert_clipped(&mut ao, "failure_reason", &a.failure_reason, 300);
+            if let Some(m) = machine_by_code.get(a.machine_code.as_str()) {
+                let display = m.display_name();
+                if !display.is_empty() && display != m.machine_code {
+                    ao.insert("machine_name".into(), json!(display));
+                }
+                insert_non_empty(&mut ao, "os_type", &m.os_type);
+                ao.insert("agent_status".into(), json!(m.agent_status));
+                ao.insert("execution_status".into(), json!(m.execution_status));
+                insert_non_empty(&mut ao, "hci_power_state", &m.hci_power_state);
+                if m.hci_is_cloned {
+                    ao.insert("hci_is_cloned".into(), json!(true));
+                }
+                if !m.hci_template_id.trim().is_empty() {
+                    ao.insert("hci_template_id".into(), json!(m.hci_template_id));
+                    used_template_ids.insert(m.hci_template_id.clone());
+                }
+                if !m.os_type.trim().is_empty() {
+                    candidate_os_types.push(m.os_type.clone());
+                }
+            }
+            alloc_items.push(Value::Object(ao));
+        }
+        obj.insert("allocations".into(), json!(alloc_items));
+        if allocations.len() > 30 {
+            obj.insert("allocations_total".into(), json!(allocations.len()));
+        }
+    }
+
+    // 匹配该任务对应的超融合机器模板（涵盖本次任务动态克隆模板 + 绑定到该项目/目标系统的机器模板）
+    if let Some(ref hci) = deps.hci {
+        if let Ok(clone_ops) = hci.list_clone_operations_by_task(&task.id).await {
+            for op in clone_ops {
+                if !op.template_id.trim().is_empty() {
+                    used_template_ids.insert(op.template_id);
+                }
+            }
+        }
+        if let Ok(all_templates) = hci.list_all_vm_templates().await {
+            let cluster_names: HashMap<String, String> = hci
+                .list_clusters()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c.id, c.name))
+                .collect();
+
+            let mut matched_templates = Vec::new();
+            for tpl in &all_templates {
+                let explicitly_used = used_template_ids.contains(&tpl.id);
+                let project_match = tpl.project_ids.is_empty()
+                    || (!task.project_id.is_empty()
+                        && tpl.project_ids.iter().any(|pid| pid == &task.project_id));
+                let os_match = task.target_os_types.is_empty()
+                    || task
+                        .target_os_types
+                        .iter()
+                        .any(|tos| template_os_matches(&tpl.os_type, tos));
+
+                if !explicitly_used && !(tpl.enabled && project_match && os_match) {
+                    continue;
+                }
+
+                if !tpl.os_type.trim().is_empty() {
+                    candidate_os_types.push(tpl.os_type.clone());
+                }
+
+                let mut to = Map::new();
+                to.insert("id".into(), json!(tpl.id));
+                to.insert("name".into(), json!(tpl.name));
+                to.insert("cluster_id".into(), json!(tpl.cluster_id));
+                if let Some(cname) = cluster_names.get(&tpl.cluster_id) {
+                    insert_non_empty(&mut to, "cluster_name", cname);
+                }
+                insert_non_empty(&mut to, "os_type", &tpl.os_type);
+                to.insert("enabled".into(), json!(tpl.enabled));
+                to.insert("auto_scale_enabled".into(), json!(tpl.auto_scale_enabled));
+                insert_non_empty(&mut to, "clone_type", &tpl.clone_type);
+                insert_non_empty(&mut to, "reclaim_mode", &tpl.reclaim_mode);
+                insert_non_empty(&mut to, "source_vm_id", &tpl.source_vm_id);
+                insert_non_empty(&mut to, "source_vm_name", &tpl.source_vm_name);
+                insert_non_empty(&mut to, "source_snapshot_name", &tpl.source_snapshot_name);
+                insert_clipped(&mut to, "description", &tpl.description, 200);
+                if explicitly_used {
+                    to.insert("used_by_task".into(), json!(true));
+                }
+
+                if let Some(src_m) = all_machines.iter().find(|m| {
+                    !tpl.source_vm_id.is_empty()
+                        && m.hci_cluster_id == tpl.cluster_id
+                        && m.hci_vm_id == tpl.source_vm_id
+                }) {
+                    to.insert("source_machine".into(), project_machine_brief(src_m));
+                }
+
+                let mut cloned: Vec<&domain::Machine> = all_machines
+                    .iter()
+                    .filter(|m| m.hci_is_cloned && m.hci_template_id == tpl.id)
+                    .collect();
+                cloned.sort_by_key(|m| {
+                    let online_rank = if m.agent_status == "online" { 0 } else { 1 };
+                    let idle_rank = if m.execution_status == "idle" { 0 } else { 1 };
+                    (online_rank, idle_rank, m.machine_code.as_str())
+                });
+                if !cloned.is_empty() {
+                    to.insert("cloned_machine_count".into(), json!(cloned.len()));
+                    let sample: Vec<Value> = cloned
+                        .iter()
+                        .take(10)
+                        .map(|m| project_machine_brief(m))
+                        .collect();
+                    to.insert("cloned_machines".into(), json!(sample));
+                }
+                matched_templates.push(Value::Object(to));
+            }
+            if !matched_templates.is_empty() {
+                obj.insert("machine_templates".into(), json!(matched_templates));
+            }
+        }
+    }
+
+    for tos in &task.target_os_types {
+        if !tos.trim().is_empty() {
+            candidate_os_types.push(tos.clone());
+        }
+    }
+
+    if let Some(ref fws) = deps.frameworks {
+        if !task.framework_name.trim().is_empty() {
+            if let Ok(fw) = fws.get(&task.framework_name).await {
+                let fw_ctx = build_framework_execution_context(
+                    &fw,
+                    proj_opt.as_ref(),
+                    task,
+                    &candidate_os_types,
+                    &workspace_subdir,
+                );
+                obj.insert("framework_execution".into(), fw_ctx);
+            }
+        }
+    }
+}
+
 struct ExecutionGetCmd(Deps);
 #[async_trait]
 impl Command for ExecutionGetCmd {
@@ -487,9 +975,9 @@ impl Command for ExecutionGetCmd {
             "execution.get",
             "execution",
             "查看任务详情",
-            "获取单个测试任务的状态、统计计数、框架能力快照和报告链接（默认精简长脚本与大批次重跑目标列表）",
+            "获取单个测试任务的状态、统计计数、关联项目与机器分配、对应超融合机器模板（含源模板机与克隆机）、以及该任务合并后的框架实际运行命令与复现指引",
             "/api/v1/tasks/{task_id}",
-            &["任务详情", "查看任务", "task detail"],
+            &["任务详情", "查看任务", "机器模板", "框架运行命令", "复现", "task detail"],
             json!({
                 "task_id": { "type": "string" },
                 "include_scripts": { "type": "boolean", "default": false, "description": "是否返回任务前后置脚本与模板预执行输出" },
@@ -514,11 +1002,9 @@ impl Command for ExecutionGetCmd {
             .map_err(|e| map_service_error(e, "任务不存在", ""))?;
         let include_scripts = bool_val(p, "include_scripts", false);
         let include_retry_targets = bool_val(p, "include_retry_targets", false);
-        Ok(ok_data(project_task_detail(
-            &t,
-            include_scripts,
-            include_retry_targets,
-        )))
+        let mut detail = project_task_detail(&t, include_scripts, include_retry_targets);
+        enrich_task_detail_context(&self.0, &t, &mut detail).await;
+        Ok(ok_data(detail))
     }
 }
 
@@ -1149,6 +1635,99 @@ impl Command for FrameworkListCmd {
             "has_more": has_more,
             "items": projected,
         })))
+    }
+}
+
+struct FrameworkGetCmd(Deps);
+#[async_trait]
+impl Command for FrameworkGetCmd {
+    fn meta(&self) -> Meta {
+        read_meta(
+            "framework.get",
+            "framework",
+            "查看测试框架执行配方",
+            "获取指定测试框架的完整执行命令配方（run/collect/setup/teardown/workdir/shell/env）、重跑参数配置与参数列表；传 project_id 时自动合并该项目的执行配方覆写",
+            "/api/v1/frameworks/{name}",
+            &["框架详情", "框架命令", "运行命令", "framework detail", "execution_spec"],
+            json!({
+                "name": { "type": "string", "description": "测试框架名称（如 pytest / markrunner）" },
+                "project_id": { "type": "string", "description": "可选：若提供项目 ID，将自动合并该项目对框架执行配方的覆写" }
+            }),
+            &["name"],
+        )
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
+        require_fields(p, "缺少必填查询参数", &[("name", "请填写框架名称 name")])
+    }
+
+    async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
+        let fw_name = str_val(p, "name");
+        let fw = self
+            .0
+            .frameworks
+            .as_ref()
+            .unwrap()
+            .get(&fw_name)
+            .await
+            .map_err(|e| map_service_error(e, "测试框架不存在", ""))?;
+        let project_id = str_val(p, "project_id");
+        let proj_opt = if !project_id.is_empty() {
+            if let Some(ref bridge) = self.0.bridge {
+                bridge.get_project(&project_id).await.ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let merged_spec = match proj_opt.as_ref() {
+            Some(proj) => fw.execution_spec.merge_with(&proj.execution_spec_override),
+            None => fw.execution_spec.clone(),
+        };
+
+        let mut obj = Map::new();
+        obj.insert("name".into(), json!(fw.name));
+        obj.insert("display_name".into(), json!(fw.display_name));
+        insert_clipped(&mut obj, "description", &fw.description, 500);
+        obj.insert("is_active".into(), json!(fw.is_active));
+        obj.insert("capabilities".into(), json!(fw.capabilities));
+        obj.insert("execution_spec".into(), project_execution_spec(&merged_spec));
+        if !fw.retry_config.target_param.trim().is_empty()
+            || !fw.retry_config.clear_params.is_empty()
+            || !fw.retry_config.override_params.is_empty()
+        {
+            obj.insert("retry_config".into(), json!(fw.retry_config));
+        }
+        if let Some(ref proj) = proj_opt {
+            obj.insert(
+                "merged_project".into(),
+                json!({
+                    "id": proj.id,
+                    "name": proj.name,
+                    "workspace_subdir": sanitize_project_workspace_subdir(&proj.name),
+                }),
+            );
+        }
+        if !fw.params.is_empty() {
+            let params: Vec<Value> = fw
+                .params
+                .iter()
+                .map(|param| {
+                    json!({
+                        "key": param.key,
+                        "label": param.label,
+                        "field_type": param.field_type,
+                        "required": param.required,
+                        "apply_stage": param.apply_stage,
+                        "default_value": param.default_value,
+                        "description": param.description,
+                    })
+                })
+                .collect();
+            obj.insert("params".into(), json!(params));
+        }
+        Ok(ok_data(Value::Object(obj)))
     }
 }
 
@@ -1920,7 +2499,10 @@ pub fn read_commands(deps: &Deps) -> Vec<Arc<dyn Command>> {
         ]);
     }
     if deps.frameworks.is_some() {
-        cmds.push(Arc::new(FrameworkListCmd(deps.clone())));
+        cmds.extend([
+            Arc::new(FrameworkListCmd(deps.clone())) as Arc<dyn Command>,
+            Arc::new(FrameworkGetCmd(deps.clone())),
+        ]);
     }
     if deps.templates.is_some() {
         cmds.extend([
@@ -1941,4 +2523,205 @@ pub fn read_commands(deps: &Deps) -> Vec<Arc<dyn Command>> {
         ]);
     }
     cmds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::{BridgeService, FrameworkService, HCIService, TokenService};
+    use crate::store::memory::MemoryStore;
+    use crate::store::Store;
+
+    #[tokio::test]
+    async fn execution_get_includes_machine_templates_and_resolved_framework_commands() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let tokens = Arc::new(TokenService::new(Arc::clone(&store)));
+        let bridge = Arc::new(BridgeService::new(Arc::clone(&store), tokens));
+        let frameworks = Arc::new(FrameworkService::new(Arc::clone(&store)));
+        let hci = Arc::new(HCIService::new(
+            Arc::clone(&store),
+            "test-secret",
+            None,
+            Duration::from_secs(60),
+        ));
+
+        let mut fw = domain::Framework {
+            name: "markrunner".into(),
+            display_name: "MarkRunner".into(),
+            is_active: true,
+            capabilities: domain::FrameworkCapabilities {
+                case_results: true,
+                case_retry: true,
+                ..Default::default()
+            },
+            execution_spec: domain::ExecutionSpec {
+                shell: "powershell".into(),
+                workdir: "tests".into(),
+                env: BTreeMap::from([
+                    ("APP_ENV".into(), "staging".into()),
+                    ("API_TOKEN".into(), "top-secret".into()),
+                ]),
+                commands: domain::StageCommands {
+                    run: domain::OSCommandSet {
+                        windows: "markrunner run {{cli_args}}".into(),
+                        windows_shell: "powershell".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            retry_config: domain::RetryConfig {
+                target_param: "--cases".into(),
+                ..Default::default()
+            },
+            params: vec![domain::ParamSpec {
+                key: "-e".into(),
+                label: "环境".into(),
+                field_type: "string".into(),
+                apply_stage: "run".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fw = store.create_framework(fw).await.unwrap();
+
+        let proj = store
+            .create_project(domain::Project {
+                id: "proj-1".into(),
+                name: "Demo Suite".into(),
+                repository: "https://git.local/demo.git".into(),
+                framework_name: fw.name.clone(),
+                machine_codes: vec!["win10-clone-1".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let cluster = store
+            .create_hci_cluster(domain::HCICluster {
+                id: "cluster-1".into(),
+                name: "SCP-A".into(),
+                provider_type: "mock".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let tpl = store
+            .create_hci_vm_template(domain::HCIVmTemplate {
+                id: "tpl-win10".into(),
+                cluster_id: cluster.id.clone(),
+                name: "Win10-Base-Tpl".into(),
+                os_type: "win10".into(),
+                source_vm_id: "vm-src-1".into(),
+                source_vm_name: "win10-tpl-vm".into(),
+                project_ids: vec![proj.id.clone()],
+                enabled: true,
+                auto_scale_enabled: true,
+                clone_type: "link".into(),
+                reclaim_mode: "delete_after_idle".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        store
+            .upsert_machine(domain::Machine {
+                machine_code: "win10-src".into(),
+                name: "Win10 源模板机".into(),
+                os_type: "win10".into(),
+                agent_status: "offline".into(),
+                execution_status: "idle".into(),
+                hci_cluster_id: cluster.id.clone(),
+                hci_vm_id: "vm-src-1".into(),
+                hci_power_state: "stopped".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_machine(domain::Machine {
+                machine_code: "win10-clone-1".into(),
+                name: "Win10 克隆机 01".into(),
+                os_type: "win10".into(),
+                agent_status: "online".into(),
+                execution_status: "idle".into(),
+                hci_cluster_id: cluster.id.clone(),
+                hci_vm_id: "vm-clone-1".into(),
+                hci_template_id: tpl.id.clone(),
+                hci_is_cloned: true,
+                hci_power_state: "running".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let task = store
+            .create_task(domain::Task {
+                id: "task-1".into(),
+                name: "回归任务".into(),
+                project_id: proj.id.clone(),
+                framework_name: fw.name.clone(),
+                status: "completed".into(),
+                result: "failed".into(),
+                target_os_types: vec!["win10".into()],
+                branch: "main".into(),
+                params: BTreeMap::from([("-e".into(), json!("qa"))]),
+                extra_cli_args: "--reruns 2".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        store
+            .create_allocation(domain::Allocation {
+                id: "alloc-1".into(),
+                task_id: task.id.clone(),
+                machine_code: "win10-clone-1".into(),
+                role: "worker".into(),
+                status: "released".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let deps = Deps {
+            frameworks: Some(frameworks),
+            bridge: Some(bridge),
+            hci: Some(hci),
+            ..Default::default()
+        };
+
+        let cmd = ExecutionGetCmd(deps.clone());
+        let mut p = JsonMap::new();
+        p.insert("task_id".into(), json!("task-1"));
+        let res = cmd.execute(&CommandContext::default(), &p).await.unwrap();
+        let data = res.data.unwrap();
+
+        assert_eq!(data["project"]["workspace_subdir"], "Demo Suite");
+        assert_eq!(data["allocations"][0]["machine_code"], "win10-clone-1");
+        assert_eq!(data["machine_templates"][0]["id"], "tpl-win10");
+        assert_eq!(data["machine_templates"][0]["source_machine"]["machine_code"], "win10-src");
+        assert_eq!(data["machine_templates"][0]["cloned_machines"][0]["machine_code"], "win10-clone-1");
+        assert_eq!(data["framework_execution"]["retry_config"]["target_param"], "--cases");
+        let run_cmd = data["framework_execution"]["resolved_commands"][0]["run_command"]
+            .as_str()
+            .unwrap();
+        assert!(run_cmd.contains("markrunner run"), "run_cmd={run_cmd}");
+        assert!(run_cmd.contains("-e"), "run_cmd={run_cmd}");
+        assert!(run_cmd.contains("--reruns 2"), "run_cmd={run_cmd}");
+        assert_eq!(data["framework_execution"]["resolved_commands"][0]["env"]["API_TOKEN"], "***");
+        assert_eq!(data["framework_execution"]["resolved_commands"][0]["env"]["APP_ENV"], "staging");
+
+        let fw_cmd = FrameworkGetCmd(deps);
+        let mut fp = JsonMap::new();
+        fp.insert("name".into(), json!("markrunner"));
+        fp.insert("project_id".into(), json!("proj-1"));
+        let fres = fw_cmd.execute(&CommandContext::default(), &fp).await.unwrap();
+        let fdata = fres.data.unwrap();
+        assert_eq!(fdata["execution_spec"]["commands"]["run"]["windows"], "markrunner run {{cli_args}}");
+        assert_eq!(fdata["merged_project"]["workspace_subdir"], "Demo Suite");
+    }
 }
