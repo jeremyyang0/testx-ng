@@ -637,6 +637,14 @@ impl ActionAuditService {
                 other => CommandError::new(500, other.to_string()),
             })?;
 
+        let exec_cctx = if cctx.session_id.trim().is_empty() && !audit.session_id.trim().is_empty() {
+            let mut copy = cctx.clone();
+            copy.session_id = audit.session_id.trim().to_string();
+            copy
+        } else {
+            cctx.clone()
+        };
+
         match audit.kind.as_str() {
             "single" => {
                 let submit_vals = req.values.clone().unwrap_or_else(|| {
@@ -649,7 +657,7 @@ impl ActionAuditService {
                 });
                 match self
                     .bus
-                    .submit_form(&audit.command_id, &submit_vals, cctx)
+                    .submit_form(&audit.command_id, &submit_vals, &exec_cctx)
                     .await
                 {
                     Ok((res, cleaned)) => {
@@ -813,7 +821,7 @@ impl ActionAuditService {
 
                     match self
                         .bus
-                        .submit_form(&entry.command_id, &entry.submit_values, cctx)
+                        .submit_form(&entry.command_id, &entry.submit_values, &exec_cctx)
                         .await
                     {
                         Ok((res, _)) => {

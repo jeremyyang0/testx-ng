@@ -3352,11 +3352,12 @@ impl Command for MachineDiagnosticAcquireCmd {
         Meta {
             id: "machine.diagnostic_acquire".into(),
             domain: "machine".into(),
-            label: "获取并锁定 AI 排障专用测试机".into(),
-            summary: "AI 排查任务问题前调用：若目标任务对应机器仍在线且空闲，自动锁定并置入维护模式；若对应机器已销毁/离线或忙碌且允许克隆，则按任务/任务模板对应的超融合模板机自动克隆 1 台限时排障机（不受模板克隆数上限限制，仍严格受超融合资源墙限制，超时自动强制销毁，上线后自动进维护模式）".into(),
+            label: "获取并占用 AI 排障专用测试机".into(),
+            summary: "AI 排查任务问题前调用：优先复用原任务可用机器或已释放占用的温热排障克隆机（复用后自动取消其回收倒计时并绑定本 AI 会话占用）；若均不可用或正被其他 AI 会话占用且允许克隆，则按任务/任务模板对应的超融合模板机自动克隆 1 台排障机（不受模板克隆数上限限制，仍严格受超融合资源墙限制；占用期间不触发销毁，仅在 AI 释放占用后才开始回收倒计时）".into(),
             keywords: [
                 "排障机",
                 "锁定机器",
+                "占用排障机",
                 "诊断克隆",
                 "临时克隆",
                 "维护模式",
@@ -3369,8 +3370,8 @@ impl Command for MachineDiagnosticAcquireCmd {
             mode: MODE_WRITE.into(),
             danger: true,
             permission: Permission::new("POST", "/api/v1/machines/{machine_code}/debug/commands"),
-            form_title: "获取并锁定 AI 排障专用测试机".into(),
-            submit_label: "确认获取".into(),
+            form_title: "获取并占用 AI 排障专用测试机".into(),
+            submit_label: "确认占用".into(),
             ..Default::default()
         }
     }
@@ -3378,13 +3379,14 @@ impl Command for MachineDiagnosticAcquireCmd {
     async fn fields(&self, _cctx: &CommandContext, _v: &JsonMap) -> CmdResult<Vec<FormField>> {
         Ok(vec![
             f_text("task_id", "关联任务 ID（可选，自动识别原机器与对应模板）", "排障目标", false, None, 128, ""),
-            f_text("machine_code", "指定机器码（可选，优先复用该机进入维护模式）", "排障目标", false, None, 128, ""),
+            f_text("machine_code", "指定机器码（可选，优先复用该机）", "排障目标", false, None, 128, ""),
             f_text("task_template_id", "关联任务模板 ID（可选）", "排障目标", false, None, 128, ""),
             f_text("vm_template_id", "指定超融合克隆模板 ID（可选，留空自动推断）", "克隆策略", false, None, 128, ""),
-            f_switch("allow_clone", "目标机不在/离线时按模板自动克隆排障机", "克隆策略", true, ""),
+            f_text("session_id", "占用该机的 AI 会话 ID（可选，留空自动读取当前 AI 会话）", "排障目标", false, None, 128, ""),
+            f_switch("allow_clone", "无可用现有/温热排障机时按模板自动克隆", "克隆策略", true, ""),
             f_num(
                 "ttl_minutes",
-                "克隆机强制自动销毁时限（分钟，10~240，默认 60）",
+                "释放占用后的克隆机回收倒计时（分钟，10~240，默认 60；占用期间不倒计时）",
                 "克隆策略",
                 false,
                 Some(json!(AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES)),
@@ -3427,7 +3429,7 @@ impl Command for MachineDiagnosticAcquireCmd {
             items: Vec::new(),
             refs: JsonMap::new(),
             notices: vec![
-                "若原机器仍在且可用，将自动置入维护模式；若已销毁或离线，将按模板克隆限时排障机（不受模板上限影响，受超融合资源墙限制，到期自动强制销毁）。".to_string(),
+                "优先复用未被其他 AI 会话占用的原机或已释放占用的温热克隆机；若均不可用则按模板克隆排障机（不受模板上限影响，受超融合资源墙限制）。排查完只需释放 AI 会话占用，克隆机自释放占用时刻起倒计时回收。".to_string(),
             ],
         };
         let tid = str_val(v, "task_id");
@@ -3453,8 +3455,8 @@ impl Command for MachineDiagnosticAcquireCmd {
             AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES,
         );
         ti.items.push(SummaryItem {
-            label: "克隆最长存活".into(),
-            value: json!(format!("{ttl} 分钟（超期强制销毁）")),
+            label: "释放后回收时长".into(),
+            value: json!(format!("释放占用后闲置 {ttl} 分钟自动销毁")),
         });
         Ok(ti)
     }
@@ -3477,13 +3479,23 @@ impl Command for MachineDiagnosticAcquireCmd {
             AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES,
         );
         let wait_ready_secs = clamp_int(int_val(p, "wait_ready_seconds", 300), 0, 900, 300) as u64;
+        let caller_session_id = {
+            let from_param = str_val(p, "session_id");
+            if !from_param.is_empty() {
+                from_param
+            } else if !cctx.session_id.trim().is_empty() {
+                cctx.session_id.trim().to_string()
+            } else {
+                format!("user:{}", cctx.operator_name())
+            }
+        };
         let reason = {
             let r = str_val(p, "reason");
             if r.is_empty() {
                 if !tid.is_empty() {
-                    format!("AI 排查任务 {tid} 占用维护模式")
+                    format!("AI 会话 {caller_session_id} 排查任务 {tid} 占用维护模式")
                 } else {
-                    "AI 排查问题占用维护模式".to_string()
+                    format!("AI 会话 {caller_session_id} 排查问题占用维护模式")
                 }
             } else {
                 r
@@ -3530,8 +3542,40 @@ impl Command for MachineDiagnosticAcquireCmd {
             .map(|t| (t.cluster_id.clone(), t.source_vm_id.clone()))
             .collect();
 
-        // 1) 收集候选现有机器：显式 machine_code > 任务历史 allocations > 任务模板 preferred_machine_code
+        let all_machines = bridge.list_machines().await.unwrap_or_default();
+        let machine_by_code: std::collections::HashMap<&str, &domain::Machine> = all_machines
+            .iter()
+            .map(|m| (m.machine_code.as_str(), m))
+            .collect();
+
+        // 预先推断目标超融合模板 ID（既用于复用同一模板已释放的温热克隆机，也用于必要时新克隆）
+        let target_project_id = task_opt
+            .as_ref()
+            .map(|t| t.project_id.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| task_tpl_opt.as_ref().map(|tt| tt.project_id.clone()))
+            .unwrap_or_default();
+        let target_os_types: Vec<String> = task_opt
+            .as_ref()
+            .filter(|t| !t.target_os_types.is_empty())
+            .map(|t| t.target_os_types.clone())
+            .or_else(|| task_tpl_opt.as_ref().map(|tt| tt.target_os_types.clone()))
+            .unwrap_or_default();
+
+        let mut inferred_vm_tpl_id = explicit_vm_tpl_id.clone();
+        if inferred_vm_tpl_id.is_empty() && !tid.is_empty() {
+            if let Some(ref hci) = self.0.hci {
+                if let Ok(ops) = hci.list_clone_operations_by_task(&tid).await {
+                    if let Some(op) = ops.into_iter().find(|o| !o.template_id.trim().is_empty()) {
+                        inferred_vm_tpl_id = op.template_id;
+                    }
+                }
+            }
+        }
+
+        // 1) 收集候选现有机器：显式 machine_code > 任务历史 allocations > 同模板/同项目温热待回收 AI 克隆机 > 任务模板 preferred_machine_code
         let mut candidate_codes: Vec<String> = Vec::new();
+        let mut alloc_codes: Vec<String> = Vec::new();
         if !explicit_mc.is_empty() {
             candidate_codes.push(explicit_mc.clone());
         } else {
@@ -3539,13 +3583,94 @@ impl Command for MachineDiagnosticAcquireCmd {
                 if let Ok(allocs) = bridge.list_allocations_by_task(&tid).await {
                     for a in allocs {
                         if !a.machine_code.trim().is_empty()
-                            && !candidate_codes.contains(&a.machine_code)
+                            && !alloc_codes.contains(&a.machine_code)
                         {
-                            candidate_codes.push(a.machine_code);
+                            if inferred_vm_tpl_id.is_empty() {
+                                if let Some(m) = machine_by_code.get(a.machine_code.as_str()) {
+                                    if !m.hci_template_id.trim().is_empty() {
+                                        inferred_vm_tpl_id = m.hci_template_id.clone();
+                                    }
+                                }
+                            }
+                            alloc_codes.push(a.machine_code);
                         }
                     }
                 }
             }
+            if inferred_vm_tpl_id.is_empty() {
+                let pick = all_vm_templates
+                    .iter()
+                    .filter(|t| t.enabled)
+                    .find(|t| {
+                        let proj_ok = !target_project_id.is_empty()
+                            && t.project_ids.iter().any(|p| p == &target_project_id);
+                        let os_ok = target_os_types.is_empty()
+                            || target_os_types
+                                .iter()
+                                .any(|os| diag_os_matches(&t.os_type, os));
+                        proj_ok && os_ok
+                    })
+                    .or_else(|| {
+                        all_vm_templates.iter().filter(|t| t.enabled).find(|t| {
+                            let proj_ok = t.project_ids.is_empty()
+                                || (!target_project_id.is_empty()
+                                    && t.project_ids.iter().any(|p| p == &target_project_id));
+                            let os_ok = target_os_types.is_empty()
+                                || target_os_types
+                                    .iter()
+                                    .any(|os| diag_os_matches(&t.os_type, os));
+                            proj_ok && os_ok
+                        })
+                    });
+                if let Some(tpl) = pick {
+                    inferred_vm_tpl_id = tpl.id.clone();
+                }
+            }
+
+            // 1a) 本会话已占用的同模板/同任务排障机最优先（幂等复用）
+            for m in &all_machines {
+                if m.ai_diag_session_id == caller_session_id
+                    && (alloc_codes.contains(&m.machine_code)
+                        || (!inferred_vm_tpl_id.is_empty()
+                            && m.hci_template_id == inferred_vm_tpl_id))
+                    && !candidate_codes.contains(&m.machine_code)
+                {
+                    candidate_codes.push(m.machine_code.clone());
+                }
+            }
+            // 1b) 任务历史执行机
+            for c in &alloc_codes {
+                if !candidate_codes.contains(c) {
+                    candidate_codes.push(c.clone());
+                }
+            }
+            // 1c) 已释放占用、正处于回收倒计时中的同模板温热克隆机（免重新克隆，复用后自动取消其回收倒计时）
+            let mut warm_clones: Vec<&domain::Machine> = all_machines
+                .iter()
+                .filter(|m| {
+                    m.hci_is_cloned
+                        && m.agent_status == "online"
+                        && m.execution_status == "maintenance"
+                        && m.ai_diag_session_id.trim().is_empty()
+                        && m.hci_auto_destroy_at.is_some()
+                        && !source_vm_keys
+                            .contains(&(m.hci_cluster_id.clone(), m.hci_vm_id.clone()))
+                        && ((!inferred_vm_tpl_id.is_empty()
+                            && m.hci_template_id == inferred_vm_tpl_id)
+                            || (inferred_vm_tpl_id.is_empty()
+                                && (target_os_types.is_empty()
+                                    || target_os_types
+                                        .iter()
+                                        .any(|os| diag_os_matches(&m.os_type, os)))))
+                })
+                .collect();
+            warm_clones.sort_by_key(|m| m.hci_auto_destroy_at);
+            for m in warm_clones {
+                if !candidate_codes.contains(&m.machine_code) {
+                    candidate_codes.push(m.machine_code.clone());
+                }
+            }
+            // 1d) 任务模板首选机器
             if let Some(ref tt) = task_tpl_opt {
                 if !tt.preferred_machine_code.trim().is_empty()
                     && !candidate_codes.contains(&tt.preferred_machine_code)
@@ -3578,6 +3703,15 @@ impl Command for MachineDiagnosticAcquireCmd {
                         skipped_notes.push(format!("{code} 当前离线 ({})", m.agent_status));
                         continue;
                     }
+                    if !m.ai_diag_session_id.trim().is_empty()
+                        && m.ai_diag_session_id != caller_session_id
+                    {
+                        skipped_notes.push(format!(
+                            "{code} 正被另一 AI 会话（{}）占用中",
+                            m.ai_diag_session_id
+                        ));
+                        continue;
+                    }
                     if !matches!(m.execution_status.as_str(), "idle" | "maintenance") {
                         skipped_notes.push(format!(
                             "{code} 当前不可占用 (execution_status={})",
@@ -3585,42 +3719,82 @@ impl Command for MachineDiagnosticAcquireCmd {
                         ));
                         continue;
                     }
-                    // 命中可用现有机器 -> 置入维护模式并返回
+
+                    let was_same_session = m.ai_diag_session_id == caller_session_id;
+                    let was_warm_released_clone = m.hci_is_cloned
+                        && m.ai_diag_session_id.trim().is_empty()
+                        && m.hci_auto_destroy_at.is_some();
+
+                    // 命中可用现有/温热机器 -> 确保进入维护模式并登记本 AI 会话占用（同时取消待销毁倒计时）
                     set_agent_maintenance_best_effort(&self.0, &m.machine_code, true, &reason)
                         .await?;
-                    let release_behavior = if m.hci_is_cloned {
-                        "destroy_cloned_vm"
+                    let leased = bridge
+                        .acquire_ai_diagnostic_lease(
+                            &m.machine_code,
+                            &caller_session_id,
+                            ttl_minutes,
+                        )
+                        .await
+                        .map_err(|e| map_service_error(e, "机器不存在", "机器正被其他 AI 会话占用"))?;
+
+                    let action = if was_same_session {
+                        "reused_own_session"
+                    } else if was_warm_released_clone {
+                        "reused_warm_diagnostic_clone"
                     } else {
-                        "exit_maintenance"
+                        "acquired_existing"
+                    };
+                    let release_behavior = if leased.hci_is_cloned {
+                        "release_occupancy_start_destroy_countdown"
+                    } else {
+                        "release_occupancy_exit_maintenance"
                     };
                     let mut summary = JsonMap::new();
-                    summary.insert("action".into(), json!("acquired_existing"));
-                    summary.insert("machine_code".into(), json!(m.machine_code));
-                    summary.insert("hci_is_cloned".into(), json!(m.hci_is_cloned));
+                    summary.insert("action".into(), json!(action));
+                    summary.insert("machine_code".into(), json!(leased.machine_code));
+                    summary.insert("hci_is_cloned".into(), json!(leased.hci_is_cloned));
+                    summary.insert("ai_diag_session_id".into(), json!(leased.ai_diag_session_id));
                     summary.insert("release_behavior".into(), json!(release_behavior));
                     return Ok(CommandResult {
                         data: Some(json!({
-                            "action": "acquired_existing",
-                            "machine_code": m.machine_code,
-                            "machine_name": m.display_name(),
-                            "os_type": m.os_type,
-                            "hci_is_cloned": m.hci_is_cloned,
-                            "hci_template_id": m.hci_template_id,
-                            "hci_auto_destroy_at": m.hci_auto_destroy_at,
+                            "action": action,
+                            "machine_code": leased.machine_code,
+                            "machine_name": leased.display_name(),
+                            "os_type": leased.os_type,
+                            "hci_is_cloned": leased.hci_is_cloned,
+                            "hci_template_id": leased.hci_template_id,
+                            "ai_diag_session_id": leased.ai_diag_session_id,
+                            "ai_diag_idle_ttl_minutes": leased.ai_diag_idle_ttl_minutes,
+                            "hci_auto_destroy_at": leased.hci_auto_destroy_at,
                             "maintenance": true,
                             "execution_status": "maintenance",
                             "release_behavior": release_behavior,
                             "skipped_candidates": skipped_notes,
-                            "hint": if m.hci_is_cloned {
-                                "已将原克隆机器置入维护模式供 AI 排查。排查完成后务必调用 machine.diagnostic_release(machine_code=...) 销毁该克隆机。"
+                            "hint": if leased.hci_is_cloned {
+                                format!(
+                                    "已由本 AI 会话占用克隆机 {}（占用期间不会触发销毁）。排查完成后只需调用 machine.diagnostic_release(machine_code=\"{}\") 释放本会话占用（无需主动销毁）；释放占用后若 {} 分钟内未被其他 AI 会话接手复用，平台将自动销毁该克隆机。",
+                                    leased.machine_code, leased.machine_code, leased.ai_diag_idle_ttl_minutes
+                                )
                             } else {
-                                "已将原常驻机器置入维护模式供 AI 排查。排查完成后务必调用 machine.diagnostic_release(machine_code=...) 退出维护模式。"
+                                format!(
+                                    "已由本 AI 会话占用常驻机 {} 并进入维护模式。排查完成后调用 machine.diagnostic_release(machine_code=\"{}\") 释放占用并退出维护模式。",
+                                    leased.machine_code, leased.machine_code
+                                )
                             },
                         })),
-                        message: format!(
-                            "已锁定测试机 {} 进入维护模式（release_behavior={release_behavior}）",
-                            m.machine_code
-                        ),
+                        message: match action {
+                            "reused_own_session" => {
+                                format!("继续复用当前 AI 会话已占用的测试机 {}", leased.machine_code)
+                            }
+                            "reused_warm_diagnostic_clone" => format!(
+                                "已复用温热待回收克隆机 {} 并绑定本 AI 会话占用（已取消其回收倒计时）",
+                                leased.machine_code
+                            ),
+                            _ => format!(
+                                "已占用测试机 {} 进入维护模式（release_behavior={release_behavior}）",
+                                leased.machine_code
+                            ),
+                        },
                         summary,
                     });
                 }
@@ -3644,7 +3818,7 @@ impl Command for MachineDiagnosticAcquireCmd {
             ));
         }
 
-        // 2) 对应机器不在或不可用 -> 按任务/任务模板解析超融合 VM 模板并克隆 1 台限时排障机
+        // 2) 对应机器不在或不可用 -> 按任务/任务模板解析超融合 VM 模板并克隆 1 台排障机
         let Some(ref hci) = self.0.hci else {
             return Err(CommandError::new(
                 501,
@@ -3652,60 +3826,10 @@ impl Command for MachineDiagnosticAcquireCmd {
             ));
         };
 
-        let mut target_vm_tpl_id = explicit_vm_tpl_id.clone();
-        if target_vm_tpl_id.is_empty() && !tid.is_empty() {
-            if let Ok(ops) = hci.list_clone_operations_by_task(&tid).await {
-                if let Some(op) = ops.into_iter().find(|o| !o.template_id.trim().is_empty()) {
-                    target_vm_tpl_id = op.template_id;
-                }
-            }
-        }
+        let mut target_vm_tpl_id = inferred_vm_tpl_id;
         if target_vm_tpl_id.is_empty() {
             if let Some(id) = inferred_vm_tpl_from_machine {
                 target_vm_tpl_id = id;
-            }
-        }
-        let target_project_id = task_opt
-            .as_ref()
-            .map(|t| t.project_id.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| task_tpl_opt.as_ref().map(|tt| tt.project_id.clone()))
-            .unwrap_or_default();
-        let target_os_types: Vec<String> = task_opt
-            .as_ref()
-            .filter(|t| !t.target_os_types.is_empty())
-            .map(|t| t.target_os_types.clone())
-            .or_else(|| task_tpl_opt.as_ref().map(|tt| tt.target_os_types.clone()))
-            .unwrap_or_default();
-
-        if target_vm_tpl_id.is_empty() {
-            // 优先匹配已启用、绑定该项目且 OS 匹配的模板
-            let pick = all_vm_templates
-                .iter()
-                .filter(|t| t.enabled)
-                .find(|t| {
-                    let proj_ok = !target_project_id.is_empty()
-                        && t.project_ids.iter().any(|p| p == &target_project_id);
-                    let os_ok = target_os_types.is_empty()
-                        || target_os_types
-                            .iter()
-                            .any(|os| diag_os_matches(&t.os_type, os));
-                    proj_ok && os_ok
-                })
-                .or_else(|| {
-                    all_vm_templates.iter().filter(|t| t.enabled).find(|t| {
-                        let proj_ok = t.project_ids.is_empty()
-                            || (!target_project_id.is_empty()
-                                && t.project_ids.iter().any(|p| p == &target_project_id));
-                        let os_ok = target_os_types.is_empty()
-                            || target_os_types
-                                .iter()
-                                .any(|os| diag_os_matches(&t.os_type, os));
-                        proj_ok && os_ok
-                    })
-                });
-            if let Some(tpl) = pick {
-                target_vm_tpl_id = tpl.id.clone();
             }
         }
 
@@ -3731,6 +3855,7 @@ impl Command for MachineDiagnosticAcquireCmd {
                     task_id: tid.clone(),
                     ttl_minutes: Some(ttl_minutes),
                     user_id: uid.to_string(),
+                    session_id: caller_session_id.clone(),
                     reason: reason.clone(),
                     project_ids: if target_project_id.is_empty() {
                         None
@@ -3777,32 +3902,44 @@ impl Command for MachineDiagnosticAcquireCmd {
                                 &reason,
                             )
                             .await;
+                            let leased = bridge
+                                .acquire_ai_diagnostic_lease(
+                                    &m.machine_code,
+                                    &caller_session_id,
+                                    ttl_minutes,
+                                )
+                                .await
+                                .unwrap_or(m);
                             let mut summary = JsonMap::new();
                             summary.insert("action".into(), json!("cloned_new"));
-                            summary.insert("machine_code".into(), json!(m.machine_code));
+                            summary.insert("machine_code".into(), json!(leased.machine_code));
                             summary.insert("operation_id".into(), json!(latest_op.id));
-                            summary.insert("auto_destroy_at".into(), json!(latest_op.auto_destroy_at));
+                            summary.insert("ai_diag_session_id".into(), json!(leased.ai_diag_session_id));
                             return Ok(CommandResult {
                                 data: Some(json!({
                                     "action": "cloned_new",
                                     "operation_id": latest_op.id,
                                     "vm_template_id": target_vm_tpl_id,
-                                    "machine_code": m.machine_code,
-                                    "machine_name": m.display_name(),
-                                    "os_type": m.os_type,
+                                    "machine_code": leased.machine_code,
+                                    "machine_name": leased.display_name(),
+                                    "os_type": leased.os_type,
                                     "hci_is_cloned": true,
                                     "hci_clone_purpose": HCI_CLONE_PURPOSE_AI_DIAGNOSTIC,
+                                    "ai_diag_session_id": leased.ai_diag_session_id,
+                                    "ai_diag_idle_ttl_minutes": leased.ai_diag_idle_ttl_minutes,
+                                    "hci_auto_destroy_at": leased.hci_auto_destroy_at,
                                     "maintenance": true,
                                     "execution_status": "maintenance",
-                                    "ttl_minutes": ttl_minutes,
-                                    "auto_destroy_at": m.hci_auto_destroy_at.or(latest_op.auto_destroy_at),
-                                    "release_behavior": "destroy_cloned_vm",
+                                    "release_behavior": "release_occupancy_start_destroy_countdown",
                                     "skipped_candidates": skipped_notes,
-                                    "hint": "已按模板克隆并锁定排障专用机（不受模板上限影响，超时将强制自动销毁）。排查完成后务必立即调用 machine.diagnostic_release(machine_code=...) 销毁该克隆机释放资源。",
+                                    "hint": format!(
+                                        "已按模板克隆并绑定本 AI 会话占用（占用期间不会倒计时销毁）。排查完成后只需调用 machine.diagnostic_release(machine_code=\"{}\") 释放本会话占用（无需主动销毁）；自释放占用起 {} 分钟内若无其他 AI 会话复用，平台将自动销毁该虚拟机。",
+                                        leased.machine_code, ttl_minutes
+                                    ),
                                 })),
                                 message: format!(
-                                    "AI 排障克隆机 {} 已就绪并进入维护模式（限时 {} 分钟自动销毁）",
-                                    m.machine_code, ttl_minutes
+                                    "AI 排障克隆机 {} 已就绪并由本会话占用（释放占用后闲置 {} 分钟自动销毁）",
+                                    leased.machine_code, ttl_minutes
                                 ),
                                 summary,
                             });
@@ -3818,7 +3955,7 @@ impl Command for MachineDiagnosticAcquireCmd {
         summary.insert("action".into(), json!("cloning_in_progress"));
         summary.insert("operation_id".into(), json!(latest_op.id));
         summary.insert("status".into(), json!(latest_op.status));
-        summary.insert("auto_destroy_at".into(), json!(latest_op.auto_destroy_at));
+        summary.insert("idle_ttl_minutes".into(), json!(ttl_minutes));
         Ok(CommandResult {
             data: Some(json!({
                 "action": "cloning_in_progress",
@@ -3826,13 +3963,13 @@ impl Command for MachineDiagnosticAcquireCmd {
                 "vm_template_id": target_vm_tpl_id,
                 "target_vm_name": latest_op.target_vm_name,
                 "status": latest_op.status,
-                "ttl_minutes": ttl_minutes,
-                "auto_destroy_at": latest_op.auto_destroy_at,
+                "ai_diag_session_id": caller_session_id,
+                "idle_ttl_minutes": ttl_minutes,
                 "skipped_candidates": skipped_notes,
-                "hint": "排障克隆机仍在克隆/启动中，上线后将自动进入维护模式。请调用只读能力 machine.diagnostic_status(operation_id=...) 轮询直到 status=succeeded 并拿到 machine_code。",
+                "hint": "排障克隆机仍在克隆/启动中，上线后将自动进入维护模式并归属本 AI 会话占用（释放占用后再开始销毁倒计时）。请调用只读能力 machine.diagnostic_status(operation_id=...) 轮询直到 status=succeeded 并拿到 machine_code。",
             })),
             message: format!(
-                "已发起 AI 排障克隆（operation_id={}，当前状态={}，限时 {} 分钟自动销毁）",
+                "已发起 AI 排障克隆（operation_id={}，当前状态={}，释放占用后闲置 {} 分钟自动销毁）",
                 latest_op.id, latest_op.status, ttl_minutes
             ),
             summary,
@@ -3847,15 +3984,16 @@ impl Command for MachineDiagnosticReleaseCmd {
         Meta {
             id: "machine.diagnostic_release".into(),
             domain: "machine".into(),
-            label: "释放 AI 排障测试机（克隆机销毁 / 常驻机退维护）".into(),
-            summary: "AI 排查完成后调用：若目标机是动态克隆机（hci_is_cloned=true），自动彻底销毁超融合虚拟机并删除机器记录；若为常驻机，则退出维护模式恢复正常调度".into(),
+            label: "释放 AI 对排障测试机的占用".into(),
+            summary: "AI 排查完成后调用，仅释放当前 AI 会话对该机器的占用（不主动销毁克隆虚拟机）：若为克隆机则保持温热待复用状态并从此刻起开始回收倒计时，到期前未被其他 AI 会话占用则由平台自动销毁；若为常驻机则退出维护模式恢复正常调度".into(),
             keywords: [
                 "释放排障机",
-                "销毁克隆机",
+                "释放占用",
+                "归还排障机",
                 "退出维护",
                 "释放机器",
                 "diagnostic release",
-                "cleanup machine",
+                "release occupancy",
             ]
             .into_iter()
             .map(String::from)
@@ -3863,8 +4001,8 @@ impl Command for MachineDiagnosticReleaseCmd {
             mode: MODE_WRITE.into(),
             danger: false,
             permission: Permission::new("POST", "/api/v1/machines/{machine_code}/debug/commands"),
-            form_title: "释放 AI 排障测试机".into(),
-            submit_label: "确认释放".into(),
+            form_title: "释放 AI 对排障测试机的占用".into(),
+            submit_label: "确认释放占用".into(),
             ..Default::default()
         }
     }
@@ -3872,6 +4010,18 @@ impl Command for MachineDiagnosticReleaseCmd {
     async fn fields(&self, _cctx: &CommandContext, _v: &JsonMap) -> CmdResult<Vec<FormField>> {
         Ok(vec![
             f_readonly("machine_code", "机器码"),
+            f_text("session_id", "释放的 AI 会话 ID（可选，留空自动匹配当前 AI 会话）", "释放配置", false, None, 128, ""),
+            f_num(
+                "idle_ttl_minutes",
+                "克隆机释放后的闲置销毁倒计时（分钟，可选，10~240，留空沿用占用时设置或默认 60）",
+                "释放配置",
+                false,
+                None,
+                true,
+                Some(AI_DIAGNOSTIC_MIN_TTL_MINUTES as f64),
+                Some(AI_DIAGNOSTIC_MAX_TTL_MINUTES as f64),
+                "",
+            ),
             f_text("reason", "释放说明（可选）", "释放配置", false, None, 300, ""),
         ])
     }
@@ -3902,12 +4052,19 @@ impl Command for MachineDiagnosticReleaseCmd {
             .get_machine(&code)
             .await
             .map_err(|e| map_service_error(e, "机器不存在", ""))?;
-        let notice = if m.hci_is_cloned {
-            "该机器为超融合动态克隆机，释放后将立即断电并彻底销毁超融合虚拟机（不进回收站）。"
+        let eff_ttl = if m.ai_diag_idle_ttl_minutes > 0 {
+            m.ai_diag_idle_ttl_minutes
         } else {
-            "该机器为常驻测试机，释放后将退出维护模式并恢复正常任务调度。"
+            AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES
         };
-        Ok(machine_target_info(&m, notice))
+        let notice = if m.hci_is_cloned {
+            format!(
+                "仅释放当前 AI 会话对该克隆机的占用（不会立刻销毁虚拟机）；释放后自当前起 {eff_ttl} 分钟内若未被其他 AI 会话复用，平台将自动销毁该虚拟机。"
+            )
+        } else {
+            "该机器为常驻测试机，释放 AI 占用后将退出维护模式并恢复正常任务调度。".to_string()
+        };
+        Ok(machine_target_info(&m, &notice))
     }
 
     async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
@@ -3919,53 +4076,73 @@ impl Command for MachineDiagnosticReleaseCmd {
         let reason = {
             let r = str_val(p, "reason");
             if r.is_empty() {
-                "AI 排查完成释放机器".to_string()
+                "AI 排查完成释放占用".to_string()
             } else {
                 r
             }
         };
-        let bridge = self.0.bridge.as_ref().unwrap();
-        let m = bridge
-            .get_machine(&code)
-            .await
-            .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+        let caller_session_id = {
+            let from_param = str_val(p, "session_id");
+            if !from_param.is_empty() {
+                from_param
+            } else {
+                cctx.session_id.trim().to_string()
+            }
+        };
+        let idle_ttl_override = p
+            .get("idle_ttl_minutes")
+            .and_then(parse_number)
+            .map(|n| n as i32)
+            .filter(|&v| v > 0);
 
-        if m.hci_is_cloned {
-            let uid = cctx.user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
-            let destroyed_vm = bridge
-                .delete_machine_with_actor(&code, uid)
-                .await
-                .map_err(|e| map_service_error(e, "机器不存在", ""))?;
+        let bridge = self.0.bridge.as_ref().unwrap();
+        let saved = bridge
+            .release_ai_diagnostic_lease(&code, &caller_session_id, idle_ttl_override)
+            .await
+            .map_err(|e| map_service_error(e, "机器不存在", "机器当前由另一 AI 会话占用"))?;
+
+        if saved.hci_is_cloned {
             let mut summary = JsonMap::new();
-            summary.insert("action".into(), json!("destroyed_cloned_machine"));
+            summary.insert("action".into(), json!("released_occupancy_pending_destroy"));
             summary.insert("machine_code".into(), json!(code));
-            summary.insert("destroyed_vm".into(), json!(destroyed_vm));
+            summary.insert("hci_is_cloned".into(), json!(true));
+            summary.insert("idle_ttl_minutes".into(), json!(saved.ai_diag_idle_ttl_minutes));
+            summary.insert("auto_destroy_at".into(), json!(saved.hci_auto_destroy_at));
             return Ok(CommandResult {
                 data: Some(json!({
-                    "action": "destroyed_cloned_machine",
+                    "action": "released_occupancy_pending_destroy",
                     "machine_code": code,
                     "hci_is_cloned": true,
-                    "destroyed_vm": destroyed_vm,
+                    "occupied": false,
+                    "released_at": saved.ai_diag_released_at,
+                    "idle_ttl_minutes": saved.ai_diag_idle_ttl_minutes,
+                    "auto_destroy_at": saved.hci_auto_destroy_at,
+                    "destroyed_now": false,
                 })),
-                message: format!("克隆测试机 {code} 已彻底销毁并释放超融合资源"),
+                message: format!(
+                    "已释放 AI 会话对克隆机 {code} 的占用（未主动销毁）；自此刻起 {} 分钟内若无其他 AI 会话复用，平台将自动销毁该虚拟机",
+                    saved.ai_diag_idle_ttl_minutes
+                ),
                 summary,
             });
         }
 
-        set_agent_maintenance_best_effort(&self.0, &code, false, &reason).await?;
+        let _ = set_agent_maintenance_best_effort(&self.0, &code, false, &reason).await;
         let mut summary = JsonMap::new();
-        summary.insert("action".into(), json!("exited_maintenance"));
+        summary.insert("action".into(), json!("released_occupancy_exited_maintenance"));
         summary.insert("machine_code".into(), json!(code));
         summary.insert("maintenance".into(), json!(false));
         Ok(CommandResult {
             data: Some(json!({
-                "action": "exited_maintenance",
+                "action": "released_occupancy_exited_maintenance",
                 "machine_code": code,
                 "hci_is_cloned": false,
+                "occupied": false,
+                "released_at": saved.ai_diag_released_at,
                 "maintenance": false,
                 "execution_status": "idle",
             })),
-            message: format!("常驻测试机 {code} 已退出维护模式并恢复正常调度"),
+            message: format!("已释放 AI 会话对常驻机 {code} 的占用并退出维护模式"),
             summary,
         })
     }

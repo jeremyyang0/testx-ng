@@ -413,6 +413,10 @@ pub struct HCICloneOperation {
     pub completed_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_destroy_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub idle_ttl_minutes: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub requested_by_session_id: String,
     #[serde(default)]
     pub created_at: DateTime<Utc>,
     #[serde(default)]

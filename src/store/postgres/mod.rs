@@ -118,7 +118,8 @@ const MACHINE_SELECT_COLUMNS: &str = r#"
 	hci_vcpu, hci_memory_mb, hci_power_updated_at, hci_last_boot_at,
 	hci_idle_since, hci_stopped_since, hci_boot_failures, hci_backoff_until,
 	hci_last_error, hci_console_active_until, hci_template_id, hci_is_cloned, hci_name_locked,
-	hci_clone_purpose, hci_auto_destroy_at
+	hci_clone_purpose, hci_auto_destroy_at,
+	ai_diag_session_id, ai_diag_acquired_at, ai_diag_released_at, ai_diag_idle_ttl_minutes
 "#;
 
 pub(crate) const TASK_SELECT_COLUMNS: &str = r#"
@@ -283,6 +284,16 @@ fn scan_machine_row(row: &PgRow) -> StoreResult<domain::Machine> {
             .map_err(map_pg_err)?
             .unwrap_or_default(),
         hci_auto_destroy_at: row.try_get("hci_auto_destroy_at").map_err(map_pg_err)?,
+        ai_diag_session_id: row
+            .try_get::<Option<String>, _>("ai_diag_session_id")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
+        ai_diag_acquired_at: row.try_get("ai_diag_acquired_at").map_err(map_pg_err)?,
+        ai_diag_released_at: row.try_get("ai_diag_released_at").map_err(map_pg_err)?,
+        ai_diag_idle_ttl_minutes: row
+            .try_get::<Option<i32>, _>("ai_diag_idle_ttl_minutes")
+            .map_err(map_pg_err)?
+            .unwrap_or(0),
         ..Default::default()
     };
     m.hci_power_policy = m.effective_hci_power_policy().to_string();
@@ -614,7 +625,8 @@ impl Store for PostgresStore {
                 hci_vcpu, hci_memory_mb, hci_power_updated_at, hci_last_boot_at,
                 hci_idle_since, hci_stopped_since, hci_boot_failures, hci_backoff_until,
                 hci_last_error, hci_console_active_until, hci_template_id, hci_is_cloned, hci_name_locked,
-                hci_clone_purpose, hci_auto_destroy_at
+                hci_clone_purpose, hci_auto_destroy_at,
+                ai_diag_session_id, ai_diag_acquired_at, ai_diag_released_at, ai_diag_idle_ttl_minutes
             ) VALUES (
                 $1,$2,$3,$4,$5,$6,$7,$8,$9,
                 $10,$11,
@@ -625,7 +637,8 @@ impl Store for PostgresStore {
                 $30,$31,$32,$33,
                 $34,$35,$36,$37,
                 $38,$39,$40,$41,$42,
-                $43,$44
+                $43,$44,
+                $45,$46,$47,$48
             )
             ON CONFLICT (machine_code) DO UPDATE SET
                 name = EXCLUDED.name,
@@ -671,6 +684,10 @@ impl Store for PostgresStore {
                 hci_name_locked = EXCLUDED.hci_name_locked,
                 hci_clone_purpose = EXCLUDED.hci_clone_purpose,
                 hci_auto_destroy_at = EXCLUDED.hci_auto_destroy_at,
+                ai_diag_session_id = EXCLUDED.ai_diag_session_id,
+                ai_diag_acquired_at = EXCLUDED.ai_diag_acquired_at,
+                ai_diag_released_at = EXCLUDED.ai_diag_released_at,
+                ai_diag_idle_ttl_minutes = EXCLUDED.ai_diag_idle_ttl_minutes,
                 updated_at = NOW()
             RETURNING updated_at
             "#,
@@ -719,6 +736,10 @@ impl Store for PostgresStore {
         .bind(m.hci_name_locked)
         .bind(&m.hci_clone_purpose)
         .bind(m.hci_auto_destroy_at)
+        .bind(&m.ai_diag_session_id)
+        .bind(m.ai_diag_acquired_at)
+        .bind(m.ai_diag_released_at)
+        .bind(m.ai_diag_idle_ttl_minutes)
         .fetch_one(&self.pool)
         .await
         .map_err(map_pg_err)?;

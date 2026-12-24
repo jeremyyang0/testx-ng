@@ -433,6 +433,110 @@ impl BridgeService {
         Ok(())
     }
 
+    /// 为指定 AI 会话占用排障测试机：
+    /// - 若已被另一 AI 会话占用则返回 Conflict；
+    /// - 置入维护模式并记录 `ai_diag_session_id` 与 `ai_diag_idle_ttl_minutes`；
+    /// - **清除待销毁倒计时 `hci_auto_destroy_at`**（倒计时仅在释放占用后重新开始计算）。
+    pub async fn acquire_ai_diagnostic_lease(
+        &self,
+        machine_code: &str,
+        session_id: &str,
+        idle_ttl_minutes: i32,
+    ) -> ServiceResult<domain::Machine> {
+        let mut m = self.repo.get_machine(machine_code).await?;
+        if m.execution_status == "deleting" {
+            return Err(ServiceError::InvalidInput(
+                "该机器正在删除中，无法占用".to_string(),
+            ));
+        }
+        let sid = session_id.trim();
+        let owner = if sid.is_empty() { "ai-session" } else { sid };
+        if !m.ai_diag_session_id.trim().is_empty() && m.ai_diag_session_id != owner {
+            return Err(ServiceError::Conflict(format!(
+                "机器 {} 正被另一 AI 会话（{}）占用中",
+                m.machine_code, m.ai_diag_session_id
+            )));
+        }
+        let now = Utc::now();
+        let ttl = idle_ttl_minutes.clamp(
+            crate::hci::AI_DIAGNOSTIC_MIN_TTL_MINUTES,
+            crate::hci::AI_DIAGNOSTIC_MAX_TTL_MINUTES,
+        );
+        m.execution_status = "maintenance".to_string();
+        m.hci_idle_since = None;
+        m.ai_diag_session_id = owner.to_string();
+        m.ai_diag_acquired_at = Some(now);
+        m.ai_diag_released_at = None;
+        m.ai_diag_idle_ttl_minutes = ttl;
+        // 已被 AI 会话占用时取消/暂停销毁倒计时，销毁计时仅从 AI 释放占用后开始
+        m.hci_auto_destroy_at = None;
+        let saved = self.repo.upsert_machine(m).await?;
+        Ok(saved)
+    }
+
+    /// 释放 AI 会话对排障测试机的占用（不主动销毁虚拟机）：
+    /// - 若指定了 `session_id` 且当前由另一 AI 会话占用，则拒绝越权释放；
+    /// - **克隆机**：保留维护态供其他 AI 会话温热复用，并从此刻（释放占用时刻）起设置 `hci_auto_destroy_at = now + idle_ttl`，到期前无新 AI 会话占用则自动销毁；
+    /// - **常驻机**：退出维护模式恢复为 `idle` 重新参与常规调度。
+    pub async fn release_ai_diagnostic_lease(
+        &self,
+        machine_code: &str,
+        session_id: &str,
+        idle_ttl_override: Option<i32>,
+    ) -> ServiceResult<domain::Machine> {
+        let mut m = self.repo.get_machine(machine_code).await?;
+        if m.execution_status == "deleting" {
+            return Err(ServiceError::InvalidInput(
+                "该机器正在删除中，无需释放".to_string(),
+            ));
+        }
+        let sid = session_id.trim();
+        if !sid.is_empty()
+            && !m.ai_diag_session_id.trim().is_empty()
+            && m.ai_diag_session_id != sid
+        {
+            return Err(ServiceError::Conflict(format!(
+                "机器 {} 当前由另一 AI 会话（{}）占用，不可越权释放",
+                m.machine_code, m.ai_diag_session_id
+            )));
+        }
+
+        let now = Utc::now();
+        m.ai_diag_session_id.clear();
+        m.ai_diag_acquired_at = None;
+        m.ai_diag_released_at = Some(now);
+
+        let notify_pool = if m.hci_is_cloned {
+            let base_ttl = idle_ttl_override
+                .filter(|&v| v > 0)
+                .or_else(|| (m.ai_diag_idle_ttl_minutes > 0).then_some(m.ai_diag_idle_ttl_minutes))
+                .unwrap_or(crate::hci::AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES)
+                .clamp(
+                    crate::hci::AI_DIAGNOSTIC_MIN_TTL_MINUTES,
+                    crate::hci::AI_DIAGNOSTIC_MAX_TTL_MINUTES,
+                );
+            m.ai_diag_idle_ttl_minutes = base_ttl;
+            m.execution_status = "maintenance".to_string();
+            m.hci_idle_since = None;
+            m.hci_auto_destroy_at = Some(now + chrono::Duration::minutes(base_ttl as i64));
+            false
+        } else {
+            m.hci_auto_destroy_at = None;
+            m.execution_status = "idle".to_string();
+            if m.hci_idle_since.is_none() {
+                m.hci_idle_since = Some(now);
+            }
+            true
+        };
+
+        let saved = self.repo.upsert_machine(m).await?;
+        if notify_pool {
+            self.notify_dispatcher();
+            self.notify_hci();
+        }
+        Ok(saved)
+    }
+
     pub async fn update_machine(
         &self,
         machine_code: &str,
@@ -1890,6 +1994,10 @@ fn merge_existing_machine_fields(
     target.hci_name_locked = existing.hci_name_locked;
     target.hci_clone_purpose = existing.hci_clone_purpose.clone();
     target.hci_auto_destroy_at = existing.hci_auto_destroy_at;
+    target.ai_diag_session_id = existing.ai_diag_session_id.clone();
+    target.ai_diag_acquired_at = existing.ai_diag_acquired_at;
+    target.ai_diag_released_at = existing.ai_diag_released_at;
+    target.ai_diag_idle_ttl_minutes = existing.ai_diag_idle_ttl_minutes;
 
     if existing.hci_name_locked || !existing.name.trim().is_empty() {
         target.name = existing.name.clone();

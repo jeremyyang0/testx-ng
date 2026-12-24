@@ -703,6 +703,16 @@ fn project_machine_brief(m: &domain::Machine) -> Value {
     }
     insert_non_empty(&mut obj, "hci_template_id", &m.hci_template_id);
     insert_non_empty(&mut obj, "hci_clone_purpose", &m.hci_clone_purpose);
+    insert_non_empty(&mut obj, "ai_diag_session_id", &m.ai_diag_session_id);
+    if !m.ai_diag_session_id.trim().is_empty() {
+        obj.insert("ai_diag_occupied".into(), json!(true));
+    }
+    if m.ai_diag_idle_ttl_minutes > 0 {
+        obj.insert(
+            "ai_diag_idle_ttl_minutes".into(),
+            json!(m.ai_diag_idle_ttl_minutes),
+        );
+    }
     if let Some(exp) = m.hci_auto_destroy_at {
         obj.insert("hci_auto_destroy_at".into(), json!(exp));
     }
@@ -3102,6 +3112,7 @@ impl Command for MachineDiagnosticStatusCmd {
                         let remaining_secs = m.hci_auto_destroy_at.map(|exp| {
                             (exp - chrono::Utc::now()).num_seconds().max(0)
                         });
+                        let occupied = !m.ai_diag_session_id.trim().is_empty();
                         out.insert(
                             "machine".into(),
                             json!({
@@ -3112,9 +3123,18 @@ impl Command for MachineDiagnosticStatusCmd {
                                 "execution_status": m.execution_status,
                                 "hci_is_cloned": m.hci_is_cloned,
                                 "hci_clone_purpose": m.hci_clone_purpose,
+                                "ai_diag_occupied": occupied,
+                                "ai_diag_session_id": m.ai_diag_session_id,
+                                "ai_diag_acquired_at": m.ai_diag_acquired_at,
+                                "ai_diag_released_at": m.ai_diag_released_at,
+                                "ai_diag_idle_ttl_minutes": m.ai_diag_idle_ttl_minutes,
                                 "hci_auto_destroy_at": m.hci_auto_destroy_at,
                                 "remaining_seconds": remaining_secs,
-                                "release_behavior": if m.hci_is_cloned { "destroy_cloned_vm" } else { "exit_maintenance" },
+                                "release_behavior": if m.hci_is_cloned {
+                                    "release_occupancy_start_destroy_countdown"
+                                } else {
+                                    "release_occupancy_exit_maintenance"
+                                },
                             }),
                         );
                     }
@@ -3550,7 +3570,7 @@ mod tests {
             "manual_err={manual_err}"
         );
 
-        // 2) AI 排障克隆绕过模板 max_cloned_vms=1 上限，在资源墙余量充足时放行并带 auto_destroy_at
+        // 2) AI 排障克隆绕过模板 max_cloned_vms=1 上限，在资源墙余量充足时放行并绑定发起会话
         let op = hci
             .request_ai_diagnostic_clone(
                 &tpl.id,
@@ -3558,6 +3578,7 @@ mod tests {
                     task_id: "task-99".into(),
                     ttl_minutes: Some(30),
                     user_id: "u1".into(),
+                    session_id: "sess-A".into(),
                     reason: "AI 复现失败用例".into(),
                     project_ids: None,
                 },
@@ -3565,6 +3586,8 @@ mod tests {
             .await
             .expect("AI diagnostic clone should bypass template max_cloned_vms");
         assert_eq!(op.trigger_source, crate::hci::HCI_CLONE_PURPOSE_AI_DIAGNOSTIC);
+        assert_eq!(op.requested_by_session_id, "sess-A");
+        assert_eq!(op.idle_ttl_minutes, 30);
         assert!(op.auto_destroy_at.is_some());
         assert_eq!(op.target_power_policy, domain::HCI_POLICY_MANUAL);
 
@@ -3577,6 +3600,7 @@ mod tests {
                 &tpl.id,
                 crate::hci::AiDiagnosticCloneInput {
                     ttl_minutes: Some(30),
+                    session_id: "sess-B".into(),
                     ..Default::default()
                 },
             )
@@ -3587,7 +3611,7 @@ mod tests {
             "wall_err={wall_err}"
         );
 
-        // 4) 认领 AI 排障克隆机自动进维护模式并记录用途和截止时间
+        // 4) 认领 AI 排障克隆机自动进维护模式并由 sess-A 占用；占用期间不启动销毁倒计时（hci_auto_destroy_at=None）
         let mut pending_op = store.get_hci_clone_operation(&op.id).await.unwrap();
         pending_op.status = "waiting_claim".into();
         pending_op.new_vm_id = "vm-ai-diag-1".into();
@@ -3616,11 +3640,53 @@ mod tests {
         assert!(claimed_m.hci_is_cloned);
         assert_eq!(claimed_m.hci_clone_purpose, crate::hci::HCI_CLONE_PURPOSE_AI_DIAGNOSTIC);
         assert_eq!(claimed_m.execution_status, "maintenance");
-        assert!(claimed_m.hci_auto_destroy_at.is_some());
+        assert_eq!(claimed_m.ai_diag_session_id, "sess-A");
+        assert_eq!(claimed_m.ai_diag_idle_ttl_minutes, 30);
+        assert!(
+            claimed_m.hci_auto_destroy_at.is_none(),
+            "while occupied by sess-A, destroy countdown must not start yet"
+        );
 
-        // 5) 未到期时不销毁；把 hci_auto_destroy_at 调到过去后，reap_expired_ai_diagnostic_clones 自动强制销毁
+        // 5) 占用期间：sess-B 尝试占用被拒；即使手动设了一个过去时间，只要还在被占用(<8h)就不会误销毁
+        let tokens = Arc::new(TokenService::new(Arc::clone(&store)));
+        let bridge = Arc::new(BridgeService::new(Arc::clone(&store), tokens));
+        let conflict = bridge
+            .acquire_ai_diagnostic_lease("ai-cloned-m1", "sess-B", 30)
+            .await
+            .unwrap_err();
+        assert!(conflict.to_string().contains("sess-A"), "err={conflict}");
+        let reaped_while_occupied = hci.clone_service().reap_expired_ai_diagnostic_clones().await;
+        assert_eq!(reaped_while_occupied, 0);
+
+        // 6) sess-A 释放占用：不立即销毁克隆机，仅释放占用并从此刻起开始 30 分钟销毁倒计时
+        let released = bridge
+            .release_ai_diagnostic_lease("ai-cloned-m1", "sess-A", None)
+            .await
+            .unwrap();
+        assert!(released.ai_diag_session_id.is_empty());
+        assert_eq!(released.execution_status, "maintenance");
+        assert!(released.ai_diag_released_at.is_some());
+        assert!(released.hci_auto_destroy_at.is_some());
         let reaped_before = hci.clone_service().reap_expired_ai_diagnostic_clones().await;
         assert_eq!(reaped_before, 0);
+
+        // 7) 在回收倒计时到期前，另一个 AI 会话 sess-B 温热复用该克隆机 -> 重新占用并取消销毁倒计时
+        let reused = bridge
+            .acquire_ai_diagnostic_lease("ai-cloned-m1", "sess-B", 20)
+            .await
+            .unwrap();
+        assert_eq!(reused.ai_diag_session_id, "sess-B");
+        assert!(reused.hci_auto_destroy_at.is_none());
+        assert_eq!(reused.ai_diag_idle_ttl_minutes, 20);
+        assert_eq!(hci.clone_service().reap_expired_ai_diagnostic_clones().await, 0);
+
+        // 8) sess-B 释放占用后若无人接手且倒计时到期 -> 看门狗自动销毁该克隆机
+        let released_b = bridge
+            .release_ai_diagnostic_lease("ai-cloned-m1", "sess-B", None)
+            .await
+            .unwrap();
+        assert!(released_b.ai_diag_session_id.is_empty());
+        assert!(released_b.hci_auto_destroy_at.is_some());
 
         let mut expired_m = store.get_machine("ai-cloned-m1").await.unwrap();
         expired_m.hci_auto_destroy_at = Some(chrono::Utc::now() - chrono::Duration::minutes(5));
@@ -3631,5 +3697,30 @@ mod tests {
         assert!(store.get_machine("ai-cloned-m1").await.is_err());
         // 原普通克隆机不受影响
         assert!(store.get_machine("existing-clone-1").await.is_ok());
+
+        // 9) 常驻非克隆机释放占用后恢复为 idle 且永不设置自动销毁时间
+        store
+            .upsert_machine(domain::Machine {
+                machine_code: "perm-m1".into(),
+                hci_is_cloned: false,
+                agent_status: "online".into(),
+                execution_status: "idle".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let perm_acq = bridge
+            .acquire_ai_diagnostic_lease("perm-m1", "sess-C", 30)
+            .await
+            .unwrap();
+        assert_eq!(perm_acq.execution_status, "maintenance");
+        assert_eq!(perm_acq.ai_diag_session_id, "sess-C");
+        let perm_rel = bridge
+            .release_ai_diagnostic_lease("perm-m1", "sess-C", None)
+            .await
+            .unwrap();
+        assert!(perm_rel.ai_diag_session_id.is_empty());
+        assert_eq!(perm_rel.execution_status, "idle");
+        assert!(perm_rel.hci_auto_destroy_at.is_none());
     }
 }

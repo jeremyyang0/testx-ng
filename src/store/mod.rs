@@ -107,6 +107,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0016_ai_diagnostic_clone_ttl.sql",
         include_str!("../../migrations/0016_ai_diagnostic_clone_ttl.sql"),
     ),
+    (
+        "0017_ai_diagnostic_lease.sql",
+        include_str!("../../migrations/0017_ai_diagnostic_lease.sql"),
+    ),
 ];
 
 /// 平台核心领域仓储抽象（PostgreSQL 与 Memory 双实现）。

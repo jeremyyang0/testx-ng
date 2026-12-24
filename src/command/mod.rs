@@ -123,6 +123,7 @@ impl Meta {
 pub struct CommandContext {
     pub user: Option<domain::User>,
     pub source: String,
+    pub session_id: String,
     pub auth_enabled: bool,
     pub guest_read_enabled: bool,
 }

@@ -40,7 +40,8 @@ const HCI_CLONE_OP_SELECT_COLUMNS: &str = r#"
 	source_vm_id, source_snapshot_id, clone_type, target_vm_name,
 	target_vcpu, target_memory_mb, target_project_ids, target_power_policy,
 	new_vm_id, new_mac_addresses, claimed_machine_code, provider_task_id,
-	requested_by_user_id, reason, error_message, started_at, completed_at, auto_destroy_at, created_at, updated_at
+	requested_by_user_id, reason, error_message, started_at, completed_at,
+	auto_destroy_at, idle_ttl_minutes, requested_by_session_id, created_at, updated_at
 "#;
 
 fn scan_hci_cluster(row: &PgRow) -> StoreResult<domain::HCICluster> {
@@ -185,6 +186,14 @@ fn scan_hci_clone_op(row: &PgRow) -> StoreResult<domain::HCICloneOperation> {
         started_at: row.try_get("started_at").map_err(map_pg_err)?,
         completed_at: row.try_get("completed_at").map_err(map_pg_err)?,
         auto_destroy_at: row.try_get("auto_destroy_at").map_err(map_pg_err)?,
+        idle_ttl_minutes: row
+            .try_get::<Option<i32>, _>("idle_ttl_minutes")
+            .map_err(map_pg_err)?
+            .unwrap_or(0),
+        requested_by_session_id: row
+            .try_get::<Option<String>, _>("requested_by_session_id")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
         updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
         ..Default::default()
@@ -1038,13 +1047,15 @@ impl PostgresStore {
                 source_vm_id, source_snapshot_id, clone_type, target_vm_name,
                 target_vcpu, target_memory_mb, target_project_ids, target_power_policy,
                 new_vm_id, new_mac_addresses, claimed_machine_code, provider_task_id,
-                requested_by_user_id, reason, error_message, started_at, completed_at, auto_destroy_at
+                requested_by_user_id, reason, error_message, started_at, completed_at,
+                auto_destroy_at, idle_ttl_minutes, requested_by_session_id
             ) VALUES (
                 $1,$2,$3,$4,$5,$6,$7,
                 $8,$9,$10,$11,
                 $12,$13,$14,$15,
                 $16,$17,$18,$19,
-                $20,$21,$22,$23,$24,$25
+                $20,$21,$22,$23,$24,
+                $25,$26,$27
             )
             RETURNING created_at, updated_at
             "#,
@@ -1074,6 +1085,8 @@ impl PostgresStore {
         .bind(op.started_at)
         .bind(op.completed_at)
         .bind(op.auto_destroy_at)
+        .bind(op.idle_ttl_minutes)
+        .bind(&op.requested_by_session_id)
         .fetch_one(&self.pool)
         .await
         .map_err(map_pg_err)?;

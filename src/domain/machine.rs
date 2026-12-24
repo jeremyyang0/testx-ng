@@ -144,6 +144,15 @@ pub struct Machine {
     pub hci_clone_purpose: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hci_auto_destroy_at: Option<DateTime<Utc>>,
+    /// 当前正在占用该机进行排障的 AI 会话 ID（非空表示被占用中；释放占用后清空并从释放时刻起开始回收倒计时）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ai_diag_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_diag_acquired_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_diag_released_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub ai_diag_idle_ttl_minutes: i32,
 
     // 聚合展示字段（由服务/API层按上下文填充）
     #[serde(default, skip_serializing_if = "String::is_empty")]

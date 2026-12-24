@@ -307,12 +307,12 @@ impl Orchestrator {
             target.screen_reason = fresh.screen_reason;
             target.resources = fresh.resources;
             target.resource_history = fresh.resource_history;
-            if target.hci_clone_purpose.is_empty() && !fresh.hci_clone_purpose.is_empty() {
-                target.hci_clone_purpose = fresh.hci_clone_purpose;
-            }
-            if target.hci_auto_destroy_at.is_none() && fresh.hci_auto_destroy_at.is_some() {
-                target.hci_auto_destroy_at = fresh.hci_auto_destroy_at;
-            }
+            target.hci_clone_purpose = fresh.hci_clone_purpose;
+            target.hci_auto_destroy_at = fresh.hci_auto_destroy_at;
+            target.ai_diag_session_id = fresh.ai_diag_session_id;
+            target.ai_diag_acquired_at = fresh.ai_diag_acquired_at;
+            target.ai_diag_released_at = fresh.ai_diag_released_at;
+            target.ai_diag_idle_ttl_minutes = fresh.ai_diag_idle_ttl_minutes;
             if !force_offline {
                 target.agent_status = fresh.agent_status;
                 target.execution_status = fresh.execution_status;

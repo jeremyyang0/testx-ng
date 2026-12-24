@@ -39,12 +39,15 @@ pub const HCI_CLONE_PURPOSE_AI_DIAGNOSTIC: &str = "ai_diagnostic";
 pub const AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES: i32 = 60;
 pub const AI_DIAGNOSTIC_MIN_TTL_MINUTES: i32 = 10;
 pub const AI_DIAGNOSTIC_MAX_TTL_MINUTES: i32 = 240;
+/// 防止 AI 会话异常中断、永久忘记释放占用时的极端兜底安全上限（小时）。
+pub const AI_DIAGNOSTIC_MAX_OCCUPIED_SAFETY_HOURS: i64 = 8;
 
 #[derive(Debug, Clone, Default)]
 pub struct AiDiagnosticCloneInput {
     pub task_id: String,
     pub ttl_minutes: Option<i32>,
     pub user_id: String,
+    pub session_id: String,
     pub reason: String,
     pub project_ids: Option<Vec<String>>,
 }
@@ -1159,12 +1162,15 @@ impl CloneService {
             tpl.os_type.as_str()
         };
         let resolved_prefix = sanitize_name_prefix(&format!("ai-diag-{base_prefix}"));
-        let auto_destroy_at = Utc::now() + ChronoDuration::minutes(ttl_minutes as i64);
+        // op.auto_destroy_at 仅用于克隆开机/认领超时前的孤儿 VM 回收兜底；
+        // 认领上线并被 AI 会话占用后，机器本身的销毁倒计时将在 AI 释放占用时起算（idle_ttl_minutes）。
+        let orphan_deadline = Utc::now() + ChronoDuration::minutes(ttl_minutes.max(60) as i64);
+        let req_session_id = input.session_id.trim().to_string();
         let op_reason = if !input.reason.trim().is_empty() {
             input.reason.trim().to_string()
         } else {
             format!(
-                "AI 排障按模板「{}」临时克隆（限时 {} 分钟自动销毁）",
+                "AI 排障按模板「{}」临时克隆（释放占用后闲置 {} 分钟自动销毁）",
                 tpl.name, ttl_minutes
             )
         };
@@ -1221,7 +1227,9 @@ impl CloneService {
                 requested_by_user_id: input.user_id,
                 reason: op_reason,
                 error_message: String::new(),
-                auto_destroy_at: Some(auto_destroy_at),
+                auto_destroy_at: Some(orphan_deadline),
+                idle_ttl_minutes: ttl_minutes,
+                requested_by_session_id: req_session_id,
                 ..Default::default()
             };
             self.repo.create_hci_clone_operation(op).await?
@@ -3231,11 +3239,33 @@ impl CloneService {
                 machine.hci_is_cloned = true;
                 machine.hci_template_id = op.template_id.clone();
                 if is_ai_diag {
+                    let idle_ttl = if op.idle_ttl_minutes > 0 {
+                        op.idle_ttl_minutes.clamp(
+                            AI_DIAGNOSTIC_MIN_TTL_MINUTES,
+                            AI_DIAGNOSTIC_MAX_TTL_MINUTES,
+                        )
+                    } else {
+                        AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES
+                    };
                     machine.hci_clone_purpose = HCI_CLONE_PURPOSE_AI_DIAGNOSTIC.into();
-                    machine.hci_auto_destroy_at = op.auto_destroy_at.or_else(|| {
-                        Some(now + ChronoDuration::minutes(AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES as i64))
-                    });
                     machine.execution_status = "maintenance".into();
+                    machine.ai_diag_idle_ttl_minutes = idle_ttl;
+                    let req_sid = op.requested_by_session_id.trim();
+                    if !req_sid.is_empty() {
+                        // 认领上线后直接由发起克隆的 AI 会话占用；销毁倒计时从 AI 释放占用时再起算
+                        machine.ai_diag_session_id = req_sid.to_string();
+                        machine.ai_diag_acquired_at = Some(now);
+                        machine.ai_diag_released_at = None;
+                        machine.hci_auto_destroy_at = None;
+                    } else {
+                        // 未绑定会话 ID 时视为已处于待复用/待回收态
+                        machine.ai_diag_session_id.clear();
+                        machine.ai_diag_acquired_at = None;
+                        machine.ai_diag_released_at = Some(now);
+                        machine.hci_auto_destroy_at = op.auto_destroy_at.or_else(|| {
+                            Some(now + ChronoDuration::minutes(idle_ttl as i64))
+                        });
+                    }
                 }
                 machine.hci_power_policy = if op.target_power_policy.is_empty() {
                     domain::HCI_POLICY_ELASTIC.into()
@@ -5174,6 +5204,12 @@ impl CloneService {
             if !m.hci_is_cloned || m.hci_template_id.is_empty() {
                 continue;
             }
+            // AI 排障专用克隆机或当前正被 AI 会话占用的机器，统一由 AI 排障回收看门狗管理
+            if m.hci_clone_purpose == HCI_CLONE_PURPOSE_AI_DIAGNOSTIC
+                || !m.ai_diag_session_id.trim().is_empty()
+            {
+                continue;
+            }
             let Some(tpl) = reclaim_tpls.get(&m.hci_template_id) else {
                 continue;
             };
@@ -5282,16 +5318,24 @@ impl CloneService {
             .map(|op| op.claimed_machine_code.clone())
             .collect();
 
-        // 1) 扫描已认领上线、但超过强制自动销毁截止时间的 AI 排障克隆机
+        // 1) 扫描已释放占用且到达销毁时间的克隆机（以及被 AI 会话遗忘超 8 小时的 AI 排障克隆机极端兜底）
         let machines = self.repo.list_machines().await.unwrap_or_default();
         for m in machines {
             if !m.hci_is_cloned || !m.is_hci_managed() {
                 continue;
             }
-            let Some(exp) = m.hci_auto_destroy_at else {
-                continue;
+            let occupied = !m.ai_diag_session_id.trim().is_empty();
+            let expired = if !occupied {
+                // 正常路径：AI 已释放占用，且销毁倒计时（从释放占用时刻起算）已到期且无其他 AI 会话接手占用
+                m.hci_auto_destroy_at.is_some_and(|exp| exp <= now)
+            } else {
+                // 极端兜底：仅针对 AI 克隆机且同一会话异常占用超过 8 小时仍未释放，防永久泄漏
+                m.hci_clone_purpose == HCI_CLONE_PURPOSE_AI_DIAGNOSTIC
+                    && m.ai_diag_acquired_at.is_some_and(|acq| {
+                        now - acq >= ChronoDuration::hours(AI_DIAGNOSTIC_MAX_OCCUPIED_SAFETY_HOURS)
+                    })
             };
-            if exp > now {
+            if !expired {
                 continue;
             }
             if m.execution_status == "deleting"

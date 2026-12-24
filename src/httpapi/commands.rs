@@ -24,7 +24,7 @@ pub(crate) fn web_command_context(
     state: &AppState,
     cur: Option<Extension<CurrentUser>>,
 ) -> CommandContext {
-    build_command_context(state, current_user_from_ext(cur), SOURCE_WEB)
+    build_command_context(state, current_user_from_ext(cur), SOURCE_WEB, "")
 }
 
 fn api_command_context(
@@ -45,17 +45,24 @@ fn api_command_context(
         "cli" => SOURCE_CLI,
         _ => default_source,
     };
-    build_command_context(state, current_user_from_ext(cur), src)
+    let session_id = headers
+        .get("X-AI-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .trim();
+    build_command_context(state, current_user_from_ext(cur), src, session_id)
 }
 
 fn build_command_context(
     state: &AppState,
     user: Option<crate::domain::User>,
     source: &str,
+    session_id: &str,
 ) -> CommandContext {
     CommandContext {
         user,
         source: source.to_string(),
+        session_id: session_id.to_string(),
         auth_enabled: state.auth.as_ref().is_some_and(|a| a.enabled()),
         guest_read_enabled: state.auth.as_ref().is_some_and(|a| a.guest_read_enabled()),
     }
