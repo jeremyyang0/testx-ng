@@ -23,9 +23,12 @@ import {
   Copy,
   CornerDownRight,
   Download,
+  ExternalLink,
   FileText,
   Gauge,
   GitBranch,
+  Globe,
+  Link2Off,
   ListEnd,
   LoaderCircle,
   Maximize2,
@@ -38,6 +41,7 @@ import {
   Plus,
   Puzzle,
   RefreshCw,
+  Share2,
   ShieldCheck,
   Sparkles,
   Square,
@@ -197,7 +201,7 @@ function FollowOnSend({ signal }: { signal: number }) {
   return null
 }
 
-type RenderedBlock =
+export type RenderedBlock =
   | {
       kind: 'user'
       id: string
@@ -268,7 +272,7 @@ function ContextRing({ percent, className }: { percent: number; className?: stri
   )
 }
 
-function CompactionSummaryCard({ text, tokensBefore }: { text: string; tokensBefore?: number }) {
+export function CompactionSummaryCard({ text, tokensBefore }: { text: string; tokensBefore?: number }) {
   const [expanded, setExpanded] = useState(false)
   const [copied, setCopied] = useState(false)
   const cleanText = text.trim()
@@ -452,7 +456,7 @@ interface PendingSteerItem {
   text: string
 }
 
-function buildRenderedBlocks(
+export function buildRenderedBlocks(
   messages: DisplayMessage[],
   live: {
     running: boolean
@@ -873,6 +877,9 @@ export function ChatSurface({
   const [liveContextTokens, setLiveContextTokens] = useState<number | null>(null)
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameValue, setRenameValue] = useState('')
+  const [shareOpen, setShareOpen] = useState(false)
+  const [shareLoading, setShareLoading] = useState(false)
+  const [shareCopied, setShareCopied] = useState(false)
   const [pendingAttachments, setPendingAttachments] = useState<AttachmentRecord[]>([])
   const [uploading, setUploading] = useState(false)
   const [fileDragOver, setFileDragOver] = useState(false)
@@ -1809,6 +1816,54 @@ export function ChatSurface({
     }
   }
 
+  const shareToken = sessionMeta?.share_token || null
+  const shareUrl = shareToken ? `${window.location.origin}/share/ai/${encodeURIComponent(shareToken)}` : ''
+
+  const handleCopyShareUrl = async (urlToCopy: string) => {
+    if (!urlToCopy) return
+    try {
+      await navigator.clipboard.writeText(urlToCopy)
+      setShareCopied(true)
+      toast.success('已复制免登录分享链接')
+      window.setTimeout(() => setShareCopied(false), 1800)
+    } catch {
+      toast.error('复制失败，请手动选中链接复制')
+    }
+  }
+
+  const handleCreateOrRegenerateShare = async (regenerate = false) => {
+    if (!sessionId || shareLoading) return
+    setShareLoading(true)
+    try {
+      const res = await aiApi.createShare(sessionId, regenerate)
+      void qc.invalidateQueries({ queryKey: ['ai-session-detail', sessionId] })
+      void qc.invalidateQueries({ queryKey: ['ai-bootstrap'] })
+      onRefreshBootstrap?.()
+      const fullUrl = `${window.location.origin}${res.share_path}`
+      await handleCopyShareUrl(fullUrl)
+    } catch (err) {
+      toast.error((err as Error).message || '生成分享链接失败')
+    } finally {
+      setShareLoading(false)
+    }
+  }
+
+  const handleRevokeShare = async () => {
+    if (!sessionId || shareLoading) return
+    setShareLoading(true)
+    try {
+      await aiApi.revokeShare(sessionId)
+      void qc.invalidateQueries({ queryKey: ['ai-session-detail', sessionId] })
+      void qc.invalidateQueries({ queryKey: ['ai-bootstrap'] })
+      onRefreshBootstrap?.()
+      toast.success('已停止分享，原链接立即失效')
+    } catch (err) {
+      toast.error((err as Error).message || '取消分享失败')
+    } finally {
+      setShareLoading(false)
+    }
+  }
+
   const showRightPane = !isDock && Boolean(kbViewerTarget)
 
   return (
@@ -1904,6 +1959,22 @@ export function ChatSurface({
           <div className="flex shrink-0 items-center gap-2">
             {archived && <Badge variant="secondary">已归档</Badge>}
             {sessionId && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1.5 px-2.5 text-xs"
+                onClick={() => setShareOpen(true)}
+                data-testid="session-share-button"
+              >
+                <Share2 className="size-3.5" />
+                <span>分享</span>
+                {shareToken && (
+                  <span className="size-1.5 rounded-full bg-emerald-500" title="当前已开启免登录分享" />
+                )}
+              </Button>
+            )}
+            {sessionId && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button variant="ghost" size="icon-sm" aria-label="会话操作">
@@ -1911,6 +1982,10 @@ export function ChatSurface({
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-44">
+                  <DropdownMenuItem onSelect={() => setShareOpen(true)}>
+                    <Share2 className="size-3.5" />
+                    分享对话链接
+                  </DropdownMenuItem>
                   <DropdownMenuItem
                     onSelect={() => {
                       setRenameValue(sessionMeta?.title || '')
@@ -3095,6 +3170,98 @@ export function ChatSurface({
         testId="chat-image-lightbox"
         onOpenChange={(v) => !v && setPreviewImg(null)}
       />
+
+      {/* 分享对话弹窗（免登录公开只读链接） */}
+      <Dialog open={shareOpen} onOpenChange={setShareOpen}>
+        <DialogContent className="sm:max-w-lg" data-testid="share-session-dialog">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Globe className="size-4 text-primary" />
+              分享 AI 对话
+            </DialogTitle>
+            <DialogDescription>
+              开启公开链接后，任何拿到该链接的人都无需登录即可只读查看本次对话内容（含思考/工具过程、图表、截图与生成的可下载文件），可随时重置或停止分享。
+            </DialogDescription>
+          </DialogHeader>
+          {shareToken ? (
+            <div className="space-y-4">
+              <div className="flex items-center gap-2">
+                <Input
+                  readOnly
+                  value={shareUrl}
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="font-mono text-xs"
+                  data-testid="share-session-url-input"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  className="shrink-0 gap-1.5"
+                  onClick={() => void handleCopyShareUrl(shareUrl)}
+                >
+                  {shareCopied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                  <span>{shareCopied ? '已复制' : '复制链接'}</span>
+                </Button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                <div className="flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-emerald-500" />
+                  <span>公开分享已开启（免鉴权只读）</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button type="button" variant="ghost" size="sm" className="h-7 gap-1 px-2 text-xs" asChild>
+                    <a href={shareUrl} target="_blank" rel="noreferrer">
+                      <ExternalLink className="size-3.5" />
+                      新窗口预览
+                    </a>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 gap-1 px-2 text-xs"
+                    disabled={shareLoading}
+                    onClick={() => void handleCreateOrRegenerateShare(true)}
+                  >
+                    <RefreshCw className={cn('size-3.5', shareLoading && 'animate-spin')} />
+                    重置链接
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 gap-1 px-2 text-xs text-destructive hover:text-destructive"
+                    disabled={shareLoading}
+                    onClick={() => void handleRevokeShare()}
+                  >
+                    <Link2Off className="size-3.5" />
+                    停止分享
+                  </Button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3 rounded-lg border border-dashed bg-muted/30 p-4 text-xs text-muted-foreground">
+              <p>当前会话仅你自己可见。点击下方按钮生成一条免登录只读分享链接并自动复制到剪贴板。</p>
+              <div className="flex justify-end gap-2">
+                <Button type="button" variant="outline" size="sm" onClick={() => setShareOpen(false)}>
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="gap-1.5"
+                  disabled={shareLoading}
+                  onClick={() => void handleCreateOrRegenerateShare(false)}
+                >
+                  {shareLoading ? <LoaderCircle className="size-3.5 animate-spin" /> : <Share2 className="size-3.5" />}
+                  <span>生成并复制分享链接</span>
+                </Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
 
       {/* 重命名会话弹窗（/rename 快捷命令与顶部菜单共用） */}
       <Dialog open={renameOpen} onOpenChange={setRenameOpen}>

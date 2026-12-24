@@ -79,7 +79,7 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(path, { ...init, headers })
   if (resp.status === 401 && path !== '/api/v1/auth/login') {
     setAuthToken('')
-    if (window.location.pathname !== '/login') {
+    if (window.location.pathname !== '/login' && !window.location.pathname.startsWith('/share/')) {
       window.location.href = '/login'
     }
     throw new Error('登录已失效，请重新登录')

@@ -61,6 +61,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
+    if (window.location.pathname.startsWith('/share/')) {
+      setLoading(false)
+      return
+    }
     void reload()
   }, [reload])
 

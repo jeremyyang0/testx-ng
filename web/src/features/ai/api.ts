@@ -8,7 +8,9 @@ import type {
   ContextMention,
   McpServerRecord,
   ProviderPreset,
+  PublicSharedSessionResponse,
   SessionDetailResponse,
+  SessionShareResponse,
   SkillRecord,
   UsageSummary,
   UserWorkspacePrefs,
@@ -128,6 +130,32 @@ export const aiApi = {
       `/api/v1/ai/workspace/sessions/${encodeURIComponent(sessionId)}/compact`,
       { method: 'POST', body: JSON.stringify(instructions ? { instructions } : {}) },
     ),
+  createShare: (sessionId: string, regenerate = false) =>
+    request<SessionShareResponse>(
+      `/api/v1/ai/workspace/sessions/${encodeURIComponent(sessionId)}/share`,
+      { method: 'POST', body: JSON.stringify({ regenerate }) },
+    ),
+  revokeShare: (sessionId: string) =>
+    request<{ ok: boolean }>(
+      `/api/v1/ai/workspace/sessions/${encodeURIComponent(sessionId)}/share`,
+      { method: 'DELETE' },
+    ),
+  getPublicShare: async (token: string): Promise<PublicSharedSessionResponse> => {
+    const resp = await fetch(`/api/v1/ai/public/shares/${encodeURIComponent(token)}`, {
+      headers: { Accept: 'application/json' },
+    })
+    if (!resp.ok) {
+      let msg = resp.status === 404 ? '分享链接不存在或已被取消分享' : `加载失败 (HTTP ${resp.status})`
+      try {
+        const data = await resp.json()
+        if (typeof data?.detail === 'string' && data.detail.trim()) msg = data.detail
+      } catch {
+        // ignore
+      }
+      throw new Error(msg)
+    }
+    return (await resp.json()) as PublicSharedSessionResponse
+  },
 
   // Action Approval Cards
   getAction: (sessionId: string, auditId: string) =>

@@ -31,6 +31,9 @@ pub async fn auth_middleware(
     let is_public_agent_download = req.method() == Method::GET
         && p.starts_with("/api/v1/agent-releases/")
         && p.ends_with("/download");
+    let is_public_ai_share =
+        (req.method() == Method::GET || req.method() == Method::HEAD)
+            && p.starts_with("/api/v1/ai/public/shares/");
     if !p.starts_with("/api/v1/")
         || p == "/api/v1/auth/login"
         || p == "/api/v1/auth/me"
@@ -39,6 +42,7 @@ pub async fn auth_middleware(
         || p.starts_with("/api/v1/agent/")
         || p.starts_with("/api/v1/machines/console-proxy/")
         || is_public_agent_download
+        || is_public_ai_share
     {
         return next.run(req).await;
     }

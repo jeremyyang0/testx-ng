@@ -19,6 +19,7 @@ const AgentReleasesPage = lazy(() => import('@/features/system/agent-releases-pa
 const SettingsPage = lazy(() => import('@/features/system/settings-page'))
 const AiConfigPage = lazy(() => import('@/features/system/ai-config-page'))
 const AiWorkspacePage = lazy(() => import('@/features/ai/workspace-page'))
+const SharedAiSessionPage = lazy(() => import('@/features/ai/shared-session-page'))
 const KnowledgePage = lazy(() => import('@/features/knowledge/page'))
 const UsersPage = lazy(() => import('@/features/system/users-page'))
 const RolesPage = lazy(() => import('@/features/system/roles-page'))
@@ -49,6 +50,20 @@ export default function App() {
   const { loading, me } = useAuth()
   const location = useLocation()
 
+  if (location.pathname.startsWith('/share/ai/')) {
+    return (
+      <Routes>
+        <Route
+          path="/share/ai/:token"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <SharedAiSessionPage />
+            </Suspense>
+          }
+        />
+      </Routes>
+    )
+  }
   if (location.pathname === '/login') {
     return (
       <Suspense fallback={<RouteFallback />}>

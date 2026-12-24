@@ -65,7 +65,23 @@ async fn proxy_ai_request(
     }
 
     let path = req.uri().path().to_string();
-    let user = current_user_from_ext(cur);
+    let is_public_share = path.starts_with("/api/v1/ai/public/shares/");
+    if is_public_share
+        && req.method() != axum::http::Method::GET
+        && req.method() != axum::http::Method::HEAD
+    {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            Json(json!({ "ok": false, "detail": "公开分享链接仅支持只读访问" })),
+        )
+            .into_response();
+    }
+
+    let user = if is_public_share {
+        None
+    } else {
+        current_user_from_ext(cur)
+    };
 
     // `/api/v1/ai/admin/*` 需要超级管理员权限（在开启认证时严格校验）
     let auth_enabled = state.auth.as_ref().is_some_and(|a| a.enabled());
@@ -110,35 +126,42 @@ async fn proxy_ai_request(
         }
     }
 
-    // 注入内部共享令牌与当前登录用户身份 + 5 分钟短期委托 JWT
+    // 注入内部共享令牌与当前登录用户身份 + 短期委托 JWT（公开分享链接严禁冒用管理员身份或签发委托令牌）
     if !state.ai_internal_token.is_empty() {
         out_req = out_req.header("X-TestX-Internal-Token", &state.ai_internal_token);
     }
-    let (uid, uname, is_super) = match user.as_ref() {
-        Some(u) => (u.id.as_str(), u.username.as_str(), u.is_superuser),
-        None => ("default-admin", "admin", !auth_enabled),
-    };
-    out_req = out_req
-        .header("X-TestX-User-Id", uid)
-        .header("X-TestX-Username", uname)
-        .header(
-            "X-TestX-Is-Superuser",
-            if is_super { "true" } else { "false" },
-        );
-
-    // AI 多步长对话（单轮最多 500 次工具调用 / 单次工具最长 3600s）期间需持续回调 testx-ng，
-    // 对话触发/交互接口签发 4 小时委托令牌，其余短接口保持 5 分钟。
-    let delegated_ttl = if path.ends_with("/prompt")
-        || path.ends_with("/steer")
-        || path.ends_with("/ui-response")
-    {
-        14_400
+    if is_public_share {
+        out_req = out_req
+            .header("X-TestX-User-Id", "anonymous")
+            .header("X-TestX-Username", "anonymous")
+            .header("X-TestX-Is-Superuser", "false");
     } else {
-        300
-    };
-    if let Some(ref auth) = state.auth {
-        if let Ok(delegated) = auth.sign_delegated_token(user.as_ref(), delegated_ttl) {
-            out_req = out_req.header("X-TestX-Delegated-Auth", format!("Bearer {delegated}"));
+        let (uid, uname, is_super) = match user.as_ref() {
+            Some(u) => (u.id.as_str(), u.username.as_str(), u.is_superuser),
+            None => ("default-admin", "admin", !auth_enabled),
+        };
+        out_req = out_req
+            .header("X-TestX-User-Id", uid)
+            .header("X-TestX-Username", uname)
+            .header(
+                "X-TestX-Is-Superuser",
+                if is_super { "true" } else { "false" },
+            );
+
+        // AI 多步长对话（单轮最多 500 次工具调用 / 单次工具最长 3600s）期间需持续回调 testx-ng，
+        // 对话触发/交互接口签发 4 小时委托令牌，其余短接口保持 5 分钟。
+        let delegated_ttl = if path.ends_with("/prompt")
+            || path.ends_with("/steer")
+            || path.ends_with("/ui-response")
+        {
+            14_400
+        } else {
+            300
+        };
+        if let Some(ref auth) = state.auth {
+            if let Ok(delegated) = auth.sign_delegated_token(user.as_ref(), delegated_ttl) {
+                out_req = out_req.header("X-TestX-Delegated-Auth", format!("Bearer {delegated}"));
+            }
         }
     }
 

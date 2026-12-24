@@ -93,6 +93,8 @@ export interface AiSessionRecord {
   permission_mode: PermissionMode
   parent_session_id: string | null
   is_archived: boolean
+  share_token?: string | null
+  shared_at?: string | null
   last_seq: number
   message_count: number
   created_at: string
@@ -460,6 +462,35 @@ export interface SessionDetailResponse {
   audits: ActionAuditRecord[]
   cards: Array<{ type: string; data: unknown; timestamp: number }>
   attachments: AttachmentRecord[]
+}
+
+export interface SessionShareResponse {
+  ok: boolean
+  session_id: string
+  share_token: string
+  shared_at: string | null
+  share_path: string
+}
+
+export interface PublicSharedSessionResponse {
+  read_only: boolean
+  share_token: string
+  export_url: string
+  running: boolean
+  session: {
+    id: string
+    title: string
+    username: string
+    agent_name: string
+    model_name?: string | null
+    thinking_level?: string
+    message_count: number
+    shared_at?: string | null
+    created_at: string
+    updated_at: string
+  }
+  messages: DisplayMessage[]
+  cards: Array<{ type: string; data: unknown; timestamp: number }>
 }
 
 export interface WorkspaceBootstrap {

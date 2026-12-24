@@ -15,6 +15,7 @@ import {
   Pencil,
   Plus,
   Search,
+  Share2,
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -96,6 +97,7 @@ function SessionRow({
   projects,
   onNavigate,
   onRename,
+  onShare,
   onArchive,
   onDelete,
   onMove,
@@ -106,6 +108,7 @@ function SessionRow({
   projects: WorkspaceProject[]
   onNavigate?: () => void
   onRename: (s: AiSessionRecord) => void
+  onShare: (s: AiSessionRecord) => void
   onArchive: (s: AiSessionRecord, archived: boolean) => void
   onDelete: (s: AiSessionRecord) => void
   onMove: (s: AiSessionRecord, projectId: string | null) => void
@@ -132,6 +135,10 @@ function SessionRow({
           </SidebarMenuAction>
         </DropdownMenuTrigger>
         <DropdownMenuContent side="right" align="start">
+          <DropdownMenuItem onSelect={() => onShare(session)}>
+            <Share2 />
+            复制分享链接
+          </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => onRename(session)}>
             <Pencil />
             重命名
@@ -271,6 +278,17 @@ function AgentSessionsRail({
     onRename: (s: AiSessionRecord) => {
       setRenaming(s)
       setRenameVal(s.title)
+    },
+    onShare: async (s: AiSessionRecord) => {
+      try {
+        const res = await aiApi.createShare(s.id, false)
+        const fullUrl = `${window.location.origin}${res.share_path}`
+        await navigator.clipboard.writeText(fullUrl)
+        onRefresh()
+        toast.success('已复制免登录分享链接')
+      } catch (e) {
+        toast.error((e as Error).message || '生成分享链接失败')
+      }
     },
     onArchive: async (s: AiSessionRecord, archived: boolean) => {
       try {

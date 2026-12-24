@@ -61,7 +61,13 @@ function renderDiffPreview(text: string) {
   )
 }
 
-export function GeneratedFileCard({ file }: { file: GeneratedFileCardPayload }) {
+export function GeneratedFileCard({
+  file,
+  publicMode = false,
+}: {
+  file: GeneratedFileCardPayload
+  publicMode?: boolean
+}) {
   const [expanded, setExpanded] = useState(false)
   const [fullContent, setFullContent] = useState<string | null>(null)
   const [loadingFull, setLoadingFull] = useState(false)
@@ -74,12 +80,14 @@ export function GeneratedFileCard({ file }: { file: GeneratedFileCardPayload }) 
   const contentUrl = file.content_url || `/api/v1/ai/workspace/attachments/${encodeURIComponent(file.attachment_id)}/content`
   const downloadUrl = file.download_url || `${contentUrl}?download=1`
 
+  const resolveUrl = (url: string) => (publicMode ? url : authBlobUrl(url))
+
   const fetchFullText = async (): Promise<string> => {
     if (fullContent !== null) return fullContent
     if (!file.preview_truncated && typeof file.preview === 'string') {
       return file.preview
     }
-    const resp = await fetch(authBlobUrl(contentUrl))
+    const resp = await fetch(resolveUrl(contentUrl))
     if (!resp.ok) {
       throw new Error(`加载文件内容失败 (HTTP ${resp.status})`)
     }
@@ -116,7 +124,7 @@ export function GeneratedFileCard({ file }: { file: GeneratedFileCardPayload }) 
     if (downloading) return
     setDownloading(true)
     try {
-      const resp = await fetch(authBlobUrl(downloadUrl))
+      const resp = await fetch(resolveUrl(downloadUrl))
       if (!resp.ok) {
         throw new Error(resp.status === 404 ? '文件已过期或不存在' : `下载失败 (HTTP ${resp.status})`)
       }
