@@ -502,6 +502,95 @@ fn sanitize_project_workspace_subdir(name: &str) -> String {
     }
 }
 
+fn is_absolute_workdir_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with('\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
+}
+
+fn compute_effective_cwd_relative(workspace_subdir: &str, workdir: &str) -> String {
+    let sub = workspace_subdir.trim().trim_matches(['/', '\\']);
+    let wd = workdir.trim();
+    if wd.is_empty() || wd == "." || wd == "./" || wd == ".\\" {
+        return if sub.is_empty() {
+            ".".to_string()
+        } else {
+            sub.to_string()
+        };
+    }
+    if is_absolute_workdir_path(wd) {
+        return wd.to_string();
+    }
+    let normalized_wd = wd
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .to_string();
+    if normalized_wd.is_empty() || normalized_wd == "." {
+        if sub.is_empty() {
+            ".".to_string()
+        } else {
+            sub.to_string()
+        }
+    } else if sub.is_empty() {
+        normalized_wd
+    } else {
+        format!("{sub}/{normalized_wd}")
+    }
+}
+
+fn merge_and_render_env_map(
+    base: &BTreeMap<String, String>,
+    task_env: &BTreeMap<String, String>,
+    task: &domain::Task,
+) -> BTreeMap<String, String> {
+    let mut merged = base.clone();
+    for (k, v) in task_env {
+        let rendered = render_command_template(v, &task.params, &task.retry_targets, &task.branch);
+        merged.insert(k.clone(), rendered);
+    }
+    sanitize_env_map(&merged)
+}
+
+fn project_framework_params(params: &[domain::ParamSpec]) -> Vec<Value> {
+    params
+        .iter()
+        .map(|p| {
+            let mut po = Map::new();
+            po.insert("key".into(), json!(p.key));
+            po.insert("label".into(), json!(p.label));
+            po.insert("field_type".into(), json!(p.field_type));
+            if p.required {
+                po.insert("required".into(), json!(true));
+            }
+            insert_non_empty(&mut po, "apply_stage", &p.apply_stage);
+            if p.clear_on_retry {
+                po.insert("clear_on_retry".into(), json!(true));
+            }
+            if let Some(ref dv) = p.default_value {
+                if !dv.is_null() {
+                    po.insert("default_value".into(), dv.clone());
+                }
+            }
+            insert_clipped(&mut po, "description", &p.description, 200);
+            if !p.options.is_empty() {
+                if p.options.len() <= 12 {
+                    po.insert("options".into(), json!(p.options));
+                } else {
+                    let sample: Vec<&Value> = p.options.iter().take(12).collect();
+                    po.insert("options_total".into(), json!(p.options.len()));
+                    po.insert("options_sample".into(), json!(sample));
+                }
+            }
+            Value::Object(po)
+        })
+        .collect()
+}
+
 fn is_sensitive_env_key(key: &str) -> bool {
     let up = key.to_ascii_uppercase();
     up.contains("SECRET")
@@ -620,13 +709,29 @@ fn project_machine_brief(m: &domain::Machine) -> Value {
     Value::Object(obj)
 }
 
+struct BuiltFrameworkExecution {
+    framework_execution: Value,
+    effective_workdir: String,
+    effective_cwd_relative: String,
+    primary_setup_source: String,
+    primary_setup_shell: String,
+    primary_setup_command: String,
+    primary_setup_env: BTreeMap<String, String>,
+    primary_teardown_source: String,
+    primary_teardown_shell: String,
+    primary_teardown_command: String,
+    primary_teardown_env: BTreeMap<String, String>,
+    command_by_os: Vec<Value>,
+    projected_params: Vec<Value>,
+}
+
 fn build_framework_execution_context(
     fw: &domain::Framework,
     proj: Option<&domain::Project>,
     task: &domain::Task,
     candidate_os_types: &[String],
     workspace_subdir: &str,
-) -> Value {
+) -> BuiltFrameworkExecution {
     let fallback_proj = domain::Project {
         id: task.project_id.clone(),
         framework_name: task.framework_name.clone(),
@@ -670,8 +775,20 @@ fn build_framework_execution_context(
         &task.retry_targets,
         &task.branch,
     );
+    let task_setup_shell_norm = domain::normalize_shell(&task.setup_shell);
+    let task_teardown_shell_norm = domain::normalize_shell(&task.teardown_shell);
 
     let mut resolved_commands = Vec::new();
+    let mut command_by_os = Vec::new();
+    let mut primary_setup_source = String::new();
+    let mut primary_setup_shell = String::new();
+    let mut primary_setup_command = String::new();
+    let mut primary_setup_env: BTreeMap<String, String> = BTreeMap::new();
+    let mut primary_teardown_source = String::new();
+    let mut primary_teardown_shell = String::new();
+    let mut primary_teardown_command = String::new();
+    let mut primary_teardown_env: BTreeMap<String, String> = BTreeMap::new();
+
     for os in &os_list {
         if let Ok(rc) = resolve_execution_commands_with_extra(
             fw,
@@ -683,26 +800,81 @@ fn build_framework_execution_context(
             &task.branch,
             &task.extra_cli_args,
         ) {
-            let mut item = Map::new();
-            item.insert("os_type".into(), json!(os));
-            item.insert("workdir".into(), json!(rc.workdir));
-            item.insert("shell".into(), json!(rc.shell));
-            insert_non_empty(&mut item, "run_shell", &rc.run_shell);
-            insert_clipped(&mut item, "run_command", &rc.run_command, 2000);
-            insert_clipped(&mut item, "run_cli_args", &rc.run_cli_args, 1000);
-            insert_clipped(&mut item, "collect_command", &rc.collect_command, 1500);
-            let eff_setup = if !rendered_task_setup.trim().is_empty() {
+            let eff_cwd = compute_effective_cwd_relative(workspace_subdir, &rc.workdir);
+            let has_task_setup = !rendered_task_setup.trim().is_empty();
+            let eff_setup = if has_task_setup {
                 rendered_task_setup.as_str()
             } else {
                 rc.setup_command.as_str()
             };
-            insert_clipped(&mut item, "setup_command", eff_setup, 1500);
-            let eff_teardown = if !rendered_task_teardown.trim().is_empty() {
+            let eff_setup_shell = if !task_setup_shell_norm.is_empty() {
+                task_setup_shell_norm
+            } else {
+                rc.setup_shell.as_str()
+            };
+            let eff_setup_env = merge_and_render_env_map(&rc.setup_env, &task.setup_env, task);
+
+            let has_task_td = !rendered_task_teardown.trim().is_empty();
+            let eff_teardown = if has_task_td {
                 rendered_task_teardown.as_str()
             } else {
                 rc.teardown_command.as_str()
             };
-            insert_clipped(&mut item, "teardown_command", eff_teardown, 1500);
+            let eff_teardown_shell = if !task_teardown_shell_norm.is_empty() {
+                task_teardown_shell_norm
+            } else {
+                rc.teardown_shell.as_str()
+            };
+            let eff_teardown_env =
+                merge_and_render_env_map(&rc.teardown_env, &task.teardown_env, task);
+
+            if primary_setup_command.is_empty() && (!eff_setup.trim().is_empty() || !eff_setup_env.is_empty()) {
+                primary_setup_source = if has_task_setup {
+                    "task".to_string()
+                } else {
+                    "framework".to_string()
+                };
+                primary_setup_shell = eff_setup_shell.to_string();
+                primary_setup_command = eff_setup.to_string();
+                primary_setup_env = eff_setup_env.clone();
+            }
+            if primary_teardown_command.is_empty()
+                && (!eff_teardown.trim().is_empty() || !eff_teardown_env.is_empty())
+            {
+                primary_teardown_source = if has_task_td {
+                    "task".to_string()
+                } else {
+                    "framework".to_string()
+                };
+                primary_teardown_shell = eff_teardown_shell.to_string();
+                primary_teardown_command = eff_teardown.to_string();
+                primary_teardown_env = eff_teardown_env.clone();
+            }
+
+            let mut item = Map::new();
+            item.insert("os_type".into(), json!(os));
+            item.insert("workdir".into(), json!(rc.workdir));
+            item.insert("effective_cwd_relative".into(), json!(eff_cwd));
+            item.insert("shell".into(), json!(rc.shell));
+            insert_non_empty(&mut item, "run_shell", &rc.run_shell);
+            insert_clipped(&mut item, "run_command", &rc.run_command, 2000);
+            insert_clipped(&mut item, "run_cli_args", &rc.run_cli_args, 1000);
+            insert_non_empty(&mut item, "collect_shell", &rc.collect_shell);
+            insert_clipped(&mut item, "collect_command", &rc.collect_command, 1500);
+            if !eff_setup.trim().is_empty() {
+                insert_non_empty(&mut item, "setup_shell", eff_setup_shell);
+                insert_clipped(&mut item, "setup_command", eff_setup, 6000);
+            }
+            if !eff_setup_env.is_empty() {
+                item.insert("setup_env".into(), json!(eff_setup_env));
+            }
+            if !eff_teardown.trim().is_empty() {
+                insert_non_empty(&mut item, "teardown_shell", eff_teardown_shell);
+                insert_clipped(&mut item, "teardown_command", eff_teardown, 4000);
+            }
+            if !eff_teardown_env.is_empty() {
+                item.insert("teardown_env".into(), json!(eff_teardown_env));
+            }
             if !rc.env.is_empty() {
                 item.insert("env".into(), json!(sanitize_env_map(&rc.env)));
             }
@@ -710,18 +882,36 @@ fn build_framework_execution_context(
                 item.insert("run_env".into(), json!(sanitize_env_map(&rc.run_env)));
             }
             resolved_commands.push(Value::Object(item));
+
+            let mut brief = Map::new();
+            brief.insert("os_type".into(), json!(os));
+            brief.insert("effective_cwd_relative".into(), json!(eff_cwd));
+            insert_non_empty(&mut brief, "run_shell", &rc.run_shell);
+            insert_clipped(&mut brief, "run_command", &rc.run_command, 2000);
+            insert_clipped(&mut brief, "run_cli_args", &rc.run_cli_args, 1000);
+            if !rc.env.is_empty() {
+                brief.insert("env".into(), json!(sanitize_env_map(&rc.env)));
+            }
+            if !rc.run_env.is_empty() {
+                brief.insert("run_env".into(), json!(sanitize_env_map(&rc.run_env)));
+            }
+            command_by_os.push(Value::Object(brief));
         }
     }
 
-    let mut out = Map::new();
-    out.insert("framework_name".into(), json!(fw.name));
-    insert_non_empty(&mut out, "display_name", &fw.display_name);
     let workdir = if merged_spec.workdir.trim().is_empty() {
         "."
     } else {
         merged_spec.workdir.trim()
     };
+    let effective_cwd_relative = compute_effective_cwd_relative(workspace_subdir, workdir);
+    let projected_params = project_framework_params(&fw.params);
+
+    let mut out = Map::new();
+    out.insert("framework_name".into(), json!(fw.name));
+    insert_non_empty(&mut out, "display_name", &fw.display_name);
     out.insert("workdir".into(), json!(workdir));
+    out.insert("effective_cwd_relative".into(), json!(effective_cwd_relative));
     insert_non_empty(&mut out, "shell", &merged_spec.shell);
     insert_non_empty(&mut out, "batch_mode", &merged_spec.batch_mode);
     out.insert("capabilities".into(), json!(fw.capabilities));
@@ -731,6 +921,9 @@ fn build_framework_execution_context(
         || !fw.retry_config.override_params.is_empty()
     {
         out.insert("retry_config".into(), json!(fw.retry_config));
+    }
+    if !projected_params.is_empty() {
+        out.insert("params".into(), json!(projected_params));
     }
 
     let spec_view = project_execution_spec(&merged_spec);
@@ -743,27 +936,253 @@ fn build_framework_execution_context(
 
     let target_param_hint = if !fw.retry_config.target_param.trim().is_empty() {
         format!(
-            "单用例/指定用例复现优先使用框架参数 `{}`（或框架自身用例筛选参数）",
+            "单用例/指定用例复现优先使用框架参数 `{}`（及 `params` 中定义的框架筛选参数）",
             fw.retry_config.target_param.trim()
         )
+    } else if !projected_params.is_empty() {
+        "单用例复现请结合 `params` 中声明的框架筛选参数（如 `-p`/`-k`/`-m` 等）与 `resolved_commands[].run_command` 执行"
+            .to_string()
     } else {
         "单用例复现请基于 `resolved_commands[].run_command` 结合框架自身的用例筛选参数执行"
             .to_string()
     };
-    let subdir_note = if !workspace_subdir.is_empty() {
+    let non_pytest_guard = if !fw.name.eq_ignore_ascii_case("pytest") {
         format!(
-            "测试机项目工作目录位于 PZAgent workspace 下的 `{workspace_subdir}`（子目录 workdir=`{workdir}`）"
+            "严禁改用 `pytest` / `python -m pytest` / `unittest` 替代本任务驱动框架 `{}`。",
+            fw.name
         )
     } else {
-        format!("项目相对工作目录 workdir=`{workdir}`")
+        String::new()
     };
     out.insert(
         "reproduce_hint".into(),
         json!(format!(
-            "{subdir_note}；复现与排查用例时请严格使用 `resolved_commands[].run_command`（配合对应 `run_shell`、`env`/`run_env` 与任务参数），{target_param_hint}。"
+            "请务必先切换到任务项目工作目录（PZAgent workspace 下相对路径 `{effective_cwd_relative}`），并先完整理解 `execution_pipeline.setup`（及 `template_pre_clone`）做了哪些环境准备动作（如依赖/虚拟环境/配置文件/环境变量/前置服务或工具等），先检查排障机现场是否已具备对应环境：缺什么就按 setup 补齐执行，已具备则直接复用或激活（避免漏做前置步骤或盲目重跑耗时安装）；随后严格使用 `resolved_commands[].run_command`（配合对应 `run_shell`、`env`/`run_env` 与任务参数）复现，{target_param_hint}。{non_pytest_guard}"
         )),
     );
-    Value::Object(out)
+
+    BuiltFrameworkExecution {
+        framework_execution: Value::Object(out),
+        effective_workdir: workdir.to_string(),
+        effective_cwd_relative,
+        primary_setup_source,
+        primary_setup_shell,
+        primary_setup_command,
+        primary_setup_env,
+        primary_teardown_source,
+        primary_teardown_shell,
+        primary_teardown_command,
+        primary_teardown_env,
+        command_by_os,
+        projected_params,
+    }
+}
+
+fn build_execution_pipeline_context(
+    task: &domain::Task,
+    proj: Option<&domain::Project>,
+    fw: Option<&domain::Framework>,
+    built_fw: Option<&BuiltFrameworkExecution>,
+    workspace_subdir: &str,
+) -> Value {
+    let driver_name = fw
+        .map(|f| f.name.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(task.framework_name.as_str());
+    let driver_display = fw
+        .map(|f| f.display_name.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(task.framework_snapshot.display_name.as_str());
+    let workdir = built_fw
+        .map(|b| b.effective_workdir.as_str())
+        .unwrap_or(".");
+    let effective_cwd_relative = built_fw
+        .map(|b| b.effective_cwd_relative.clone())
+        .unwrap_or_else(|| compute_effective_cwd_relative(workspace_subdir, workdir));
+
+    let mut pipe = Map::new();
+    insert_non_empty(&mut pipe, "driver_framework", driver_name);
+    insert_non_empty(&mut pipe, "driver_display_name", driver_display);
+    if let Some(p) = proj {
+        insert_non_empty(&mut pipe, "project_name", &p.name);
+        insert_non_empty(&mut pipe, "repository", &p.repository);
+    }
+    insert_non_empty(&mut pipe, "branch", &task.branch);
+    insert_non_empty(&mut pipe, "workspace_subdir", workspace_subdir);
+    pipe.insert("framework_workdir".into(), json!(workdir));
+    pipe.insert(
+        "effective_cwd_relative".into(),
+        json!(effective_cwd_relative),
+    );
+
+    if !task.template_pre_clone_script.trim().is_empty() {
+        let mut pre = Map::new();
+        insert_non_empty(&mut pre, "shell", &task.template_pre_clone_shell);
+        insert_clipped(&mut pre, "script", &task.template_pre_clone_script, 4000);
+        insert_non_empty(&mut pre, "status", &task.template_pre_clone_status);
+        pipe.insert("template_pre_clone".into(), Value::Object(pre));
+    }
+
+    // 合并后的实际前置脚本（始终随 execution.get 返回，不再依赖 include_scripts=true）
+    let (setup_src, setup_shell, setup_cmd, setup_env) = if let Some(b) = built_fw {
+        (
+            b.primary_setup_source.clone(),
+            b.primary_setup_shell.clone(),
+            b.primary_setup_command.clone(),
+            b.primary_setup_env.clone(),
+        )
+    } else {
+        let rendered = render_command_template(
+            &task.setup_script,
+            &task.params,
+            &task.retry_targets,
+            &task.branch,
+        );
+        let env = merge_and_render_env_map(&BTreeMap::new(), &task.setup_env, task);
+        (
+            if rendered.trim().is_empty() && env.is_empty() {
+                String::new()
+            } else {
+                "task".to_string()
+            },
+            domain::normalize_shell(&task.setup_shell).to_string(),
+            rendered,
+            env,
+        )
+    };
+    if !setup_cmd.trim().is_empty() || !setup_env.is_empty() {
+        let mut setup_obj = Map::new();
+        insert_non_empty(&mut setup_obj, "source", &setup_src);
+        insert_non_empty(&mut setup_obj, "shell", &setup_shell);
+        insert_clipped(&mut setup_obj, "command", &setup_cmd, 6000);
+        if !setup_env.is_empty() {
+            setup_obj.insert("env".into(), json!(setup_env));
+        }
+        pipe.insert("setup".into(), Value::Object(setup_obj));
+    }
+
+    let mut run_obj = Map::new();
+    insert_non_empty(&mut run_obj, "framework_name", driver_name);
+    run_obj.insert("workdir".into(), json!(workdir));
+    run_obj.insert(
+        "effective_cwd_relative".into(),
+        json!(effective_cwd_relative),
+    );
+    if let Some(b) = built_fw {
+        if !b.command_by_os.is_empty() {
+            run_obj.insert("command_by_os".into(), json!(b.command_by_os));
+        }
+        if !b.projected_params.is_empty() {
+            run_obj.insert("framework_params".into(), json!(b.projected_params));
+        }
+    }
+    if !task.params.is_empty() {
+        run_obj.insert("task_params".into(), json!(task.params));
+    }
+    insert_non_empty(&mut run_obj, "extra_cli_args", &task.extra_cli_args);
+    if let Some(f) = fw {
+        if !f.retry_config.target_param.trim().is_empty()
+            || !f.retry_config.clear_params.is_empty()
+            || !f.retry_config.override_params.is_empty()
+        {
+            run_obj.insert("retry_config".into(), json!(f.retry_config));
+        }
+    }
+    pipe.insert("run".into(), Value::Object(run_obj));
+
+    let (td_src, td_shell, td_cmd, td_env) = if let Some(b) = built_fw {
+        (
+            b.primary_teardown_source.clone(),
+            b.primary_teardown_shell.clone(),
+            b.primary_teardown_command.clone(),
+            b.primary_teardown_env.clone(),
+        )
+    } else {
+        let rendered = render_command_template(
+            &task.teardown_script,
+            &task.params,
+            &task.retry_targets,
+            &task.branch,
+        );
+        let env = merge_and_render_env_map(&BTreeMap::new(), &task.teardown_env, task);
+        (
+            if rendered.trim().is_empty() && env.is_empty() {
+                String::new()
+            } else {
+                "task".to_string()
+            },
+            domain::normalize_shell(&task.teardown_shell).to_string(),
+            rendered,
+            env,
+        )
+    };
+    if !td_cmd.trim().is_empty() || !td_env.is_empty() {
+        let mut td_obj = Map::new();
+        insert_non_empty(&mut td_obj, "source", &td_src);
+        insert_non_empty(&mut td_obj, "shell", &td_shell);
+        insert_clipped(&mut td_obj, "command", &td_cmd, 4000);
+        if !td_env.is_empty() {
+            td_obj.insert("env".into(), json!(td_env));
+        }
+        pipe.insert("teardown".into(), Value::Object(td_obj));
+    }
+
+    let repo_desc = proj
+        .map(|p| p.repository.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<项目仓库>");
+    let branch_desc = if task.branch.trim().is_empty() {
+        "<默认分支>"
+    } else {
+        task.branch.trim()
+    };
+    let setup_stage_hint = if !setup_cmd.trim().is_empty() {
+        format!(
+            "3) 理解并核查前置环境 setup（shell={}）：先通读 setup（以及 template_pre_clone，如有）明确任务前置做了哪些环境准备动作（如虚拟环境/工具链、依赖安装、配置生成、环境变量、本地服务或测试数据等），然后先检查目标排障机现场是否已就绪——缺失的项按 setup 补做，已就绪且仅需会话生效的项（如虚拟环境/环境变量）在持久化交互终端内激活/加载，确认驱动命令 `{}` 及运行环境就绪。",
+            if setup_shell.is_empty() { "默认 Shell" } else { setup_shell.as_str() },
+            if driver_name.is_empty() { "测试框架" } else { driver_name }
+        )
+    } else {
+        format!(
+            "3) 环境就绪检查：在项目目录内先检查运行环境（如依赖、虚拟环境、配置与环境变量等）是否已就绪，确认驱动命令 `{}` 可用后再执行复现。",
+            if driver_name.is_empty() { "测试框架" } else { driver_name }
+        )
+    };
+    pipe.insert(
+        "stages".into(),
+        json!([
+            format!(
+                "1) 代码同步：PZAgent 在 workspace 下 `{workspace_subdir}` 目录同步仓库 `{repo_desc}`（分支 `{branch_desc}`）；若使用新克隆的排障机且尚无该目录，需先 git clone 到 `{workspace_subdir}` 并切换到对应分支。"
+            ),
+            format!(
+                "2) 进入项目工作目录：所有环境准备与复现命令都必须在相对目录 `{effective_cwd_relative}`（PZAgent workspace 下）内执行；打开终端时请直接传 `machine.terminal_open(cwd=\"{effective_cwd_relative}\")`（若目录尚未创建则先在根目录建好后 cd 进入）。"
+            ),
+            setup_stage_hint,
+            format!(
+                "4) 使用驱动框架复现：在已满足前置环境条件的 `{effective_cwd_relative}` 目录内，严格基于 `run.command_by_os` 中的 `{}` 命令与 `run.framework_params`/`run.retry_config` 筛选单条用例执行（单机复现可去除仅用于平台分布式聚合的标志，如 `--testx-allure-shard`）。",
+                if driver_name.is_empty() { "任务绑定框架" } else { driver_name }
+            )
+        ]),
+    );
+
+    let mut strict_rules = vec![
+        format!(
+            "工作目录硬性要求：环境核查、前置准备与用例复现必须在任务对应的项目目录 `{effective_cwd_relative}`（位于 PZAgent workspace 下）中执行，不要停留在 workspace 根目录或临时目录。"
+        ),
+        "前置环境 setup 先理解、先检查、再动手：必须先完整阅读 `execution_pipeline.setup`（及 `template_pre_clone`）理解任务运行前做了哪些环境初始化动作（不限于虚拟环境，还包括依赖、配置文件、环境变量、工具链、前置服务等）；动手前先检查排障机现场是否已有对应环境与产物——缺什么按 setup 补齐，已存在则复用并在当前终端会话中激活/加载，切勿跳过缺失的前置准备，也不要未检查就盲目破坏或重复执行。".to_string(),
+    ];
+    if !driver_name.is_empty() && !driver_name.eq_ignore_ascii_case("pytest") {
+        strict_rules.push(format!(
+            "驱动框架红线：本任务绑定驱动框架为 `{driver_name}`，严禁私自改用 `pytest` / `python -m pytest` / `unittest` 替代 `{driver_name}` 跑用例！即使测试脚本是 `.py` 或全局 PATH 暂时找不到 `{driver_name}`，也必须先核查 `setup` 准备的环境/虚拟环境/PATH 与工作目录 `{effective_cwd_relative}`，或用 `{driver_name} --help` 核对参数，绝不得回退为 `pytest`。"
+        ));
+    } else if !driver_name.is_empty() {
+        strict_rules.push(format!(
+            "驱动框架要求：请严格按 `run.command_by_os` 中的 `{driver_name}` 命令与任务参数（`run.task_params`、`run.extra_cli_args`）执行单用例复现。"
+        ));
+    }
+    pipe.insert("strict_rules".into(), json!(strict_rules));
+
+    Value::Object(pipe)
 }
 
 async fn enrich_task_detail_context(deps: &Deps, task: &domain::Task, detail: &mut Value) {
@@ -955,20 +1374,36 @@ async fn enrich_task_detail_context(deps: &Deps, task: &domain::Task, detail: &m
         }
     }
 
+    let mut fw_opt: Option<domain::Framework> = None;
+    let mut built_fw_opt: Option<BuiltFrameworkExecution> = None;
     if let Some(ref fws) = deps.frameworks {
         if !task.framework_name.trim().is_empty() {
             if let Ok(fw) = fws.get(&task.framework_name).await {
-                let fw_ctx = build_framework_execution_context(
+                let built = build_framework_execution_context(
                     &fw,
                     proj_opt.as_ref(),
                     task,
                     &candidate_os_types,
                     &workspace_subdir,
                 );
-                obj.insert("framework_execution".into(), fw_ctx);
+                obj.insert(
+                    "framework_execution".into(),
+                    built.framework_execution.clone(),
+                );
+                built_fw_opt = Some(built);
+                fw_opt = Some(fw);
             }
         }
     }
+
+    let pipeline = build_execution_pipeline_context(
+        task,
+        proj_opt.as_ref(),
+        fw_opt.as_ref(),
+        built_fw_opt.as_ref(),
+        &workspace_subdir,
+    );
+    obj.insert("execution_pipeline".into(), pipeline);
 }
 
 struct ExecutionGetCmd(Deps);
@@ -979,12 +1414,12 @@ impl Command for ExecutionGetCmd {
             "execution.get",
             "execution",
             "查看任务详情",
-            "获取单个测试任务的状态、统计计数、关联项目与机器分配、对应超融合机器模板（含源模板机与克隆机）、以及该任务合并后的框架实际运行命令与复现指引",
+            "获取单个测试任务的状态、统计计数、关联项目与机器分配、对应超融合机器模板、完整执行流水线 execution_pipeline（含项目相对目录 effective_cwd_relative、合并后的任务前 setup 脚本/Shell/环境变量、驱动框架运行命令、CLI 参数清单与严禁回退规则）及复现指引",
             "/api/v1/tasks/{task_id}",
-            &["任务详情", "查看任务", "机器模板", "框架运行命令", "复现", "task detail"],
+            &["任务详情", "查看任务", "机器模板", "框架运行命令", "前置脚本", "虚拟环境", "执行流水线", "复现", "task detail"],
             json!({
                 "task_id": { "type": "string" },
-                "include_scripts": { "type": "boolean", "default": false, "description": "是否返回任务前后置脚本与模板预执行输出" },
+                "include_scripts": { "type": "boolean", "default": false, "description": "是否额外在顶层返回原始脚本字段与模板预执行输出（注：execution_pipeline.setup 默认始终返回合并后的有效前置脚本）" },
                 "include_retry_targets": { "type": "boolean", "default": false, "description": "是否返回重跑目标用例列表（最多 100 条）" }
             }),
             &["task_id"],
@@ -1704,32 +2139,25 @@ impl Command for FrameworkGetCmd {
             obj.insert("retry_config".into(), json!(fw.retry_config));
         }
         if let Some(ref proj) = proj_opt {
+            let ws_sub = sanitize_project_workspace_subdir(&proj.name);
+            let workdir = if merged_spec.workdir.trim().is_empty() {
+                "."
+            } else {
+                merged_spec.workdir.trim()
+            };
             obj.insert(
                 "merged_project".into(),
                 json!({
                     "id": proj.id,
                     "name": proj.name,
-                    "workspace_subdir": sanitize_project_workspace_subdir(&proj.name),
+                    "repository": proj.repository,
+                    "workspace_subdir": ws_sub,
+                    "effective_cwd_relative": compute_effective_cwd_relative(&ws_sub, workdir),
                 }),
             );
         }
         if !fw.params.is_empty() {
-            let params: Vec<Value> = fw
-                .params
-                .iter()
-                .map(|param| {
-                    json!({
-                        "key": param.key,
-                        "label": param.label,
-                        "field_type": param.field_type,
-                        "required": param.required,
-                        "apply_stage": param.apply_stage,
-                        "default_value": param.default_value,
-                        "description": param.description,
-                    })
-                })
-                .collect();
-            obj.insert("params".into(), json!(params));
+            obj.insert("params".into(), json!(project_framework_params(&fw.params)));
         }
         Ok(ok_data(Value::Object(obj)))
     }
@@ -2799,13 +3227,23 @@ mod tests {
                 target_param: "--cases".into(),
                 ..Default::default()
             },
-            params: vec![domain::ParamSpec {
-                key: "-e".into(),
-                label: "环境".into(),
-                field_type: "string".into(),
-                apply_stage: "run".into(),
-                ..Default::default()
-            }],
+            params: vec![
+                domain::ParamSpec {
+                    key: "-e".into(),
+                    label: "环境".into(),
+                    field_type: "string".into(),
+                    apply_stage: "run".into(),
+                    ..Default::default()
+                },
+                domain::ParamSpec {
+                    key: "-k".into(),
+                    label: "用例关键字筛选".into(),
+                    field_type: "string".into(),
+                    apply_stage: "run".into(),
+                    description: "按用例名称关键字过滤".into(),
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
         fw = store.create_framework(fw).await.unwrap();
@@ -2894,6 +3332,12 @@ mod tests {
                 branch: "main".into(),
                 params: BTreeMap::from([("-e".into(), json!("qa"))]),
                 extra_cli_args: "--reruns 2".into(),
+                setup_shell: "powershell".into(),
+                setup_script: "if (!(Test-Path .venv)) { uv venv .venv }\n.\\.venv\\Scripts\\Activate.ps1\nuv pip install -r requirements.txt".into(),
+                setup_env: BTreeMap::from([
+                    ("VENV_DIR".into(), ".venv".into()),
+                    ("PIP_SECRET_TOKEN".into(), "hidden".into()),
+                ]),
                 ..Default::default()
             })
             .await
@@ -2938,6 +3382,34 @@ mod tests {
         assert!(run_cmd.contains("--reruns 2"), "run_cmd={run_cmd}");
         assert_eq!(data["framework_execution"]["resolved_commands"][0]["env"]["API_TOKEN"], "***");
         assert_eq!(data["framework_execution"]["resolved_commands"][0]["env"]["APP_ENV"], "staging");
+        assert_eq!(data["framework_execution"]["effective_cwd_relative"], "Demo Suite/tests");
+        assert_eq!(data["framework_execution"]["resolved_commands"][0]["setup_shell"], "powershell");
+        assert_eq!(
+            data["framework_execution"]["resolved_commands"][0]["setup_env"]["PIP_SECRET_TOKEN"],
+            "***"
+        );
+        assert_eq!(data["framework_execution"]["params"].as_array().unwrap().len(), 2);
+
+        // execution_pipeline 即使在默认 include_scripts=false 时也必须完整暴露项目目录、前置建虚拟环境脚本、框架参数与严禁回退规则
+        let pipe = &data["execution_pipeline"];
+        assert_eq!(pipe["driver_framework"], "markrunner");
+        assert_eq!(pipe["repository"], "https://git.local/demo.git");
+        assert_eq!(pipe["branch"], "main");
+        assert_eq!(pipe["workspace_subdir"], "Demo Suite");
+        assert_eq!(pipe["effective_cwd_relative"], "Demo Suite/tests");
+        assert_eq!(pipe["setup"]["source"], "task");
+        assert_eq!(pipe["setup"]["shell"], "powershell");
+        assert!(pipe["setup"]["command"].as_str().unwrap().contains("uv venv .venv"));
+        assert_eq!(pipe["setup"]["env"]["VENV_DIR"], ".venv");
+        assert_eq!(pipe["setup"]["env"]["PIP_SECRET_TOKEN"], "***");
+        assert_eq!(pipe["run"]["framework_params"].as_array().unwrap().len(), 2);
+        let rules = pipe["strict_rules"].as_array().unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.as_str().unwrap_or("").contains("严禁私自改用 `pytest`")),
+            "rules={rules:?}"
+        );
 
         let fw_cmd = FrameworkGetCmd(deps);
         let mut fp = JsonMap::new();
@@ -2947,6 +3419,7 @@ mod tests {
         let fdata = fres.data.unwrap();
         assert_eq!(fdata["execution_spec"]["commands"]["run"]["windows"], "markrunner run {{cli_args}}");
         assert_eq!(fdata["merged_project"]["workspace_subdir"], "Demo Suite");
+        assert_eq!(fdata["merged_project"]["effective_cwd_relative"], "Demo Suite/tests");
     }
 
     #[test]

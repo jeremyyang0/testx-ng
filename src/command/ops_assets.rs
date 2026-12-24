@@ -1575,7 +1575,15 @@ impl Command for MachineExecCmd {
                 sh_opts,
                 "",
             ),
-            f_text("cwd", "工作目录（可选）", "命令配置", false, None, 500, ""),
+            f_text(
+                "cwd",
+                "工作目录（可选）",
+                "命令配置",
+                false,
+                None,
+                500,
+                "相对路径基于 PZAgent workspace；排查任务请填 execution_pipeline.effective_cwd_relative（对应任务项目目录）",
+            ),
             f_num(
                 "timeout_seconds",
                 "超时秒数",
@@ -1594,7 +1602,7 @@ impl Command for MachineExecCmd {
                 true,
                 None,
                 10000,
-                "",
+                "复现前须位于项目目录，先理解并检查任务 setup 准备的环境（缺失则补齐、已有则复用/激活），严格使用任务驱动框架（非 pytest 严禁改用 pytest）",
             ),
         ])
     }
@@ -2638,7 +2646,15 @@ impl Command for MachineTerminalOpenCmd {
                 sh_opts,
                 "",
             ),
-            f_text("cwd", "初始工作目录（可选）", "终端配置", false, None, 500, ""),
+            f_text(
+                "cwd",
+                "初始工作目录（可选）",
+                "终端配置",
+                false,
+                None,
+                500,
+                "相对路径基于 PZAgent workspace；排查任务请优先传 execution_pipeline.effective_cwd_relative 进入对应项目目录",
+            ),
             f_num(
                 "cols",
                 "列宽（可选）",
@@ -2812,7 +2828,15 @@ impl Command for MachineTerminalExecCmd {
         Ok(vec![
             f_readonly("machine_code", "机器码"),
             f_text("session_id", "交互终端会话 ID", "终端参数", true, None, 128, ""),
-            f_area("command", "待执行命令 / 多行脚本", "终端参数", true, None, 16384, ""),
+            f_area(
+                "command",
+                "待执行命令 / 多行脚本",
+                "终端参数",
+                true,
+                None,
+                16384,
+                "复现前须位于项目目录，先理解并检查 execution_pipeline.setup 的环境准备（缺则按 setup 补齐、有则复用/激活），严格使用任务驱动框架",
+            ),
             f_num(
                 "timeout_seconds",
                 "等待结束超时秒数（超时不杀会话）",
