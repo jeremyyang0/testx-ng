@@ -692,6 +692,11 @@ export default function MachinesPage() {
                       <TableCell>
                         <div className="flex flex-wrap items-center gap-1">
                           <StatusBadge value={machinePrimaryStatusKey(m)} />
+                          {m.hci_is_cloned && (
+                            <Badge className="bg-violet-600/15 text-[10px] text-violet-700 hover:bg-violet-600/20 dark:text-violet-300">
+                              动态克隆机
+                            </Badge>
+                          )}
                           {managed && (
                             <Badge variant="secondary" className="text-[10px]">
                               {HCI_POWER_POLICY_LABELS[m.hci_power_policy || 'elastic']}

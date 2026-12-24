@@ -202,6 +202,28 @@ pub struct CaseResult {
     pub updated_at: DateTime<Utc>,
 }
 
+impl CaseResult {
+    /// 依据 `started_at` 与 `completed_at` 计算真实执行耗时（秒，保留 4 位小数）；
+    /// 若缺少任一时间戳或出现时钟倒挂（`completed_at < started_at`），回退到上报的 `execution_time`。
+    pub fn effective_execution_time(&self) -> Option<f64> {
+        if let (Some(start), Some(end)) = (self.started_at, self.completed_at) {
+            if end >= start {
+                let secs = (end - start)
+                    .num_microseconds()
+                    .map(|us| us as f64 / 1_000_000.0)
+                    .unwrap_or_else(|| (end - start).num_milliseconds() as f64 / 1000.0);
+                return Some((secs * 10_000.0).round() / 10_000.0);
+            }
+        }
+        self.execution_time.filter(|v| v.is_finite() && *v >= 0.0)
+    }
+
+    /// 将 `execution_time` 归一化为与 `started_at`/`completed_at` 一致的真实耗时。
+    pub fn normalize_execution_time(&mut self) {
+        self.execution_time = self.effective_execution_time();
+    }
+}
+
 /// 返回给 Worker 的已认领用例条目。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct ClaimedCaseItem {
@@ -443,4 +465,54 @@ pub struct LogPageResult {
     pub last_id: Option<i64>,
     pub has_more_before: bool,
     pub machine_codes: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+
+    #[test]
+    fn case_effective_execution_time_prefers_wall_clock_interval_and_falls_back_cleanly() {
+        let t0 = Utc::now();
+        let t1 = t0 + ChronoDuration::milliseconds(42_350);
+
+        // Both started_at & completed_at present: overrides phase-only execution_time
+        let mut c = CaseResult {
+            started_at: Some(t0),
+            completed_at: Some(t1),
+            execution_time: Some(5.12),
+            ..Default::default()
+        };
+        assert_eq!(c.effective_execution_time(), Some(42.35));
+        c.normalize_execution_time();
+        assert_eq!(c.execution_time, Some(42.35));
+
+        // Missing started_at: falls back to reported execution_time
+        let c_no_start = CaseResult {
+            started_at: None,
+            completed_at: Some(t1),
+            execution_time: Some(3.25),
+            ..Default::default()
+        };
+        assert_eq!(c_no_start.effective_execution_time(), Some(3.25));
+
+        // Clock skew (completed_at < started_at): falls back to reported execution_time
+        let c_skew = CaseResult {
+            started_at: Some(t1),
+            completed_at: Some(t0),
+            execution_time: Some(7.5),
+            ..Default::default()
+        };
+        assert_eq!(c_skew.effective_execution_time(), Some(7.5));
+
+        // Running case with no completed_at and no execution_time -> None
+        let c_running = CaseResult {
+            started_at: Some(t0),
+            completed_at: None,
+            execution_time: None,
+            ..Default::default()
+        };
+        assert_eq!(c_running.effective_execution_time(), None);
+    }
 }

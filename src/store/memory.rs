@@ -1395,7 +1395,11 @@ impl Store for MemoryStore {
             c.status = "error".to_string();
             c.error_type = err_type.to_string();
             c.error_message = err_msg.to_string();
+            if c.started_at.is_none() {
+                c.started_at = c.lease_claimed_at;
+            }
             c.completed_at = Some(now);
+            c.normalize_execution_time();
             c.lease_batch_id.clear();
             c.lease_allocation_id.clear();
             c.lease_claimed_at = None;
@@ -1405,6 +1409,9 @@ impl Store for MemoryStore {
         }
         for mut c in requeue_pending.iter().cloned() {
             c.status = "pending".to_string();
+            c.started_at = None;
+            c.completed_at = None;
+            c.execution_time = None;
             c.lease_batch_id.clear();
             c.lease_allocation_id.clear();
             c.lease_claimed_at = None;
@@ -1446,6 +1453,9 @@ impl Store for MemoryStore {
                     continue;
                 }
                 c.status = "pending".to_string();
+                c.started_at = None;
+                c.completed_at = None;
+                c.execution_time = None;
                 c.lease_batch_id.clear();
                 c.lease_allocation_id.clear();
                 c.lease_expires_at = None;
@@ -1476,6 +1486,9 @@ impl Store for MemoryStore {
                     continue;
                 }
                 c.status = "pending".to_string();
+                c.started_at = None;
+                c.completed_at = None;
+                c.execution_time = None;
                 c.lease_batch_id.clear();
                 c.lease_allocation_id.clear();
                 c.lease_expires_at = None;
@@ -1529,7 +1542,7 @@ impl Store for MemoryStore {
                     if item.execution_time.is_none() {
                         item.execution_time = existing.execution_time;
                     }
-                    if item.started_at.is_none() {
+                    if existing.started_at.is_some() {
                         item.started_at = existing.started_at;
                     }
                     if item.completed_at.is_none() {
@@ -1556,6 +1569,7 @@ impl Store for MemoryStore {
                 if domain::case_status_rank(&item.status) >= 2 {
                     item.lease_expires_at = None;
                 }
+                item.normalize_execution_time();
                 item.task_id = task_id.to_string();
                 item.updated_at = now;
                 bucket.insert(item.case_id.clone(), item);

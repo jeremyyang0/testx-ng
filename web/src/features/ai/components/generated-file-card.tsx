@@ -14,6 +14,7 @@ import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import { authBlobUrl } from '../api'
 import type { GeneratedFileCardPayload } from '../types'
@@ -111,7 +112,7 @@ export function GeneratedFileCard({
   const handleCopy = async () => {
     try {
       const text = await fetchFullText()
-      await navigator.clipboard.writeText(text)
+      await copyTextToClipboard(text)
       setCopied(true)
       toast.success(`已复制 ${file.filename}`)
       window.setTimeout(() => setCopied(false), 1800)

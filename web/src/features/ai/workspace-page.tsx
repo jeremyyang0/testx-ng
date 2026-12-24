@@ -57,6 +57,7 @@ import {
   SidebarMenuSub,
   useSidebar,
 } from '@/components/ui/sidebar'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import { AiMarkIcon } from '@/shared/ai-icons'
 import { aiApi } from './api'
@@ -281,11 +282,22 @@ function AgentSessionsRail({
     },
     onShare: async (s: AiSessionRecord) => {
       try {
+        // 若该会话已开启分享，直接同步复制避免异步请求导致浏览器丢失用户手势激活
+        if (s.share_token) {
+          const fullUrl = `${window.location.origin}/share/ai/${encodeURIComponent(s.share_token)}`
+          await copyTextToClipboard(fullUrl)
+          toast.success('已复制免登录分享链接')
+          return
+        }
         const res = await aiApi.createShare(s.id, false)
-        const fullUrl = `${window.location.origin}${res.share_path}`
-        await navigator.clipboard.writeText(fullUrl)
         onRefresh()
-        toast.success('已复制免登录分享链接')
+        const fullUrl = `${window.location.origin}${res.share_path}`
+        try {
+          await copyTextToClipboard(fullUrl)
+          toast.success('已复制免登录分享链接')
+        } catch {
+          toast.success('已开启分享，请点击会话顶部「分享」按钮复制链接')
+        }
       } catch (e) {
         toast.error((e as Error).message || '生成分享链接失败')
       }

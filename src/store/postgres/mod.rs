@@ -1685,7 +1685,17 @@ impl Store for PostgresStore {
             sqlx::query(
                 r#"
                 UPDATE task_cases
-                SET status = 'error', error_type = $3, error_message = $4, completed_at = NOW(),
+                SET status = 'error',
+                    error_type = $3,
+                    error_message = $4,
+                    started_at = COALESCE(started_at, lease_claimed_at),
+                    completed_at = NOW(),
+                    execution_time = CASE
+                        WHEN COALESCE(started_at, lease_claimed_at) IS NOT NULL
+                             AND NOW() >= COALESCE(started_at, lease_claimed_at)
+                        THEN ROUND(EXTRACT(EPOCH FROM (NOW() - COALESCE(started_at, lease_claimed_at)))::numeric, 4)::double precision
+                        ELSE execution_time
+                    END,
                     lease_batch_id = NULL, lease_allocation_id = NULL, lease_claimed_at = NULL, lease_expires_at = NULL, updated_at = NOW()
                 WHERE task_id = $1 AND case_id = $2
                 "#,
@@ -1702,7 +1712,8 @@ impl Store for PostgresStore {
             sqlx::query(
                 r#"
                 UPDATE task_cases
-                SET status = 'pending', lease_batch_id = NULL, lease_allocation_id = NULL, lease_claimed_at = NULL, lease_expires_at = NULL, updated_at = NOW()
+                SET status = 'pending', started_at = NULL, completed_at = NULL, execution_time = NULL,
+                    lease_batch_id = NULL, lease_allocation_id = NULL, lease_claimed_at = NULL, lease_expires_at = NULL, updated_at = NOW()
                 WHERE task_id = $1 AND case_id = $2
                 "#,
             )
@@ -1735,7 +1746,8 @@ impl Store for PostgresStore {
         let mut query = String::from(
             r#"
             UPDATE task_cases
-            SET status = 'pending', lease_batch_id = NULL, lease_allocation_id = NULL, lease_expires_at = NULL, updated_at = NOW()
+            SET status = 'pending', started_at = NULL, completed_at = NULL, execution_time = NULL,
+                lease_batch_id = NULL, lease_allocation_id = NULL, lease_expires_at = NULL, updated_at = NOW()
             WHERE task_id = $1 AND lease_batch_id = $2
             "#,
         );
@@ -1759,7 +1771,8 @@ impl Store for PostgresStore {
         let res = sqlx::query(
             r#"
             UPDATE task_cases
-            SET status = 'pending', lease_batch_id = NULL, lease_allocation_id = NULL, lease_expires_at = NULL, updated_at = NOW()
+            SET status = 'pending', started_at = NULL, completed_at = NULL, execution_time = NULL,
+                lease_batch_id = NULL, lease_allocation_id = NULL, lease_expires_at = NULL, updated_at = NOW()
             WHERE task_id = $1 AND lease_allocation_id = $2 AND status IN ('pending', 'running')
             "#,
         )
@@ -1797,6 +1810,7 @@ impl Store for PostgresStore {
             }
 
             let clear_lease = domain::case_status_rank(&item.status) >= 2;
+            let initial_exec_time = item.effective_execution_time();
             sqlx::query(
                 r#"
                 INSERT INTO task_cases (
@@ -1809,13 +1823,25 @@ impl Store for PostgresStore {
                     status = EXCLUDED.status,
                     lease_batch_id = COALESCE(NULLIF(EXCLUDED.lease_batch_id, ''), task_cases.lease_batch_id),
                     lease_expires_at = CASE WHEN $15 THEN NULL ELSE task_cases.lease_expires_at END,
-                    execution_time = COALESCE(EXCLUDED.execution_time, task_cases.execution_time),
+                    execution_time = CASE
+                        WHEN COALESCE(task_cases.started_at, EXCLUDED.started_at) IS NOT NULL
+                             AND COALESCE(EXCLUDED.completed_at, task_cases.completed_at) IS NOT NULL
+                             AND COALESCE(EXCLUDED.completed_at, task_cases.completed_at) >= COALESCE(task_cases.started_at, EXCLUDED.started_at)
+                        THEN ROUND(
+                            EXTRACT(EPOCH FROM (
+                                COALESCE(EXCLUDED.completed_at, task_cases.completed_at)
+                                - COALESCE(task_cases.started_at, EXCLUDED.started_at)
+                            ))::numeric,
+                            4
+                        )::double precision
+                        ELSE COALESCE(EXCLUDED.execution_time, task_cases.execution_time)
+                    END,
                     error_message = COALESCE(NULLIF(EXCLUDED.error_message, ''), task_cases.error_message),
                     error_type = COALESCE(NULLIF(EXCLUDED.error_type, ''), task_cases.error_type),
                     stack_trace = COALESCE(NULLIF(EXCLUDED.stack_trace, ''), task_cases.stack_trace),
                     output = COALESCE(NULLIF(EXCLUDED.output, ''), task_cases.output),
                     machine_code = COALESCE(NULLIF(EXCLUDED.machine_code, ''), task_cases.machine_code),
-                    started_at = COALESCE(EXCLUDED.started_at, task_cases.started_at),
+                    started_at = COALESCE(task_cases.started_at, EXCLUDED.started_at),
                     completed_at = COALESCE(EXCLUDED.completed_at, task_cases.completed_at),
                     updated_at = NOW()
                 "#,
@@ -1826,7 +1852,7 @@ impl Store for PostgresStore {
             .bind(&item.display_name)
             .bind(&item.status)
             .bind(&item.lease_batch_id)
-            .bind(item.execution_time)
+            .bind(initial_exec_time)
             .bind(&item.error_message)
             .bind(&item.error_type)
             .bind(&item.stack_trace)
@@ -1896,7 +1922,7 @@ impl Store for PostgresStore {
         .map_err(map_pg_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
-            out.push(domain::CaseResult {
+            let mut item = domain::CaseResult {
                 task_id: r.try_get("task_id").map_err(map_pg_err)?,
                 case_id: r.try_get("case_id").map_err(map_pg_err)?,
                 case_key: r.try_get("case_key").map_err(map_pg_err)?,
@@ -1916,7 +1942,9 @@ impl Store for PostgresStore {
                 machine_code: r.try_get("machine_code").map_err(map_pg_err)?,
                 updated_at: r.try_get("updated_at").map_err(map_pg_err)?,
                 ..Default::default()
-            });
+            };
+            item.normalize_execution_time();
+            out.push(item);
         }
         Ok(out)
     }

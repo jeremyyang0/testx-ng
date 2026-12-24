@@ -1084,7 +1084,10 @@ impl BridgeService {
             }
         }
         let mut saved = self.repo.upsert_machine(m).await?;
-        if !saved.is_hci_managed() && self.try_claim_hci_clone(&saved.machine_code).await {
+        if !saved.hci_is_cloned
+            && !preserve_deleting
+            && self.try_claim_hci_clone(&saved.machine_code).await
+        {
             if let Ok(reloaded) = self.repo.get_machine(&saved.machine_code).await {
                 saved = reloaded;
             }

@@ -20,6 +20,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardHeader } from '@/components/ui/card'
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { Message, MessageContent } from '@/components/ui/message'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import { AiMarkIcon } from '@/shared/ai-icons'
 import { ImageLightboxDialog } from '@/shared/image-lightbox'
@@ -144,7 +145,7 @@ export default function SharedAiSessionPage() {
 
   const handleCopyCurrentLink = async () => {
     try {
-      await navigator.clipboard.writeText(window.location.href)
+      await copyTextToClipboard(window.location.href)
       setCopiedLink(true)
       toast.success('已复制分享链接')
       window.setTimeout(() => setCopiedLink(false), 1800)

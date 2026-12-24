@@ -355,7 +355,7 @@ impl PostgresStore {
             .map_err(map_pg_err)?;
         let mut items = Vec::with_capacity(rows.len());
         for r in &rows {
-            items.push(domain::CaseResult {
+            let mut item = domain::CaseResult {
                 task_id: r.try_get("task_id").map_err(map_pg_err)?,
                 case_id: r.try_get("case_id").map_err(map_pg_err)?,
                 case_key: r.try_get("case_key").map_err(map_pg_err)?,
@@ -375,7 +375,9 @@ impl PostgresStore {
                 machine_code: r.try_get("machine_code").map_err(map_pg_err)?,
                 updated_at: r.try_get("updated_at").map_err(map_pg_err)?,
                 ..Default::default()
-            });
+            };
+            item.normalize_execution_time();
+            items.push(item);
         }
 
         Ok(domain::CasePageResult {

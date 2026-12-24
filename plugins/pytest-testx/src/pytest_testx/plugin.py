@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,6 +63,9 @@ class TestXOpenRunPlugin:
         self._session: Optional[pytest.Session] = None
         self._pending_buffer: List[Dict[str, Any]] = []
         self._seen_terminal: Dict[str, str] = {}
+        self._case_started_at: Dict[str, str] = {}
+        self._case_started_mono: Dict[str, float] = {}
+        self._case_pending_final: Dict[str, Dict[str, Any]] = {}
         self._counts = {"passed": 0, "failed": 0, "error": 0, "skipped": 0}
         self._collection_errors: List[str] = []
 
@@ -109,17 +113,58 @@ class TestXOpenRunPlugin:
         if self.collect_mode or self.client.revoked:
             return
         self._flush()
+        # 失败重跑（pytest-rerunfailures）会再次触发 logstart，保留首次开始时间以反映整条用例真实耗时
+        started_at = self._case_started_at.get(nodeid)
+        if started_at is None:
+            started_at = _utc_now_iso()
+            self._case_started_at[nodeid] = started_at
+            self._case_started_mono[nodeid] = time.monotonic()
         self.client.upsert_cases(
             [
                 {
                     "case_key": nodeid,
                     "display_name": nodeid.split("::")[-1],
                     "status": "running",
-                    "started_at": _utc_now_iso(),
+                    "started_at": started_at,
                 }
             ],
             batch_id=self.batch_id,
         )
+
+    def _finalize_case(self, nodeid: str) -> None:
+        final = self._case_pending_final.pop(nodeid, None)
+        if final is None:
+            return
+        started_at = self._case_started_at.pop(nodeid, None)
+        started_mono = self._case_started_mono.pop(nodeid, None)
+        completed_dt = datetime.now(timezone.utc)
+        completed_at = completed_dt.isoformat()
+
+        exec_time: Optional[float] = None
+        if started_at:
+            try:
+                start_dt = datetime.fromisoformat(started_at)
+                diff = (completed_dt - start_dt).total_seconds()
+                if diff >= 0:
+                    exec_time = round(diff, 4)
+            except Exception:
+                exec_time = None
+        if exec_time is None and started_mono is not None:
+            exec_time = round(max(0.0, time.monotonic() - started_mono), 4)
+        if exec_time is None:
+            exec_time = round(float(final.get("fallback_duration", 0.0) or 0.0), 4)
+
+        payload: Dict[str, Any] = {
+            "case_key": nodeid,
+            "display_name": nodeid.split("::")[-1],
+            "status": final["status"],
+            "execution_time": exec_time,
+            "completed_at": completed_at,
+            "error_message": final["error_message"],
+        }
+        if started_at:
+            payload["started_at"] = started_at
+        self._pending_buffer.append(payload)
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         if self.collect_mode:
@@ -164,23 +209,22 @@ class TestXOpenRunPlugin:
                 getattr(report, "longreprtext", "") or getattr(report, "longrepr", "") or ""
             )[:8000]
 
-        self._pending_buffer.append(
-            {
-                "case_key": report.nodeid,
-                "display_name": report.nodeid.split("::")[-1],
-                "status": status,
-                "execution_time": round(float(getattr(report, "duration", 0.0) or 0.0), 4),
-                "completed_at": _utc_now_iso(),
-                "error_message": err_msg,
-            }
-        )
-        if len(self._pending_buffer) >= 20:
-            self._flush()
+        existing = self._case_pending_final.get(report.nodeid)
+        prev_err = existing["error_message"] if existing else ""
+        merged_err = err_msg or prev_err
+        prev_fallback = float(existing.get("fallback_duration", 0.0) or 0.0) if existing else 0.0
+        phase_dur = float(getattr(report, "duration", 0.0) or 0.0)
+        self._case_pending_final[report.nodeid] = {
+            "status": status,
+            "error_message": merged_err,
+            "fallback_duration": prev_fallback + max(0.0, phase_dur),
+        }
 
     def pytest_runtest_logfinish(self, nodeid: str, location: Any) -> None:
-        """单条用例结束后立即刷盘终态，消除缓冲窗口导致的崩溃/超时误判。"""
+        """单条用例（含 setup/call/teardown）全部结束后计算完整耗时并立即刷盘终态。"""
         if self.collect_mode:
             return
+        self._finalize_case(nodeid)
         self._flush()
         if self.client.revoked and self._session is not None:
             self._session.shouldstop = "TestX run_token revoked"
@@ -192,6 +236,8 @@ class TestXOpenRunPlugin:
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         if self.collect_mode:
             return
+        for nodeid in list(self._case_pending_final.keys()):
+            self._finalize_case(nodeid)
         self._flush()
         # 仅单机无后置聚合且未启用分片产物时主动调 /finish；
         # batch_worker 与分片聚合阶段由平台状态机收敛（避免提前吊销 run_token 阻断分片上传）。

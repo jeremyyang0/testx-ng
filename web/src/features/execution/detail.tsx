@@ -42,6 +42,31 @@ import { canOpenMachineConsole, machineDisplayName } from '@/features/machines/m
 const INITIAL_LOG_TAIL_BATCHES = 200
 const LOG_HISTORY_PAGE_BATCHES = 200
 
+function resolveCaseDurationSecs(row: Pick<CaseResult, 'started_at' | 'completed_at' | 'execution_time'>): number | null {
+  if (row.started_at && row.completed_at) {
+    const startMs = Date.parse(row.started_at)
+    const endMs = Date.parse(row.completed_at)
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+      return (endMs - startMs) / 1000
+    }
+  }
+  if (typeof row.execution_time === 'number' && Number.isFinite(row.execution_time) && row.execution_time >= 0) {
+    return row.execution_time
+  }
+  return null
+}
+
+function formatCaseDuration(secs: number | null, verbose = false): string {
+  if (secs == null) return ''
+  if (secs < 60) return `${secs.toFixed(2)} s`
+  const totalSecs = Math.max(0, secs)
+  const h = Math.floor(totalSecs / 3600)
+  const m = Math.floor((totalSecs % 3600) / 60)
+  const rem = totalSecs % 60
+  const human = h > 0 ? `${h}h ${m}m ${rem.toFixed(2)}s` : `${m}m ${rem.toFixed(2)}s`
+  return verbose ? `${human}（${totalSecs.toFixed(2)} s）` : human
+}
+
 function useDebouncedValue<T>(value: T, delayMs: number): T {
   const [debounced, setDebounced] = useState(value)
   useEffect(() => {
@@ -71,6 +96,18 @@ export default function ExecutionDetailPage() {
   const [caseStatus, setCaseStatus] = useState('__all__')
   const [casePage, setCasePage] = useState(1)
   const [casePageSize, setCasePageSize] = useState(10)
+
+  // 任务信息 · 执行拓扑分页与筛选
+  const [allocQuery, setAllocQuery] = useState('')
+  const [allocStatus, setAllocStatus] = useState('__all__')
+  const [allocPage, setAllocPage] = useState(1)
+  const [allocPageSize, setAllocPageSize] = useState(10)
+
+  useEffect(() => {
+    setAllocQuery('')
+    setAllocStatus('__all__')
+    setAllocPage(1)
+  }, [taskId])
 
   // 实时日志（尾读秒开 + SSE 推送 + 降级增量游标 + 上滚翻页 + 虚拟滚动）
   const [logMachine, setLogMachine] = useState('__all__')
@@ -461,6 +498,26 @@ export default function ExecutionDetailPage() {
   ).length
   const uniqueMachineCount = new Set(allocations.map((a) => a.machine_code).filter(Boolean)).size
 
+  const filteredAllocations = allocations.filter((a) => {
+    if (allocStatus !== '__all__' && a.status !== allocStatus) return false
+    const kw = allocQuery.trim().toLowerCase()
+    if (!kw) return true
+    const m = machineMap.get(a.machine_code)
+    const label = m ? `${machineDisplayName(m)} ${a.machine_code}` : a.machine_code
+    return (
+      label.toLowerCase().includes(kw) ||
+      (a.role || '').toLowerCase().includes(kw) ||
+      (a.failure_reason || '').toLowerCase().includes(kw)
+    )
+  })
+  const allocTotal = filteredAllocations.length
+  const allocTotalPages = Math.max(1, Math.ceil(allocTotal / allocPageSize))
+  const currentAllocPage = Math.min(allocPage, allocTotalPages)
+  const pagedAllocations = filteredAllocations.slice(
+    (currentAllocPage - 1) * allocPageSize,
+    currentAllocPage * allocPageSize,
+  )
+
   const setActiveTab = (nextTab: string) => {
     setSearchParams(
       (prev) => {
@@ -773,9 +830,17 @@ export default function ExecutionDetailPage() {
                         <TableCell>
                           <StatusBadge value={row.status} />
                         </TableCell>
-                        <TableCell className="tabular-nums text-xs">
-                          {`${Number(row.execution_time || 0).toFixed(2)} s`}
-                        </TableCell>
+                        {(() => {
+                          const dur = resolveCaseDurationSecs(row)
+                          return (
+                            <TableCell
+                              className="tabular-nums text-xs"
+                              title={dur != null && dur >= 60 ? `${dur.toFixed(2)} s` : undefined}
+                            >
+                              {dur != null ? formatCaseDuration(dur) : '-'}
+                            </TableCell>
+                          )
+                        })()}
                         <TableCell className="text-xs text-muted-foreground">{formatTime(row.started_at)}</TableCell>
                         <TableCell className="text-xs text-muted-foreground">{formatTime(row.completed_at)}</TableCell>
                       </TableRow>
@@ -838,56 +903,122 @@ export default function ExecutionDetailPage() {
               </span>
             </div>
             {allocations.length > 0 ? (
-              <div className="table-scroll">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>角色</TableHead>
-                      <TableHead>机器</TableHead>
-                      <TableHead>租约状态</TableHead>
-                      <TableHead>完成批次</TableHead>
-                      <TableHead>分配时间</TableHead>
-                      <TableHead>说明</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {allocations.map((a) => {
-                      const m = machineMap.get(a.machine_code)
-                      return (
-                        <TableRow key={a.id}>
-                          <TableCell>
-                            <StatusBadge value={a.role} />
-                          </TableCell>
-                          <TableCell className="text-xs">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-mono">
-                                {m ? `${machineDisplayName(m)} (${a.machine_code})` : a.machine_code}
-                              </span>
-                              {m && canOpenMachineConsole(m) && canConsole && (
-                                <Button
-                                  type="button"
-                                  size="icon"
-                                  variant="ghost"
-                                  className="size-6"
-                                  title="在顶部标签页打开远程控制台（运行中默认观摩只读）"
-                                  onClick={() => openTab({ machineCode: a.machine_code, label: machineDisplayName(m) })}
-                                >
-                                  <MonitorPlay className="size-3.5 text-primary" />
-                                </Button>
-                              )}
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <StatusBadge value={a.status} />
-                          </TableCell>
-                          <TableCell className="tabular-nums">{a.batches_completed}</TableCell>
-                          <TableCell className="text-xs text-muted-foreground">{formatTime(a.allocated_at)}</TableCell>
-                          <TableCell className="text-xs text-muted-foreground">{a.failure_reason || '-'}</TableCell>
+              <div className="space-y-3">
+                {allocations.length > 10 && (
+                  <div className="filters">
+                    <Input
+                      className="filter-control"
+                      placeholder="搜索机器名称 / 编码 / 说明"
+                      value={allocQuery}
+                      onChange={(e) => {
+                        setAllocQuery(e.target.value)
+                        setAllocPage(1)
+                      }}
+                    />
+                    <div className="filter-control">
+                      <Select
+                        value={allocStatus}
+                        onValueChange={(v) => {
+                          setAllocStatus(v)
+                          setAllocPage(1)
+                        }}
+                      >
+                        <SelectTrigger className="w-full" aria-label="租约状态">
+                          <SelectValue placeholder="租约状态" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__all__">全部状态</SelectItem>
+                          <SelectItem value="allocated">已分配</SelectItem>
+                          <SelectItem value="preparing">准备中</SelectItem>
+                          <SelectItem value="running">运行中</SelectItem>
+                          <SelectItem value="releasing">释放中</SelectItem>
+                          <SelectItem value="released">已释放</SelectItem>
+                          <SelectItem value="failed">失败</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    {(allocQuery.trim() || allocStatus !== '__all__') && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setAllocQuery('')
+                          setAllocStatus('__all__')
+                          setAllocPage(1)
+                        }}
+                      >
+                        <RotateCcw className="size-3.5" data-icon="inline-start" />
+                        重置
+                      </Button>
+                    )}
+                  </div>
+                )}
+                <div className="data-table">
+                  <div className="table-scroll">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>角色</TableHead>
+                          <TableHead>机器</TableHead>
+                          <TableHead>租约状态</TableHead>
+                          <TableHead>完成批次</TableHead>
+                          <TableHead>分配时间</TableHead>
+                          <TableHead>说明</TableHead>
                         </TableRow>
-                      )
-                    })}
-                  </TableBody>
-                </Table>
+                      </TableHeader>
+                      <TableBody>
+                        {pagedAllocations.map((a) => {
+                          const m = machineMap.get(a.machine_code)
+                          return (
+                            <TableRow key={a.id}>
+                              <TableCell>
+                                <StatusBadge value={a.role} />
+                              </TableCell>
+                              <TableCell className="text-xs">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono">
+                                    {m ? `${machineDisplayName(m)} (${a.machine_code})` : a.machine_code}
+                                  </span>
+                                  {m && canOpenMachineConsole(m) && canConsole && (
+                                    <Button
+                                      type="button"
+                                      size="icon"
+                                      variant="ghost"
+                                      className="size-6"
+                                      title="在顶部标签页打开远程控制台（运行中默认观摩只读）"
+                                      onClick={() => openTab({ machineCode: a.machine_code, label: machineDisplayName(m) })}
+                                    >
+                                      <MonitorPlay className="size-3.5 text-primary" />
+                                    </Button>
+                                  )}
+                                </div>
+                              </TableCell>
+                              <TableCell>
+                                <StatusBadge value={a.status} />
+                              </TableCell>
+                              <TableCell className="tabular-nums">{a.batches_completed}</TableCell>
+                              <TableCell className="text-xs text-muted-foreground">{formatTime(a.allocated_at)}</TableCell>
+                              <TableCell className="text-xs text-muted-foreground">{a.failure_reason || '-'}</TableCell>
+                            </TableRow>
+                          )
+                        })}
+                        {pagedAllocations.length === 0 && <EmptyTableRow colSpan={6} />}
+                      </TableBody>
+                    </Table>
+                  </div>
+                  {allocTotal > 0 && (
+                    <TablePagination
+                      total={allocTotal}
+                      page={currentAllocPage}
+                      pageSize={allocPageSize}
+                      onPageChange={setAllocPage}
+                      onPageSizeChange={(size) => {
+                        setAllocPageSize(size)
+                        setAllocPage(1)
+                      }}
+                    />
+                  )}
+                </div>
               </div>
             ) : (
               <div className="rounded-md border border-dashed p-4 text-sm text-muted-foreground">
@@ -1166,7 +1297,7 @@ export default function ExecutionDetailPage() {
               ['用例名称', selectedCase.display_name],
               ['状态', selectedCase.status],
               ['执行机', selectedCase.machine_code],
-              ['耗时', selectedCase.execution_time != null ? `${selectedCase.execution_time.toFixed(2)} s` : ''],
+              ['耗时', formatCaseDuration(resolveCaseDurationSecs(selectedCase), true)],
               ['开始时间', selectedCase.started_at ? formatTime(selectedCase.started_at) : ''],
               ['结束时间', selectedCase.completed_at ? formatTime(selectedCase.completed_at) : ''],
               ['错误类型', selectedCase.error_type],

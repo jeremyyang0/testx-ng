@@ -16,7 +16,7 @@ use crate::domain;
 use crate::hci::{
     build_provider, is_hci_busy_retryable_error, is_hci_busy_retryable_message,
     normalize_power_state, AlertRaiser, CloneVMRequest, ConfigLoader, ErrorKind, Provider,
-    ProviderError, ProviderTaskStatus, ResizeVMRequest,
+    ProviderError, ProviderTaskStatus, ResizeVMRequest, VMInfo,
 };
 use crate::serde_helpers::{deserialize_null_default, is_false, is_zero_i32};
 use crate::store::{Store, StoreError};
@@ -30,6 +30,8 @@ const SOURCE_VM_FORCE_POWER_OFF_TIMEOUT: Duration = Duration::from_secs(60);
 const CLONE_BUSY_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const CLONE_BUSY_RETRY_TIMEOUT: Duration = Duration::from_secs(90);
 const CLAIM_TIMEOUT_MIN_SECONDS: i64 = 600;
+/// 克隆流水超时/失败后允许滞后认领（Late Claim）与孤儿回收的回溯窗口（小时）。
+const LATE_CLAIM_LOOKBACK_HOURS: i64 = 24;
 const TEMPLATE_PRE_CLONE_CMD_TIMEOUT_SECS: u64 = 600;
 const TEMPLATE_PRE_CLONE_OUTPUT_MAX_CHARS: usize = 8000;
 const TEMPLATE_PRE_CLONE_FAST_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -3124,7 +3126,139 @@ impl CloneService {
         }
     }
 
-    /// 在机器注册或心跳时按 MAC（兼容未升级旧 Agent 的 4 格式 MAC-MD5）自动认领动态克隆机。
+    /// 结合超融合实时 VM 列表补采未认领克隆单的缺失/变更 MAC，并对尚未认领或被 `auto_bind` 误绑的机器执行一次兜底认领/修复。
+    pub async fn reconcile_clone_ops_with_vms(
+        self: &Arc<Self>,
+        cluster_id: &str,
+        vms: &[VMInfo],
+    ) -> usize {
+        if vms.is_empty() {
+            return 0;
+        }
+        let vm_by_id: HashMap<&str, &VMInfo> =
+            vms.iter().map(|v| (v.vm_id.as_str(), v)).collect();
+        let now = Utc::now();
+        let lookback_cutoff = now - ChronoDuration::hours(LATE_CLAIM_LOOKBACK_HOURS);
+
+        let mut candidate_ops: Vec<domain::HCICloneOperation> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        if let Ok(active) = self.repo.list_active_hci_clone_operations().await {
+            for op in active {
+                if op.cluster_id == cluster_id
+                    && op.action == "clone"
+                    && op.claimed_machine_code.is_empty()
+                    && !op.new_vm_id.is_empty()
+                    && seen_ids.insert(op.id.clone())
+                {
+                    candidate_ops.push(op);
+                }
+            }
+        }
+        if let Ok(recent) = self.repo.list_hci_clone_operations(cluster_id, 500).await {
+            for op in recent {
+                if op.cluster_id == cluster_id
+                    && op.action == "clone"
+                    && matches!(op.status.as_str(), "failed" | "cancelled")
+                    && op.claimed_machine_code.is_empty()
+                    && !op.new_vm_id.is_empty()
+                    && op.created_at >= lookback_cutoff
+                    && seen_ids.insert(op.id.clone())
+                {
+                    candidate_ops.push(op);
+                }
+            }
+        }
+        if candidate_ops.is_empty() {
+            return 0;
+        }
+
+        let mut unclaimed_vm_ids: HashSet<String> = HashSet::new();
+        for mut op in candidate_ops {
+            unclaimed_vm_ids.insert(op.new_vm_id.clone());
+            if let Some(vm) = vm_by_id.get(op.new_vm_id.as_str()) {
+                let (_, live_macs) = domain::normalize_mac_list("", &vm.mac_addresses);
+                let (_, mut existing_macs) = domain::normalize_mac_list("", &op.new_mac_addresses);
+                let mut changed = false;
+                for mac in live_macs {
+                    if !existing_macs.iter().any(|m| m == &mac) {
+                        existing_macs.push(mac);
+                        changed = true;
+                    }
+                }
+                if op.target_vm_name.trim().is_empty() && !vm.name.trim().is_empty() {
+                    op.target_vm_name = vm.name.trim().to_string();
+                    changed = true;
+                }
+                if changed {
+                    op.new_mac_addresses = existing_macs;
+                    let _ = self.repo.update_hci_clone_operation(op).await;
+                }
+            }
+        }
+
+        let machines = self.repo.list_machines().await.unwrap_or_default();
+        let mut changed_count = 0usize;
+        for m in machines {
+            let needs_claim = !m.is_hci_managed()
+                || (!m.hci_is_cloned
+                    && m.hci_cluster_id == cluster_id
+                    && unclaimed_vm_ids.contains(&m.hci_vm_id));
+            if !needs_claim {
+                continue;
+            }
+            if self
+                .claim_cloned_machine(&m.machine_code)
+                .await
+                .unwrap_or(false)
+            {
+                changed_count += 1;
+            }
+        }
+        changed_count
+    }
+
+    /// 返回集群内需被通用 `auto_bind` 避让的未认领克隆 VM ID 与 MAC 集合（涵盖活跃单与近期未认领的 `failed`/`cancelled` 单）。
+    pub async fn collect_unclaimed_clone_guards(
+        &self,
+        cluster_id: &str,
+    ) -> (HashSet<String>, HashSet<String>) {
+        let mut vm_ids: HashSet<String> = HashSet::new();
+        let mut macs: HashSet<String> = HashSet::new();
+        let cutoff = Utc::now() - ChronoDuration::hours(LATE_CLAIM_LOOKBACK_HOURS);
+
+        let mut push_op = |op: &domain::HCICloneOperation| {
+            if op.cluster_id != cluster_id || op.action != "clone" || !op.claimed_machine_code.is_empty() {
+                return;
+            }
+            if !op.new_vm_id.trim().is_empty() {
+                vm_ids.insert(op.new_vm_id.trim().to_string());
+            }
+            for raw_mac in &op.new_mac_addresses {
+                let norm = domain::normalize_mac_address(raw_mac);
+                if !norm.is_empty() {
+                    macs.insert(norm);
+                }
+            }
+        };
+
+        if let Ok(active) = self.repo.list_active_hci_clone_operations().await {
+            for op in &active {
+                push_op(op);
+            }
+        }
+        if let Ok(recent) = self.repo.list_hci_clone_operations(cluster_id, 500).await {
+            for op in &recent {
+                if matches!(op.status.as_str(), "failed" | "cancelled") && op.created_at >= cutoff {
+                    push_op(op);
+                }
+            }
+        }
+        (vm_ids, macs)
+    }
+
+    /// 在机器注册、心跳或集群同步时按 MAC（兼容未升级旧 Agent 的 4 格式 MAC-MD5）或已误绑 `vm_id` 自动认领动态克隆机：
+    /// - 优先匹配活跃克隆单（`cloning` / `configuring` / `booting` / `waiting_claim`）；
+    /// - 活跃单未命中时回查近期（24h 内）未认领的 `failed` / `cancelled` 克隆单，杜绝迟到开机或误绑导致未改名、丢失动态克隆机标签。
     pub async fn claim_cloned_machine(self: &Arc<Self>, machine_code: &str) -> Result<bool> {
         let mut stale_destroy_target: Option<BatchDestroyTarget> = None;
         let mut ai_diag_maint_target: Option<(String, String, i32)> = None;
@@ -3133,25 +3267,57 @@ impl CloneService {
             let Ok(mut machine) = self.repo.get_machine(machine_code).await else {
                 return Ok(false);
             };
-            if machine.is_hci_managed() {
+            if machine.hci_is_cloned {
                 return Ok(false);
             }
+            let already_managed = machine.is_hci_managed();
+            let now = Utc::now();
+            let lookback_cutoff = now - ChronoDuration::hours(LATE_CLAIM_LOOKBACK_HOURS);
 
             let active_ops = self.repo.list_active_hci_clone_operations().await?;
-            let mut pending_ops: Vec<domain::HCICloneOperation> = active_ops
+            let mut active_candidates: Vec<domain::HCICloneOperation> = active_ops
                 .into_iter()
                 .filter(|op| {
                     op.action == "clone"
-                        && matches!(op.status.as_str(), "configuring" | "booting" | "waiting_claim")
+                        && matches!(
+                            op.status.as_str(),
+                            "cloning" | "configuring" | "booting" | "waiting_claim"
+                        )
                         && op.claimed_machine_code.is_empty()
                         && !op.new_vm_id.is_empty()
-                        && !op.new_mac_addresses.is_empty()
                 })
                 .collect();
-            if pending_ops.is_empty() {
+            active_candidates.sort_by_key(|op| op.created_at);
+
+            let active_ids: HashSet<String> =
+                active_candidates.iter().map(|o| o.id.clone()).collect();
+            let recent_cluster_filter = if already_managed {
+                machine.hci_cluster_id.as_str()
+            } else {
+                ""
+            };
+            let mut late_candidates: Vec<domain::HCICloneOperation> = self
+                .repo
+                .list_hci_clone_operations(recent_cluster_filter, 500)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|op| {
+                    !active_ids.contains(&op.id)
+                        && op.action == "clone"
+                        && matches!(op.status.as_str(), "failed" | "cancelled")
+                        && op.claimed_machine_code.is_empty()
+                        && !op.new_vm_id.is_empty()
+                        && op.created_at >= lookback_cutoff
+                })
+                .collect();
+            late_candidates.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+
+            let mut all_candidates = active_candidates;
+            all_candidates.extend(late_candidates);
+            if all_candidates.is_empty() {
                 return Ok(false);
             }
-            pending_ops.sort_by_key(|op| op.created_at);
 
             let (_, machine_macs_vec) =
                 domain::normalize_mac_list(&machine.mac_address, &machine.mac_addresses);
@@ -3159,7 +3325,19 @@ impl CloneService {
             let code_lower = machine.machine_code.trim().to_ascii_lowercase();
 
             let mut matched_op: Option<domain::HCICloneOperation> = None;
-            for op in pending_ops {
+            for op in all_candidates {
+                if op.new_vm_id == op.source_vm_id {
+                    continue;
+                }
+                if already_managed {
+                    // 已被通用 auto_bind 误绑的机器：仅按 (hci_cluster_id, hci_vm_id) 精确匹配对应克隆单，绝不误伤源模板机或常驻机
+                    if op.cluster_id == machine.hci_cluster_id && op.new_vm_id == machine.hci_vm_id
+                    {
+                        matched_op = Some(op);
+                        break;
+                    }
+                    continue;
+                }
                 let (_, op_macs_vec) = domain::normalize_mac_list("", &op.new_mac_addresses);
                 let op_macs: HashSet<String> = op_macs_vec.into_iter().collect();
                 if op_macs.is_empty() {
@@ -3184,16 +3362,38 @@ impl CloneService {
             let Some(mut op) = matched_op else {
                 return Ok(false);
             };
+            let was_late_recovery = matches!(op.status.as_str(), "failed" | "cancelled");
 
-            // 若该克隆单所属任务已停止/取消，拒绝认领入池，删除幽灵机器记录并异步彻底销毁超融合 VM
-            if op.trigger_source == "auto_demand"
-                && !op.trigger_task_id.is_empty()
-                && self.is_task_stopped(&op.trigger_task_id).await
-            {
-                let now = Utc::now();
+            let is_stale_cancelled = op.status == "cancelled"
+                || (op.trigger_source == "auto_demand"
+                    && !op.trigger_task_id.is_empty()
+                    && self.is_task_stopped(&op.trigger_task_id).await);
+
+            // 若该克隆单已取消或所属任务已停止：只要机器没有承载活跃任务租约，拒绝入池、删除幽灵记录并异步彻底销毁超融合 VM
+            let active_allocs_busy = if is_stale_cancelled {
+                let active_allocs = self
+                    .repo
+                    .list_active_allocations()
+                    .await
+                    .unwrap_or_default();
+                active_allocs
+                    .iter()
+                    .any(|a| a.machine_code == machine.machine_code)
+                    || !machine.current_task_id.is_empty()
+                    || !machine.current_execution_id.is_empty()
+                    || matches!(
+                        machine.execution_status.as_str(),
+                        "preparing" | "running" | "stopping"
+                    )
+            } else {
+                false
+            };
+
+            if is_stale_cancelled && !active_allocs_busy {
                 op.status = "cancelled".into();
                 op.completed_at = Some(now);
-                op.error_message = "任务已停止，拒绝认领并自动彻底删除该克隆虚拟机".into();
+                op.error_message =
+                    "克隆单已取消或所属任务已停止，拒绝认领入池并自动彻底删除该克隆虚拟机".into();
                 let _ = self.repo.update_hci_clone_operation(op.clone()).await;
                 let _ = self.repo.delete_machine(&machine.machine_code).await;
                 stale_destroy_target = Some(BatchDestroyTarget {
@@ -3207,7 +3407,7 @@ impl CloneService {
                     memory_mb: op.target_memory_mb,
                     trigger_task_id: op.trigger_task_id,
                 });
-                false
+                true
             } else {
                 // 防御性检查：避免重复认领同一个 vm_id
                 let all_machines = self.repo.list_machines().await.unwrap_or_default();
@@ -3229,13 +3429,21 @@ impl CloneService {
                     .map(|t| t.os_type.trim().to_string())
                     .unwrap_or_default();
 
-                let now = Utc::now();
                 let is_ai_diag = op.trigger_source == HCI_CLONE_PURPOSE_AI_DIAGNOSTIC;
+                let resolved_target_name = if !op.target_vm_name.trim().is_empty() {
+                    op.target_vm_name.trim().to_string()
+                } else if !machine.hci_vm_name.trim().is_empty() {
+                    machine.hci_vm_name.trim().to_string()
+                } else {
+                    machine.name.clone()
+                };
                 machine.hci_cluster_id = op.cluster_id.clone();
                 machine.hci_vm_id = op.new_vm_id.clone();
-                machine.hci_vm_name = op.target_vm_name.clone();
-                machine.name = op.target_vm_name.clone();
-                machine.hci_name_locked = true;
+                machine.hci_vm_name = resolved_target_name.clone();
+                if !resolved_target_name.is_empty() {
+                    machine.name = resolved_target_name.clone();
+                    machine.hci_name_locked = true;
+                }
                 machine.hci_is_cloned = true;
                 machine.hci_template_id = op.template_id.clone();
                 if is_ai_diag {
@@ -3279,7 +3487,9 @@ impl CloneService {
                 };
                 machine.hci_vcpu = op.target_vcpu.max(1);
                 machine.hci_memory_mb = op.target_memory_mb.max(512);
-                machine.hci_last_boot_at = Some(now);
+                if machine.hci_last_boot_at.is_none() {
+                    machine.hci_last_boot_at = Some(now);
+                }
                 machine.hci_stopped_since = None;
                 machine.hci_power_updated_at = Some(now);
                 machine.hci_last_error.clear();
@@ -3354,11 +3564,13 @@ impl CloneService {
                     .await;
 
                 info!(
-                    target_vm_name = %op.target_vm_name,
+                    target_vm_name = %resolved_target_name,
                     vm_id = %op.new_vm_id,
                     machine_code = %machine.machine_code,
                     ai_diagnostic = is_ai_diag,
-                    "动态克隆机已通过 MAC 自动认领入池"
+                    late_claim = was_late_recovery,
+                    repaired_from_autobind = already_managed,
+                    "动态克隆机已通过 MAC/VM 自动认领入池"
                 );
                 if is_online && !is_ai_diag {
                     self.notify_dispatcher();
@@ -5656,4 +5868,251 @@ fn next_clone_vm_names(prefix: &str, count: usize, existing: &HashSet<String>) -
         seq += 1;
     }
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hci::{ClusterConfig, ConfigLoader};
+    use crate::store::memory::MemoryStore;
+
+    fn make_clone_service(repo: Arc<dyn Store>) -> Arc<CloneService> {
+        let loader: ConfigLoader = Arc::new(|c| {
+            Ok(ClusterConfig {
+                cluster: c.clone(),
+                plain_auth_secret: String::new(),
+                extra_headers: BTreeMap::new(),
+            })
+        });
+        Arc::new(CloneService::new(repo, loader, None))
+    }
+
+    #[tokio::test]
+    async fn late_claim_repairs_timed_out_failed_clone_and_autobind_hijack_and_backfills_mac() {
+        let repo_mem = Arc::new(MemoryStore::new());
+        let repo: Arc<dyn Store> = repo_mem.clone();
+        let svc = make_clone_service(Arc::clone(&repo));
+        let now = Utc::now();
+
+        let cluster = repo
+            .create_hci_cluster(domain::HCICluster {
+                id: "cluster-1".into(),
+                name: "测试超融合".into(),
+                provider_type: "mock".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let tpl = repo
+            .create_hci_vm_template(domain::HCIVmTemplate {
+                id: "tpl-1".into(),
+                cluster_id: cluster.id.clone(),
+                name: "Win10模板".into(),
+                source_vm_id: "vm-src".into(),
+                source_vm_name: "WIN-TPL-SRC".into(),
+                name_prefix: "win10-auto".into(),
+                os_type: "windows".into(),
+                project_ids: vec!["proj-1".into()],
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 1) 认领超时已置 failed 的手动克隆单，机器晚到注册后仍能自动改名 + 打上 hci_is_cloned 标签
+        let op_late = repo
+            .create_hci_clone_operation(domain::HCICloneOperation {
+                id: "op-late".into(),
+                cluster_id: cluster.id.clone(),
+                template_id: tpl.id.clone(),
+                action: "clone".into(),
+                status: "failed".into(),
+                trigger_source: "manual".into(),
+                source_vm_id: "vm-src".into(),
+                target_vm_name: "win10-auto-001".into(),
+                target_vcpu: 4,
+                target_memory_mb: 8192,
+                new_vm_id: "vm-clone-1".into(),
+                new_mac_addresses: vec!["aa:bb:cc:00:00:01".into()],
+                error_message: "开机超时未认领".into(),
+                created_at: now - ChronoDuration::minutes(20),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        repo.upsert_machine(domain::Machine {
+            machine_code: "m-late".into(),
+            name: "WIN-TPL-SRC".into(),
+            hostname: "WIN-TPL-SRC".into(),
+            mac_address: "aa:bb:cc:00:00:01".into(),
+            mac_addresses: vec!["aa:bb:cc:00:00:01".into()],
+            agent_status: "online".into(),
+            execution_status: "idle".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        assert!(svc.claim_cloned_machine("m-late").await.unwrap());
+        let m_late = repo.get_machine("m-late").await.unwrap();
+        assert_eq!(m_late.name, "win10-auto-001");
+        assert!(m_late.hci_is_cloned);
+        assert!(m_late.hci_name_locked);
+        assert_eq!(m_late.hci_vm_id, "vm-clone-1");
+        assert_eq!(m_late.hci_template_id, tpl.id);
+        let op_late_after = repo.get_hci_clone_operation(&op_late.id).await.unwrap();
+        assert_eq!(op_late_after.status, "succeeded");
+        assert_eq!(op_late_after.claimed_machine_code, "m-late");
+
+        // 2) 已被通用 auto_bind 抢绑（有 hci_vm_id 但未改名且 hci_is_cloned=false）的克隆机自动修复，且绝不误伤源模板机
+        repo.create_hci_clone_operation(domain::HCICloneOperation {
+            id: "op-hijack".into(),
+            cluster_id: cluster.id.clone(),
+            template_id: tpl.id.clone(),
+            action: "clone".into(),
+            status: "failed".into(),
+            trigger_source: "manual".into(),
+            source_vm_id: "vm-src".into(),
+            target_vm_name: "win10-auto-002".into(),
+            target_vcpu: 4,
+            target_memory_mb: 8192,
+            new_vm_id: "vm-clone-2".into(),
+            new_mac_addresses: vec!["aa:bb:cc:00:00:02".into()],
+            created_at: now - ChronoDuration::minutes(15),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        repo.upsert_machine(domain::Machine {
+            machine_code: "m-hijacked".into(),
+            name: "WIN-TPL-SRC".into(),
+            hostname: "WIN-TPL-SRC".into(),
+            hci_cluster_id: cluster.id.clone(),
+            hci_vm_id: "vm-clone-2".into(),
+            hci_vm_name: "win10-auto-002".into(),
+            hci_is_cloned: false,
+            agent_status: "online".into(),
+            execution_status: "idle".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        repo.upsert_machine(domain::Machine {
+            machine_code: "m-source-tpl".into(),
+            name: "WIN-TPL-SRC".into(),
+            hostname: "WIN-TPL-SRC".into(),
+            hci_cluster_id: cluster.id.clone(),
+            hci_vm_id: "vm-src".into(),
+            hci_vm_name: "WIN-TPL-SRC".into(),
+            hci_is_cloned: false,
+            agent_status: "offline".into(),
+            execution_status: "unknown".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // 3) 关机态 MAC 采空（new_mac_addresses=[]）的克隆单，在集群同步时由实时 VM 列表补采 MAC 并立即完成认领
+        repo.create_hci_clone_operation(domain::HCICloneOperation {
+            id: "op-empty-mac".into(),
+            cluster_id: cluster.id.clone(),
+            template_id: tpl.id.clone(),
+            action: "clone".into(),
+            status: "waiting_claim".into(),
+            trigger_source: "manual".into(),
+            source_vm_id: "vm-src".into(),
+            target_vm_name: "win10-auto-003".into(),
+            target_vcpu: 4,
+            target_memory_mb: 8192,
+            new_vm_id: "vm-clone-3".into(),
+            new_mac_addresses: vec![],
+            created_at: now - ChronoDuration::minutes(5),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        repo.upsert_machine(domain::Machine {
+            machine_code: "m-backfill-mac".into(),
+            name: "WIN-TPL-SRC".into(),
+            hostname: "WIN-TPL-SRC".into(),
+            mac_address: "aa:bb:cc:00:00:03".into(),
+            mac_addresses: vec!["aa:bb:cc:00:00:03".into()],
+            agent_status: "online".into(),
+            execution_status: "idle".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let live_vms = vec![
+            VMInfo {
+                vm_id: "vm-clone-2".into(),
+                name: "win10-auto-002".into(),
+                mac_addresses: vec!["aa:bb:cc:00:00:02".into()],
+                power_state: domain::HCI_POWER_RUNNING.into(),
+                ..Default::default()
+            },
+            VMInfo {
+                vm_id: "vm-clone-3".into(),
+                name: "win10-auto-003".into(),
+                mac_addresses: vec!["aa:bb:cc:00:00:03".into()],
+                power_state: domain::HCI_POWER_RUNNING.into(),
+                ..Default::default()
+            },
+        ];
+        let reconciled = svc
+            .reconcile_clone_ops_with_vms(&cluster.id, &live_vms)
+            .await;
+        assert_eq!(reconciled, 2);
+
+        let m_hijacked = repo.get_machine("m-hijacked").await.unwrap();
+        assert_eq!(m_hijacked.name, "win10-auto-002");
+        assert!(m_hijacked.hci_is_cloned);
+        assert_eq!(m_hijacked.hci_template_id, tpl.id);
+
+        let m_backfill = repo.get_machine("m-backfill-mac").await.unwrap();
+        assert_eq!(m_backfill.name, "win10-auto-003");
+        assert!(m_backfill.hci_is_cloned);
+        assert_eq!(m_backfill.hci_vm_id, "vm-clone-3");
+
+        // 源模板机不受影响
+        let m_src = repo.get_machine("m-source-tpl").await.unwrap();
+        assert_eq!(m_src.name, "WIN-TPL-SRC");
+        assert!(!m_src.hci_is_cloned);
+
+        // 4) 已取消的克隆单残留开机机器：空闲态拒绝入池并立即清理幽灵记录
+        repo.create_hci_clone_operation(domain::HCICloneOperation {
+            id: "op-cancelled".into(),
+            cluster_id: cluster.id.clone(),
+            template_id: tpl.id.clone(),
+            action: "clone".into(),
+            status: "cancelled".into(),
+            trigger_source: "auto_demand".into(),
+            trigger_task_id: "stopped-task-1".into(),
+            source_vm_id: "vm-src".into(),
+            target_vm_name: "win10-auto-004".into(),
+            new_vm_id: "vm-clone-4".into(),
+            new_mac_addresses: vec!["aa:bb:cc:00:00:04".into()],
+            created_at: now - ChronoDuration::minutes(10),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        repo.upsert_machine(domain::Machine {
+            machine_code: "m-ghost".into(),
+            name: "WIN-TPL-SRC".into(),
+            hostname: "WIN-TPL-SRC".into(),
+            mac_address: "aa:bb:cc:00:00:04".into(),
+            mac_addresses: vec!["aa:bb:cc:00:00:04".into()],
+            agent_status: "online".into(),
+            execution_status: "idle".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        assert!(svc.claim_cloned_machine("m-ghost").await.unwrap());
+        assert!(repo.get_machine("m-ghost").await.is_err());
+    }
 }

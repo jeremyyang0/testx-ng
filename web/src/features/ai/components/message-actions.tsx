@@ -3,31 +3,13 @@ import { Check, Copy, GitFork, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { MessageFooter } from '@/components/ui/message'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 
 const COPIED_MS = 2500
 
 export async function copyText(text: string) {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text)
-      return
-    } catch {
-      // fallback below
-    }
-  }
-  const area = document.createElement('textarea')
-  area.value = text
-  area.setAttribute('readonly', '')
-  area.style.position = 'fixed'
-  area.style.opacity = '0'
-  document.body.appendChild(area)
-  area.select()
-  try {
-    if (!document.execCommand('copy')) throw new Error('浏览器不允许复制')
-  } finally {
-    document.body.removeChild(area)
-  }
+  await copyTextToClipboard(text)
 }
 
 export function MessageActions({

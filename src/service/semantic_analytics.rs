@@ -320,7 +320,7 @@ const DATASETS: &[DatasetDef] = &[
                 name: "avg_duration_ms",
                 label: "平均耗时(ms)",
                 description: "用例平均执行耗时（毫秒）",
-                sql_expr: "ROUND(COALESCE(AVG(tc.execution_time) * 1000.0, 0)::numeric, 1)::double precision",
+                sql_expr: "ROUND(COALESCE(AVG(CASE WHEN tc.started_at IS NOT NULL AND tc.completed_at IS NOT NULL AND tc.completed_at >= tc.started_at THEN EXTRACT(EPOCH FROM (tc.completed_at - tc.started_at)) ELSE tc.execution_time END) * 1000.0, 0)::numeric, 1)::double precision",
                 value_type: "number",
             },
         ],
@@ -1245,7 +1245,7 @@ impl SemanticAnalyticsService {
                         );
                         m.insert(
                             "_duration_ms".into(),
-                            json!(c.execution_time.unwrap_or(0.0) * 1000.0),
+                            json!(c.effective_execution_time().unwrap_or(0.0) * 1000.0),
                         );
                         rows.push(m);
                     }

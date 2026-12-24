@@ -82,6 +82,7 @@ import {
 import { Separator } from '@/components/ui/separator'
 import { SidebarTrigger } from '@/components/ui/sidebar'
 import { Textarea } from '@/components/ui/textarea'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import { AiMarkIcon } from '@/shared/ai-icons'
 import { ImageLightboxDialog } from '@/shared/image-lightbox'
@@ -279,7 +280,7 @@ export function CompactionSummaryCard({ text, tokensBefore }: { text: string; to
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(cleanText)
+      await copyTextToClipboard(cleanText)
       setCopied(true)
       toast.success('已复制上下文压缩摘要')
       window.setTimeout(() => setCopied(false), 1800)
@@ -880,6 +881,7 @@ export function ChatSurface({
   const [shareOpen, setShareOpen] = useState(false)
   const [shareLoading, setShareLoading] = useState(false)
   const [shareCopied, setShareCopied] = useState(false)
+  const shareInputRef = useRef<HTMLInputElement>(null)
   const [pendingAttachments, setPendingAttachments] = useState<AttachmentRecord[]>([])
   const [uploading, setUploading] = useState(false)
   const [fileDragOver, setFileDragOver] = useState(false)
@@ -1819,15 +1821,25 @@ export function ChatSurface({
   const shareToken = sessionMeta?.share_token || null
   const shareUrl = shareToken ? `${window.location.origin}/share/ai/${encodeURIComponent(shareToken)}` : ''
 
-  const handleCopyShareUrl = async (urlToCopy: string) => {
-    if (!urlToCopy) return
+  const handleCopyShareUrl = async (urlToCopy: string, silentError = false): Promise<boolean> => {
+    if (!urlToCopy) return false
     try {
-      await navigator.clipboard.writeText(urlToCopy)
+      await copyTextToClipboard(urlToCopy)
       setShareCopied(true)
       toast.success('已复制免登录分享链接')
       window.setTimeout(() => setShareCopied(false), 1800)
+      return true
     } catch {
-      toast.error('复制失败，请手动选中链接复制')
+      const inputEl = shareInputRef.current
+      if (inputEl) {
+        inputEl.focus()
+        inputEl.select()
+        inputEl.setSelectionRange(0, urlToCopy.length)
+      }
+      if (!silentError) {
+        toast.error('复制失败，已自动选中链接，请按 Ctrl+C 复制')
+      }
+      return false
     }
   }
 
@@ -1840,7 +1852,10 @@ export function ChatSurface({
       void qc.invalidateQueries({ queryKey: ['ai-bootstrap'] })
       onRefreshBootstrap?.()
       const fullUrl = `${window.location.origin}${res.share_path}`
-      await handleCopyShareUrl(fullUrl)
+      const copied = await handleCopyShareUrl(fullUrl, true)
+      if (!copied) {
+        toast.success(regenerate ? '已重置分享链接，请点击「复制链接」' : '已生成分享链接，请点击「复制链接」')
+      }
     } catch (err) {
       toast.error((err as Error).message || '生成分享链接失败')
     } finally {
@@ -3187,6 +3202,7 @@ export function ChatSurface({
             <div className="space-y-4">
               <div className="flex items-center gap-2">
                 <Input
+                  ref={shareInputRef}
                   readOnly
                   value={shareUrl}
                   onFocus={(e) => e.currentTarget.select()}

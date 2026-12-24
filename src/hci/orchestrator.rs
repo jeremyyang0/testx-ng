@@ -603,6 +603,22 @@ impl Orchestrator {
             machines.retain(|m| !deleted_codes.contains(&m.machine_code));
         }
 
+        // 1.5 在通用自动绑定之前：用超融合实时 VM 列表补采未认领克隆单的缺失/变更 MAC，
+        // 并对尚未认领（含超时晚到）或此前被通用 auto_bind 误绑的克隆机执行补认领与改名修复。
+        let clone_reconciled = self
+            .clone_service
+            .reconcile_clone_ops_with_vms(&cluster.id, &vms)
+            .await;
+        if clone_reconciled > 0 {
+            machines = self.repo.list_machines().await?;
+            bound_vm_ids.clear();
+            for m in &machines {
+                if m.hci_cluster_id == cluster.id && !m.hci_vm_id.is_empty() {
+                    bound_vm_ids.insert(m.hci_vm_id.clone(), m.machine_code.clone());
+                }
+            }
+        }
+
         // 2. 自动绑定存量未托管机器（MAC 强一致 + 旧版 Agent 4 格式 MAC-MD5 反推 + 无 MAC 集群回退 IP/主机名）
         let should_auto_bind =
             auto_bind || option_bool(&cluster.provider_options, "auto_bind_enabled", false);
@@ -620,28 +636,12 @@ impl Orchestrator {
                 default_policy = domain::HCI_POLICY_ELASTIC.into();
             }
 
-            // 避让正在动态克隆流水中的 VM/MAC，避免通用 auto_bind 抢绑导致丢失 hci_is_cloned/template/项目关联
-            let active_clone_ops = self
-                .repo
-                .list_active_hci_clone_operations()
-                .await
-                .unwrap_or_default();
-            let mut in_flight_clone_vm_ids: HashSet<String> = HashSet::new();
-            let mut in_flight_clone_macs: HashSet<String> = HashSet::new();
-            for op in &active_clone_ops {
-                if op.cluster_id != cluster.id || op.action != "clone" {
-                    continue;
-                }
-                if !op.new_vm_id.trim().is_empty() {
-                    in_flight_clone_vm_ids.insert(op.new_vm_id.trim().to_string());
-                }
-                for raw_mac in &op.new_mac_addresses {
-                    let norm = domain::normalize_mac_address(raw_mac);
-                    if !norm.is_empty() {
-                        in_flight_clone_macs.insert(norm);
-                    }
-                }
-            }
+            // 避让正在动态克隆流水中及近期（24h 内）未认领的 failed/cancelled 克隆 VM/MAC，
+            // 彻底杜绝通用 auto_bind 抢绑导致未改名与丢失 hci_is_cloned/template/项目关联
+            let (in_flight_clone_vm_ids, in_flight_clone_macs) = self
+                .clone_service
+                .collect_unclaimed_clone_guards(&cluster.id)
+                .await;
 
             let mut mac_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
             let mut mac_md5_to_vms: HashMap<String, Vec<VMInfo>> = HashMap::new();
