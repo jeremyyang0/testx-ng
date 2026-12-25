@@ -631,6 +631,10 @@ impl HCIService {
             .map_err(|e| ServiceError::InvalidInput(e.to_string()))
     }
 
+    pub async fn get_power_operation(&self, id: &str) -> ServiceResult<domain::HCIPowerOperation> {
+        Ok(self.repo.get_hci_power_operation(id).await?)
+    }
+
     pub async fn list_power_operations(
         &self,
         cluster_id: &str,

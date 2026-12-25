@@ -474,6 +474,39 @@ impl BridgeService {
         Ok(saved)
     }
 
+    /// 回滚因开机失败等原因中断的 AI 排障预占用，恢复机器原先的租期与执行状态。
+    pub async fn rollback_ai_diagnostic_lease(
+        &self,
+        machine_code: &str,
+        expected_session_id: &str,
+        prev_execution_status: &str,
+        prev_session_id: &str,
+        prev_acquired_at: Option<DateTime<Utc>>,
+        prev_released_at: Option<DateTime<Utc>>,
+        prev_auto_destroy_at: Option<DateTime<Utc>>,
+    ) -> ServiceResult<()> {
+        let mut m = self.repo.get_machine(machine_code).await?;
+        if !expected_session_id.trim().is_empty()
+            && !m.ai_diag_session_id.trim().is_empty()
+            && m.ai_diag_session_id != expected_session_id.trim()
+        {
+            return Ok(());
+        }
+        m.execution_status = if !prev_execution_status.trim().is_empty() {
+            prev_execution_status.to_string()
+        } else if m.agent_status == "online" {
+            "idle".to_string()
+        } else {
+            "unknown".to_string()
+        };
+        m.ai_diag_session_id = prev_session_id.to_string();
+        m.ai_diag_acquired_at = prev_acquired_at;
+        m.ai_diag_released_at = prev_released_at;
+        m.hci_auto_destroy_at = prev_auto_destroy_at;
+        let _ = self.repo.upsert_machine(m).await?;
+        Ok(())
+    }
+
     /// 释放 AI 会话对排障测试机的占用（不主动销毁虚拟机）：
     /// - 若指定了 `session_id` 且当前由另一 AI 会话占用，则拒绝越权释放；
     /// - **克隆机**：保留维护态供其他 AI 会话温热复用，并从此刻（释放占用时刻）起设置 `hci_auto_destroy_at = now + idle_ttl`，到期前无新 AI 会话占用则自动销毁；
@@ -522,11 +555,16 @@ impl BridgeService {
             false
         } else {
             m.hci_auto_destroy_at = None;
-            m.execution_status = "idle".to_string();
-            if m.hci_idle_since.is_none() {
-                m.hci_idle_since = Some(now);
+            if m.agent_status == "online" {
+                m.execution_status = "idle".to_string();
+                if m.hci_idle_since.is_none() {
+                    m.hci_idle_since = Some(now);
+                }
+                true
+            } else {
+                m.execution_status = "unknown".to_string();
+                false
             }
-            true
         };
 
         let saved = self.repo.upsert_machine(m).await?;
@@ -1044,10 +1082,13 @@ impl BridgeService {
 
         let mut same_running_instance = false;
         let mut preserve_deleting = false;
+        let mut preserve_ai_diag = false;
+        let mut needs_agent_maint_sync = false;
         if let Ok(existing) = self.repo.get_machine(&m.machine_code).await {
             self.validate_incoming_machine_identity(&existing, &m, now)
                 .await?;
             preserve_deleting = existing.execution_status == "deleting";
+            preserve_ai_diag = !existing.ai_diag_session_id.trim().is_empty();
             same_running_instance = !existing.agent_instance_id.is_empty()
                 && existing.agent_instance_id == m.agent_instance_id;
             merge_existing_machine_fields(&mut m, &existing, false);
@@ -1055,6 +1096,13 @@ impl BridgeService {
                 m.execution_status = "deleting".to_string();
                 m.current_execution_id.clear();
                 m.current_task_id.clear();
+                m.hci_idle_since = None;
+            } else if preserve_ai_diag {
+                // AI 排障预占用/唤醒开机上线时，保持维护模式避免被调度器抢占分派常规任务
+                if m.execution_status != "maintenance" {
+                    needs_agent_maint_sync = true;
+                }
+                m.execution_status = "maintenance".to_string();
                 m.hci_idle_since = None;
             } else if same_running_instance && m.execution_status.is_empty() {
                 // 同一存活 Agent 实例因 DHCP IP 或主机名变更自愈重注册，保留当前执行状态与租约
@@ -1079,11 +1127,42 @@ impl BridgeService {
             m.hci_backoff_until = None;
             if m.execution_status == "idle" && m.hci_idle_since.is_none() {
                 m.hci_idle_since = Some(now);
-            } else if preserve_deleting {
+            } else if preserve_deleting || preserve_ai_diag {
                 m.hci_idle_since = None;
             }
         }
         let mut saved = self.repo.upsert_machine(m).await?;
+        if needs_agent_maint_sync
+            && !saved.advertise_host.trim().is_empty()
+            && saved.api_port > 0
+        {
+            let host = saved.advertise_host.trim().to_string();
+            let port = saved.api_port;
+            let mc = saved.machine_code.clone();
+            let sid = saved.ai_diag_session_id.clone();
+            tokio::spawn(async move {
+                let base = if host.contains(':') && !host.starts_with('[') {
+                    format!("http://[{host}]:{port}")
+                } else {
+                    format!("http://{host}:{port}")
+                };
+                let url = format!("{base}/api/v1/agent/maintenance");
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+                let _ = client
+                    .post(&url)
+                    .json(&serde_json::json!({
+                        "enabled": true,
+                        "reason": format!("AI 会话 {sid} 排障唤醒测试机，自动保持维护模式"),
+                    }))
+                    .send()
+                    .await;
+                tracing::debug!(machine_code = %mc, session_id = %sid, "已同步维护模式至刚唤醒的 AI 排障机");
+            });
+        }
         if !saved.hci_is_cloned
             && !preserve_deleting
             && self.try_claim_hci_clone(&saved.machine_code).await
@@ -1142,11 +1221,15 @@ impl BridgeService {
             was_online_idle =
                 existing.agent_status == "online" && existing.execution_status == "idle";
             preserve_deleting = existing.execution_status == "deleting";
+            let preserve_ai_diag = !existing.ai_diag_session_id.trim().is_empty();
             merge_existing_machine_fields(&mut m, &existing, true);
             if preserve_deleting {
                 m.execution_status = "deleting".to_string();
                 m.current_execution_id.clear();
                 m.current_task_id.clear();
+                m.hci_idle_since = None;
+            } else if preserve_ai_diag {
+                m.execution_status = "maintenance".to_string();
                 m.hci_idle_since = None;
             }
         }

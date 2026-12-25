@@ -1245,6 +1245,7 @@ async fn enrich_task_detail_context(deps: &Deps, task: &domain::Task, detail: &m
 
     let mut candidate_os_types: Vec<String> = Vec::new();
     let mut used_template_ids: HashSet<String> = HashSet::new();
+    let mut powerable_machine_codes: Vec<String> = Vec::new();
 
     if !allocations.is_empty() {
         let mut alloc_items = Vec::with_capacity(allocations.len().min(30));
@@ -1259,6 +1260,7 @@ async fn enrich_task_detail_context(deps: &Deps, task: &domain::Task, detail: &m
             }
             insert_clipped(&mut ao, "failure_reason", &a.failure_reason, 300);
             if let Some(m) = machine_by_code.get(a.machine_code.as_str()) {
+                ao.insert("exists_in_pool".into(), json!(true));
                 let display = m.display_name();
                 if !display.is_empty() && display != m.machine_code {
                     ao.insert("machine_name".into(), json!(display));
@@ -1267,6 +1269,15 @@ async fn enrich_task_detail_context(deps: &Deps, task: &domain::Task, detail: &m
                 ao.insert("agent_status".into(), json!(m.agent_status));
                 ao.insert("execution_status".into(), json!(m.execution_status));
                 insert_non_empty(&mut ao, "hci_power_state", &m.hci_power_state);
+                if m.is_hci_managed() {
+                    ao.insert("hci_managed".into(), json!(true));
+                    if m.agent_status != "online" && m.execution_status != "deleting" {
+                        ao.insert("can_power_on".into(), json!(true));
+                        if !powerable_machine_codes.contains(&m.machine_code) {
+                            powerable_machine_codes.push(m.machine_code.clone());
+                        }
+                    }
+                }
                 if m.hci_is_cloned {
                     ao.insert("hci_is_cloned".into(), json!(true));
                 }
@@ -1277,12 +1288,24 @@ async fn enrich_task_detail_context(deps: &Deps, task: &domain::Task, detail: &m
                 if !m.os_type.trim().is_empty() {
                     candidate_os_types.push(m.os_type.clone());
                 }
+            } else {
+                ao.insert("exists_in_pool".into(), json!(false));
             }
             alloc_items.push(Value::Object(ao));
         }
         obj.insert("allocations".into(), json!(alloc_items));
         if allocations.len() > 30 {
             obj.insert("allocations_total".into(), json!(allocations.len()));
+        }
+        if !powerable_machine_codes.is_empty() {
+            obj.insert(
+                "diagnostic_machine_hint".into(),
+                json!(format!(
+                    "原任务测试机 [{}] 当前仅处于关机/离线状态（仍在机器池中，尚未销毁），应优先开启该测试机进入维护模式排查，严禁另行克隆新机：调用 machine.diagnostic_acquire(task_id=\"{}\") 会自动预占用并开机唤醒（也可显式调用 machine.power_on）。",
+                    powerable_machine_codes.join(", "),
+                    task.id
+                )),
+            );
         }
     }
 
@@ -3050,12 +3073,13 @@ impl Command for MachineDiagnosticStatusCmd {
         read_meta(
             "machine.diagnostic_status",
             "machine",
-            "查询 AI 排障克隆进度或排障机租期状态",
-            "查询 AI 排障克隆操作（operation_id）的实时进度与认领机器码，或查看指定机器的维护状态、是否克隆机与强制销毁倒计时，免审批直达",
+            "查询 AI 排障开机/克隆进度或排障机租期状态",
+            "查询 AI 排障克隆操作（operation_id）、开机唤醒操作（power_operation_id）或指定机器（machine_code）的实时上线状态、电源状态、维护状态、是否克隆机与销毁倒计时，免审批直达",
             "/api/v1/machines",
-            &["排障进度", "克隆进度", "排障租期", "diagnostic status", "clone status"],
+            &["排障进度", "克隆进度", "开机进度", "排障租期", "diagnostic status", "clone status", "boot status"],
             json!({
                 "operation_id": { "type": "string", "description": "可选：machine.diagnostic_acquire 返回的克隆操作 ID" },
+                "power_operation_id": { "type": "string", "description": "可选：machine.diagnostic_acquire 唤醒关机测试机返回的电源操作 ID" },
                 "machine_code": { "type": "string", "description": "可选：机器码" }
             }),
             &[],
@@ -3063,10 +3087,13 @@ impl Command for MachineDiagnosticStatusCmd {
     }
 
     async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
-        if str_val(p, "operation_id").is_empty() && str_val(p, "machine_code").is_empty() {
+        if str_val(p, "operation_id").is_empty()
+            && str_val(p, "power_operation_id").is_empty()
+            && str_val(p, "machine_code").is_empty()
+        {
             return Err(CommandError::new(
                 422,
-                "至少需要提供 operation_id 或 machine_code 之一",
+                "至少需要提供 operation_id、power_operation_id 或 machine_code 之一",
             ));
         }
         Ok(())
@@ -3074,8 +3101,34 @@ impl Command for MachineDiagnosticStatusCmd {
 
     async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
         let op_id = str_val(p, "operation_id");
+        let power_op_id = str_val(p, "power_operation_id");
         let mut mc = str_val(p, "machine_code");
         let mut out = Map::new();
+
+        if !power_op_id.is_empty() {
+            let Some(ref hci) = self.0.hci else {
+                return Err(CommandError::new(501, "未启用超融合（HCI）服务"));
+            };
+            let pop = hci
+                .get_power_operation(&power_op_id)
+                .await
+                .map_err(|e| map_service_error(e, "电源操作不存在", ""))?;
+            if mc.is_empty() && !pop.machine_code.is_empty() {
+                mc = pop.machine_code.clone();
+            }
+            out.insert(
+                "power_operation".into(),
+                json!({
+                    "id": pop.id,
+                    "machine_code": pop.machine_code,
+                    "action": pop.action,
+                    "status": pop.status,
+                    "error_message": pop.error_message,
+                    "created_at": pop.created_at,
+                    "completed_at": pop.completed_at,
+                }),
+            );
+        }
 
         if !op_id.is_empty() {
             let Some(ref hci) = self.0.hci else {
@@ -3113,6 +3166,9 @@ impl Command for MachineDiagnosticStatusCmd {
                             (exp - chrono::Utc::now()).num_seconds().max(0)
                         });
                         let occupied = !m.ai_diag_session_id.trim().is_empty();
+                        let ready_for_diagnostics = m.agent_status == "online"
+                            && !m.advertise_host.trim().is_empty()
+                            && m.api_port > 0;
                         out.insert(
                             "machine".into(),
                             json!({
@@ -3121,6 +3177,10 @@ impl Command for MachineDiagnosticStatusCmd {
                                 "os_type": m.os_type,
                                 "agent_status": m.agent_status,
                                 "execution_status": m.execution_status,
+                                "ready_for_diagnostics": ready_for_diagnostics,
+                                "hci_managed": m.is_hci_managed(),
+                                "hci_power_state": m.hci_power_state,
+                                "hci_last_error": m.hci_last_error,
                                 "hci_is_cloned": m.hci_is_cloned,
                                 "hci_clone_purpose": m.hci_clone_purpose,
                                 "ai_diag_occupied": occupied,
@@ -3722,5 +3782,208 @@ mod tests {
         assert!(perm_rel.ai_diag_session_id.is_empty());
         assert_eq!(perm_rel.execution_status, "idle");
         assert!(perm_rel.hci_auto_destroy_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn diagnostic_acquire_boots_stopped_existing_machine_instead_of_cloning_and_preserves_maintenance_on_register() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let tokens = Arc::new(crate::service::TokenService::new(Arc::clone(&store)));
+        let bridge = Arc::new(crate::service::BridgeService::new(
+            Arc::clone(&store),
+            Arc::clone(&tokens),
+        ));
+        let hci = Arc::new(HCIService::new(
+            Arc::clone(&store),
+            "test-secret",
+            None,
+            Duration::from_secs(60),
+        ));
+
+        let mock_url = "mock://cluster-boot-diag-test";
+        crate::hci::set_mock_vm(
+            mock_url,
+            crate::hci::VMInfo {
+                vm_id: "vm-worker-001".into(),
+                name: "win10-worker-001".into(),
+                power_state: domain::HCI_POWER_STOPPED.into(),
+                vcpu: 4,
+                memory_mb: 8192,
+                os_family: "Win10".into(),
+                ..Default::default()
+            },
+        );
+        crate::hci::set_mock_vm(
+            mock_url,
+            crate::hci::VMInfo {
+                vm_id: "vm-src-tpl".into(),
+                name: "win10-template-src".into(),
+                power_state: domain::HCI_POWER_STOPPED.into(),
+                vcpu: 4,
+                memory_mb: 8192,
+                os_family: "Win10".into(),
+                ..Default::default()
+            },
+        );
+
+        let cluster = store
+            .create_hci_cluster(domain::HCICluster {
+                id: "cluster-boot".into(),
+                name: "Boot-Cluster".into(),
+                provider_type: "mock".into(),
+                base_url: mock_url.into(),
+                enabled: true,
+                last_capacity_snapshot: Some(domain::HCICapacitySnapshot {
+                    total_vcpu: 32,
+                    allocated_vcpu: 4,
+                    available_vcpu: 28,
+                    total_memory_mb: 65536,
+                    allocated_memory_mb: 8192,
+                    allocatable_memory_mb: 65536,
+                    available_memory_mb: 57344,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let tpl = store
+            .create_hci_vm_template(domain::HCIVmTemplate {
+                id: "tpl-boot-win".into(),
+                cluster_id: cluster.id.clone(),
+                name: "Win10 模板".into(),
+                os_type: "windows".into(),
+                source_vm_id: "vm-src-tpl".into(),
+                default_vcpu: 4,
+                default_memory_mb: 8192,
+                max_cloned_vms: 5,
+                max_concurrent_cloning: 2,
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 原任务测试机目前处于关机休眠态（未销毁，hci_power_state = stopped）
+        store
+            .upsert_machine(domain::Machine {
+                machine_code: "stopped-m1".into(),
+                name: "win10-worker-001".into(),
+                os_type: "windows".into(),
+                hci_cluster_id: cluster.id.clone(),
+                hci_vm_id: "vm-worker-001".into(),
+                hci_vm_name: "win10-worker-001".into(),
+                hci_template_id: tpl.id.clone(),
+                hci_is_cloned: true,
+                hci_power_state: domain::HCI_POWER_STOPPED.into(),
+                agent_status: "offline".into(),
+                execution_status: "unknown".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        store
+            .create_task(domain::Task {
+                id: "task-stopped-1".into(),
+                name: "失败任务".into(),
+                status: "completed".into(),
+                result: "failed".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .create_allocation(domain::Allocation {
+                id: "alloc-stopped-1".into(),
+                task_id: "task-stopped-1".into(),
+                machine_code: "stopped-m1".into(),
+                role: "worker".into(),
+                status: "released".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let deps = Deps {
+            bridge: Some(Arc::clone(&bridge)),
+            hci: Some(Arc::clone(&hci)),
+            ..Default::default()
+        };
+
+        // 1) execution.get 应明确暴露原机未销毁且可开机唤醒（exists_in_pool=true, can_power_on=true）
+        let exec_get = ExecutionGetCmd(deps.clone());
+        let mut gp = JsonMap::new();
+        gp.insert("task_id".into(), json!("task-stopped-1"));
+        let gres = exec_get
+            .execute(&CommandContext::default(), &gp)
+            .await
+            .unwrap();
+        let gdata = gres.data.unwrap();
+        let alloc0 = &gdata["allocations"][0];
+        assert_eq!(alloc0["machine_code"], "stopped-m1");
+        assert_eq!(alloc0["exists_in_pool"], true);
+        assert_eq!(alloc0["can_power_on"], true);
+        assert_eq!(alloc0["hci_power_state"], "stopped");
+        assert!(gdata["diagnostic_machine_hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("stopped-m1"));
+
+        // 2) 调用 machine.diagnostic_acquire(wait_ready_seconds=0)：应直接唤醒关机原机（booting_in_progress），绝不克隆新机
+        let acq_cmd = crate::command::ops_assets::machine_commands(&deps)
+            .into_iter()
+            .find(|c| c.meta().id == "machine.diagnostic_acquire")
+            .unwrap();
+        let mut ap = JsonMap::new();
+        ap.insert("task_id".into(), json!("task-stopped-1"));
+        ap.insert("session_id".into(), json!("sess-boot"));
+        ap.insert("wait_ready_seconds".into(), json!(0));
+        let ares = acq_cmd
+            .execute(&CommandContext::default(), &ap)
+            .await
+            .unwrap();
+        let adata = ares.data.unwrap();
+        assert_eq!(adata["action"], "booting_in_progress");
+        assert_eq!(adata["machine_code"], "stopped-m1");
+        let power_op_id = adata["power_operation_id"].as_str().unwrap_or("").to_string();
+        assert!(!power_op_id.is_empty());
+
+        // 确认没有触发任何克隆单
+        let clone_ops = hci.list_clone_operations_by_task("task-stopped-1").await.unwrap();
+        assert!(clone_ops.is_empty(), "关机但未销毁的机器不应触发克隆");
+
+        // 3) 模拟该机唤醒后 PZAgent 以 idle 注册上线：必须自动保持 maintenance 与 AI 排障占用，不被常规调度抢走
+        let registered = bridge
+            .register_machine(domain::Machine {
+                machine_code: "stopped-m1".into(),
+                hostname: "win10-worker-001".into(),
+                advertise_host: "127.0.0.1".into(),
+                api_port: 19999,
+                agent_instance_id: "inst-booted-1".into(),
+                execution_status: "idle".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(registered.agent_status, "online");
+        assert_eq!(registered.execution_status, "maintenance");
+        assert_eq!(registered.ai_diag_session_id, "sess-boot");
+
+        // 4) machine.diagnostic_status 返回 ready_for_diagnostics=true 及电源操作详情
+        let status_cmd = MachineDiagnosticStatusCmd(deps);
+        let mut sp = JsonMap::new();
+        sp.insert("machine_code".into(), json!("stopped-m1"));
+        sp.insert("power_operation_id".into(), json!(power_op_id));
+        let sres = status_cmd
+            .execute(&CommandContext::default(), &sp)
+            .await
+            .unwrap();
+        let sdata = sres.data.unwrap();
+        let sm = &sdata["machine"];
+        assert_eq!(sm["ready_for_diagnostics"], true);
+        assert_eq!(sm["execution_status"], "maintenance");
+        assert_eq!(sm["ai_diag_session_id"], "sess-boot");
+        assert_eq!(sdata["power_operation"]["id"], power_op_id);
     }
 }

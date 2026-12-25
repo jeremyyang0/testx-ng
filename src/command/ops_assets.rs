@@ -3353,7 +3353,7 @@ impl Command for MachineDiagnosticAcquireCmd {
             id: "machine.diagnostic_acquire".into(),
             domain: "machine".into(),
             label: "获取并占用 AI 排障专用测试机".into(),
-            summary: "AI 排查任务问题前调用：优先复用原任务可用机器或已释放占用的温热排障克隆机（复用后自动取消其回收倒计时并绑定本 AI 会话占用）；若均不可用或正被其他 AI 会话占用且允许克隆，则按任务/任务模板对应的超融合模板机自动克隆 1 台排障机（不受模板克隆数上限限制，仍严格受超融合资源墙限制；占用期间不触发销毁，仅在 AI 释放占用后才开始回收倒计时）".into(),
+            summary: "AI 排查任务问题前调用：按优先级依次处理——① 复用原任务在线机器或已释放的温热排障克隆机；② 若原任务机器或已有排障克隆机仅处于关机休眠态（尚未销毁），自动开机唤醒并进入维护模式排查（无需克隆新机）；③ 仅当原机已销毁、均忙碌或无法开机且允许克隆时，才按超融合模板机自动克隆 1 台排障机（不受模板克隆数上限限制，仍严格受超融合资源墙限制；占用期间不触发销毁，仅在 AI 释放占用后才开始回收倒计时）".into(),
             keywords: [
                 "排障机",
                 "锁定机器",
@@ -3397,7 +3397,7 @@ impl Command for MachineDiagnosticAcquireCmd {
             ),
             f_num(
                 "wait_ready_seconds",
-                "克隆时同步等待就绪秒数（0~900，默认 300）",
+                "开机唤醒或克隆时同步等待就绪秒数（0~900，默认 300）",
                 "克隆策略",
                 false,
                 Some(json!(300)),
@@ -3429,7 +3429,7 @@ impl Command for MachineDiagnosticAcquireCmd {
             items: Vec::new(),
             refs: JsonMap::new(),
             notices: vec![
-                "优先复用未被其他 AI 会话占用的原机或已释放占用的温热克隆机；若均不可用则按模板克隆排障机（不受模板上限影响，受超融合资源墙限制）。排查完只需释放 AI 会话占用，克隆机自释放占用时刻起倒计时回收。".to_string(),
+                "优先复用未被其他 AI 会话占用的在线原机或温热克隆机；若原机或已有克隆机仅处于关机态（未销毁），优先自动开机唤醒排查而不克隆新机；仅当原机已销毁或均不可用时才按模板克隆排障机（不受模板上限影响，受超融合资源墙限制）。排查完只需释放 AI 会话占用，克隆机自释放占用时刻起倒计时回收。".to_string(),
             ],
         };
         let tid = str_val(v, "task_id");
@@ -3644,17 +3644,24 @@ impl Command for MachineDiagnosticAcquireCmd {
                     candidate_codes.push(c.clone());
                 }
             }
-            // 1c) 已释放占用、正处于回收倒计时中的同模板温热克隆机（免重新克隆，复用后自动取消其回收倒计时）
+            // 1c) 已释放占用、尚未销毁的同模板排障/已有克隆机（在线温热优先，其次已关机未销毁可唤醒复用，免重新克隆）
             let mut warm_clones: Vec<&domain::Machine> = all_machines
                 .iter()
                 .filter(|m| {
                     m.hci_is_cloned
-                        && m.agent_status == "online"
-                        && m.execution_status == "maintenance"
+                        && m.execution_status != "deleting"
                         && m.ai_diag_session_id.trim().is_empty()
-                        && m.hci_auto_destroy_at.is_some()
                         && !source_vm_keys
                             .contains(&(m.hci_cluster_id.clone(), m.hci_vm_id.clone()))
+                        && ((m.agent_status == "online"
+                            && matches!(m.execution_status.as_str(), "idle" | "maintenance")
+                            && m.hci_auto_destroy_at.is_some())
+                            || (m.agent_status != "online"
+                                && m.is_hci_managed()
+                                && !matches!(
+                                    m.execution_status.as_str(),
+                                    "preparing" | "running" | "stopping"
+                                )))
                         && ((!inferred_vm_tpl_id.is_empty()
                             && m.hci_template_id == inferred_vm_tpl_id)
                             || (inferred_vm_tpl_id.is_empty()
@@ -3664,7 +3671,7 @@ impl Command for MachineDiagnosticAcquireCmd {
                                         .any(|os| diag_os_matches(&m.os_type, os)))))
                 })
                 .collect();
-            warm_clones.sort_by_key(|m| m.hci_auto_destroy_at);
+            warm_clones.sort_by_key(|m| (m.agent_status != "online", m.hci_auto_destroy_at));
             for m in warm_clones {
                 if !candidate_codes.contains(&m.machine_code) {
                     candidate_codes.push(m.machine_code.clone());
@@ -3681,6 +3688,7 @@ impl Command for MachineDiagnosticAcquireCmd {
         }
 
         let mut skipped_notes: Vec<String> = Vec::new();
+        let mut bootable_candidates: Vec<domain::Machine> = Vec::new();
         let mut inferred_vm_tpl_from_machine: Option<String> = None;
 
         for code in &candidate_codes {
@@ -3696,11 +3704,8 @@ impl Command for MachineDiagnosticAcquireCmd {
                         skipped_notes.push(format!("{code} 为模板源机，跳过直接占用"));
                         continue;
                     }
-                    if m.agent_status != "online"
-                        || m.advertise_host.trim().is_empty()
-                        || m.api_port <= 0
-                    {
-                        skipped_notes.push(format!("{code} 当前离线 ({})", m.agent_status));
+                    if m.execution_status == "deleting" {
+                        skipped_notes.push(format!("{code} 正在删除中"));
                         continue;
                     }
                     if !m.ai_diag_session_id.trim().is_empty()
@@ -3710,6 +3715,39 @@ impl Command for MachineDiagnosticAcquireCmd {
                             "{code} 正被另一 AI 会话（{}）占用中",
                             m.ai_diag_session_id
                         ));
+                        continue;
+                    }
+                    if matches!(
+                        m.execution_status.as_str(),
+                        "preparing" | "running" | "stopping"
+                    ) {
+                        skipped_notes.push(format!(
+                            "{code} 当前不可占用 (execution_status={})",
+                            m.execution_status
+                        ));
+                        continue;
+                    }
+                    if m.agent_status != "online"
+                        || m.advertise_host.trim().is_empty()
+                        || m.api_port <= 0
+                    {
+                        // 已存在但仅处于关机/休眠/开机中（未销毁）的超融合纳管机：加入唤醒候选，优先开机排查而非克隆新机
+                        if m.is_hci_managed()
+                            && self.0.hci.is_some()
+                            && m.hci_power_state != domain::HCI_POWER_STOPPING
+                        {
+                            bootable_candidates.push(m);
+                        } else {
+                            skipped_notes.push(format!(
+                                "{code} 当前离线 (agent_status={}, hci_power_state={})",
+                                m.agent_status,
+                                if m.hci_power_state.is_empty() {
+                                    "unmanaged"
+                                } else {
+                                    m.hci_power_state.as_str()
+                                }
+                            ));
+                        }
                         continue;
                     }
                     if !matches!(m.execution_status.as_str(), "idle" | "maintenance") {
@@ -3804,6 +3842,335 @@ impl Command for MachineDiagnosticAcquireCmd {
             }
         }
 
+        // 1.5) Pass 2：无现成在线机可用时，优先开启/唤醒已存在但仅处于关机休眠态（尚未销毁）的超融合测试机，避免无谓克隆新机
+        let uid = cctx.user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
+        if !bootable_candidates.is_empty() {
+            if let Some(ref hci) = self.0.hci {
+                for cand in &bootable_candidates {
+                    let Ok(latest) = bridge.get_machine(&cand.machine_code).await else {
+                        skipped_notes.push(format!("{} 已不存在/已销毁", cand.machine_code));
+                        continue;
+                    };
+                    if latest.execution_status == "deleting" {
+                        skipped_notes.push(format!("{} 正在删除中", latest.machine_code));
+                        continue;
+                    }
+                    if !latest.ai_diag_session_id.trim().is_empty()
+                        && latest.ai_diag_session_id != caller_session_id
+                    {
+                        skipped_notes.push(format!(
+                            "{} 正被另一 AI 会话（{}）占用中",
+                            latest.machine_code, latest.ai_diag_session_id
+                        ));
+                        continue;
+                    }
+
+                    // 并发窗口下可能刚刚上线：直接占用无需再次开机
+                    if latest.agent_status == "online"
+                        && !latest.advertise_host.trim().is_empty()
+                        && latest.api_port > 0
+                        && matches!(latest.execution_status.as_str(), "idle" | "maintenance")
+                    {
+                        set_agent_maintenance_best_effort(&self.0, &latest.machine_code, true, &reason)
+                            .await?;
+                        let leased = bridge
+                            .acquire_ai_diagnostic_lease(
+                                &latest.machine_code,
+                                &caller_session_id,
+                                ttl_minutes,
+                            )
+                            .await
+                            .map_err(|e| map_service_error(e, "机器不存在", "机器正被其他 AI 会话占用"))?;
+                        let release_behavior = if leased.hci_is_cloned {
+                            "release_occupancy_start_destroy_countdown"
+                        } else {
+                            "release_occupancy_exit_maintenance"
+                        };
+                        let mut summary = JsonMap::new();
+                        summary.insert("action".into(), json!("acquired_existing"));
+                        summary.insert("machine_code".into(), json!(leased.machine_code));
+                        summary.insert("hci_is_cloned".into(), json!(leased.hci_is_cloned));
+                        summary.insert("ai_diag_session_id".into(), json!(leased.ai_diag_session_id));
+                        return Ok(CommandResult {
+                            data: Some(json!({
+                                "action": "acquired_existing",
+                                "machine_code": leased.machine_code,
+                                "machine_name": leased.display_name(),
+                                "os_type": leased.os_type,
+                                "hci_is_cloned": leased.hci_is_cloned,
+                                "hci_template_id": leased.hci_template_id,
+                                "ai_diag_session_id": leased.ai_diag_session_id,
+                                "ai_diag_idle_ttl_minutes": leased.ai_diag_idle_ttl_minutes,
+                                "hci_auto_destroy_at": leased.hci_auto_destroy_at,
+                                "maintenance": true,
+                                "execution_status": "maintenance",
+                                "release_behavior": release_behavior,
+                                "skipped_candidates": skipped_notes,
+                            })),
+                            message: format!("已占用测试机 {} 进入维护模式", leased.machine_code),
+                            summary,
+                        });
+                    }
+
+                    let prev_exec = latest.execution_status.clone();
+                    let prev_sid = latest.ai_diag_session_id.clone();
+                    let prev_acq = latest.ai_diag_acquired_at;
+                    let prev_rel = latest.ai_diag_released_at;
+                    let prev_destroy = latest.hci_auto_destroy_at;
+
+                    // 先预登记 AI 排障占用与维护态，避免开机上线瞬间被常规任务抢占或被回收器销毁
+                    let leased = match bridge
+                        .acquire_ai_diagnostic_lease(
+                            &latest.machine_code,
+                            &caller_session_id,
+                            ttl_minutes,
+                        )
+                        .await
+                    {
+                        Ok(l) => l,
+                        Err(err) => {
+                            skipped_notes.push(format!(
+                                "{} 预占用失败，跳过唤醒: {err}",
+                                latest.machine_code
+                            ));
+                            continue;
+                        }
+                    };
+
+                    let already_starting = latest.hci_power_state == domain::HCI_POWER_STARTING;
+                    let power_op_id = if already_starting {
+                        hci.list_power_operations(&latest.hci_cluster_id, 50)
+                            .await
+                            .ok()
+                            .and_then(|ops| {
+                                ops.into_iter().find(|o| {
+                                    o.machine_code == latest.machine_code
+                                        && matches!(o.action.as_str(), "power_on" | "reboot" | "force_reboot")
+                                        && !matches!(o.status.as_str(), "succeeded" | "failed" | "cancelled")
+                                })
+                            })
+                            .map(|o| o.id)
+                            .unwrap_or_default()
+                    } else {
+                        match hci
+                            .power_on_machine(
+                                &latest.machine_code,
+                                &format!("AI 排障自动开启已关机测试机（{reason}）"),
+                                uid,
+                            )
+                            .await
+                        {
+                            Ok(pop) => pop.id,
+                            Err(err) => {
+                                // 若并发窗口下已有进行中的开机/重启单，直接复用等待而不要误判为开机失败并回退克隆
+                                let active_boot_op = if err.to_string().contains("已有进行中") {
+                                    hci.list_power_operations(&latest.hci_cluster_id, 50)
+                                        .await
+                                        .ok()
+                                        .and_then(|ops| {
+                                            ops.into_iter().find(|o| {
+                                                o.machine_code == latest.machine_code
+                                                    && matches!(
+                                                        o.action.as_str(),
+                                                        "power_on" | "reboot" | "force_reboot"
+                                                    )
+                                                    && !matches!(
+                                                        o.status.as_str(),
+                                                        "succeeded" | "failed" | "cancelled"
+                                                    )
+                                            })
+                                        })
+                                } else {
+                                    None
+                                };
+                                if let Some(existing_op) = active_boot_op {
+                                    existing_op.id
+                                } else {
+                                    let _ = bridge
+                                        .rollback_ai_diagnostic_lease(
+                                            &latest.machine_code,
+                                            &caller_session_id,
+                                            &prev_exec,
+                                            &prev_sid,
+                                            prev_acq,
+                                            prev_rel,
+                                            prev_destroy,
+                                        )
+                                        .await;
+                                    skipped_notes.push(format!(
+                                        "{} 处于关机态但尝试开机失败: {err}",
+                                        latest.machine_code
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+
+                    // 同步等待该已关机测试机开机并等待 PZAgent 上线
+                    let deadline =
+                        tokio::time::Instant::now() + Duration::from_secs(wait_ready_secs);
+                    let mut power_failed_reason: Option<String> = None;
+                    while tokio::time::Instant::now() < deadline {
+                        if let Ok(cur) = bridge.get_machine(&latest.machine_code).await {
+                            if cur.agent_status == "online"
+                                && !cur.advertise_host.trim().is_empty()
+                                && cur.api_port > 0
+                            {
+                                let _ = set_agent_maintenance_best_effort(
+                                    &self.0,
+                                    &cur.machine_code,
+                                    true,
+                                    &reason,
+                                )
+                                .await;
+                                let final_leased = bridge
+                                    .acquire_ai_diagnostic_lease(
+                                        &cur.machine_code,
+                                        &caller_session_id,
+                                        ttl_minutes,
+                                    )
+                                    .await
+                                    .unwrap_or(cur);
+                                let release_behavior = if final_leased.hci_is_cloned {
+                                    "release_occupancy_start_destroy_countdown"
+                                } else {
+                                    "release_occupancy_exit_maintenance"
+                                };
+                                let mut summary = JsonMap::new();
+                                summary.insert("action".into(), json!("booted_existing"));
+                                summary.insert(
+                                    "machine_code".into(),
+                                    json!(final_leased.machine_code),
+                                );
+                                summary.insert(
+                                    "hci_is_cloned".into(),
+                                    json!(final_leased.hci_is_cloned),
+                                );
+                                summary.insert(
+                                    "ai_diag_session_id".into(),
+                                    json!(final_leased.ai_diag_session_id),
+                                );
+                                if !power_op_id.is_empty() {
+                                    summary.insert(
+                                        "power_operation_id".into(),
+                                        json!(power_op_id),
+                                    );
+                                }
+                                return Ok(CommandResult {
+                                    data: Some(json!({
+                                        "action": "booted_existing",
+                                        "machine_code": final_leased.machine_code,
+                                        "machine_name": final_leased.display_name(),
+                                        "os_type": final_leased.os_type,
+                                        "power_operation_id": power_op_id,
+                                        "hci_is_cloned": final_leased.hci_is_cloned,
+                                        "hci_template_id": final_leased.hci_template_id,
+                                        "ai_diag_session_id": final_leased.ai_diag_session_id,
+                                        "ai_diag_idle_ttl_minutes": final_leased.ai_diag_idle_ttl_minutes,
+                                        "hci_auto_destroy_at": final_leased.hci_auto_destroy_at,
+                                        "maintenance": true,
+                                        "execution_status": "maintenance",
+                                        "release_behavior": release_behavior,
+                                        "skipped_candidates": skipped_notes,
+                                        "hint": if final_leased.hci_is_cloned {
+                                            format!(
+                                                "原测试机 {} 仅处于关机态（未销毁），已直接开机唤醒并由本 AI 会话占用进入维护模式（无需克隆新机）。排查完成后只需调用 machine.diagnostic_release(machine_code=\"{}\") 释放本会话占用；释放占用后 {} 分钟内若无其他 AI 会话复用，平台将自动销毁该克隆机。",
+                                                final_leased.machine_code, final_leased.machine_code, final_leased.ai_diag_idle_ttl_minutes
+                                            )
+                                        } else {
+                                            format!(
+                                                "原测试机 {} 仅处于关机态（未销毁），已直接开机唤醒并由本 AI 会话占用进入维护模式（无需克隆新机）。排查完成后调用 machine.diagnostic_release(machine_code=\"{}\") 释放占用并退出维护模式。",
+                                                final_leased.machine_code, final_leased.machine_code
+                                            )
+                                        },
+                                    })),
+                                    message: format!(
+                                        "已自动开启未销毁的关机测试机 {} 并进入维护模式（无需克隆新机）",
+                                        final_leased.machine_code
+                                    ),
+                                    summary,
+                                });
+                            }
+                        }
+                        if !power_op_id.is_empty() {
+                            if let Ok(pop) = hci.get_power_operation(&power_op_id).await {
+                                if matches!(pop.status.as_str(), "failed" | "cancelled") {
+                                    power_failed_reason = Some(if pop.error_message.is_empty() {
+                                        format!("开机任务结束状态={}", pop.status)
+                                    } else {
+                                        pop.error_message
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+
+                    if let Some(fail_msg) = power_failed_reason {
+                        let _ = bridge
+                            .rollback_ai_diagnostic_lease(
+                                &latest.machine_code,
+                                &caller_session_id,
+                                &prev_exec,
+                                &prev_sid,
+                                prev_acq,
+                                prev_rel,
+                                prev_destroy,
+                            )
+                            .await;
+                        skipped_notes.push(format!(
+                            "{} 自动开机失败: {fail_msg}",
+                            latest.machine_code
+                        ));
+                        continue;
+                    }
+
+                    // 仍在开机启动中：保留预占用并返回 booting_in_progress，告知 AI 轮询等待而不要另行克隆
+                    let release_behavior = if leased.hci_is_cloned {
+                        "release_occupancy_start_destroy_countdown"
+                    } else {
+                        "release_occupancy_exit_maintenance"
+                    };
+                    let mut summary = JsonMap::new();
+                    summary.insert("action".into(), json!("booting_in_progress"));
+                    summary.insert("machine_code".into(), json!(leased.machine_code));
+                    summary.insert("hci_is_cloned".into(), json!(leased.hci_is_cloned));
+                    summary.insert("ai_diag_session_id".into(), json!(leased.ai_diag_session_id));
+                    if !power_op_id.is_empty() {
+                        summary.insert("power_operation_id".into(), json!(power_op_id));
+                    }
+                    return Ok(CommandResult {
+                        data: Some(json!({
+                            "action": "booting_in_progress",
+                            "machine_code": leased.machine_code,
+                            "machine_name": leased.display_name(),
+                            "os_type": leased.os_type,
+                            "power_operation_id": power_op_id,
+                            "hci_is_cloned": leased.hci_is_cloned,
+                            "hci_template_id": leased.hci_template_id,
+                            "ai_diag_session_id": leased.ai_diag_session_id,
+                            "ai_diag_idle_ttl_minutes": leased.ai_diag_idle_ttl_minutes,
+                            "maintenance": true,
+                            "execution_status": "maintenance",
+                            "release_behavior": release_behavior,
+                            "skipped_candidates": skipped_notes,
+                            "hint": format!(
+                                "测试机 {} 仅处于关机态（未销毁），已触发开机唤醒并预登记本 AI 会话占用（严禁另行克隆新机）。请调用只读能力 machine.diagnostic_status(machine_code=\"{}\") 轮询等待直到 ready_for_diagnostics=true（agent_status=online）后直接在该机排查。",
+                                leased.machine_code, leased.machine_code
+                            ),
+                        })),
+                        message: format!(
+                            "测试机 {} 尚未销毁，已触发开机唤醒并预占用，正在等待 PZAgent 上线（无需克隆新机）",
+                            leased.machine_code
+                        ),
+                        summary,
+                    });
+                }
+            }
+        }
+
         if !allow_clone {
             return Err(CommandError::new(
                 409,
@@ -3818,7 +4185,7 @@ impl Command for MachineDiagnosticAcquireCmd {
             ));
         }
 
-        // 2) 对应机器不在或不可用 -> 按任务/任务模板解析超融合 VM 模板并克隆 1 台排障机
+        // 2) 对应机器确实已销毁或均不可用 -> 按任务/任务模板解析超融合 VM 模板并克隆 1 台排障机
         let Some(ref hci) = self.0.hci else {
             return Err(CommandError::new(
                 501,
@@ -3847,7 +4214,6 @@ impl Command for MachineDiagnosticAcquireCmd {
             ));
         }
 
-        let uid = cctx.user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
         let op = hci
             .request_ai_diagnostic_clone(
                 &target_vm_tpl_id,
