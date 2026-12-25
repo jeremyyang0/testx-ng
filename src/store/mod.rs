@@ -111,6 +111,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0017_ai_diagnostic_lease.sql",
         include_str!("../../migrations/0017_ai_diagnostic_lease.sql"),
     ),
+    (
+        "0018_task_git_commit.sql",
+        include_str!("../../migrations/0018_task_git_commit.sql"),
+    ),
 ];
 
 /// 平台核心领域仓储抽象（PostgreSQL 与 Memory 双实现）。
@@ -264,6 +268,8 @@ pub trait Store: Send + Sync + 'static {
         executed_at: Option<chrono::DateTime<chrono::Utc>>,
         output: &str,
     ) -> StoreResult<()>;
+    /// 原子记录任务的 Git Commit（仅当当前为空时写入，防止并发上报或状态回写覆盖）。
+    async fn update_task_git_commit(&self, task_id: &str, git_commit: &str) -> StoreResult<bool>;
     async fn delete_task(&self, id: &str) -> StoreResult<()>;
     async fn list_tasks(&self) -> StoreResult<Vec<domain::Task>>;
     async fn list_active_tasks(&self) -> StoreResult<Vec<domain::Task>>;

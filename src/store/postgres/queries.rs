@@ -11,7 +11,7 @@ const TASK_COMPACT_SELECT_COLUMNS: &str = r#"
     t.id, t.name, t.template_id, t.project_id, t.framework_name, t.framework_snapshot,
     t.status, t.queue_state, t.result, t.progress, t.summary, t.error_message, t.result_url,
     t.framework_finalized, t.execution_mode, t.parallelism, t.preferred_machine_code,
-    t.target_os_types, t.branch, t.timeout_seconds, t.priority,
+    t.target_os_types, t.branch, t.git_commit, t.timeout_seconds, t.priority,
     t.total_cases, t.passed_cases, t.failed_cases, t.error_cases, t.skipped_cases,
     t.started_at, t.completed_at, t.created_at, t.updated_at
 "#;
@@ -56,6 +56,10 @@ fn scan_compact_task_row(row: &PgRow) -> StoreResult<domain::Task> {
         target_os_types: decode_json(row.try_get("target_os_types").map_err(map_pg_err)?),
         branch: row
             .try_get::<Option<String>, _>("branch")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
+        git_commit: row
+            .try_get::<Option<String>, _>("git_commit")
             .map_err(map_pg_err)?
             .unwrap_or_default(),
         timeout_seconds: row.try_get("timeout_seconds").map_err(map_pg_err)?,

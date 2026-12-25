@@ -11,8 +11,8 @@ use crate::domain;
 use crate::hci::CloneService;
 use crate::service::open_run_service::derive_case_id;
 use crate::service::{
-    aggregate_shards_to_allure_server, AllureServerOutcome, Dispatcher, NotifierService,
-    ServiceError, ServiceResult, TokenService,
+    aggregate_shards_to_allure_server, resolve_project_branch_commit, AllureServerOutcome,
+    CredentialService, Dispatcher, NotifierService, ServiceError, ServiceResult, TokenService,
 };
 use crate::store::Store;
 
@@ -29,6 +29,7 @@ pub struct AgentConsoleMeta {
 pub struct BridgeService {
     repo: Arc<dyn Store>,
     tokens: Arc<TokenService>,
+    credentials: RwLock<Option<Arc<CredentialService>>>,
     dispatcher: RwLock<Option<Arc<Dispatcher>>>,
     notifier: RwLock<Option<Arc<NotifierService>>>,
     hci_wake: RwLock<Option<WakeFn>>,
@@ -100,6 +101,8 @@ pub struct CreateTaskInput {
     #[serde(default)]
     pub branch: String,
     #[serde(default)]
+    pub git_commit: String,
+    #[serde(default)]
     pub params: BTreeMap<String, Value>,
     #[serde(default)]
     pub extra_cli_args: String,
@@ -139,6 +142,7 @@ pub struct LifecycleInput {
     pub cancelled: bool,
     pub timed_out: bool,
     pub error_message: String,
+    pub git_commit: String,
 }
 
 impl BridgeService {
@@ -146,6 +150,7 @@ impl BridgeService {
         Self {
             repo,
             tokens,
+            credentials: RwLock::new(None),
             dispatcher: RwLock::new(None),
             notifier: RwLock::new(None),
             hci_wake: RwLock::new(None),
@@ -231,6 +236,10 @@ impl BridgeService {
 
     pub fn set_dispatcher(&self, d: Arc<Dispatcher>) {
         *self.dispatcher.write().unwrap() = Some(d);
+    }
+
+    pub fn set_credentials(&self, c: Arc<CredentialService>) {
+        *self.credentials.write().unwrap() = Some(c);
     }
 
     pub fn set_notifier(&self, n: Arc<NotifierService>) {
@@ -1330,6 +1339,26 @@ impl BridgeService {
             "none"
         };
 
+        let branch_trimmed = input.branch.trim().to_string();
+        let mut resolved_git_commit = domain::normalize_git_commit(&input.git_commit);
+        if resolved_git_commit.is_empty() && !proj.repository.trim().is_empty() {
+            let creds = self.credentials.read().unwrap().clone();
+            match resolve_project_branch_commit(&proj, creds.as_deref(), &branch_trimmed).await {
+                Ok(sha) if !sha.is_empty() => {
+                    resolved_git_commit = sha;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        project_id = %proj.id,
+                        branch = %branch_trimmed,
+                        error = %err,
+                        "创建任务时解析远端 Git Commit 失败，将等待 PZAgent 同步代码后回报实际 HEAD"
+                    );
+                }
+            }
+        }
+
         let task = domain::Task {
             id: Uuid::new_v4().to_string(),
             name: input.name.trim().to_string(),
@@ -1348,7 +1377,8 @@ impl BridgeService {
             parallelism,
             preferred_machine_code: input.preferred_machine_code.trim().to_string(),
             target_os_types: input.target_os_types,
-            branch: input.branch.trim().to_string(),
+            branch: branch_trimmed,
+            git_commit: resolved_git_commit,
             params: input.params,
             extra_cli_args: input.extra_cli_args.trim().to_string(),
             template_pre_clone_script: input.template_pre_clone_script.trim().to_string(),
@@ -1615,6 +1645,7 @@ impl BridgeService {
             preferred_machine_code: src.preferred_machine_code,
             target_os_types: src.target_os_types,
             branch: src.branch,
+            git_commit: String::new(),
             params: next_params,
             extra_cli_args: src.extra_cli_args,
             template_pre_clone_script: src.template_pre_clone_script,
@@ -1632,8 +1663,15 @@ impl BridgeService {
         .await
     }
 
-    /// 处理 PZAgent 上报的进程生命周期（含 worker 故障即时重排未完成用例 + 退出码兜底收敛）。
+    /// 处理 PZAgent 上报的进程生命周期（含 worker 故障即时重排未完成用例 + 退出码兜底收敛 + Git Commit 回填）。
     pub async fn handle_execution_lifecycle(&self, input: LifecycleInput) -> ServiceResult<()> {
+        let reported_commit = domain::normalize_git_commit(&input.git_commit);
+        if !reported_commit.is_empty() {
+            let _ = self
+                .repo
+                .update_task_git_commit(&input.task_id, &reported_commit)
+                .await;
+        }
         let mut task = self.repo.get_task(&input.task_id).await?;
         let alloc_res = self.repo.get_allocation(&input.execution_id).await;
         let now = Utc::now();

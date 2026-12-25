@@ -254,6 +254,14 @@ const DATASETS: &[DatasetDef] = &[
                 is_time: false,
             },
             DimensionDef {
+                name: "git_commit",
+                label: "Git Commit",
+                description: "执行任务时锁定的 Git Commit SHA",
+                sql_expr: "t.git_commit",
+                value_type: "string",
+                is_time: false,
+            },
+            DimensionDef {
                 name: "priority",
                 label: "优先级",
                 description: "数字优先级（1=普通，越高越优先）",
@@ -1072,6 +1080,7 @@ impl SemanticAnalyticsService {
                         m.insert("status".into(), json!(t.status));
                         m.insert("result".into(), json!(t.result));
                         m.insert("branch".into(), json!(t.branch));
+                        m.insert("git_commit".into(), json!(t.git_commit));
                         m.insert("priority".into(), json!(t.priority));
                         m.insert(
                             "created_day".into(),

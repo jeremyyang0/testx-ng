@@ -109,6 +109,7 @@ fn project_task_list_item(t: &domain::Task) -> Value {
         obj.insert("skipped_cases".into(), json!(t.skipped_cases));
     }
     insert_non_empty(&mut obj, "branch", &t.branch);
+    insert_non_empty(&mut obj, "git_commit", &t.git_commit);
     insert_non_empty(&mut obj, "result_url", &t.result_url);
     obj.insert("created_at".into(), json!(t.created_at));
     if let Some(ca) = t.completed_at {
@@ -140,6 +141,7 @@ fn project_task_detail(t: &domain::Task, include_scripts: bool, include_retry_ta
         obj.insert("target_os_types".into(), json!(t.target_os_types));
     }
     insert_non_empty(&mut obj, "branch", &t.branch);
+    insert_non_empty(&mut obj, "git_commit", &t.git_commit);
     if !t.params.is_empty() {
         obj.insert("params".into(), json!(t.params));
     }
@@ -1018,6 +1020,7 @@ fn build_execution_pipeline_context(
         insert_non_empty(&mut pipe, "repository", &p.repository);
     }
     insert_non_empty(&mut pipe, "branch", &task.branch);
+    insert_non_empty(&mut pipe, "git_commit", &task.git_commit);
     insert_non_empty(&mut pipe, "workspace_subdir", workspace_subdir);
     pipe.insert("framework_workdir".into(), json!(workdir));
     pipe.insert(
@@ -1146,6 +1149,16 @@ fn build_execution_pipeline_context(
     } else {
         task.branch.trim()
     };
+    let git_commit_trimmed = task.git_commit.trim();
+    let code_sync_stage = if !git_commit_trimmed.is_empty() {
+        format!(
+            "1) 代码同步与 Commit 对齐：任务执行时锁定的 Git Commit 为 `{git_commit_trimmed}`（分支 `{branch_desc}`，仓库 `{repo_desc}`，目录 `{workspace_subdir}`）。排查前无论复用原机、温热克隆机还是新克隆排障机，**必须先检查项目仓库 `git rev-parse HEAD` 是否等于 `{git_commit_trimmed}`**；若尚无仓库先 `git clone` 到 `{workspace_subdir}`，若 HEAD 不一致务必执行 `git fetch --all --prune && git checkout --force {git_commit_trimmed}` 使机器代码与任务执行时的精确 Commit 完全一致！"
+        )
+    } else {
+        format!(
+            "1) 代码同步：PZAgent 在 workspace 下 `{workspace_subdir}` 目录同步仓库 `{repo_desc}`（分支 `{branch_desc}`）；若使用新克隆的排障机且尚无该目录，需先 git clone 到 `{workspace_subdir}` 并切换到对应分支。"
+        )
+    };
     let setup_stage_hint = if !setup_cmd.trim().is_empty() {
         format!(
             "3) 理解并核查前置环境 setup（shell={}）：先通读 setup（以及 template_pre_clone，如有）明确任务前置做了哪些环境准备动作（如虚拟环境/工具链、依赖安装、配置生成、环境变量、本地服务或测试数据等），然后先检查目标排障机现场是否已就绪——缺失的项按 setup 补做，已就绪且仅需会话生效的项（如虚拟环境/环境变量）在持久化交互终端内激活/加载，确认驱动命令 `{}` 及运行环境就绪。",
@@ -1161,9 +1174,7 @@ fn build_execution_pipeline_context(
     pipe.insert(
         "stages".into(),
         json!([
-            format!(
-                "1) 代码同步：PZAgent 在 workspace 下 `{workspace_subdir}` 目录同步仓库 `{repo_desc}`（分支 `{branch_desc}`）；若使用新克隆的排障机且尚无该目录，需先 git clone 到 `{workspace_subdir}` 并切换到对应分支。"
-            ),
+            code_sync_stage,
             format!(
                 "2) 进入项目工作目录：所有环境准备与复现命令都必须在相对目录 `{effective_cwd_relative}`（PZAgent workspace 下）内执行；打开终端时请直接传 `machine.terminal_open(cwd=\"{effective_cwd_relative}\")`（若目录尚未创建则先在根目录建好后 cd 进入）。"
             ),
@@ -1181,6 +1192,14 @@ fn build_execution_pipeline_context(
         ),
         "前置环境 setup 先理解、先检查、再动手：必须先完整阅读 `execution_pipeline.setup`（及 `template_pre_clone`）理解任务运行前做了哪些环境初始化动作（不限于虚拟环境，还包括依赖、配置文件、环境变量、工具链、前置服务等）；动手前先检查排障机现场是否已有对应环境与产物——缺什么按 setup 补齐，已存在则复用并在当前终端会话中激活/加载，切勿跳过缺失的前置准备，也不要未检查就盲目破坏或重复执行。".to_string(),
     ];
+    if !git_commit_trimmed.is_empty() {
+        strict_rules.insert(
+            0,
+            format!(
+                "Git Commit 一致性红线：本任务执行时记录的 Git Commit 为 `{git_commit_trimmed}`。在排障机上阅读源码、复现或断点排查前，**必须先检查 `git rev-parse HEAD` 并确保测试机仓库处于 `{git_commit_trimmed}`**；若当前 HEAD 与 `{git_commit_trimmed}` 不一致（如机器后续跑过其他任务或新克隆拉取了最新分支），必须先执行 `git fetch --all --prune && git checkout --force {git_commit_trimmed}` 对齐代码版本，严禁在不同 Commit 上误判报错行号或根因！"
+            ),
+        );
+    }
     if !driver_name.is_empty() && !driver_name.eq_ignore_ascii_case("pytest") {
         strict_rules.push(format!(
             "驱动框架红线：本任务绑定驱动框架为 `{driver_name}`，严禁私自改用 `pytest` / `python -m pytest` / `unittest` 替代 `{driver_name}` 跑用例！即使测试脚本是 `.py` 或全局 PATH 暂时找不到 `{driver_name}`，也必须先核查 `setup` 准备的环境/虚拟环境/PATH 与工作目录 `{effective_cwd_relative}`，或用 `{driver_name} --help` 核对参数，绝不得回退为 `pytest`；若 `{driver_name}` 提供可导入的原生 SDK/编程运行接口，导入 `{driver_name}` 自身 SDK 进程内运行并打断点完全合规且推荐用于排障。"
@@ -3985,5 +4004,179 @@ mod tests {
         assert_eq!(sm["execution_status"], "maintenance");
         assert_eq!(sm["ai_diag_session_id"], "sess-boot");
         assert_eq!(sdata["power_operation"]["id"], power_op_id);
+    }
+
+    #[tokio::test]
+    async fn task_records_git_commit_on_create_and_lifecycle_and_exposes_it_to_execution_pipeline() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let tokens = Arc::new(crate::service::TokenService::new(Arc::clone(&store)));
+        let bridge = Arc::new(crate::service::BridgeService::new(
+            Arc::clone(&store),
+            Arc::clone(&tokens),
+        ));
+        let fw_svc = Arc::new(crate::service::FrameworkService::new(Arc::clone(&store)));
+        fw_svc.ensure_default_frameworks().await.unwrap();
+
+        // 1) 创建本地临时 Git 仓库，验证 create_task 自动解析锁定分支 Commit
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = tmp_dir.path().join("demo-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git_ok = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .status()
+                .expect("git installed");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git_ok(&["init", "-b", "main"]);
+        git_ok(&["config", "user.email", "qa@example.com"]);
+        git_ok(&["config", "user.name", "QA"]);
+        std::fs::write(repo_dir.join("test_a.py"), "def test_ok(): pass\n").unwrap();
+        git_ok(&["add", "test_a.py"]);
+        git_ok(&["commit", "-m", "init commit"]);
+        let expected_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let proj = store
+            .create_project(domain::Project {
+                id: "proj-git-commit".into(),
+                name: "DemoCommitProj".into(),
+                repository: repo_dir.to_string_lossy().into_owned(),
+                framework_name: "pytest".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let created = bridge
+            .create_task(crate::service::CreateTaskInput {
+                name: "记录 Commit 测试任务".into(),
+                project_id: proj.id.clone(),
+                branch: "main".into(),
+                parallelism: 1,
+                timeout_seconds: 600,
+                priority: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.git_commit, expected_sha);
+
+        // 2) execution.get 必须返回 task.git_commit、execution_pipeline.git_commit 及 Commit 对齐红线
+        let deps = Deps {
+            bridge: Some(Arc::clone(&bridge)),
+            frameworks: Some(Arc::clone(&fw_svc)),
+            ..Default::default()
+        };
+        let exec_get = ExecutionGetCmd(deps);
+        let mut gp = JsonMap::new();
+        gp.insert("task_id".into(), json!(created.id));
+        let gres = exec_get
+            .execute(&CommandContext::default(), &gp)
+            .await
+            .unwrap();
+        let gdata = gres.data.unwrap();
+        assert_eq!(gdata["git_commit"], expected_sha);
+        assert_eq!(gdata["execution_pipeline"]["git_commit"], expected_sha);
+        let rules = gdata["execution_pipeline"]["strict_rules"]
+            .as_array()
+            .unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.as_str().unwrap_or("").contains(&expected_sha)),
+            "strict_rules 应显式包含任务锁定的 git_commit: {rules:?}"
+        );
+
+        // 3) 派发载荷应透传 git_commit（顶层与 spec.project）
+        let fw = store.get_framework("pytest").await.unwrap();
+        let cmds = crate::service::resolve_execution_commands_with_extra(
+            &fw,
+            &proj,
+            "standalone",
+            "linux",
+            &created.params,
+            &created.retry_targets,
+            &created.branch,
+            &created.extra_cli_args,
+        )
+        .unwrap();
+        let payload = crate::service::build_bridge_execution_payload(
+            &created,
+            &proj,
+            "alloc-1",
+            "standalone",
+            "standalone",
+            "oneshot",
+            &cmds,
+            "",
+            "http://127.0.0.1:18090/api/v1/open",
+            "tok",
+        );
+        assert_eq!(payload["git_commit"], expected_sha);
+        assert_eq!(payload["spec"]["project"]["git_commit"], expected_sha);
+
+        // 4) 若任务创建时尚未解析出 git_commit（例如无仓库或服务端不可达），PZAgent 回报后应原子回填且不被后续覆盖
+        let empty_proj = store
+            .create_project(domain::Project {
+                id: "proj-no-repo".into(),
+                name: "NoRepoProj".into(),
+                framework_name: "pytest".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let t2 = bridge
+            .create_task(crate::service::CreateTaskInput {
+                name: "Agent 回填 Commit 任务".into(),
+                project_id: empty_proj.id,
+                parallelism: 1,
+                timeout_seconds: 600,
+                priority: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(t2.git_commit.is_empty());
+
+        let reported_sha = "1234567890abcdef1234567890abcdef12345678";
+        bridge
+            .handle_execution_lifecycle(crate::service::LifecycleInput {
+                execution_id: "exec-missing".into(),
+                task_id: t2.id.clone(),
+                machine_code: "m1".into(),
+                phase: "preparing".into(),
+                stage: "git".into(),
+                git_commit: reported_sha.to_ascii_uppercase(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.get_task(&t2.id).await.unwrap().git_commit, reported_sha);
+
+        // 后续二次回报不同 commit 不得覆盖已锁定的 commit
+        bridge
+            .handle_execution_lifecycle(crate::service::LifecycleInput {
+                execution_id: "exec-missing".into(),
+                task_id: t2.id.clone(),
+                machine_code: "m2".into(),
+                phase: "preparing".into(),
+                stage: "git".into(),
+                git_commit: "ffffffffffffffffffffffffffffffffffffffff".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.get_task(&t2.id).await.unwrap().git_commit, reported_sha);
     }
 }

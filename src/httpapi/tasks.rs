@@ -43,6 +43,8 @@ pub struct CreateTaskRequest {
     pub target_os_types: Vec<String>,
     #[serde(default)]
     pub branch: String,
+    #[serde(default)]
+    pub git_commit: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub params: BTreeMap<String, Value>,
     #[serde(default)]

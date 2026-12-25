@@ -290,6 +290,7 @@ export interface Task {
   preferred_machine_code?: string
   target_os_types?: string[]
   branch?: string
+  git_commit?: string
   params?: Record<string, unknown>
   extra_cli_args?: string
   template_pre_clone_script?: string

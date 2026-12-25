@@ -902,11 +902,14 @@ impl Store for MemoryStore {
         let Some(existing) = st.tasks.get(&task.id) else {
             return Err(StoreError::NotFound);
         };
-        // 保留原子更新的模板机预执行状态，防止并发 update_task 用旧副本回写覆盖
+        // 保留原子更新的模板机预执行状态与已锁定的 git_commit，防止并发 update_task 用旧副本回写覆盖
         task.template_pre_clone_status = existing.template_pre_clone_status.clone();
         task.template_pre_clone_done = existing.template_pre_clone_done;
         task.template_pre_clone_executed_at = existing.template_pre_clone_executed_at;
         task.template_pre_clone_output = existing.template_pre_clone_output.clone();
+        if !existing.git_commit.is_empty() {
+            task.git_commit = existing.git_commit.clone();
+        }
         task.updated_at = Utc::now();
         st.tasks.insert(task.id.clone(), task);
         Ok(())
@@ -932,6 +935,23 @@ impl Store for MemoryStore {
         existing.template_pre_clone_output = output.to_string();
         existing.updated_at = Utc::now();
         Ok(())
+    }
+
+    async fn update_task_git_commit(&self, task_id: &str, git_commit: &str) -> StoreResult<bool> {
+        let norm = domain::normalize_git_commit(git_commit);
+        if norm.is_empty() {
+            return Ok(false);
+        }
+        let mut st = self.state.write().unwrap();
+        let Some(existing) = st.tasks.get_mut(task_id) else {
+            return Err(StoreError::NotFound);
+        };
+        if !existing.git_commit.is_empty() {
+            return Ok(false);
+        }
+        existing.git_commit = norm;
+        existing.updated_at = Utc::now();
+        Ok(true)
     }
 
     async fn delete_task(&self, id: &str) -> StoreResult<()> {

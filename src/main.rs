@@ -112,6 +112,7 @@ async fn main() {
     open_run_svc.set_report_storage(Arc::clone(&report_storage) as Arc<dyn ReportStorage>);
 
     let bridge_svc = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&token_svc)));
+    bridge_svc.set_credentials(Arc::clone(&cred_svc));
     bridge_svc.set_notifier(Arc::clone(&notifier_svc));
 
     let dispatcher = Arc::new(Dispatcher::new(

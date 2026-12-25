@@ -125,7 +125,7 @@ const MACHINE_SELECT_COLUMNS: &str = r#"
 pub(crate) const TASK_SELECT_COLUMNS: &str = r#"
 	id, name, description, template_id, project_id, framework_name, framework_snapshot, status, queue_state,
 	result, progress, summary, error_message, result_url, framework_finalized,
-	execution_mode, parallelism, preferred_machine_code, target_os_types, branch, params, extra_cli_args,
+	execution_mode, parallelism, preferred_machine_code, target_os_types, branch, git_commit, params, extra_cli_args,
 	template_pre_clone_script, template_pre_clone_shell, template_pre_clone_status,
 	template_pre_clone_done, template_pre_clone_executed_at, template_pre_clone_output,
 	setup_script, setup_shell, setup_env, teardown_script, teardown_shell, teardown_env,
@@ -369,6 +369,10 @@ pub(crate) fn scan_task_row(row: &PgRow) -> StoreResult<domain::Task> {
         target_os_types: decode_json(row.try_get("target_os_types").map_err(map_pg_err)?),
         branch: row
             .try_get::<Option<String>, _>("branch")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
+        git_commit: row
+            .try_get::<Option<String>, _>("git_commit")
             .map_err(map_pg_err)?
             .unwrap_or_default(),
         params: decode_json(row.try_get("params").map_err(map_pg_err)?),
@@ -1103,11 +1107,11 @@ impl Store for PostgresStore {
             INSERT INTO tasks (
                 id, name, description, template_id, project_id, framework_name, framework_snapshot, status, queue_state,
                 result, progress, summary, error_message, result_url, framework_finalized,
-                execution_mode, parallelism, preferred_machine_code, target_os_types, branch, params, extra_cli_args,
+                execution_mode, parallelism, preferred_machine_code, target_os_types, branch, git_commit, params, extra_cli_args,
                 template_pre_clone_script, template_pre_clone_shell,
                 setup_script, setup_shell, setup_env, teardown_script, teardown_shell, teardown_env,
                 retry_targets, coordinator_info, timeout_seconds, priority
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34)
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35)
             RETURNING created_at, updated_at
             "#,
         )
@@ -1131,6 +1135,7 @@ impl Store for PostgresStore {
         .bind(&task.preferred_machine_code)
         .bind(Json(to_json_value(&task.target_os_types)))
         .bind(&task.branch)
+        .bind(&task.git_commit)
         .bind(Json(to_json_value(&task.params)))
         .bind(&task.extra_cli_args)
         .bind(&task.template_pre_clone_script)
@@ -1232,6 +1237,26 @@ impl Store for PostgresStore {
             return Err(StoreError::NotFound);
         }
         Ok(())
+    }
+
+    async fn update_task_git_commit(&self, task_id: &str, git_commit: &str) -> StoreResult<bool> {
+        let norm = domain::normalize_git_commit(git_commit);
+        if norm.is_empty() {
+            return Ok(false);
+        }
+        let res = sqlx::query(
+            r#"
+            UPDATE tasks
+            SET git_commit = $2, updated_at = NOW()
+            WHERE id = $1 AND git_commit = ''
+            "#,
+        )
+        .bind(task_id)
+        .bind(&norm)
+        .execute(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn delete_task(&self, id: &str) -> StoreResult<()> {

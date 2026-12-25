@@ -8,6 +8,19 @@ use utoipa::ToSchema;
 use crate::domain::FrameworkSnapshot;
 use crate::serde_helpers::{deserialize_null_default, is_false, is_zero_i32, is_zero_i64};
 
+/// 校验并归一化 Git Commit SHA（接受 7~64 位十六进制，去除空白并转小写；非法值返回空串）。
+pub fn normalize_git_commit(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7
+        && trimmed.len() <= 64
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        trimmed.to_ascii_lowercase()
+    } else {
+        String::new()
+    }
+}
+
 /// 选中重跑的目标用例。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct RetryTarget {
@@ -85,6 +98,8 @@ pub struct Task {
     pub target_os_types: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub branch: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub git_commit: String,
     #[serde(
         default,
         deserialize_with = "deserialize_null_default",

@@ -3512,6 +3512,17 @@ impl Command for MachineDiagnosticAcquireCmd {
         } else {
             None
         };
+        let task_git_commit = task_opt
+            .as_ref()
+            .map(|t| t.git_commit.trim().to_string())
+            .unwrap_or_default();
+        let task_commit_hint_suffix = if !task_git_commit.is_empty() {
+            format!(
+                "【代码版本要求】该任务锁定的 Git Commit 为 {task_git_commit}，排查复现前请务必在项目仓库执行 git rev-parse HEAD 核对，若不一致先执行 git fetch --all --prune && git checkout --force {task_git_commit} 保持代码完全一致。"
+            )
+        } else {
+            String::new()
+        };
 
         let resolved_task_tpl_id = if !explicit_task_tpl_id.is_empty() {
             explicit_task_tpl_id.clone()
@@ -3807,8 +3818,9 @@ impl Command for MachineDiagnosticAcquireCmd {
                             "maintenance": true,
                             "execution_status": "maintenance",
                             "release_behavior": release_behavior,
+                            "task_git_commit": task_git_commit,
                             "skipped_candidates": skipped_notes,
-                            "hint": if leased.hci_is_cloned {
+                            "hint": format!("{}{}", if leased.hci_is_cloned {
                                 format!(
                                     "已由本 AI 会话占用克隆机 {}（占用期间不会触发销毁）。排查完成后只需调用 machine.diagnostic_release(machine_code=\"{}\") 释放本会话占用（无需主动销毁）；释放占用后若 {} 分钟内未被其他 AI 会话接手复用，平台将自动销毁该克隆机。",
                                     leased.machine_code, leased.machine_code, leased.ai_diag_idle_ttl_minutes
@@ -3818,7 +3830,7 @@ impl Command for MachineDiagnosticAcquireCmd {
                                     "已由本 AI 会话占用常驻机 {} 并进入维护模式。排查完成后调用 machine.diagnostic_release(machine_code=\"{}\") 释放占用并退出维护模式。",
                                     leased.machine_code, leased.machine_code
                                 )
-                            },
+                            }, task_commit_hint_suffix),
                         })),
                         message: match action {
                             "reused_own_session" => {
@@ -3905,7 +3917,9 @@ impl Command for MachineDiagnosticAcquireCmd {
                                 "maintenance": true,
                                 "execution_status": "maintenance",
                                 "release_behavior": release_behavior,
+                                "task_git_commit": task_git_commit,
                                 "skipped_candidates": skipped_notes,
+                                "hint": format!("已占用测试机 {} 进入维护模式。{}", leased.machine_code, task_commit_hint_suffix),
                             })),
                             message: format!("已占用测试机 {} 进入维护模式", leased.machine_code),
                             summary,
@@ -4072,8 +4086,9 @@ impl Command for MachineDiagnosticAcquireCmd {
                                         "maintenance": true,
                                         "execution_status": "maintenance",
                                         "release_behavior": release_behavior,
+                                        "task_git_commit": task_git_commit,
                                         "skipped_candidates": skipped_notes,
-                                        "hint": if final_leased.hci_is_cloned {
+                                        "hint": format!("{}{}", if final_leased.hci_is_cloned {
                                             format!(
                                                 "原测试机 {} 仅处于关机态（未销毁），已直接开机唤醒并由本 AI 会话占用进入维护模式（无需克隆新机）。排查完成后只需调用 machine.diagnostic_release(machine_code=\"{}\") 释放本会话占用；释放占用后 {} 分钟内若无其他 AI 会话复用，平台将自动销毁该克隆机。",
                                                 final_leased.machine_code, final_leased.machine_code, final_leased.ai_diag_idle_ttl_minutes
@@ -4083,7 +4098,7 @@ impl Command for MachineDiagnosticAcquireCmd {
                                                 "原测试机 {} 仅处于关机态（未销毁），已直接开机唤醒并由本 AI 会话占用进入维护模式（无需克隆新机）。排查完成后调用 machine.diagnostic_release(machine_code=\"{}\") 释放占用并退出维护模式。",
                                                 final_leased.machine_code, final_leased.machine_code
                                             )
-                                        },
+                                        }, task_commit_hint_suffix),
                                     })),
                                     message: format!(
                                         "已自动开启未销毁的关机测试机 {} 并进入维护模式（无需克隆新机）",
@@ -4155,10 +4170,11 @@ impl Command for MachineDiagnosticAcquireCmd {
                             "maintenance": true,
                             "execution_status": "maintenance",
                             "release_behavior": release_behavior,
+                            "task_git_commit": task_git_commit,
                             "skipped_candidates": skipped_notes,
                             "hint": format!(
-                                "测试机 {} 仅处于关机态（未销毁），已触发开机唤醒并预登记本 AI 会话占用（严禁另行克隆新机）。请调用只读能力 machine.diagnostic_status(machine_code=\"{}\") 轮询等待直到 ready_for_diagnostics=true（agent_status=online）后直接在该机排查。",
-                                leased.machine_code, leased.machine_code
+                                "测试机 {} 仅处于关机态（未销毁），已触发开机唤醒并预登记本 AI 会话占用（严禁另行克隆新机）。请调用只读能力 machine.diagnostic_status(machine_code=\"{}\") 轮询等待直到 ready_for_diagnostics=true（agent_status=online）后直接在该机排查。{}",
+                                leased.machine_code, leased.machine_code, task_commit_hint_suffix
                             ),
                         })),
                         message: format!(
@@ -4297,10 +4313,11 @@ impl Command for MachineDiagnosticAcquireCmd {
                                     "maintenance": true,
                                     "execution_status": "maintenance",
                                     "release_behavior": "release_occupancy_start_destroy_countdown",
+                                    "task_git_commit": task_git_commit,
                                     "skipped_candidates": skipped_notes,
                                     "hint": format!(
-                                        "已按模板克隆并绑定本 AI 会话占用（占用期间不会倒计时销毁）。排查完成后只需调用 machine.diagnostic_release(machine_code=\"{}\") 释放本会话占用（无需主动销毁）；自释放占用起 {} 分钟内若无其他 AI 会话复用，平台将自动销毁该虚拟机。",
-                                        leased.machine_code, ttl_minutes
+                                        "已按模板克隆并绑定本 AI 会话占用（占用期间不会倒计时销毁）。排查完成后只需调用 machine.diagnostic_release(machine_code=\"{}\") 释放本会话占用（无需主动销毁）；自释放占用起 {} 分钟内若无其他 AI 会话复用，平台将自动销毁该虚拟机。{}",
+                                        leased.machine_code, ttl_minutes, task_commit_hint_suffix
                                     ),
                                 })),
                                 message: format!(
@@ -4331,8 +4348,12 @@ impl Command for MachineDiagnosticAcquireCmd {
                 "status": latest_op.status,
                 "ai_diag_session_id": caller_session_id,
                 "idle_ttl_minutes": ttl_minutes,
+                "task_git_commit": task_git_commit,
                 "skipped_candidates": skipped_notes,
-                "hint": "排障克隆机仍在克隆/启动中，上线后将自动进入维护模式并归属本 AI 会话占用（释放占用后再开始销毁倒计时）。请调用只读能力 machine.diagnostic_status(operation_id=...) 轮询直到 status=succeeded 并拿到 machine_code。",
+                "hint": format!(
+                    "排障克隆机仍在克隆/启动中，上线后将自动进入维护模式并归属本 AI 会话占用（释放占用后再开始销毁倒计时）。请调用只读能力 machine.diagnostic_status(operation_id=...) 轮询直到 status=succeeded 并拿到 machine_code。{}",
+                    task_commit_hint_suffix
+                ),
             })),
             message: format!(
                 "已发起 AI 排障克隆（operation_id={}，当前状态={}，释放占用后闲置 {} 分钟自动销毁）",

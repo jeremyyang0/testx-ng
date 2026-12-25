@@ -15,6 +15,7 @@ use crate::domain;
 use crate::service::{CredentialService, ServiceError, ServiceResult};
 
 const GIT_BRANCH_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_COMMIT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 const BRANCH_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -389,6 +390,214 @@ fn run_ls_remote_blocking(
     Ok((branches, default_branch))
 }
 
+/// 解析 `git ls-remote --symref` 输出中目标分支/标签/默认 HEAD 对应的 40/64 位 Commit SHA。
+pub fn parse_ls_remote_commit_for_ref(stdout: &str, branch: &str) -> Option<String> {
+    let target = branch.trim();
+    let mut head_oid: Option<String> = None;
+    let mut default_branch_ref: Option<String> = None;
+    let mut refs: HashMap<String, String> = HashMap::new();
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("ref: ") {
+            if let Some((ref_name, sym_target)) = rest.split_once('\t') {
+                if sym_target.trim() == "HEAD" && !ref_name.trim().is_empty() {
+                    default_branch_ref = Some(ref_name.trim().to_string());
+                }
+            }
+            continue;
+        }
+        if let Some((oid, ref_name)) = line.split_once('\t') {
+            let norm_oid = domain::normalize_git_commit(oid);
+            if norm_oid.is_empty() {
+                continue;
+            }
+            let r = ref_name.trim();
+            if r == "HEAD" {
+                head_oid = Some(norm_oid);
+            } else if !r.is_empty() {
+                refs.insert(r.to_string(), norm_oid);
+            }
+        }
+    }
+
+    if target.is_empty() {
+        if let Some(oid) = head_oid {
+            return Some(oid);
+        }
+        if let Some(def_ref) = default_branch_ref {
+            if let Some(oid) = refs.get(&def_ref) {
+                return Some(oid.clone());
+            }
+        }
+        return None;
+    }
+
+    let stripped = target
+        .strip_prefix("refs/heads/")
+        .or_else(|| target.strip_prefix("refs/tags/"))
+        .unwrap_or(target);
+
+    for key in [
+        format!("refs/heads/{stripped}"),
+        format!("refs/tags/{stripped}^{{}}"),
+        format!("refs/tags/{stripped}"),
+        target.to_string(),
+    ] {
+        if let Some(oid) = refs.get(&key) {
+            return Some(oid.clone());
+        }
+    }
+    None
+}
+
+/// 实时解析项目代码仓库指定分支（或默认 HEAD）的最新 Commit SHA（不走分支列表缓存，超时 5 秒，失败不影响任务创建）。
+pub async fn resolve_project_branch_commit(
+    proj: &domain::Project,
+    credentials: Option<&CredentialService>,
+    branch: &str,
+) -> Result<String, String> {
+    let repo = proj.repository.trim();
+    if repo.is_empty() {
+        return Ok(String::new());
+    }
+    let trimmed_branch = branch.trim();
+    // 若用户直接指定了完整 40/64 位十六进制 Commit SHA，无需联网解析
+    if matches!(trimmed_branch.len(), 40 | 64)
+        && trimmed_branch.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Ok(trimmed_branch.to_ascii_lowercase());
+    }
+
+    let validated_repo = validate_repository_address(repo)?;
+    let cred = match credentials {
+        Some(svc) => svc.resolve_for_project(proj).await,
+        None => None,
+    };
+    let branch_owned = trimmed_branch.to_string();
+    tokio::task::spawn_blocking(move || {
+        run_ls_remote_commit_blocking(&validated_repo, cred.as_ref(), &branch_owned)
+    })
+    .await
+    .map_err(|e| format!("解析分支 Commit 任务异常终止: {e}"))?
+}
+
+fn run_ls_remote_commit_blocking(
+    repository: &str,
+    credential: Option<&(String, String)>,
+    branch: &str,
+) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "protocol.ext.allow=never", "ls-remote", "--symref", repository]);
+    let trimmed = branch.trim();
+    if trimmed.is_empty() {
+        cmd.arg("HEAD");
+    } else if trimmed.starts_with("refs/") {
+        cmd.args([trimmed, &format!("{trimmed}^{{}}")]);
+    } else {
+        cmd.args([
+            &format!("refs/heads/{trimmed}"),
+            &format!("refs/tags/{trimmed}"),
+            &format!("refs/tags/{trimmed}^{{}}"),
+        ]);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    if let (Some(origin), Some((username, secret))) =
+        (http_origin_for_credential(repository), credential)
+    {
+        if !secret.is_empty() {
+            let user = if username.trim().is_empty() {
+                "oauth2"
+            } else {
+                username.trim()
+            };
+            let encoded = BASE64_STANDARD.encode(format!("{user}:{secret}"));
+            cmd.env("GIT_CONFIG_COUNT", "2")
+                .env("GIT_CONFIG_KEY_0", "credential.helper")
+                .env("GIT_CONFIG_VALUE_0", "")
+                .env("GIT_CONFIG_KEY_1", format!("http.{origin}.extraHeader"))
+                .env("GIT_CONFIG_VALUE_1", format!("Authorization: Basic {encoded}"));
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err("服务端未安装 Git，无法解析分支 Commit".to_string());
+        }
+        Err(err) => {
+            return Err(format!("启动 Git 解析分支 Commit 失败: {err}"));
+        }
+    };
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + GIT_COMMIT_RESOLVE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("解析分支 Commit 超时".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 Git 进程失败: {err}"));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let short = short_git_error(&stderr_text, repository, credential);
+        return Err(format!("解析分支 Commit 失败: {short}"));
+    }
+
+    let stdout_text = String::from_utf8_lossy(&stdout_bytes);
+    parse_ls_remote_commit_for_ref(&stdout_text, trimmed)
+        .ok_or_else(|| format!("未在远端仓库找到目标引用 `{trimmed}` 对应的 Commit"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +691,78 @@ ref: refs/heads/develop\tHEAD\n\
         let refreshed = query_project_branches(&proj, None, true).await.unwrap();
         assert!(!refreshed.cached);
         assert!(refreshed.branches.contains(&"hotfix/urgent".to_string()));
+
+        // 验证实时解析默认分支、指定分支与直接传 40 位 Commit SHA
+        let expected_master = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "master"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let resolved_default = resolve_project_branch_commit(&proj, None, "")
+            .await
+            .unwrap();
+        assert_eq!(resolved_default, expected_master);
+
+        run_git(&["checkout", "feat/demo"]);
+        std::fs::write(repo.join("README.md"), "feat-change").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "feat commit"]);
+        let expected_feat = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "feat/demo"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert_ne!(expected_feat, expected_master);
+
+        let resolved_feat = resolve_project_branch_commit(&proj, None, "feat/demo")
+            .await
+            .unwrap();
+        assert_eq!(resolved_feat, expected_feat);
+
+        // 直接传入完整 40 位 SHA（大小写不敏感）直接透传归一化
+        let resolved_direct = resolve_project_branch_commit(
+            &proj,
+            None,
+            &expected_master.to_ascii_uppercase(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved_direct, expected_master);
+    }
+
+    #[test]
+    fn parses_ls_remote_commit_for_branch_tag_and_head() {
+        let sample = "\
+ref: refs/heads/main\tHEAD\n\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tHEAD\n\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/main\n\
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/heads/release/1.0\n\
+cccccccccccccccccccccccccccccccccccccccc\trefs/tags/v1.0.0\n\
+dddddddddddddddddddddddddddddddddddddddd\trefs/tags/v1.0.0^{}\n";
+        assert_eq!(
+            parse_ls_remote_commit_for_ref(sample, "").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            parse_ls_remote_commit_for_ref(sample, "release/1.0").as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        // 附注标签优先解析解引用后的目标提交 ^{}
+        assert_eq!(
+            parse_ls_remote_commit_for_ref(sample, "v1.0.0").as_deref(),
+            Some("dddddddddddddddddddddddddddddddddddddddd")
+        );
     }
 }

@@ -30,6 +30,8 @@ pub struct ExecutionLifecycleRequest {
     pub timed_out: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub error_message: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub git_commit: String,
     #[serde(default)]
     pub timestamp: Option<DateTime<Utc>>,
 }
@@ -76,6 +78,7 @@ async fn report_execution_lifecycle(
             cancelled: body.cancelled,
             timed_out: body.timed_out,
             error_message: body.error_message,
+            git_commit: body.git_commit,
         })
         .await
         .map_err(|e| ApiError::from_service_error(e, "任务不存在"))?;

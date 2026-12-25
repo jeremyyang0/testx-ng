@@ -4,6 +4,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tansta
 import {
   AlertTriangle,
   ArrowDown,
+  Copy,
   Download,
   ExternalLink,
   LoaderCircle,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatBytes, formatTime } from '@/lib/api'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { CaseResult, LogBatch } from '@/lib/types'
 import { useAuth } from '@/app/auth'
 import { Badge } from '@/components/ui/badge'
@@ -610,6 +612,21 @@ export default function ExecutionDetailPage() {
             {os}
           </Badge>
         ))}
+        {task.git_commit && (
+          <Badge
+            variant="outline"
+            className="cursor-pointer gap-1 font-mono text-xs"
+            title={`Git Commit: ${task.git_commit}（点击复制）`}
+            onClick={() => {
+              void copyTextToClipboard(task.git_commit!).then(
+                () => toast.success('已复制完整 Git Commit'),
+                () => toast.error('复制失败，请手动选中复制'),
+              )
+            }}
+          >
+            {task.git_commit.slice(0, 8)}
+          </Badge>
+        )}
         {unhandledFailure(task, project, failureAnalysis) && <StatusBadge value="pending_handle" />}
         <span className="break-all text-xs text-muted-foreground">{task.id}</span>
       </div>
@@ -877,6 +894,29 @@ export default function ExecutionDetailPage() {
               ['目标系统', targetOsTypes.length ? targetOsTypes.join('、') : '不限'],
               ...(task.preferred_machine_code ? [['指定机器', task.preferred_machine_code]] : []),
               ['代码分支', task.branch || '默认分支'],
+              [
+                'Git Commit',
+                task.git_commit ? (
+                  <span className="inline-flex items-center gap-1.5 font-mono text-xs">
+                    <span title={task.git_commit}>{task.git_commit.slice(0, 12)}</span>
+                    <button
+                      type="button"
+                      className="inline-flex items-center rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                      title={`复制完整 Commit SHA: ${task.git_commit}`}
+                      onClick={() => {
+                        void copyTextToClipboard(task.git_commit!).then(
+                          () => toast.success('已复制完整 Git Commit'),
+                          () => toast.error('复制失败，请手动选中复制'),
+                        )
+                      }}
+                    >
+                      <Copy className="size-3.5" />
+                    </button>
+                  </span>
+                ) : (
+                  '-'
+                ),
+              ],
               ['超时', `${task.timeout_seconds || 0} 秒`],
               ['优先级', task.priority || 1],
               ['创建时间', formatTime(task.created_at)],

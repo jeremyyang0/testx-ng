@@ -1350,6 +1350,25 @@ pub fn build_bridge_execution_payload(
         }
     }
 
+    let spec = json!({
+        "protocol_version": "open_http_v1",
+        "task_id": task.id,
+        "allocation_id": alloc_id,
+        "role": role,
+        "stage": stage,
+        "batch_mode": cmds.batch_mode,
+        "framework": task.framework_name,
+        "capabilities": task.framework_snapshot.capabilities,
+        "project": {
+            "name": proj.name,
+            "repository": nullable_json_str(&proj.repository),
+            "branch": nullable_json_str(&task.branch),
+            "git_commit": nullable_json_str(&task.git_commit),
+        },
+        "params": task.params,
+        "retry_targets": task.retry_targets,
+    });
+
     let mut req = json!({
         "execution_id": alloc_id,
         "task_id": task.id,
@@ -1358,6 +1377,7 @@ pub fn build_bridge_execution_payload(
         "project": proj.name,
         "repository": nullable_json_str(&proj.repository),
         "branch": nullable_json_str(&task.branch),
+        "git_commit": nullable_json_str(&task.git_commit),
         "workdir": cmds.workdir,
         "shell": cmds.shell,
         "setup_shell": nullable_json_str(&setup_shell),
@@ -1378,23 +1398,7 @@ pub fn build_bridge_execution_payload(
         "collect_env": cmds.collect_env,
         "run_env": cmds.run_env,
         "teardown_env": teardown_env,
-        "spec": {
-            "protocol_version": "open_http_v1",
-            "task_id": task.id,
-            "allocation_id": alloc_id,
-            "role": role,
-            "stage": stage,
-            "batch_mode": cmds.batch_mode,
-            "framework": task.framework_name,
-            "capabilities": task.framework_snapshot.capabilities,
-            "project": {
-                "name": proj.name,
-                "repository": nullable_json_str(&proj.repository),
-                "branch": nullable_json_str(&task.branch),
-            },
-            "params": task.params,
-            "retry_targets": task.retry_targets,
-        }
+        "spec": spec,
     });
 
     if dispatch_mode == "batch_worker" {
