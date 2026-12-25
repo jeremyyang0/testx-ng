@@ -958,8 +958,8 @@ fn build_framework_execution_context(
     };
     let non_pytest_guard = if !fw.name.eq_ignore_ascii_case("pytest") {
         format!(
-            "严禁改用 `pytest` / `python -m pytest` / `unittest` 替代本任务驱动框架 `{}`。",
-            fw.name
+            "严禁绕过驱动框架私自改用裸 `pytest` / `python -m pytest` / `unittest` 替代本任务驱动框架 `{}`（注：若 `{}` 提供可导入的原生 SDK/编程运行接口，导入该框架自身 SDK 运行单用例并打断点属于合规使用驱动框架）。",
+            fw.name, fw.name
         )
     } else {
         String::new()
@@ -1169,7 +1169,7 @@ fn build_execution_pipeline_context(
             ),
             setup_stage_hint,
             format!(
-                "4) 使用驱动框架复现：在已满足前置环境条件的 `{effective_cwd_relative}` 目录内，严格基于 `run.command_by_os` 中的 `{}` 命令与 `run.framework_params`/`run.retry_config` 筛选单条用例执行（单机复现可去除仅用于平台分布式聚合的标志，如 `--testx-allure-shard`）。",
+                "4) 使用驱动框架复现与排障：在已满足前置环境条件的 `{effective_cwd_relative}` 目录内，严格基于 `run.command_by_os` 中的 `{}` 命令（或探测并使用该驱动框架自身提供的可导入 SDK/编程运行接口以便进程内打断点）与 `run.framework_params`/`run.retry_config` 筛选单条用例执行（单机复现可去除仅用于平台分布式聚合的标志，如 `--testx-allure-shard`）。",
                 if driver_name.is_empty() { "任务绑定框架" } else { driver_name }
             )
         ]),
@@ -1183,7 +1183,7 @@ fn build_execution_pipeline_context(
     ];
     if !driver_name.is_empty() && !driver_name.eq_ignore_ascii_case("pytest") {
         strict_rules.push(format!(
-            "驱动框架红线：本任务绑定驱动框架为 `{driver_name}`，严禁私自改用 `pytest` / `python -m pytest` / `unittest` 替代 `{driver_name}` 跑用例！即使测试脚本是 `.py` 或全局 PATH 暂时找不到 `{driver_name}`，也必须先核查 `setup` 准备的环境/虚拟环境/PATH 与工作目录 `{effective_cwd_relative}`，或用 `{driver_name} --help` 核对参数，绝不得回退为 `pytest`。"
+            "驱动框架红线：本任务绑定驱动框架为 `{driver_name}`，严禁私自改用 `pytest` / `python -m pytest` / `unittest` 替代 `{driver_name}` 跑用例！即使测试脚本是 `.py` 或全局 PATH 暂时找不到 `{driver_name}`，也必须先核查 `setup` 准备的环境/虚拟环境/PATH 与工作目录 `{effective_cwd_relative}`，或用 `{driver_name} --help` 核对参数，绝不得回退为 `pytest`；若 `{driver_name}` 提供可导入的原生 SDK/编程运行接口，导入 `{driver_name}` 自身 SDK 进程内运行并打断点完全合规且推荐用于排障。"
         ));
     } else if !driver_name.is_empty() {
         strict_rules.push(format!(
