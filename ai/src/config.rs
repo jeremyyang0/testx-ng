@@ -84,8 +84,8 @@ fn default_self_url(addr: &str) -> String {
     let trimmed = addr.trim();
     if let Some(port) = trimmed.strip_prefix(':') {
         format!("http://127.0.0.1:{port}/v1")
-    } else if trimmed.starts_with("0.0.0.0:") {
-        format!("http://127.0.0.1:{}/v1", &trimmed["0.0.0.0:".len()..])
+    } else if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
+        format!("http://127.0.0.1:{port}/v1")
     } else {
         format!("http://{trimmed}/v1")
     }

@@ -292,7 +292,9 @@ async fn upgrade_machine_from_hosted(
         .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
 
     if machine.agent_status != "online" {
-        return Err(ApiError::conflict("该测试机当前处于离线状态，无法下发在线升级"));
+        return Err(ApiError::conflict(
+            "该测试机当前处于离线状态，无法下发在线升级",
+        ));
     }
     if machine.advertise_host.trim().is_empty() || machine.api_port <= 0 {
         return Err(ApiError::bad_request("该机器未上报可访问的控制面地址"));
@@ -382,9 +384,7 @@ async fn upgrade_machine_from_hosted(
 
 fn is_loopback_base_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    lower.contains("://127.0.0.1")
-        || lower.contains("://localhost")
-        || lower.contains("://[::1]")
+    lower.contains("://127.0.0.1") || lower.contains("://localhost") || lower.contains("://[::1]")
 }
 
 fn resolve_download_base_url(
@@ -396,10 +396,9 @@ fn resolve_download_base_url(
     if !cfg.is_empty() && !is_loopback_base_url(cfg) {
         return cfg.to_string();
     }
-    if let Some(ov) = client_override
-        .map(str::trim)
-        .filter(|s| (s.starts_with("http://") || s.starts_with("https://")) && !is_loopback_base_url(s))
-    {
+    if let Some(ov) = client_override.map(str::trim).filter(|s| {
+        (s.starts_with("http://") || s.starts_with("https://")) && !is_loopback_base_url(s)
+    }) {
         return ov.trim_end_matches('/').to_string();
     }
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
@@ -540,7 +539,10 @@ async fn download_agent_release_artifact(
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CONTENT_LENGTH, resolved.artifact.size_bytes.to_string())
+        .header(
+            header::CONTENT_LENGTH,
+            resolved.artifact.size_bytes.to_string(),
+        )
         .header(
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{}\"", resolved.artifact.filename),

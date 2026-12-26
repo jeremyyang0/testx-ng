@@ -169,11 +169,63 @@ fn scan_failure_analysis(row: &PgRow) -> StoreResult<domain::FailureAnalysis> {
 }
 
 impl PostgresStore {
-    pub(crate) async fn pg_update_project(
+    pub(crate) async fn pg_update_project_fields(
         &self,
         mut proj: domain::Project,
+        sync_machine_codes: bool,
     ) -> StoreResult<domain::Project> {
         let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
+        if !sync_machine_codes {
+            let row = sqlx::query(
+                r#"
+                UPDATE projects
+                SET name = $2, description = $3, repository = $4, project_types = $5, framework_name = $6,
+                    support_distributed = $7, require_failure_handling = $8, automation_coverage = $9,
+                    execution_spec_override = $10, git_credential_id = $11, updated_at = NOW()
+                WHERE id = $1
+                RETURNING machine_codes, created_at, updated_at
+                "#,
+            )
+            .bind(&proj.id)
+            .bind(&proj.name)
+            .bind(&proj.description)
+            .bind(&proj.repository)
+            .bind(Json(to_json_value(&proj.project_types)))
+            .bind(&proj.framework_name)
+            .bind(proj.support_distributed)
+            .bind(proj.require_failure_handling)
+            .bind(proj.automation_coverage)
+            .bind(Json(to_json_value(&proj.execution_spec_override)))
+            .bind(&proj.git_credential_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+            proj.machine_codes = decode_json(row.try_get("machine_codes").map_err(map_pg_err)?);
+            proj.created_at = row.try_get("created_at").map_err(map_pg_err)?;
+            proj.updated_at = row.try_get("updated_at").map_err(map_pg_err)?;
+
+            let pm_codes: Vec<String> = sqlx::query_scalar(
+                "SELECT machine_code FROM project_machines WHERE project_id = $1 ORDER BY machine_code ASC",
+            )
+            .bind(&proj.id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+            crate::store::postgres::merge_snapshot_codes(&mut proj.machine_codes, pm_codes);
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(proj);
+        }
+
+        let mut clean_codes = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw in &proj.machine_codes {
+            let c = raw.trim();
+            if !c.is_empty() && seen.insert(c.to_string()) {
+                clean_codes.push(c.to_string());
+            }
+        }
+        proj.machine_codes = clean_codes;
+
         let row = sqlx::query(
             r#"
             UPDATE projects
@@ -203,16 +255,13 @@ impl PostgresStore {
         proj.created_at = row.try_get("created_at").map_err(map_pg_err)?;
         proj.updated_at = row.try_get("updated_at").map_err(map_pg_err)?;
 
-        let _ = sqlx::query("DELETE FROM project_machines WHERE project_id = $1")
+        sqlx::query("DELETE FROM project_machines WHERE project_id = $1")
             .bind(&proj.id)
             .execute(&mut *tx)
-            .await;
-        for raw in &proj.machine_codes {
-            let code = raw.trim();
-            if code.is_empty() {
-                continue;
-            }
-            let _ = sqlx::query(
+            .await
+            .map_err(map_pg_err)?;
+        for code in &proj.machine_codes {
+            sqlx::query(
                 r#"
                 INSERT INTO project_machines (project_id, machine_code)
                 SELECT $1, m.machine_code FROM machines m WHERE m.machine_code = $2
@@ -222,7 +271,8 @@ impl PostgresStore {
             .bind(&proj.id)
             .bind(code)
             .execute(&mut *tx)
-            .await;
+            .await
+            .map_err(map_pg_err)?;
         }
         tx.commit().await.map_err(map_pg_err)?;
         Ok(proj)
@@ -267,7 +317,10 @@ impl PostgresStore {
         Ok(cred)
     }
 
-    pub(crate) async fn pg_get_git_credential(&self, id: &str) -> StoreResult<domain::GitCredential> {
+    pub(crate) async fn pg_get_git_credential(
+        &self,
+        id: &str,
+    ) -> StoreResult<domain::GitCredential> {
         let row = sqlx::query(
             r#"
             SELECT id, name, host_pattern, auth_type, username, secret_ciphertext, secret_nonce, created_at, updated_at
@@ -361,7 +414,10 @@ impl PostgresStore {
         Ok(hook)
     }
 
-    pub(crate) async fn pg_get_webhook(&self, id: &str) -> StoreResult<domain::NotificationWebhook> {
+    pub(crate) async fn pg_get_webhook(
+        &self,
+        id: &str,
+    ) -> StoreResult<domain::NotificationWebhook> {
         let row = sqlx::query(
             r#"
             SELECT id, name, channel, url, secret, events, project_id, is_active, created_at, updated_at
@@ -589,7 +645,9 @@ impl PostgresStore {
         scan_failure_analysis(&row)
     }
 
-    pub(crate) async fn pg_list_failure_analyses(&self) -> StoreResult<Vec<domain::FailureAnalysis>> {
+    pub(crate) async fn pg_list_failure_analyses(
+        &self,
+    ) -> StoreResult<Vec<domain::FailureAnalysis>> {
         let rows = sqlx::query(
             r#"
             SELECT task_id, status, category, owner, root_cause, resolution, issue_url, updated_by, created_at, updated_at

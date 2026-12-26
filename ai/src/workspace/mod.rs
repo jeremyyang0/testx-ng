@@ -8,20 +8,22 @@
 //! - 支持会话树查看、回溯（`navigate_tree`）、分叉（`fork`）、克隆（`clone`）、压缩与 Markdown 导出。
 
 pub mod budget;
+pub mod subagent_trace;
 pub mod tools;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine as _;
 use chrono::Utc;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use rpi_agent::events::{AgentEmitter, AgentEvent};
 use rpi_agent::message::AgentMessage;
-use rpi_agent::types::{AgentToolResult, TextContentOrImage};
+use rpi_agent::types::AgentToolResult;
 use rpi_agent::AgentTool;
 use rpi_ai::model::{
     MaxTokensField, OpenaiCompletionsCompat, OpenaiResponsesCompat, OpenaiThinkingFormat,
@@ -45,6 +47,7 @@ use rpi_harness::types::{AgentHarnessOptions, CompactionSettings, HarnessTool, T
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot, Mutex, Semaphore};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::attachments::AttachmentService;
@@ -60,14 +63,18 @@ use crate::knowledge::KnowledgeService;
 use crate::mcp_client::RemoteMcpClient;
 use crate::session_store::DbSessionStorage;
 use crate::skills::{render_skills_index, resolve_active_skills};
-use crate::store::AiStore;
+use crate::store::{AiStore, SessionPromptStartUpdate};
 use crate::testx_client::TestXCoreClient;
+use crate::workspace::subagent_trace::{
+    extract_tool_preview, SubagentMailboxItem, SubagentRunRecord, SubagentRunStore,
+};
 use crate::workspace::tools::{
     AnalyticsMetaTool, AnalyticsQueryTool, AskUserTool, CapabilityDescribeTool,
-    CapabilityInvokeTool, CapabilitySearchTool, CreateDownloadableFileTool, GrepAttachmentTool,
-    KnowledgeCatalogTool, KnowledgeReadDocumentTool, KnowledgeReadImageTool, KnowledgeSearchTool,
-    ListAttachmentsTool, LoadSkillTool, QueryAttachmentJsonTool, ReadAttachmentTool, SubagentTool,
-    TimeoutAgentTool, ToolRuntimeContext,
+    CapabilityInvokeTool, CapabilitySearchTool, ChildScopeIdentity, CreateDownloadableFileTool,
+    GrepAttachmentTool, KnowledgeCatalogTool, KnowledgeReadDocumentTool, KnowledgeReadImageTool,
+    KnowledgeSearchTool, ListAttachmentsTool, LiveSubagentHandle, LoadSkillTool,
+    QueryAttachmentJsonTool, ReadAttachmentTool, SendMessageTool, SubagentMailboxBridge,
+    SubagentTool, TimeoutAgentTool, ToolRuntimeContext,
 };
 
 const RING_BUFFER_CAPACITY: usize = 4096;
@@ -81,18 +88,56 @@ pub struct StreamEvent {
     pub timestamp: i64,
 }
 
+/// 挂起的 `ask_user` 交互条目：同时保存展示载荷与应答通道，供重连/刷新后无损恢复卡片。
+pub type PendingUiMap = Arc<Mutex<HashMap<String, (Value, oneshot::Sender<Value>)>>>;
+
+/// 工具调用时间戳记录：(started_at_ms, ended_at_ms, duration_ms)。
+type ToolTimingEntry = (i64, Option<i64>, Option<i64>);
+
+/// 最近一次用户运行会话的上下文配置，供后台子 Agent 回传消息时自动唤醒空闲主会话。
+#[derive(Clone)]
+struct ParentRunProfile {
+    session: AiSessionRecord,
+    ident: RequestIdentity,
+    model_rec: AiModelRecord,
+    agent_cfg: crate::domain::WorkspaceAgentConfig,
+    proj_opt: Option<crate::domain::WorkspaceProject>,
+    thinking_str: String,
+}
+
 pub struct SessionHub {
     seq: AtomicU64,
     run_start_seq: AtomicU64,
+    run_started_at: AtomicI64,
     running: AtomicBool,
     tx: broadcast::Sender<StreamEvent>,
     ring: StdMutex<VecDeque<StreamEvent>>,
     active_harness: Mutex<Option<AgentHarness>>,
-    pending_ui: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    /// 单会话级存储串行锁，保证同会话的所有快照读写/审批写入/回溯/压缩严格串行，彻底杜绝整包快照互相覆写。
+    storage_mu: Arc<Mutex<()>>,
+    /// 活跃运行/压缩期间共享的唯一 `DbSessionStorage` 实例，审批卡片等并发写入直接落入同一内存树再刷盘。
+    active_storage: Mutex<Option<Arc<DbSessionStorage>>>,
+    pending_ui: PendingUiMap,
     /// 记录已入队尚未被模型消费的 steer（entry_id, text），用于匹配 `MessageStart(User)` 触发 `steer_delivered`
     pending_steers: StdMutex<VecDeque<(String, String)>>,
     /// 记录当前回合附加在会话上的非消息 UI 卡片（审批卡片 / 数据视图 / 截图），供页面刷新后快速呈现
     ephemeral_cards: StdMutex<Vec<Value>>,
+    /// 记录工具真实起止时间与耗时（按 tool_call_id 索引，有界保留最近 512 条），供切换页面/重连后还原准确时长
+    tool_timings: StdMutex<HashMap<String, ToolTimingEntry>>,
+    tool_timing_order: StdMutex<VecDeque<String>>,
+    /// 记录子 Agent 实时对话轨迹（按父 tool_call_id 索引），支持右侧分栏实时流式观看与切页无损恢复
+    subagent_runs: Arc<SubagentRunStore>,
+    /// 串行化主会话 `running` 状态转换与子 Agent 异步邮箱队列，彻底消除“刚判空就置 idle 漏唤醒”竞态。
+    mailbox_mu: Mutex<()>,
+    pending_subagent_inbox: StdMutex<VecDeque<SubagentMailboxItem>>,
+    pending_trace_updates: StdMutex<Vec<SubagentRunRecord>>,
+    last_run_profile: StdMutex<Option<ParentRunProfile>>,
+    /// 会话级共享子 Agent 运行时状态（跨父级多轮次存活，直到子 Agent 退出/中止/超时回收）
+    readonly_child_scopes: Arc<StdMutex<HashSet<usize>>>,
+    scope_identities: Arc<StdMutex<HashMap<usize, ChildScopeIdentity>>>,
+    live_subagents: Arc<StdMutex<HashMap<String, LiveSubagentHandle>>>,
+    subagent_semaphore: Arc<Semaphore>,
+    subagents_cancel: StdMutex<CancellationToken>,
 }
 
 impl SessionHub {
@@ -101,24 +146,195 @@ impl SessionHub {
         Self {
             seq: AtomicU64::new(0),
             run_start_seq: AtomicU64::new(0),
+            run_started_at: AtomicI64::new(0),
             running: AtomicBool::new(false),
             tx,
             ring: StdMutex::new(VecDeque::with_capacity(RING_BUFFER_CAPACITY)),
             active_harness: Mutex::new(None),
+            storage_mu: Arc::new(Mutex::new(())),
+            active_storage: Mutex::new(None),
             pending_ui: Arc::new(Mutex::new(HashMap::new())),
             pending_steers: StdMutex::new(VecDeque::new()),
             ephemeral_cards: StdMutex::new(Vec::new()),
+            tool_timings: StdMutex::new(HashMap::new()),
+            tool_timing_order: StdMutex::new(VecDeque::new()),
+            subagent_runs: Arc::new(SubagentRunStore::new()),
+            mailbox_mu: Mutex::new(()),
+            pending_subagent_inbox: StdMutex::new(VecDeque::new()),
+            pending_trace_updates: StdMutex::new(Vec::new()),
+            last_run_profile: StdMutex::new(None),
+            readonly_child_scopes: Arc::new(StdMutex::new(HashSet::new())),
+            scope_identities: Arc::new(StdMutex::new(HashMap::new())),
+            live_subagents: Arc::new(StdMutex::new(HashMap::new())),
+            subagent_semaphore: Arc::new(Semaphore::new(4)),
+            subagents_cancel: StdMutex::new(CancellationToken::new()),
         }
+    }
+
+    fn current_subagents_cancel(&self) -> CancellationToken {
+        self.subagents_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn cancel_all_subagents(&self) {
+        let old = {
+            let mut guard = self
+                .subagents_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, CancellationToken::new())
+        };
+        old.cancel();
+        self.pending_subagent_inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn push_subagent_inbox(&self, item: SubagentMailboxItem) {
+        self.pending_subagent_inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(item);
+    }
+
+    fn has_pending_subagent_inbox(&self) -> bool {
+        !self
+            .pending_subagent_inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    fn drain_subagent_inbox(&self) -> Vec<SubagentMailboxItem> {
+        self.pending_subagent_inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    fn push_trace_update(&self, rec: SubagentRunRecord) {
+        let mut q = self
+            .pending_trace_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = q.iter().position(|x| x.tool_call_id == rec.tool_call_id) {
+            q[pos] = rec;
+        } else {
+            q.push(rec);
+        }
+    }
+
+    fn drain_trace_updates(&self) -> Vec<SubagentRunRecord> {
+        let mut q = self
+            .pending_trace_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
+    }
+
+    pub fn record_tool_start(&self, tool_call_id: &str, started_at: i64) {
+        if tool_call_id.is_empty() {
+            return;
+        }
+        let mut map = self.tool_timings.lock().unwrap();
+        let mut order = self.tool_timing_order.lock().unwrap();
+        if !map.contains_key(tool_call_id) {
+            if order.len() >= 512 {
+                if let Some(old_id) = order.pop_front() {
+                    map.remove(&old_id);
+                }
+            }
+            order.push_back(tool_call_id.to_string());
+        }
+        map.insert(tool_call_id.to_string(), (started_at, None, None));
+    }
+
+    pub fn record_tool_end(&self, tool_call_id: &str, ended_at: i64) -> (Option<i64>, Option<i64>) {
+        if tool_call_id.is_empty() {
+            return (None, None);
+        }
+        let mut map = self.tool_timings.lock().unwrap();
+        if let Some(entry) = map.get_mut(tool_call_id) {
+            let dur = ended_at.saturating_sub(entry.0).max(0);
+            entry.1 = Some(ended_at);
+            entry.2 = Some(dur);
+            (Some(entry.0), Some(dur))
+        } else {
+            (None, None)
+        }
+    }
+
+    pub fn tool_timings_snapshot(&self) -> Value {
+        let map = self.tool_timings.lock().unwrap();
+        let mut out = serde_json::Map::with_capacity(map.len());
+        for (id, (started_at, ended_at, duration_ms)) in map.iter() {
+            let mut item = json!({ "started_at": started_at });
+            if let Some(e) = ended_at {
+                item["ended_at"] = json!(e);
+            }
+            if let Some(d) = duration_ms {
+                item["duration_ms"] = json!(d);
+            }
+            out.insert(id.clone(), item);
+        }
+        Value::Object(out)
+    }
+
+    pub fn run_started_at(&self) -> Option<i64> {
+        let v = self.run_started_at.load(Ordering::SeqCst);
+        (v > 0).then_some(v)
+    }
+
+    pub async fn pending_ui_snapshot(&self) -> Vec<Value> {
+        self.pending_ui
+            .lock()
+            .await
+            .values()
+            .map(|(payload, _)| payload.clone())
+            .collect()
+    }
+
+    pub async fn state_snapshot(&self, resync_required: bool) -> Value {
+        let running = self.is_running();
+        let run_started_at = if running { self.run_started_at() } else { None };
+        json!({
+            "running": running,
+            "run_started_at": run_started_at,
+            "server_time_ms": Utc::now().timestamp_millis(),
+            "current_seq": self.seq.load(Ordering::SeqCst),
+            "run_start_seq": self.run_start_seq.load(Ordering::SeqCst),
+            "resync_required": resync_required,
+            "pending_steers": self.pending_steers_snapshot(),
+            "pending_ui": self.pending_ui_snapshot().await,
+            "tool_timings": self.tool_timings_snapshot(),
+            "subagent_runs": self.subagent_runs.snapshot_map(),
+        })
     }
 
     fn begin_run(&self) {
         self.run_start_seq
             .store(self.seq.load(Ordering::Relaxed), Ordering::SeqCst);
+        self.run_started_at
+            .store(Utc::now().timestamp_millis(), Ordering::SeqCst);
         self.pending_steers.lock().unwrap().clear();
     }
 
+    fn end_run(&self) -> Option<i64> {
+        let started = self.run_started_at.swap(0, Ordering::SeqCst);
+        self.clear_pending_steers();
+        self.running.store(false, Ordering::SeqCst);
+        (started > 0).then_some(Utc::now().timestamp_millis().saturating_sub(started).max(0))
+    }
+
     fn push_pending_steer(&self, entry_id: String, text: String) {
-        self.pending_steers.lock().unwrap().push_back((entry_id, text));
+        self.pending_steers
+            .lock()
+            .unwrap()
+            .push_back((entry_id, text));
     }
 
     fn take_matching_steer(&self, raw_text: &str) -> Option<(String, String)> {
@@ -169,26 +385,44 @@ impl SessionHub {
         seq
     }
 
-    pub fn subscribe(&self, after_seq: u64) -> (Vec<StreamEvent>, broadcast::Receiver<StreamEvent>) {
+    /// 仅向在线 SSE 订阅者实时推送高频事件（如子 Agent token 增量），不递增 `seq` 且不占用主会话环形缓冲。
+    pub fn emit_ephemeral(&self, event: &str, data: Value) {
+        let ev = StreamEvent {
+            seq: 0,
+            event: event.to_string(),
+            data,
+            timestamp: Utc::now().timestamp_millis(),
+        };
+        let _ = self.tx.send(ev);
+    }
+
+    pub fn subscribe(
+        &self,
+        after_seq: u64,
+    ) -> (bool, Vec<StreamEvent>, broadcast::Receiver<StreamEvent>) {
         let rx = self.tx.subscribe();
+        let current_seq = self.seq.load(Ordering::SeqCst);
+        let ring = self.ring.lock().unwrap();
+        let oldest_seq = ring.front().map(|e| e.seq).unwrap_or(0);
+
+        // 客户端持有的 after_seq > 服务端当前 seq（说明服务端刚重启），或 ring 已淘汰所需帧 -> 要求前端立即全量对账
+        let resync_required = if after_seq > current_seq {
+            true
+        } else {
+            after_seq > 0 && oldest_seq > after_seq.saturating_add(1)
+        };
+
         // `after_seq == 0` 表示首次建立连接：空闲时不再重放已结束的历史流事件（前端已由 GET /sessions/{id} 拉取持久化消息）；
         // 运行中则仅重放当前活跃回合的流事件，避免旧回合事件（如历史 steer/text_delta）污染新连接。
-        let min_seq = if after_seq > 0 {
+        let min_seq = if after_seq > 0 && after_seq <= current_seq {
             after_seq
         } else if self.is_running() {
             self.run_start_seq.load(Ordering::SeqCst)
         } else {
-            return (Vec::new(), rx);
+            return (resync_required, Vec::new(), rx);
         };
-        let replay: Vec<StreamEvent> = self
-            .ring
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|e| e.seq > min_seq)
-            .cloned()
-            .collect();
-        (replay, rx)
+        let replay: Vec<StreamEvent> = ring.iter().filter(|e| e.seq > min_seq).cloned().collect();
+        (resync_required, replay, rx)
     }
 
     pub fn is_running(&self) -> bool {
@@ -201,22 +435,7 @@ impl SessionHub {
 }
 
 fn extract_tool_result_preview(result: &AgentToolResult, max_chars: usize) -> String {
-    let mut text = result
-        .content
-        .iter()
-        .filter_map(|c| match c {
-            TextContentOrImage::Text(t) => Some(t.text.as_str()),
-            TextContentOrImage::Image(_) => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if text.trim().is_empty() && !result.details.is_null() {
-        let cleaned = budget::strip_internal_details(&result.details);
-        if !cleaned.is_null() {
-            text = serde_json::to_string_pretty(&cleaned).unwrap_or_default();
-        }
-    }
-    text.chars().take(max_chars).collect()
+    extract_tool_preview(result, max_chars)
 }
 
 struct HubEmitter {
@@ -227,10 +446,15 @@ impl HubEmitter {
     fn forward(&self, ev: &AgentEvent) {
         match ev {
             AgentEvent::AgentStart => {
-                self.hub.emit("agent_start", json!({}));
+                let ts = self
+                    .hub
+                    .run_started_at()
+                    .unwrap_or_else(|| Utc::now().timestamp_millis());
+                self.hub.emit("agent_start", json!({ "ts": ts }));
             }
             AgentEvent::TurnStart => {
-                self.hub.emit("turn_start", json!({}));
+                self.hub
+                    .emit("turn_start", json!({ "ts": Utc::now().timestamp_millis() }));
             }
             AgentEvent::MessageStart {
                 message: AgentMessage::User(u),
@@ -263,12 +487,15 @@ impl HubEmitter {
                 args,
                 ..
             } => {
+                let started_at = Utc::now().timestamp_millis();
+                self.hub.record_tool_start(tool_call_id, started_at);
                 self.hub.emit(
                     "tool_start",
                     json!({
                         "tool_call_id": tool_call_id,
                         "tool_name": tool_name,
                         "args": args,
+                        "started_at": started_at,
                     }),
                 );
             }
@@ -296,6 +523,8 @@ impl HubEmitter {
                 result,
                 is_error,
             } => {
+                let ended_at = Utc::now().timestamp_millis();
+                let (started_at, duration_ms) = self.hub.record_tool_end(tool_call_id, ended_at);
                 let preview = extract_tool_result_preview(result, TOOL_PREVIEW_MAX_CHARS);
                 self.hub.emit(
                     "tool_end",
@@ -304,6 +533,9 @@ impl HubEmitter {
                         "tool_name": tool_name,
                         "is_error": is_error,
                         "preview": preview,
+                        "started_at": started_at,
+                        "ended_at": ended_at,
+                        "duration_ms": duration_ms,
                     }),
                 );
             }
@@ -378,6 +610,10 @@ pub struct PromptRequest {
     pub thinking_level: Option<String>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub target_machine_code: Option<String>,
+    #[serde(default)]
+    pub target_work_dir: Option<String>,
 }
 
 pub struct WorkspaceOrchestrator {
@@ -425,7 +661,28 @@ impl WorkspaceOrchestrator {
     }
 
     pub fn remove_hub(&self, session_id: &str) {
-        self.hubs.lock().unwrap().remove(session_id);
+        if let Some(hub) = self.hubs.lock().unwrap().remove(session_id) {
+            hub.cancel_all_subagents();
+        }
+    }
+
+    async fn load_session_storage_for_read(
+        &self,
+        session: &AiSessionRecord,
+    ) -> Result<Arc<DbSessionStorage>, String> {
+        let hub = self.hub_for(&session.id);
+        if let Some(active) = hub.active_storage.lock().await.clone() {
+            return Ok(active);
+        }
+        let storage = DbSessionStorage::load_or_new_with_lock(
+            Arc::clone(&self.store),
+            &session.id,
+            session.created_at.timestamp_millis(),
+            Arc::clone(&hub.storage_mu),
+        )
+        .await
+        .map_err(|e| format!("加载会话树失败: {e}"))?;
+        Ok(Arc::new(storage))
     }
 
     pub async fn get_session_detail(
@@ -433,17 +690,13 @@ impl WorkspaceOrchestrator {
         session: &AiSessionRecord,
         auth: Option<&str>,
     ) -> Result<Value, String> {
-        let storage = DbSessionStorage::load_or_new(
-            Arc::clone(&self.store),
-            &session.id,
-            session.created_at.timestamp_millis(),
-        )
-        .await
-        .map_err(|e| format!("加载会话树失败: {e}"))?;
+        let storage = self.load_session_storage_for_read(session).await?;
 
-        let (messages, tree_nodes, active_leaf, branch) =
+        let (messages, tree_nodes, active_leaf, branch, persisted_subagent_runs) =
             project_session_view(&storage, &session.id).await?;
         let hub = self.hub_for(&session.id);
+        let merged_subagent_runs =
+            merge_subagent_runs_maps(persisted_subagent_runs, hub.subagent_runs.snapshot_map());
 
         // 结合当前会话绑定模型（或工作台默认模型）计算活跃上下文窗口占用，自动遵循最新压缩边界与过期工具结果
         let agent_cfg = self.store.get_agent_config().await.unwrap_or_default();
@@ -484,10 +737,16 @@ impl WorkspaceOrchestrator {
             .await
             .unwrap_or_default();
 
+        let running = hub.is_running();
         Ok(json!({
             "session": session,
-            "running": hub.is_running(),
+            "running": running,
+            "run_started_at": if running { hub.run_started_at() } else { None },
+            "server_time_ms": Utc::now().timestamp_millis(),
+            "tool_timings": hub.tool_timings_snapshot(),
+            "subagent_runs": merged_subagent_runs,
             "pending_steers": hub.pending_steers_snapshot(),
+            "pending_ui": hub.pending_ui_snapshot().await,
             "active_leaf_id": active_leaf,
             "context_usage": context_usage,
             "messages": messages,
@@ -506,23 +765,18 @@ impl WorkspaceOrchestrator {
         session: &AiSessionRecord,
         share_token: &str,
     ) -> Result<Value, String> {
-        let storage = DbSessionStorage::load_or_new(
-            Arc::clone(&self.store),
-            &session.id,
-            session.created_at.timestamp_millis(),
-        )
-        .await
-        .map_err(|e| format!("加载分享会话失败: {e}"))?;
+        let storage = self
+            .load_session_storage_for_read(session)
+            .await
+            .map_err(|e| format!("加载分享会话失败: {e}"))?;
 
-        let (mut messages, _, _, _) = project_session_view(&storage, &session.id).await?;
+        let (mut messages, _, _, _, persisted_subagent_runs) =
+            project_session_view(&storage, &session.id).await?;
         let agent_cfg = self.store.get_agent_config().await.unwrap_or_default();
         let model_name = match session.model_id.as_deref() {
-            Some(mid) if !mid.trim().is_empty() => self
-                .store
-                .get_model(mid)
-                .await
-                .ok()
-                .map(|m| m.name),
+            Some(mid) if !mid.trim().is_empty() => {
+                self.store.get_model(mid).await.ok().map(|m| m.name)
+            }
             _ => None,
         };
 
@@ -531,6 +785,9 @@ impl WorkspaceOrchestrator {
         }
 
         let hub = self.hub_for(&session.id);
+        let mut subagent_runs =
+            merge_subagent_runs_maps(persisted_subagent_runs, hub.subagent_runs.snapshot_map());
+        rewrite_urls_for_public_share(&mut subagent_runs, &session.id, share_token);
         let mut cards = hub.cards_snapshot();
         for card in &mut cards {
             rewrite_urls_for_public_share(card, &session.id, share_token);
@@ -547,12 +804,15 @@ impl WorkspaceOrchestrator {
                 "agent_name": if agent_cfg.name.trim().is_empty() { "小测" } else { agent_cfg.name.trim() },
                 "model_name": model_name,
                 "thinking_level": session.thinking_level,
+                "target_machine_code": session.target_machine_code,
+                "target_work_dir": session.target_work_dir,
                 "message_count": session.message_count,
                 "shared_at": session.shared_at,
                 "created_at": session.created_at,
                 "updated_at": session.updated_at,
             },
             "running": hub.is_running(),
+            "subagent_runs": subagent_runs,
             "messages": messages,
             "cards": cards,
         }))
@@ -566,14 +826,19 @@ impl WorkspaceOrchestrator {
         req: PromptRequest,
     ) -> Result<Value, String> {
         let hub = self.hub_for(&session.id);
-        if hub
-            .running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
         {
-            return Err("当前会话正在运行中，请等待完成、发送引导 (steer) 或中止 (abort)".to_string());
+            let _mb = hub.mailbox_mu.lock().await;
+            if hub
+                .running
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return Err(
+                    "当前会话正在运行中，请等待完成、发送引导 (steer) 或中止 (abort)".to_string(),
+                );
+            }
+            hub.begin_run();
         }
-        hub.begin_run();
 
         // 解析所选模型与默认配置
         let agent_cfg = self.store.get_agent_config().await.unwrap_or_default();
@@ -586,13 +851,17 @@ impl WorkspaceOrchestrator {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .or(session.model_id.as_deref())
-            .or_else(|| proj_opt.as_ref().and_then(|p| p.default_model_id.as_deref()))
+            .or_else(|| {
+                proj_opt
+                    .as_ref()
+                    .and_then(|p| p.default_model_id.as_deref())
+            })
             .or(agent_cfg.default_model_id.as_deref());
 
         let model_rec = match self.gateway.resolve_chat_model(requested_model).await {
             Ok(m) => m,
             Err(e) => {
-                hub.running.store(false, Ordering::SeqCst);
+                hub.end_run();
                 return Err(e);
             }
         };
@@ -639,136 +908,255 @@ impl WorkspaceOrchestrator {
                 }),
         );
 
-        // 若是新会话的默认标题，自动以首条提问前 28 字命名
-        let mut updated_session = session.clone();
-        if updated_session.title.trim().is_empty() || updated_session.title == "新对话" {
-            let auto_title: String = req.text.trim().chars().take(28).collect();
-            if !auto_title.is_empty() {
-                updated_session.title = auto_title;
-            }
-        }
-        updated_session.model_id = Some(model_rec.id.clone());
-        updated_session.thinking_level = thinking_str.clone();
-        updated_session.permission_mode = permission_mode;
-        updated_session.message_count += 1;
-        let _ = self.store.upsert_session(updated_session.clone()).await;
-
-        let orch = Arc::clone(self);
-        let run_id = Uuid::new_v4().to_string();
-        let run_id_ret = run_id.clone();
-        let hub_bg = Arc::clone(&hub);
-
-        tokio::spawn(async move {
-            let outcome = orch
-                .execute_turn(
-                    updated_session,
-                    ident,
-                    req,
-                    model_rec,
-                    agent_cfg,
-                    proj_opt,
-                    thinking_str,
-                    Arc::clone(&hub_bg),
-                    run_id.clone(),
-                )
-                .await;
-            // 安全兜底：确保退出前彻底释放 active_harness 并回收残留 steer，避免竞态丢消息
-            let fallback_reclaimed: Vec<String> = {
-                let maybe_h = hub_bg.active_harness.lock().await.take();
-                if let Some(h) = maybe_h {
-                    match h.clear_queue().await {
-                        Ok(q) => q
-                            .steering
-                            .into_iter()
-                            .chain(q.follow_up.into_iter())
-                            .map(|m| m.text.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect(),
-                        Err(_) => Vec::new(),
-                    }
-                } else {
-                    Vec::new()
-                }
+        // 仅空白首轮允许随提问同步目标测试机与工作目录，且必须是在线测试机
+        let (prompt_target_machine, prompt_target_work_dir) = if session.message_count == 0 {
+            let next_mc = req
+                .target_machine_code
+                .as_deref()
+                .map(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()));
+            let next_wd = req
+                .target_work_dir
+                .as_deref()
+                .map(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()));
+            let effective_mc = match &next_mc {
+                Some(opt) => opt.as_deref(),
+                None => session.target_machine_code.as_deref(),
             };
-            hub_bg.clear_pending_steers();
-            hub_bg.running.store(false, Ordering::SeqCst);
-            match outcome {
-                Ok((summary, mut reclaimed)) => {
-                    reclaimed.extend(fallback_reclaimed);
-                    hub_bg.emit(
-                        "run_completed",
-                        json!({
-                            "run_id": run_id,
-                            "outcome": summary,
-                            "reclaimed_steer": reclaimed,
-                        }),
-                    );
-                }
-                Err(err) => {
-                    hub_bg.emit(
-                        "run_error",
-                        json!({
-                            "run_id": run_id,
-                            "message": err,
-                            "reclaimed_steer": fallback_reclaimed,
-                        }),
-                    );
+            if let Some(Some(ref wd)) = next_wd {
+                if effective_mc.is_none() && !wd.is_empty() {
+                    hub.end_run();
+                    return Err("平台模式下不能指定机器工作目录，请先选择在线测试机".to_string());
                 }
             }
-        });
+            if let Some(code) = effective_mc {
+                match self
+                    .core_client
+                    .get_machine(ident.delegated_auth.as_deref(), code)
+                    .await
+                {
+                    Ok(m) => {
+                        let st = m.get("agent_status").and_then(Value::as_str).unwrap_or("");
+                        let ex = m
+                            .get("execution_status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if st != "online" || ex == "deleting" {
+                            hub.end_run();
+                            return Err(format!(
+                                "目标测试机 `{code}` 当前离线或不可用，请选择在线测试机或切回 TestX 平台"
+                            ));
+                        }
+                    }
+                    Err((404, _)) => {
+                        hub.end_run();
+                        return Err(format!("目标测试机 `{code}` 不存在"));
+                    }
+                    Err((_, msg)) => {
+                        hub.end_run();
+                        return Err(format!("校验目标测试机状态失败: {msg}"));
+                    }
+                }
+            }
+            (next_mc, next_wd)
+        } else {
+            (None, None)
+        };
+
+        // 若是新会话的默认标题，自动以首条提问前 28 字命名；使用局部原子 UPDATE 绝不覆写并发修改的分享链接或归档状态
+        let auto_title = {
+            let t: String = req.text.trim().chars().take(28).collect();
+            (!t.is_empty()).then_some(t)
+        };
+        let updated_session = match self
+            .store
+            .apply_prompt_session_update(
+                &session.id,
+                SessionPromptStartUpdate {
+                    auto_title,
+                    model_id: Some(model_rec.id.clone()),
+                    thinking_level: thinking_str.clone(),
+                    permission_mode: permission_mode.clone(),
+                    target_machine_code: prompt_target_machine,
+                    target_work_dir: prompt_target_work_dir,
+                },
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                hub.end_run();
+                return Err(format!("更新会话状态失败: {err}"));
+            }
+        };
+
+        let profile = ParentRunProfile {
+            session: updated_session,
+            ident,
+            model_rec,
+            agent_cfg,
+            proj_opt,
+            thinking_str,
+        };
+        *hub.last_run_profile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(profile.clone());
+
+        let run_id = Uuid::new_v4().to_string();
+        self.spawn_parent_loop(profile, Some(req), hub, run_id.clone());
 
         Ok(json!({
             "accepted": true,
-            "run_id": run_id_ret,
+            "run_id": run_id,
             "session_id": session.id,
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn spawn_parent_loop(
+        self: &Arc<Self>,
+        mut profile: ParentRunProfile,
+        initial_req: Option<PromptRequest>,
+        hub: Arc<SessionHub>,
+        run_id: String,
+    ) {
+        let orch = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut next_req = initial_req;
+
+            loop {
+                // 续跑时同步最新会话元数据（若会话已被删除则立即终止，避免幽灵复活）
+                if next_req.is_none() {
+                    match orch.store.get_session(&profile.session.id).await {
+                        Ok(fresh) => profile.session = fresh,
+                        Err(_) => {
+                            hub.cancel_all_subagents();
+                            let _mb = hub.mailbox_mu.lock().await;
+                            hub.active_harness.lock().await.take();
+                            hub.active_storage.lock().await.take();
+                            hub.end_run();
+                            break;
+                        }
+                    }
+                }
+                let final_outcome = orch
+                    .execute_turn(&profile, next_req.take(), Arc::clone(&hub), run_id.clone())
+                    .await;
+                let was_aborted = match &final_outcome {
+                    Ok((summary, _)) => summary["status"].as_str() == Some("aborted"),
+                    Err(_) => false,
+                };
+
+                // 在同一把 mailbox_mu 下检查收件箱并原子释放运行态，彻底消除“漏唤醒”竞态窗口
+                let _mb = hub.mailbox_mu.lock().await;
+                if !was_aborted && final_outcome.is_ok() && hub.has_pending_subagent_inbox() {
+                    continue;
+                }
+
+                let fallback_reclaimed: Vec<String> = {
+                    let maybe_h = hub.active_harness.lock().await.take();
+                    if let Some(h) = maybe_h {
+                        match h.clear_queue().await {
+                            Ok(q) => q
+                                .steering
+                                .into_iter()
+                                .chain(q.follow_up)
+                                .map(|m| m.text.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect(),
+                            Err(_) => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                };
+                hub.active_storage.lock().await.take();
+                let run_duration_ms = hub.end_run();
+                drop(_mb);
+
+                match final_outcome {
+                    Ok((summary, mut reclaimed)) => {
+                        reclaimed.extend(fallback_reclaimed);
+                        hub.emit(
+                            "run_completed",
+                            json!({
+                                "run_id": run_id,
+                                "duration_ms": run_duration_ms,
+                                "outcome": summary,
+                                "reclaimed_steer": reclaimed,
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        hub.emit(
+                            "run_error",
+                            json!({
+                                "run_id": run_id,
+                                "duration_ms": run_duration_ms,
+                                "message": err,
+                                "reclaimed_steer": fallback_reclaimed,
+                            }),
+                        );
+                    }
+                }
+                break;
+            }
+        });
+    }
+
     async fn execute_turn(
-        &self,
-        session_rec: AiSessionRecord,
-        ident: RequestIdentity,
-        req: PromptRequest,
-        model_rec: AiModelRecord,
-        agent_cfg: crate::domain::WorkspaceAgentConfig,
-        proj_opt: Option<crate::domain::WorkspaceProject>,
-        thinking_str: String,
+        self: &Arc<Self>,
+        profile: &ParentRunProfile,
+        initial_req: Option<PromptRequest>,
         hub: Arc<SessionHub>,
         _run_id: String,
     ) -> Result<(Value, Vec<String>), String> {
-        let storage = DbSessionStorage::load_or_new(
-            Arc::clone(&self.store),
-            &session_rec.id,
-            session_rec.created_at.timestamp_millis(),
-        )
-        .await
-        .map_err(|e| format!("加载会话存储失败: {e}"))?;
+        let session_rec = &profile.session;
+        let ident = &profile.ident;
+        let model_rec = &profile.model_rec;
+        let agent_cfg = &profile.agent_cfg;
+        let proj_opt = profile.proj_opt.as_ref();
+        let thinking_str = &profile.thinking_str;
+
+        let storage = {
+            let _lock = hub.storage_mu.lock().await;
+            let loaded = DbSessionStorage::load_or_new_with_lock(
+                Arc::clone(&self.store),
+                &session_rec.id,
+                session_rec.created_at.timestamp_millis(),
+                Arc::clone(&hub.storage_mu),
+            )
+            .await
+            .map_err(|e| format!("加载会话存储失败: {e}"))?;
+            let shared = Arc::new(loaded);
+            *hub.active_storage.lock().await = Some(Arc::clone(&shared));
+            shared
+        };
         let has_existing = storage.history_revision().await.unwrap_or(0) > 0;
-        let rpi_session = Session::new(Arc::new(storage.clone()), None);
+        let rpi_session = Session::new(storage, None);
 
         // 1. 构造 rpi-ai Model + Provider（统一路由至本机内置 Model Gateway `/v1`）
-        let rpi_model = build_rpi_model(&model_rec, &self.gateway_base_url);
+        let rpi_model = build_rpi_model(model_rec, &self.gateway_base_url);
         let provider = build_gateway_provider(
-            &model_rec,
+            model_rec,
             rpi_model.clone(),
             &self.internal_token,
-            &ident,
-            &session_rec,
-            &thinking_str,
+            ident,
+            session_rec,
+            thinking_str,
         )?;
 
         // 2. 组装活动技能、用户可见知识库目录与系统提示词
         let active_skills =
             resolve_active_skills(&self.store, &ident.user_id, agent_cfg.allow_user_skills).await;
-        let kb_tree = self.knowledge.get_tree(&ident).await.unwrap_or_default();
+        let kb_tree = self.knowledge.get_tree(ident).await.unwrap_or_default();
         let permission_mode = normalize_permission_mode(&session_rec.permission_mode);
         let system_prompt = build_system_prompt(
-            &agent_cfg,
-            proj_opt.as_ref(),
+            agent_cfg,
+            proj_opt,
             &active_skills,
             &kb_tree,
             &permission_mode,
+            session_rec.target_machine_code.as_deref(),
+            session_rec.target_work_dir.as_deref(),
         );
 
         // 3. 装配内置平台工具 + 远程 Streamable HTTP MCP 工具
@@ -776,7 +1164,20 @@ impl WorkspaceOrchestrator {
         let emit_cb: tools::EventCallback = Arc::new(move |ev, data| {
             hub_for_tools.emit(ev, data);
         });
+        let hub_for_live_tools = Arc::clone(&hub);
+        let emit_live_cb: tools::EventCallback = Arc::new(move |ev, data| {
+            hub_for_live_tools.emit_ephemeral(ev, data);
+        });
         let parent_harness_slot = Arc::new(StdMutex::new(None));
+        let tool_timeout_secs = agent_cfg
+            .tool_timeout_secs
+            .clamp(10, MAX_TOOL_TIMEOUT_SECS_UPPER) as u64;
+        let subagent_bridge: Arc<dyn SubagentMailboxBridge> =
+            Arc::new(OrchestratorSubagentBridge {
+                orch: Arc::downgrade(self),
+                session_id: session_rec.id.clone(),
+                hub: Arc::clone(&hub),
+            });
         let tool_ctx = ToolRuntimeContext {
             session_id: session_rec.id.clone(),
             user_id: ident.user_id.clone(),
@@ -789,18 +1190,21 @@ impl WorkspaceOrchestrator {
             knowledge: Arc::clone(&self.knowledge),
             active_skills: active_skills.clone(),
             emit_event: emit_cb,
+            emit_live_event: emit_live_cb,
             pending_ui: Arc::clone(&hub.pending_ui),
             parent_harness: Arc::clone(&parent_harness_slot),
-            readonly_child_scopes: Arc::new(StdMutex::new(HashSet::new())),
-            subagent_semaphore: Arc::new(Semaphore::new(4)),
+            readonly_child_scopes: Arc::clone(&hub.readonly_child_scopes),
+            scope_identities: Arc::clone(&hub.scope_identities),
+            live_subagents: Arc::clone(&hub.live_subagents),
+            subagent_semaphore: Arc::clone(&hub.subagent_semaphore),
+            subagent_runs: Arc::clone(&hub.subagent_runs),
+            subagents_cancel: hub.current_subagents_cancel(),
+            subagent_bridge,
+            tool_timeout_secs,
         };
 
         let max_tool_turns = agent_cfg.max_tool_turns.clamp(1, MAX_TOOL_TURNS_UPPER) as u32;
-        let tool_timeout = Duration::from_secs(
-            agent_cfg
-                .tool_timeout_secs
-                .clamp(10, MAX_TOOL_TIMEOUT_SECS_UPPER) as u64,
-        );
+        let tool_timeout = Duration::from_secs(tool_timeout_secs);
         let timed = |tool: Arc<dyn AgentTool>| -> Arc<dyn AgentTool> {
             Arc::new(TimeoutAgentTool::new(tool, tool_timeout))
         };
@@ -851,6 +1255,8 @@ impl WorkspaceOrchestrator {
             .with_replay(ToolReplay::Safe),
             HarnessTool::new(timed(Arc::new(SubagentTool::new(tool_ctx.clone()))))
                 .with_replay(ToolReplay::Never),
+            HarnessTool::new(timed(Arc::new(SendMessageTool::new(tool_ctx.clone()))))
+                .with_replay(ToolReplay::Never),
         ];
 
         // 加载已启用的远程 Streamable HTTP MCP 工具（失败自动跳过，不影响主流程）
@@ -876,21 +1282,23 @@ impl WorkspaceOrchestrator {
             .collect();
 
         // 4. 构造 AgentHarness（注入 `platform_action` 投影器、自适应压缩阈值、单轮步数上限与实时 HubEmitter）
-        let mut opts = AgentHarnessOptions::default();
-        opts.compaction = build_compaction_settings(rpi_model.context_window);
-        opts.model = rpi_model;
-        opts.thinking_level = parse_thinking_level(&thinking_str, model_rec.supports_reasoning);
-        opts.system_prompt = Some(system_prompt);
-        opts.session = rpi_session;
-        opts.allow_existing_session = has_existing;
-        opts.models = vec![provider];
-        opts.tools = harness_tools;
-        opts.active_tool_names = active_tool_names;
-        opts.max_turns = Some(max_tool_turns);
-        opts.agent_emitter = Some(Arc::new(HubEmitter {
-            hub: Arc::clone(&hub),
-        }));
-        opts.entry_projectors = build_entry_projectors();
+        let opts = AgentHarnessOptions {
+            compaction: build_compaction_settings(rpi_model.context_window),
+            model: rpi_model,
+            thinking_level: parse_thinking_level(thinking_str, model_rec.supports_reasoning),
+            system_prompt: Some(system_prompt),
+            session: rpi_session.clone(),
+            allow_existing_session: has_existing,
+            models: vec![provider],
+            tools: harness_tools,
+            active_tool_names,
+            max_turns: Some(max_tool_turns),
+            agent_emitter: Some(Arc::new(HubEmitter {
+                hub: Arc::clone(&hub),
+            })),
+            entry_projectors: build_entry_projectors(),
+            ..Default::default()
+        };
 
         let harness = AgentHarness::create(opts)
             .await
@@ -900,70 +1308,117 @@ impl WorkspaceOrchestrator {
             .unwrap_or_else(|e| e.into_inner()) = Some(harness.downgrade());
         *hub.active_harness.lock().await = Some(harness.clone());
 
-        // 5. 组装用户输入：文本 + `<testx-page-context>` + `<testx-knowledge-scope>` + `<testx-context-mentions>` + 附件
-        let mut prompt_text = String::new();
-        if let Some(ref ctx_val) = req.page_context {
-            if !ctx_val.is_null() {
-                prompt_text.push_str("<testx-page-context>\n");
-                prompt_text.push_str(&ctx_val.to_string());
-                prompt_text.push_str("\n</testx-page-context>\n\n");
-            }
-        }
-        if let Some(ref ks_val) = req.knowledge_scope {
-            if !ks_val.is_null() {
-                prompt_text.push_str("<testx-knowledge-scope>\n");
-                prompt_text.push_str(&ks_val.to_string());
-                prompt_text.push_str("\n</testx-knowledge-scope>\n\n");
-            }
-        }
-        if !req.context_mentions.is_empty() {
-            let capped: Vec<&ContextMention> = req.context_mentions.iter().take(50).collect();
-            if let Ok(serialized) = serde_json::to_string(&capped) {
-                prompt_text.push_str("<testx-context-mentions>\n");
-                prompt_text.push_str(&serialized);
-                prompt_text.push_str("\n</testx-context-mentions>\n\n");
-            }
-        }
-        prompt_text.push_str(req.text.trim());
+        let mut last_outcome: Option<HarnessRunOutcome> = None;
+        let mut last_was_aborted = false;
 
-        let mut images: Vec<ImageContent> = Vec::new();
-        let mut text_att_notes: Vec<String> = Vec::new();
-        for att_id in &req.attachment_ids {
-            if let Ok(rec) = self.store.get_attachment(att_id).await {
-                if rec.user_id != ident.user_id {
-                    continue;
+        // 5. 若由用户发问触发，先执行本轮用户消息；若由子 Agent 邮箱自动唤醒，直接进入下方邮箱消费循环
+        if let Some(req) = initial_req {
+            let mut prompt_text = String::new();
+            if let Some(ref ctx_val) = req.page_context {
+                if !ctx_val.is_null() {
+                    prompt_text.push_str("<testx-page-context>\n");
+                    prompt_text.push_str(&ctx_val.to_string());
+                    prompt_text.push_str("\n</testx-page-context>\n\n");
                 }
-                if rec.kind == "image" {
-                    if let Ok(raw) = self.attachments.read_bytes(&rec).await {
-                        if let Ok(comp) = compress_image_bytes(&raw, &rec.mime_type) {
-                            images.push(ImageContent {
-                                kind: ImageContentType,
-                                data: comp.data_b64.into(),
-                                mime_type: comp.mime_type,
-                            });
+            }
+            if let Some(ref ks_val) = req.knowledge_scope {
+                if !ks_val.is_null() {
+                    prompt_text.push_str("<testx-knowledge-scope>\n");
+                    prompt_text.push_str(&ks_val.to_string());
+                    prompt_text.push_str("\n</testx-knowledge-scope>\n\n");
+                }
+            }
+            if !req.context_mentions.is_empty() {
+                let capped: Vec<&ContextMention> = req.context_mentions.iter().take(50).collect();
+                if let Ok(serialized) = serde_json::to_string(&capped) {
+                    prompt_text.push_str("<testx-context-mentions>\n");
+                    prompt_text.push_str(&serialized);
+                    prompt_text.push_str("\n</testx-context-mentions>\n\n");
+                }
+            }
+            prompt_text.push_str(req.text.trim());
+
+            let mut images: Vec<ImageContent> = Vec::new();
+            let mut text_att_notes: Vec<String> = Vec::new();
+            for att_id in &req.attachment_ids {
+                if let Ok(rec) = self.store.get_attachment(att_id).await {
+                    if rec.user_id != ident.user_id {
+                        continue;
+                    }
+                    if rec.kind == "image" {
+                        if let Ok(raw) = self.attachments.read_bytes(&rec).await {
+                            if let Ok(comp) = compress_image_bytes(&raw, &rec.mime_type) {
+                                images.push(ImageContent {
+                                    kind: ImageContentType,
+                                    data: comp.data_b64.into(),
+                                    mime_type: comp.mime_type,
+                                });
+                            }
+                        }
+                    } else {
+                        text_att_notes.push(format!(
+                            "- 附件 `{}` (attachment_id={}, kind={}, {}B)，大文件优先用 `grep_attachment` / `query_attachment_json` 定位，必要时用 `read_attachment` 分页阅读。预览：{}",
+                            rec.filename,
+                            rec.id,
+                            rec.kind,
+                            rec.size_bytes,
+                            rec.text_preview.chars().take(200).collect::<String>()
+                        ));
+                    }
+                }
+            }
+            if !text_att_notes.is_empty() {
+                prompt_text.push_str("\n\n[随消息附带的文本/文档附件]\n");
+                prompt_text.push_str(&text_att_notes.join("\n"));
+            }
+
+            let run_res = harness
+                .prompt_text(&prompt_text, images)
+                .await
+                .map_err(|e| format!("对话执行失败: {e:?}"))?;
+            let _ = self
+                .store
+                .increment_session_message_count(&session_rec.id, 1)
+                .await;
+            last_was_aborted = matches!(run_res.outcome, HarnessRunOutcome::Aborted { .. });
+            last_outcome = Some(run_res.outcome);
+        }
+
+        // 6. 持续消费运行期间到达（或触发本次自动唤醒）的子 Agent 邮箱消息
+        loop {
+            if last_was_aborted {
+                break;
+            }
+            let batch = {
+                let _mb = hub.mailbox_mu.lock().await;
+                let items = hub.drain_subagent_inbox();
+                if items.is_empty() {
+                    // 刷入挂起的子 Agent 终态轨迹，避免与活跃工具批次交错
+                    for rec in hub.drain_trace_updates() {
+                        if let Ok(val) = serde_json::to_value(&rec) {
+                            let _ = rpi_session
+                                .append_custom_entry("subagent_trace_update", Some(val))
+                                .await;
                         }
                     }
-                } else {
-                    text_att_notes.push(format!(
-                        "- 附件 `{}` (attachment_id={}, kind={}, {}B)，大文件优先用 `grep_attachment` / `query_attachment_json` 定位，必要时用 `read_attachment` 分页阅读。预览：{}",
-                        rec.filename,
-                        rec.id,
-                        rec.kind,
-                        rec.size_bytes,
-                        rec.text_preview.chars().take(200).collect::<String>()
-                    ));
+                    break;
                 }
-            }
-        }
-        if !text_att_notes.is_empty() {
-            prompt_text.push_str("\n\n[随消息附带的文本/文档附件]\n");
-            prompt_text.push_str(&text_att_notes.join("\n"));
-        }
+                items
+            };
 
-        let run_res = harness
-            .prompt_text(&prompt_text, images)
-            .await
-            .map_err(|e| format!("对话执行失败: {e:?}"))?;
+            let custom_msgs: Vec<AgentMessage> =
+                batch.iter().map(build_subagent_custom_message).collect();
+            let run_res = harness
+                .prompt_messages(custom_msgs)
+                .await
+                .map_err(|e| format!("处理子 Agent 邮箱消息失败: {e:?}"))?;
+            let _ = self
+                .store
+                .increment_session_message_count(&session_rec.id, 1)
+                .await;
+            last_was_aborted = matches!(run_res.outcome, HarnessRunOutcome::Aborted { .. });
+            last_outcome = Some(run_res.outcome);
+        }
 
         // 原子摘除 active_harness 后回收竞态窗口内落入但未被本轮消费的 steer / follow_up，彻底避免丢消息
         let reclaimed_steer: Vec<String> = {
@@ -973,7 +1428,7 @@ impl WorkspaceOrchestrator {
                 Ok(q) => q
                     .steering
                     .into_iter()
-                    .chain(q.follow_up.into_iter())
+                    .chain(q.follow_up)
                     .map(|m| m.text.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect(),
@@ -981,17 +1436,12 @@ impl WorkspaceOrchestrator {
             }
         };
 
-        // 更新会话消息计数（发送时已 +1 用户消息，此处 +1 助手回复）
-        let mut sess = session_rec;
-        sess.message_count += 1;
-        let _ = self.store.upsert_session(sess).await;
-
-        let summary = match run_res.outcome {
-            HarnessRunOutcome::Completed {
+        let summary = match last_outcome {
+            Some(HarnessRunOutcome::Completed {
                 leaf_id,
                 final_entry_id,
                 final_message,
-            } => json!({
+            }) => json!({
                 "status": "completed",
                 "leaf_id": leaf_id,
                 "final_entry_id": final_entry_id,
@@ -1001,22 +1451,23 @@ impl WorkspaceOrchestrator {
                     "total_tokens": final_message.usage.total_tokens,
                 }
             }),
-            HarnessRunOutcome::Aborted {
+            Some(HarnessRunOutcome::Aborted {
                 leaf_id,
                 final_entry_id,
                 ..
-            } => json!({
+            }) => json!({
                 "status": "aborted",
                 "leaf_id": leaf_id,
                 "final_entry_id": final_entry_id,
             }),
-            HarnessRunOutcome::Failed { leaf_id, error, .. } => {
+            Some(HarnessRunOutcome::Failed { leaf_id, error, .. }) => {
                 return Err(format!("模型执行异常 (leaf={leaf_id}): {}", error.message));
             }
-            HarnessRunOutcome::Suspended { leaf_id, .. } => json!({
+            Some(HarnessRunOutcome::Suspended { leaf_id, .. }) => json!({
                 "status": "suspended",
                 "leaf_id": leaf_id,
             }),
+            None => json!({ "status": "completed" }),
         };
         Ok((summary, reclaimed_steer))
     }
@@ -1068,25 +1519,27 @@ impl WorkspaceOrchestrator {
 
     pub async fn abort(&self, session_id: &str) -> Result<Value, String> {
         let hub = self.hub_for(session_id);
+        // 级联取消所有后台子 Agent 并清空未消费的邮箱通知，防止中止后再次自动唤醒
+        hub.cancel_all_subagents();
         // 清理所有挂起的 ask_user 通道
         let drained: Vec<String> = {
             let mut map = hub.pending_ui.lock().await;
             map.drain().map(|(k, _)| k).collect()
         };
         for req_id in drained {
-            hub.emit("ui_resolved", json!({ "request_id": req_id, "cancelled": true }));
+            hub.emit(
+                "ui_resolved",
+                json!({ "request_id": req_id, "cancelled": true }),
+            );
         }
 
         let harness = hub.active_harness.lock().await.clone();
         if let Some(h) = harness {
-            let aborted = h
-                .abort()
-                .await
-                .map_err(|e| format!("中止执行失败: {e}"))?;
+            let aborted = h.abort().await.map_err(|e| format!("中止执行失败: {e}"))?;
             let reclaimed: Vec<String> = aborted
                 .steer
                 .into_iter()
-                .chain(aborted.follow_up.into_iter())
+                .chain(aborted.follow_up)
                 .filter_map(|m| extract_user_text(&m))
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -1106,7 +1559,7 @@ impl WorkspaceOrchestrator {
         answer: Value,
     ) -> Result<Value, String> {
         let hub = self.hub_for(session_id);
-        let tx = hub
+        let (_, tx) = hub
             .pending_ui
             .lock()
             .await
@@ -1118,24 +1571,35 @@ impl WorkspaceOrchestrator {
     }
 
     /// 审批卡片确认/取消后写入 `platform_action` 自定义条目，供下一轮对话自动投影到上下文。
+    /// 若会话当前正在运行，直接写入共享的活跃 `DbSessionStorage`（同锁串行），杜绝运行结束或后续刷盘覆盖丢失审批结果。
     pub async fn append_platform_action(
         &self,
         session: &AiSessionRecord,
         payload: Value,
     ) -> Result<(), String> {
-        let storage = DbSessionStorage::load_or_new(
-            Arc::clone(&self.store),
-            &session.id,
-            session.created_at.timestamp_millis(),
-        )
-        .await
-        .map_err(|e| format!("加载会话失败: {e}"))?;
-        let rpi_session = Session::new(Arc::new(storage), None);
-        rpi_session
-            .append_custom_entry("platform_action", Some(payload.clone()))
-            .await
-            .map_err(|e| format!("写入审批结果条目失败: {e}"))?;
         let hub = self.hub_for(&session.id);
+        let active_storage = hub.active_storage.lock().await.clone();
+        if let Some(shared) = active_storage {
+            let rpi_session = Session::new(shared, None);
+            rpi_session
+                .append_custom_entry("platform_action", Some(payload.clone()))
+                .await
+                .map_err(|e| format!("写入审批结果条目失败: {e}"))?;
+        } else {
+            let storage = DbSessionStorage::load_or_new_with_lock(
+                Arc::clone(&self.store),
+                &session.id,
+                session.created_at.timestamp_millis(),
+                Arc::clone(&hub.storage_mu),
+            )
+            .await
+            .map_err(|e| format!("加载会话失败: {e}"))?;
+            let rpi_session = Session::new(Arc::new(storage), None);
+            rpi_session
+                .append_custom_entry("platform_action", Some(payload.clone()))
+                .await
+                .map_err(|e| format!("写入审批结果条目失败: {e}"))?;
+        }
         hub.emit("action_updated", payload);
         Ok(())
     }
@@ -1146,21 +1610,31 @@ impl WorkspaceOrchestrator {
         entry_id: Option<&str>,
     ) -> Result<Value, String> {
         let hub = self.hub_for(&session.id);
-        if hub.is_running() {
+        if hub
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return Err("运行中不允许回溯，请先中止当前对话".to_string());
         }
-        let storage = DbSessionStorage::load_or_new(
-            Arc::clone(&self.store),
-            &session.id,
-            session.created_at.timestamp_millis(),
-        )
-        .await
-        .map_err(|e| format!("加载会话失败: {e}"))?;
-        storage
-            .move_lane("main", entry_id)
+        let res = async {
+            let storage = DbSessionStorage::load_or_new_with_lock(
+                Arc::clone(&self.store),
+                &session.id,
+                session.created_at.timestamp_millis(),
+                Arc::clone(&hub.storage_mu),
+            )
             .await
-            .map_err(|e| format!("回溯到目标节点失败: {e}"))?;
-        Ok(json!({ "ok": true, "active_leaf_id": entry_id }))
+            .map_err(|e| format!("加载会话失败: {e}"))?;
+            storage
+                .move_lane("main", entry_id)
+                .await
+                .map_err(|e| format!("回溯到目标节点失败: {e}"))?;
+            Ok(json!({ "ok": true, "active_leaf_id": entry_id }))
+        }
+        .await;
+        hub.running.store(false, Ordering::SeqCst);
+        res
     }
 
     pub async fn fork_session(
@@ -1169,13 +1643,10 @@ impl WorkspaceOrchestrator {
         entry_id: Option<String>,
         new_title: Option<String>,
     ) -> Result<AiSessionRecord, String> {
-        let storage = DbSessionStorage::load_or_new(
-            Arc::clone(&self.store),
-            &source.id,
-            source.created_at.timestamp_millis(),
-        )
-        .await
-        .map_err(|e| format!("加载源会话失败: {e}"))?;
+        let storage = self
+            .load_session_storage_for_read(source)
+            .await
+            .map_err(|e| format!("加载源会话失败: {e}"))?;
 
         let new_id = Uuid::new_v4().to_string();
         let title = new_title
@@ -1192,6 +1663,8 @@ impl WorkspaceOrchestrator {
                 model_id: source.model_id.clone(),
                 thinking_level: source.thinking_level.clone(),
                 permission_mode: source.permission_mode.clone(),
+                target_machine_code: source.target_machine_code.clone(),
+                target_work_dir: source.target_work_dir.clone(),
                 parent_session_id: Some(source.id.clone()),
                 is_archived: false,
                 share_token: None,
@@ -1235,20 +1708,30 @@ impl WorkspaceOrchestrator {
         }
 
         let res = async {
-            let storage = DbSessionStorage::load_or_new(
-                Arc::clone(&self.store),
-                &session.id,
-                session.created_at.timestamp_millis(),
-            )
-            .await
-            .map_err(|e| format!("加载会话失败: {e}"))?;
+            let storage = {
+                let _lock = hub.storage_mu.lock().await;
+                let loaded = DbSessionStorage::load_or_new_with_lock(
+                    Arc::clone(&self.store),
+                    &session.id,
+                    session.created_at.timestamp_millis(),
+                    Arc::clone(&hub.storage_mu),
+                )
+                .await
+                .map_err(|e| format!("加载会话失败: {e}"))?;
+                let shared = Arc::new(loaded);
+                *hub.active_storage.lock().await = Some(Arc::clone(&shared));
+                shared
+            };
             let has_existing = storage.history_revision().await.unwrap_or(0) > 0;
             if !has_existing {
-                return Ok(json!({
-                    "ok": true,
-                    "status": "declined",
-                    "message": "当前会话暂无可压缩的历史消息"
-                }));
+                return Ok((
+                    None,
+                    json!({
+                        "ok": true,
+                        "status": "declined",
+                        "message": "当前会话暂无可压缩的历史消息"
+                    }),
+                ));
             }
             let agent_cfg = self.store.get_agent_config().await.unwrap_or_default();
             let requested_model = session
@@ -1265,15 +1748,17 @@ impl WorkspaceOrchestrator {
                 session,
                 "off",
             )?;
-            let rpi_session = Session::new(Arc::new(storage), None);
-            let mut opts = AgentHarnessOptions::default();
-            opts.compaction = build_compaction_settings(rpi_model.context_window);
-            opts.model = rpi_model;
-            opts.thinking_level = ThinkingLevel::Off;
-            opts.session = rpi_session;
-            opts.allow_existing_session = true;
-            opts.models = vec![provider];
-            opts.entry_projectors = build_entry_projectors();
+            let rpi_session = Session::new(storage, None);
+            let opts = AgentHarnessOptions {
+                compaction: build_compaction_settings(rpi_model.context_window),
+                model: rpi_model,
+                thinking_level: ThinkingLevel::Off,
+                session: rpi_session,
+                allow_existing_session: true,
+                models: vec![provider],
+                entry_projectors: build_entry_projectors(),
+                ..Default::default()
+            };
 
             let harness = AgentHarness::create(opts)
                 .await
@@ -1289,30 +1774,35 @@ impl WorkspaceOrchestrator {
                         Entry::Compaction(c) => c.summary.clone(),
                         _ => String::new(),
                     };
-                    hub.emit(
-                        "session_compacted",
-                        json!({ "leaf_id": leaf_id, "summary": summary }),
-                    );
-                    Ok(json!({
-                        "ok": true,
-                        "status": "completed",
-                        "leaf_id": leaf_id,
-                        "summary": summary,
-                        "message": "已完成上下文压缩，旧轮次已整理为摘要"
-                    }))
+                    Ok((
+                        Some(json!({ "leaf_id": leaf_id, "summary": summary })),
+                        json!({
+                            "ok": true,
+                            "status": "completed",
+                            "leaf_id": leaf_id,
+                            "summary": summary,
+                            "message": "已完成上下文压缩，旧轮次已整理为摘要"
+                        }),
+                    ))
                 }
-                CompactionOutcome::Declined { leaf_id } => Ok(json!({
-                    "ok": true,
-                    "status": "declined",
-                    "leaf_id": leaf_id,
-                    "message": "当前上下文较短，无需压缩"
-                })),
-                CompactionOutcome::Aborted { leaf_id } => Ok(json!({
-                    "ok": false,
-                    "status": "aborted",
-                    "leaf_id": leaf_id,
-                    "message": "压缩已中止"
-                })),
+                CompactionOutcome::Declined { leaf_id } => Ok((
+                    None,
+                    json!({
+                        "ok": true,
+                        "status": "declined",
+                        "leaf_id": leaf_id,
+                        "message": "当前上下文较短，无需压缩"
+                    }),
+                )),
+                CompactionOutcome::Aborted { leaf_id } => Ok((
+                    None,
+                    json!({
+                        "ok": false,
+                        "status": "aborted",
+                        "leaf_id": leaf_id,
+                        "message": "压缩已中止"
+                    }),
+                )),
                 CompactionOutcome::Failed { error, .. } => {
                     Err(format!("压缩失败: {}", error.message))
                 }
@@ -1320,8 +1810,17 @@ impl WorkspaceOrchestrator {
         }
         .await;
 
+        hub.active_storage.lock().await.take();
         hub.running.store(false, Ordering::SeqCst);
-        res
+        match res {
+            Ok((compacted_ev, body)) => {
+                if let Some(ev) = compacted_ev {
+                    hub.emit("session_compacted", ev);
+                }
+                Ok(body)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn read_entry_image(
@@ -1330,13 +1829,7 @@ impl WorkspaceOrchestrator {
         entry_id: &str,
         image_index: usize,
     ) -> Result<(String, Vec<u8>), String> {
-        let storage = DbSessionStorage::load_or_new(
-            Arc::clone(&self.store),
-            &session.id,
-            session.created_at.timestamp_millis(),
-        )
-        .await
-        .map_err(|e| format!("加载会话失败: {e}"))?;
+        let storage = self.load_session_storage_for_read(session).await?;
         let state = storage.snapshot_state();
         let all_entries = state
             .find_entries(&rpi_harness::session::types::EntryQuery::default())
@@ -1379,25 +1872,23 @@ impl WorkspaceOrchestrator {
     }
 
     pub async fn export_markdown(&self, session: &AiSessionRecord) -> Result<String, String> {
-        let storage = DbSessionStorage::load_or_new(
-            Arc::clone(&self.store),
-            &session.id,
-            session.created_at.timestamp_millis(),
-        )
-        .await
-        .map_err(|e| format!("加载会话失败: {e}"))?;
-        let (messages, _, _, _) = project_session_view(&storage, &session.id).await?;
+        let storage = self.load_session_storage_for_read(session).await?;
+        let (messages, _, _, _, _) = project_session_view(&storage, &session.id).await?;
         let mut md = format!("# {}\n\n> 会话 ID: `{}`\n\n", session.title, session.id);
         for msg in messages {
             let role = msg["role"].as_str().unwrap_or("unknown");
             let label = match role {
-                "user" => "## 用户",
-                "assistant" => "## 小测",
-                "platform_action" => "## 平台操作结果",
-                "tool" => "### 工具调用结果",
-                _ => "## 记录",
+                "user" => "## 用户".to_string(),
+                "assistant" => "## 小测".to_string(),
+                "platform_action" => "## 平台操作结果".to_string(),
+                "subagent_message" => {
+                    let sender = msg["data"]["role"].as_str().unwrap_or("子 Agent");
+                    format!("### 来自 {sender} 的消息")
+                }
+                "tool" => "### 工具调用结果".to_string(),
+                _ => "## 记录".to_string(),
             };
-            md.push_str(label);
+            md.push_str(&label);
             md.push_str("\n\n");
             if let Some(thinking) = msg["thinking"].as_str().filter(|s| !s.is_empty()) {
                 md.push_str("<details><summary>思考过程</summary>\n\n");
@@ -1483,7 +1974,10 @@ fn build_gateway_provider(
         ("x-ai-user-id", ident.user_id.as_str()),
         ("x-ai-username", ident.username.as_str()),
         ("x-ai-session-id", session.id.as_str()),
-        ("x-ai-project-id", session.project_id.as_deref().unwrap_or("")),
+        (
+            "x-ai-project-id",
+            session.project_id.as_deref().unwrap_or(""),
+        ),
         ("x-ai-thinking-level", thinking_level),
     ];
     for (k, v) in pairs {
@@ -1546,7 +2040,8 @@ fn render_knowledge_directory(kb_tree: &[crate::knowledge::domain::KbTreeSpaceNo
     if rows.is_empty() {
         return String::new();
     }
-    let mut buf = String::from("\n### 当前用户可访问的知识库目录（按需选择对应 `kb_id` 精准检索）\n");
+    let mut buf =
+        String::from("\n### 当前用户可访问的知识库目录（按需选择对应 `kb_id` 精准检索）\n");
     for r in &rows {
         buf.push_str(r);
         buf.push('\n');
@@ -1565,6 +2060,8 @@ fn build_system_prompt(
     skills: &[crate::domain::SkillRecord],
     kb_tree: &[crate::knowledge::domain::KbTreeSpaceNode],
     permission_mode: &str,
+    target_machine_code: Option<&str>,
+    target_work_dir: Option<&str>,
 ) -> String {
     let permission_rule = if permission_mode == "bypass" {
         "2. 当前会话处于 **Bypass（免审批全自动）模式**：只读诊断与所有写操作/排障机生命周期/远程终端命令（`machine.diagnostic_acquire`、`machine.diagnostic_release`、`machine.terminal_open`、`machine.terminal_exec`、`machine.terminal_send`、`machine.terminal_close`、`machine.exec`、`machine.file_write`、`machine.file_edit`、批量/组合操作等）都会在调用 `capability_invoke` 时**直接作为工具执行并返回真实结果，不会生成审批卡片**，也无需等待用户手动确认。请严谨核对参数并基于真实返回结果汇报；\n"
@@ -1589,7 +2086,7 @@ fn build_system_prompt(
               (3) 排查完务必清理所有临时 `[AI_DEBUG]` 代码、`_ai_debug_run.py`、`_ai_debug_trace.log` 与 `_ai_debug_go_*`；复现单条/局部用例时，**必须严格使用任务绑定的驱动框架（`execution_pipeline.driver_framework` 与 `run.command_by_os[].run_command` 或该框架自身的导入 SDK）**，结合 `run.framework_params` / `run.retry_config.target_param` 与任务参数定向筛选目标用例（单机复现可去除 `--testx-allure-shard`；不确定选项可执行 `<driver> --help` 或查框架 SDK 源码）。**当 `driver_framework` 不是 `pytest`（例如 `markrunner`）时，严禁因为测试脚本是 `.py` 或全局 PATH 暂时找不到驱动命令而绕过框架私自改用裸 `pytest` / `python -m pytest` / `unittest` 替代！**\n\
             - **第六步：严禁擅自重跑整个任务**：除非用户明确要求，分析/排查任务问题时严禁调用 `execution.retry(mode=\"full\")`、省略 `mode` 的 `execution.retry`、`template.run` 或新建全量任务 `execution.create`；\n\
          5. 可下载成果文件交付规范：当用户需要或排查产出了可供带走的纯文本成果（例如代码修复补丁 `.patch`/`.diff`、失败用例统计/归因明细 `.csv`、排查总结报告 `.md`、复现脚本 `.py`/`.sh`/`.ps1` 或配置清单 `.json`/`.yaml`/`.txt`）时，直接调用 `create_downloadable_file(filename, content, description)` 在服务器生成文件并在对话界面展示带预览与一键下载按钮的文件卡片（`.csv` 自动含 UTF-8 BOM 兼容 Excel）；\n\
-         6. 复杂任务子 Agent（`subagent`）协作规范：面对复杂多维排查与分析任务（例如：跨多台测试机并行排障、多类失败用例分头归因、长日志/大附件深挖与知识库查证并行、或多条用例并行复现，或中间检索数据量过大可能撑爆主上下文时），允许并鼓励使用 `subagent` 工具派遣独立子 Agent（可在同一轮并行调用多个 `subagent`）；每个子 Agent 拥有独立上下文窗口，仅向主 Agent 返回精炼结论；纯调研/日志分析/代码与文档核查优先使用 `mode=\"readonly\"`，在 Bypass 模式下需并行在测试机上执行复现命令时可使用 `mode=\"full\"`；派发时务必在 `task`/`context` 中提供完整实体 ID 与框架运行命令；\n\
+         6. 复杂任务子 Agent（`subagent` + `send_message` 异步邮箱）协作规范：面对复杂多维排查与分析任务（例如：跨多台测试机并行排障、多类失败用例分头归因、长日志/大附件深挖与知识库查证并行、或多条用例并行复现，或中间检索数据量过大可能撑爆主上下文时），允许并鼓励使用 `subagent` 工具在后台异步启动独立子 Agent（可在同一轮并行启动多个 `subagent`，工具会立即返回 `subagent_id`）；子 Agent 拥有独立上下文窗口，完成、遇阻塞或有阶段结论时会主动调用 `send_message` 向你投递报告并自动唤醒你——**无需轮询等待**，派发后若暂无其他独立工作，可直接简短告知用户当前派发情况并结束本轮等待自动通知；如需对已启动的子 Agent 追问或补充任务，优先调用 `send_message(recipient=\"<subagent_id>\", message=\"...\")` 复用其上下文，无需重新创建；纯调研/日志分析/代码与文档核查优先使用 `mode=\"readonly\"`，在 Bypass 模式下需并行在测试机上执行复现命令时可使用 `mode=\"full\"`；派发时务必在 `task`/`context` 中提供完整实体 ID 与框架运行命令；\n\
          7. 统计分析与上下文节制规范：全局统计、聚合分布、失败排行、用例按错误类型/机器归类等优先调用 `analytics_meta` + `analytics_query`（数据库侧聚合）；调用 `analytics_query` 时默认 `show_to_user=false` 不展示图表，**仅当用户明确要求展示图表、画图或查看可视化报表时才传 `show_to_user=true`**；调用 `machine.list` / `failure.list` / `execution.cases` / `project.list` 等列表能力时务必按需传过滤条件（`keyword`、`status`、`project_id`、`machine_code` 等）避免无谓翻页；排查任务长日志或测试机大目录/大日志时优先使用 `execution.logs(keyword=...)`、`machine.file_glob` 与 `machine.file_grep` 先定位再读片段；若工具返回提示超长并给出 `attachment_id`，优先用 `query_attachment_json`（JSON 过滤/分组/抽字段）或 `grep_attachment`（关键词/正则检索）精准提取，必要时用 `read_attachment` 精读目标行段，历史 `attachment_id` 被折叠或压缩后可用 `list_attachments` 找回；\n\
          8. 平台对象引用规范：若用户消息包含 `<testx-context-mentions>`，表示用户通过 `@` 明确指定了平台对象（项目 `project`、任务 `task`、测试机 `machine`、任务模板 `template`、测试框架 `framework`、超融合集群 `hci_cluster` 等），请直接基于其中提供的精确 `id` / `machine_code` / `framework_name` 等字段调用平台工具查询或操作，不要猜测或重复模糊检索；\n\
          9. 回答简洁、结构清晰，使用中文并给出可验证的依据。\n\
@@ -1638,6 +2135,28 @@ fn build_system_prompt(
             }
         }
     }
+    if let Some(machine_code) = target_machine_code.map(str::trim).filter(|m| !m.is_empty()) {
+        s.push_str(&format!(
+            "\n## 当前会话绑定的目标测试机环境\n\
+             - 目标测试机：`{machine_code}`\n"
+        ));
+        if let Some(work_dir) = target_work_dir.map(str::trim).filter(|d| !d.is_empty()) {
+            s.push_str(&format!("- 指定工作目录：`{work_dir}`\n"));
+            s.push_str(&format!(
+                "- 执行约定：\n\
+                   1. 本会话已明确绑定到在线测试机 `{machine_code}` 的工作目录 `{work_dir}`，涉及目录浏览（`machine.file_list`）、文件搜索/读写（`machine.file_glob`/`file_grep`/`file_read`/`file_write`/`file_edit`）、命令执行（`machine.exec`）、交互终端（`machine.terminal_open` 等）与截屏（`machine.screenshot`）时，**默认直接使用 `machine_code=\"{machine_code}\"` 且以 `{work_dir}` 作为默认工作目录（`path`/`cwd`）**，无需再反问用户或泛查机器列表；\n\
+                   2. 若使用 `subagent` 委派子任务，必须在子任务中显式传递 `machine_code=\"{machine_code}\"` 与工作目录 `{work_dir}`；\n\
+                   3. 仅当用户显式提及排查其他测试任务或跨机操作时，再按平台排障流程操作其他机器。\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "- 执行约定：\n\
+                   1. 本会话已明确绑定到在线测试机 `{machine_code}`（未限定子目录，默认从该机 PZAgent workspace 开始），涉及文件读写、命令执行、交互终端与截屏时，**默认直接使用 `machine_code=\"{machine_code}\"`**，无需再反问用户或泛查机器列表；\n\
+                   2. 若使用 `subagent` 委派子任务，必须在子任务中显式传递 `machine_code=\"{machine_code}\"`；\n\
+                   3. 仅当用户显式提及排查其他测试任务或跨机操作时，再按平台排障流程操作其他机器。\n"
+            ));
+        }
+    }
     s.push_str(&render_skills_index(skills));
     s
 }
@@ -1662,9 +2181,7 @@ fn build_entry_projectors() -> BTreeMap<String, CustomEntryContextMessageProject
     map.insert(
         "platform_action".to_string(),
         Arc::new(
-            |entry: &rpi_harness::session::types::CustomEntry,
-             _idx: usize,
-             _entries: &[Entry]| {
+            |entry: &rpi_harness::session::types::CustomEntry, _idx: usize, _entries: &[Entry]| {
                 let data = entry.data.as_ref();
                 let summary = data
                     .and_then(|d| d.get("summary").or_else(|| d.get("message")))
@@ -1758,10 +2275,308 @@ fn compute_context_usage(branch: &[Entry], context_window: u64) -> Value {
     })
 }
 
+struct OrchestratorSubagentBridge {
+    orch: Weak<WorkspaceOrchestrator>,
+    session_id: String,
+    hub: Arc<SessionHub>,
+}
+
+#[async_trait]
+impl SubagentMailboxBridge for OrchestratorSubagentBridge {
+    async fn deliver_to_parent(&self, item: SubagentMailboxItem) -> Result<Value, String> {
+        let mut sse_payload = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = sse_payload.as_object_mut() {
+            obj.remove("subagent_trace");
+        }
+
+        let wake_plan: Option<(Arc<WorkspaceOrchestrator>, ParentRunProfile, String)> = {
+            let _mb = self.hub.mailbox_mu.lock().await;
+            self.hub.push_subagent_inbox(item.clone());
+            if self.hub.is_running() {
+                if let Some(obj) = sse_payload.as_object_mut() {
+                    obj.insert("waking_parent".to_string(), json!(false));
+                }
+                self.hub.emit("subagent_message", sse_payload);
+                None
+            } else {
+                let maybe_orch = self.orch.upgrade();
+                let maybe_profile = self
+                    .hub
+                    .last_run_profile
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let (Some(orch), Some(profile)) = (maybe_orch, maybe_profile) {
+                    if self
+                        .hub
+                        .running
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        self.hub.begin_run();
+                        if let Some(obj) = sse_payload.as_object_mut() {
+                            obj.insert("waking_parent".to_string(), json!(true));
+                        }
+                        self.hub.emit("subagent_message", sse_payload);
+                        let ts = self
+                            .hub
+                            .run_started_at()
+                            .unwrap_or_else(|| Utc::now().timestamp_millis());
+                        self.hub.emit("agent_start", json!({ "ts": ts }));
+                        Some((orch, profile, Uuid::new_v4().to_string()))
+                    } else {
+                        if let Some(obj) = sse_payload.as_object_mut() {
+                            obj.insert("waking_parent".to_string(), json!(false));
+                        }
+                        self.hub.emit("subagent_message", sse_payload);
+                        None
+                    }
+                } else {
+                    if let Some(obj) = sse_payload.as_object_mut() {
+                        obj.insert("waking_parent".to_string(), json!(false));
+                    }
+                    self.hub.emit("subagent_message", sse_payload);
+                    None
+                }
+            }
+        };
+
+        let waking_parent = wake_plan.is_some();
+        if let Some((orch, profile, run_id)) = wake_plan {
+            orch.spawn_parent_loop(profile, None, Arc::clone(&self.hub), run_id);
+        }
+
+        Ok(json!({
+            "ok": true,
+            "id": item.id,
+            "waking_parent": waking_parent,
+        }))
+    }
+
+    async fn send_to_child(&self, recipient: &str, message: &str) -> Result<Value, String> {
+        let needle = recipient.trim();
+        let target: Option<LiveSubagentHandle> = {
+            let map = self
+                .hub
+                .live_subagents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = map.get(needle) {
+                Some(h.clone())
+            } else if let Some(h) = map.values().find(|h| h.tool_call_id == needle) {
+                Some(h.clone())
+            } else {
+                let role_matches: Vec<&LiveSubagentHandle> = map
+                    .values()
+                    .filter(|h| h.role.eq_ignore_ascii_case(needle))
+                    .collect();
+                if role_matches.len() == 1 {
+                    Some(role_matches[0].clone())
+                } else {
+                    None
+                }
+            }
+        };
+
+        let Some(handle) = target else {
+            let active_list: Vec<String> = self
+                .hub
+                .live_subagents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .map(|h| format!("{} ({})", h.subagent_id, h.role))
+                .collect();
+            let hint = if active_list.is_empty() {
+                "当前无活跃存活的子 Agent，如需继续排查请调用 `subagent` 启动新的子 Agent。"
+                    .to_string()
+            } else {
+                format!("当前可通信的子 Agent：{}", active_list.join("、"))
+            };
+            return Err(format!("未找到活跃的子 Agent `{needle}`。{hint}"));
+        };
+
+        if handle.cancel.is_cancelled() {
+            return Err(format!(
+                "子 Agent `{}` ({}) 已中止，无法继续发送消息，请重新调用 `subagent`。",
+                handle.subagent_id, handle.role
+            ));
+        }
+
+        if let Some((rec, ev)) = self
+            .hub
+            .subagent_runs
+            .resume_run(&handle.tool_call_id, message)
+        {
+            self.hub.emit_ephemeral("subagent_event", ev);
+            if let Ok(payload) = serde_json::to_value(&rec) {
+                self.hub.emit("subagent_start", payload);
+            }
+        }
+
+        handle
+            .inbox_tx
+            .send(message.to_string())
+            .map_err(|_| format!("子 Agent `{}` 已退出，无法投递消息。", handle.subagent_id))?;
+
+        Ok(json!({
+            "ok": true,
+            "direction": "parent_to_child",
+            "subagent_id": handle.subagent_id,
+            "tool_call_id": handle.tool_call_id,
+            "role": handle.role,
+        }))
+    }
+
+    async fn persist_trace_snapshot(&self, record: SubagentRunRecord) {
+        let should_persist_now = {
+            let _mb = self.hub.mailbox_mu.lock().await;
+            if self.hub.is_running() {
+                self.hub.push_trace_update(record.clone());
+                false
+            } else {
+                true
+            }
+        };
+        if !should_persist_now {
+            return;
+        }
+        let Some(orch) = self.orch.upgrade() else {
+            return;
+        };
+        let Ok(session) = orch.store.get_session(&self.session_id).await else {
+            return;
+        };
+        let Ok(storage) = DbSessionStorage::load_or_new_with_lock(
+            Arc::clone(&orch.store),
+            &session.id,
+            session.created_at.timestamp_millis(),
+            Arc::clone(&self.hub.storage_mu),
+        )
+        .await
+        else {
+            return;
+        };
+        if let Ok(val) = serde_json::to_value(&record) {
+            let rpi_session = Session::new(Arc::new(storage), None);
+            let _ = rpi_session
+                .append_custom_entry("subagent_trace_update", Some(val))
+                .await;
+        }
+    }
+}
+
+fn build_subagent_custom_message(item: &SubagentMailboxItem) -> AgentMessage {
+    let status_label = match item.status.as_str() {
+        "progress" => "阶段进展",
+        "blocked" => "遇到阻塞",
+        "failed" => "执行失败",
+        "aborted" => "已中止",
+        _ => "已完成",
+    };
+    let mut envelope = format!(
+        "[子 Agent 消息回传]\n\
+         - 发送者：{} (subagent_id=`{}`, tool_call_id=`{}`, mode={}, status={})\n",
+        item.role, item.subagent_id, item.tool_call_id, item.mode, status_label
+    );
+    if !item.title.trim().is_empty() {
+        envelope.push_str(&format!("- 标题：{}\n", item.title.trim()));
+    }
+    envelope.push_str(&format!(
+        "- 提示：如需向该子 Agent 追问或补充任务，可调用 `send_message(recipient=\"{}\", message=\"...\")`；如还有其他并行子 Agent 在运行，可简短向用户同步进展并等待其余通知。\n\n{}",
+        item.subagent_id, item.message
+    ));
+    let details = serde_json::to_value(item).ok();
+    rpi_harness::messages::create_custom_message(
+        "subagent_message",
+        UserContent::Text(envelope),
+        true,
+        details,
+        item.timestamp,
+    )
+}
+
+fn merge_subagent_runs_maps(
+    mut persisted: serde_json::Map<String, Value>,
+    live_val: Value,
+) -> Value {
+    if let Value::Object(live_map) = live_val {
+        for (id, live_rec) in live_map {
+            let replace = match persisted.get(&id) {
+                None => true,
+                Some(old_rec) => {
+                    let live_seq = live_rec
+                        .get("last_sub_seq")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let old_seq = old_rec
+                        .get("last_sub_seq")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let live_running =
+                        live_rec.get("status").and_then(Value::as_str) == Some("running");
+                    live_running || live_seq >= old_seq
+                }
+            };
+            if replace {
+                persisted.insert(id, live_rec);
+            }
+        }
+    }
+    Value::Object(persisted)
+}
+
+fn upsert_persisted_subagent_trace(map: &mut serde_json::Map<String, Value>, trace: &Value) {
+    let Some(id) = trace
+        .get("tool_call_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let incoming_seq = trace
+        .get("last_sub_seq")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let incoming_blocks = trace
+        .get("blocks")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let should_replace = match map.get(id) {
+        None => true,
+        Some(prev) => {
+            let prev_seq = prev
+                .get("last_sub_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let prev_blocks = prev
+                .get("blocks")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            incoming_seq > prev_seq || (incoming_seq == prev_seq && incoming_blocks >= prev_blocks)
+        }
+    };
+    if should_replace {
+        map.insert(id.to_string(), trace.clone());
+    }
+}
+
 async fn project_session_view(
     storage: &DbSessionStorage,
     session_id: &str,
-) -> Result<(Vec<Value>, Vec<Value>, Option<String>, Vec<Entry>), String> {
+) -> Result<
+    (
+        Vec<Value>,
+        Vec<Value>,
+        Option<String>,
+        Vec<Entry>,
+        serde_json::Map<String, Value>,
+    ),
+    String,
+> {
     let lanes = storage.get_lanes().await.unwrap_or_default();
     let active_leaf = lanes
         .iter()
@@ -1791,6 +2606,40 @@ async fn project_session_view(
     }
     branch.reverse();
 
+    let mut persisted_subagent_runs = serde_json::Map::new();
+    for e in &branch {
+        match e {
+            Entry::Message(m) => match &m.message {
+                AgentMessage::ToolResult(tr) if tr.tool_name == "subagent" => {
+                    if let Some(trace) = tr.details.as_ref().and_then(|d| d.get("subagent_trace")) {
+                        upsert_persisted_subagent_trace(&mut persisted_subagent_runs, trace);
+                    }
+                }
+                AgentMessage::Custom(_) => {
+                    if let Some(cd) = rpi_harness::messages::custom_data(&m.message) {
+                        if cd.custom_type == "subagent_message" {
+                            if let Some(trace) =
+                                cd.details.as_ref().and_then(|d| d.get("subagent_trace"))
+                            {
+                                upsert_persisted_subagent_trace(
+                                    &mut persisted_subagent_runs,
+                                    trace,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Entry::Custom(c) if c.custom_type == "subagent_trace_update" => {
+                if let Some(ref data) = c.data {
+                    upsert_persisted_subagent_trace(&mut persisted_subagent_runs, data);
+                }
+            }
+            _ => {}
+        }
+    }
+
     let messages: Vec<Value> = branch
         .iter()
         .filter_map(|e| entry_to_display_message(e, session_id))
@@ -1810,7 +2659,13 @@ async fn project_session_view(
         })
         .collect();
 
-    Ok((messages, tree_nodes, active_leaf, branch))
+    Ok((
+        messages,
+        tree_nodes,
+        active_leaf,
+        branch,
+        persisted_subagent_runs,
+    ))
 }
 
 fn rewrite_urls_for_public_share(val: &mut Value, session_id: &str, share_token: &str) {
@@ -1874,7 +2729,15 @@ fn entry_kind_label(entry: &Entry) -> &'static str {
             AgentMessage::User(_) => "user",
             AgentMessage::Assistant(_) => "assistant",
             AgentMessage::ToolResult(_) => "tool",
-            AgentMessage::Custom(_) => "custom",
+            AgentMessage::Custom(_) => {
+                if rpi_harness::messages::custom_data(&m.message)
+                    .is_some_and(|cd| cd.custom_type == "subagent_message")
+                {
+                    "subagent_message"
+                } else {
+                    "custom"
+                }
+            }
         },
         Entry::Custom(c) => {
             if c.custom_type == "platform_action" {
@@ -1919,7 +2782,27 @@ fn entry_preview_text(entry: &Entry) -> String {
                 .take(60)
                 .collect(),
             AgentMessage::ToolResult(tr) => format!("工具结果: {}", tr.tool_name),
-            AgentMessage::Custom(_) => "自定义消息".to_string(),
+            AgentMessage::Custom(_) => {
+                if let Some(cd) = rpi_harness::messages::custom_data(&m.message) {
+                    if cd.custom_type == "subagent_message" {
+                        let role = cd
+                            .details
+                            .as_ref()
+                            .and_then(|d| d.get("role").and_then(Value::as_str))
+                            .unwrap_or("子 Agent");
+                        let title = cd
+                            .details
+                            .as_ref()
+                            .and_then(|d| d.get("title").and_then(Value::as_str))
+                            .filter(|s| !s.trim().is_empty());
+                        return match title {
+                            Some(t) => format!("来自 {role}: {t}").chars().take(60).collect(),
+                            None => format!("来自 {role} 的消息"),
+                        };
+                    }
+                }
+                "自定义消息".to_string()
+            }
         },
         Entry::Custom(c) => c
             .data
@@ -1929,7 +2812,10 @@ fn entry_preview_text(entry: &Entry) -> String {
             .chars()
             .take(60)
             .collect(),
-        Entry::Compaction(c) => format!("上下文压缩：{}", c.summary.chars().take(50).collect::<String>()),
+        Entry::Compaction(c) => format!(
+            "上下文压缩：{}",
+            c.summary.chars().take(50).collect::<String>()
+        ),
         _ => String::new(),
     }
 }
@@ -1943,7 +2829,9 @@ fn extract_xml_block<'a>(raw: &'a str, open: &str, close: &str) -> Option<&'a st
 
 fn extract_user_context_tags(raw: &str) -> Vec<Value> {
     let mut tags: Vec<Value> = Vec::new();
-    if let Some(ks_json) = extract_xml_block(raw, "<testx-knowledge-scope>", "</testx-knowledge-scope>") {
+    if let Some(ks_json) =
+        extract_xml_block(raw, "<testx-knowledge-scope>", "</testx-knowledge-scope>")
+    {
         if let Ok(val) = serde_json::from_str::<Value>(ks_json) {
             if let Some(labels) = val.get("labels").and_then(Value::as_array) {
                 for l in labels {
@@ -1960,7 +2848,9 @@ fn extract_user_context_tags(raw: &str) -> Vec<Value> {
             }
         }
     }
-    if let Some(cm_json) = extract_xml_block(raw, "<testx-context-mentions>", "</testx-context-mentions>") {
+    if let Some(cm_json) =
+        extract_xml_block(raw, "<testx-context-mentions>", "</testx-context-mentions>")
+    {
         if let Ok(mentions) = serde_json::from_str::<Vec<ContextMention>>(cm_json) {
             for m in mentions {
                 tags.push(json!({
@@ -1989,7 +2879,7 @@ fn strip_page_context(raw: &str) -> String {
         ("<testx-knowledge-scope>", "</testx-knowledge-scope>"),
         ("<testx-context-mentions>", "</testx-context-mentions>"),
     ] {
-        while let Some(start) = s.find(open) {
+        if let Some(start) = s.find(open) {
             if let Some(rel_end) = s[start..].find(close) {
                 let before = s[..start].trim();
                 let after = s[start + rel_end + close.len()..].trim();
@@ -2001,8 +2891,6 @@ fn strip_page_context(raw: &str) -> String {
                     format!("{before}\n{after}")
                 };
                 return strip_page_context(&owned);
-            } else {
-                break;
             }
         }
     }
@@ -2127,7 +3015,28 @@ fn entry_to_display_message(entry: &Entry, session_id: &str) -> Option<Value> {
                     "timestamp": m.base.timestamp,
                 }))
             }
-            AgentMessage::Custom(_) => None,
+            AgentMessage::Custom(_) => {
+                let cd = rpi_harness::messages::custom_data(&m.message)?;
+                if cd.custom_type != "subagent_message" {
+                    return None;
+                }
+                let mut details = cd.details?;
+                if let Some(obj) = details.as_object_mut() {
+                    obj.remove("subagent_trace");
+                }
+                let text = details
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                Some(json!({
+                    "id": m.base.id,
+                    "role": "subagent_message",
+                    "text": text,
+                    "data": details,
+                    "timestamp": m.base.timestamp,
+                }))
+            }
         },
         Entry::Custom(c) if c.custom_type == "platform_action" => Some(json!({
             "id": c.base.id,
@@ -2190,17 +3099,27 @@ mod tests {
         hub.running.store(false, Ordering::SeqCst);
         hub.emit("run_completed", json!({}));
 
-        let (idle_replay, _) = hub.subscribe(0);
+        let (idle_resync, idle_replay, _) = hub.subscribe(0);
+        assert!(!idle_resync);
         assert!(idle_replay.is_empty());
+
+        // 模拟服务端重启后客户端携旧 after_seq 重连，应触发 resync_required=true
+        let (restart_resync, restart_replay, _) = hub.subscribe(9999);
+        assert!(restart_resync);
+        assert!(restart_replay.is_empty());
 
         // 回合 2 运行中：after_seq=0 仅重放回合 2 的事件，不含回合 1
         hub.running.store(true, Ordering::SeqCst);
         hub.begin_run();
         let seq_turn2 = hub.emit("agent_start", json!({}));
         hub.push_pending_steer("e-1".into(), "只回复总数即可".into());
-        hub.emit("steer_enqueued", json!({ "entry_id": "e-1", "text": "只回复总数即可" }));
+        hub.emit(
+            "steer_enqueued",
+            json!({ "entry_id": "e-1", "text": "只回复总数即可" }),
+        );
 
-        let (active_replay, _) = hub.subscribe(0);
+        let (active_resync, active_replay, _) = hub.subscribe(0);
+        assert!(!active_resync);
         assert_eq!(active_replay.len(), 2);
         assert_eq!(active_replay[0].seq, seq_turn2);
         assert_eq!(hub.pending_steers_snapshot().len(), 1);
@@ -2259,7 +3178,7 @@ mod tests {
             is_error: false,
         });
 
-        let (events, _) = hub.subscribe(0);
+        let (_, events, _) = hub.subscribe(0);
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].event, "tool_update");
         assert_eq!(events[0].data["preview"], "partial line 1\npartial line 2");
@@ -2267,6 +3186,83 @@ mod tests {
         assert_eq!(events[1].data["tool_call_id"], "tc-1");
         assert_eq!(events[1].data["preview"], "final tool output");
         assert_eq!(events[1].data["is_error"], false);
+    }
+
+    #[test]
+    fn session_hub_records_tool_timings_and_run_elapsed_snapshot() {
+        let hub = Arc::new(SessionHub::new());
+        hub.running.store(true, Ordering::SeqCst);
+        hub.begin_run();
+        let emitter = HubEmitter {
+            hub: Arc::clone(&hub),
+        };
+
+        let start = hub.run_started_at().expect("run_started_at should be set");
+        assert!(start > 0);
+
+        emitter.forward(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "tc-timing".into(),
+            tool_name: "capability_invoke".into(),
+            args: json!({ "command_id": "machines.list" }),
+        });
+        emitter.forward(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "tc-timing".into(),
+            tool_name: "capability_invoke".into(),
+            result: AgentToolResult::text("ok"),
+            is_error: false,
+        });
+
+        let timings = hub.tool_timings_snapshot();
+        let rec = &timings["tc-timing"];
+        assert!(rec["started_at"].as_i64().unwrap() > 0);
+        assert!(rec["ended_at"].as_i64().unwrap() >= rec["started_at"].as_i64().unwrap());
+        assert!(rec["duration_ms"].as_i64().unwrap() >= 0);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let snap = rt.block_on(hub.state_snapshot(false));
+        assert_eq!(snap["running"], true);
+        assert_eq!(snap["run_started_at"], start);
+        assert!(snap["server_time_ms"].as_i64().unwrap() >= start);
+        assert_eq!(
+            snap["tool_timings"]["tc-timing"]["started_at"],
+            rec["started_at"]
+        );
+
+        let dur = hub.end_run();
+        assert!(dur.is_some());
+        assert!(hub.run_started_at().is_none());
+        assert!(!hub.is_running());
+
+        let snap_after = rt.block_on(hub.state_snapshot(false));
+        assert_eq!(snap_after["running"], false);
+        assert!(snap_after["run_started_at"].is_null());
+        // 已完成工具的耗时在当前会话内继续保留，供切回页面后展示
+        assert_eq!(
+            snap_after["tool_timings"]["tc-timing"]["duration_ms"],
+            rec["duration_ms"]
+        );
+    }
+
+    #[test]
+    fn build_system_prompt_injects_target_machine_and_workdir_binding() {
+        let cfg = crate::domain::WorkspaceAgentConfig::default();
+        let p_platform = build_system_prompt(&cfg, None, &[], &[], "request_review", None, None);
+        assert!(!p_platform.contains("当前会话绑定的目标测试机环境"));
+
+        let p_machine = build_system_prompt(
+            &cfg,
+            None,
+            &[],
+            &[],
+            "bypass",
+            Some("WIN-01"),
+            Some("F:\\Code\\PzAuto"),
+        );
+        assert!(p_machine.contains("当前会话绑定的目标测试机环境"));
+        assert!(p_machine.contains("WIN-01"));
+        assert!(p_machine.contains("F:\\Code\\PzAuto"));
     }
 
     #[test]

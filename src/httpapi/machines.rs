@@ -11,15 +11,15 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use crate::command::JsonMap;
 use crate::domain;
+use crate::httpapi::commands::web_command_context;
 use crate::httpapi::{
     current_user_from_ext, current_user_id, default_keep_mode, default_limit_30, default_three_i32,
-    ApiError, ApiJson, ApiResult, AppState, CurrentUser, SimpleAck,
+    struct_to_payload, ApiError, ApiJson, ApiResult, AppState, CurrentUser, SimpleAck,
 };
 use crate::serde_helpers::deserialize_null_default;
-use crate::service::{
-    BatchDeleteResultItem, BatchEditMachinesInput, BatchEditResultItem, UpdateMachineInput,
-};
+use crate::service::{BatchDeleteResultItem, BatchEditMachinesInput, BatchEditResultItem};
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct MachineRegisterRequest {
@@ -107,15 +107,15 @@ pub struct MachineListResponse {
     pub items: Vec<domain::Machine>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct MachineUpdateRequest {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hci_name_locked: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_ids: Option<Vec<String>>,
 }
 
@@ -230,25 +230,18 @@ async fn update_machine(
     Path(machine_code): Path<String>,
     ApiJson(body): ApiJson<MachineUpdateRequest>,
 ) -> ApiResult<Json<domain::Machine>> {
-    let bridge = state.bridge()?;
-    let saved = bridge
-        .update_machine(
-            &machine_code,
-            UpdateMachineInput {
-                name: body.name,
-                description: body.description,
-                hci_name_locked: body.hci_name_locked,
-                project_ids: body.project_ids,
-            },
+    let res = state
+        .commands()?
+        .run(
+            "machine.update",
+            &struct_to_payload(&body, &[("machine_code", json!(machine_code))]),
+            &web_command_context(&state, cur),
         )
         .await
-        .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
-    let uid = current_user_id(&current_user_from_ext(cur));
-    let enriched = bridge
-        .enrich_machine(&uid, saved.clone())
-        .await
-        .unwrap_or(saved);
-    Ok(Json(enriched))
+        .map_err(ApiError::from_command_error)?;
+    let machine: domain::Machine = serde_json::from_value(res.data.unwrap_or_default())
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(machine))
 }
 
 #[utoipa::path(
@@ -265,19 +258,20 @@ async fn delete_machine(
     cur: Option<Extension<CurrentUser>>,
     Path(machine_code): Path<String>,
 ) -> ApiResult<Json<SimpleAck>> {
-    let uid = current_user_id(&current_user_from_ext(cur));
-    let hci_deleted = state
-        .bridge()?
-        .delete_machine_with_actor(&machine_code, &uid)
+    let mut payload = JsonMap::new();
+    payload.insert("machine_code".into(), json!(machine_code));
+    let res = state
+        .commands()?
+        .run(
+            "machine.delete",
+            &payload,
+            &web_command_context(&state, cur),
+        )
         .await
-        .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
+        .map_err(ApiError::from_command_error)?;
     Ok(Json(SimpleAck {
         ok: true,
-        message: if hci_deleted {
-            "测试机及超融合克隆虚拟机已彻底删除".to_string()
-        } else {
-            "测试机已删除".to_string()
-        },
+        message: res.message,
     }))
 }
 
@@ -537,12 +531,17 @@ async fn resolve_agent_base(state: &AppState, code: &str) -> Result<String, Resp
     };
     let m = match bridge.get_machine(code).await {
         Ok(m) => m,
-        Err(_) => {
+        Err(crate::service::ServiceError::NotFound(_)) => {
             return Err((
                 StatusCode::NOT_FOUND,
                 Json(json!({ "detail": format!("机器不存在: {code}") })),
             )
                 .into_response());
+        }
+        Err(err) => {
+            return Err(
+                ApiError::from_service_error(err, &format!("机器不存在: {code}")).into_response(),
+            );
         }
     };
     if m.advertise_host.trim().is_empty() || m.api_port <= 0 {
@@ -590,7 +589,9 @@ async fn proxy_to_agent(
     if let Some(ct) = content_type {
         out_req = out_req.header(header::CONTENT_TYPE, ct);
     }
-    out_req = out_req.body(reqwest::Body::wrap_stream(req.into_body().into_data_stream()));
+    out_req = out_req.body(reqwest::Body::wrap_stream(
+        req.into_body().into_data_stream(),
+    ));
 
     let resp = match out_req.send().await {
         Ok(r) => r,
@@ -631,53 +632,40 @@ async fn proxy_to_agent(
 
 async fn proxy_maintenance(
     State(state): State<AppState>,
+    cur: Option<Extension<CurrentUser>>,
     Path(machine_code): Path<String>,
     body: axum::body::Bytes,
 ) -> Response<Body> {
-    let agent_base = match resolve_agent_base(&state, &machine_code).await {
-        Ok(base) => base,
-        Err(resp) => return resp,
-    };
-    let resp = match state
-        .short_client
-        .post(format!("{agent_base}/api/v1/agent/maintenance"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "ok": false, "detail": format!("连接 PZAgent 失败: {err}") })),
-            )
-                .into_response();
-        }
-    };
-    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
-    let resp_bytes = resp.bytes().await.unwrap_or_default();
-    if status.is_success() {
-        #[derive(Deserialize)]
-        struct Parsed {
-            maintenance: bool,
-        }
-        if let Ok(parsed) = serde_json::from_slice::<Parsed>(&resp_bytes) {
-            if let Ok(bridge) = state.bridge() {
-                let next_status = if parsed.maintenance {
-                    "maintenance"
-                } else {
-                    "idle"
-                };
-                let _ = bridge.update_machine_status(&machine_code, next_status).await;
+    let mut payload = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        JsonMap::new()
+    } else {
+        match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(serde_json::Value::Object(map)) => map,
+            Ok(_) => {
+                return ApiError::unprocessable("维护模式请求体必须是 JSON 对象").into_response();
+            }
+            Err(e) => {
+                return ApiError::unprocessable(format!("请求 JSON 格式不合法: {e}"))
+                    .into_response();
             }
         }
+    };
+    payload.insert("machine_code".into(), json!(machine_code));
+    let bus = match state.commands() {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
+    };
+    match bus
+        .run(
+            "machine.maintenance",
+            &payload,
+            &web_command_context(&state, cur),
+        )
+        .await
+    {
+        Ok(res) => Json(res.data.unwrap_or_else(|| json!({ "ok": true }))).into_response(),
+        Err(e) => ApiError::from_command_error(e).into_response(),
     }
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(resp_bytes))
-        .unwrap()
 }
 
 pub fn raw_ops_proxy_routes() -> Router<AppState> {

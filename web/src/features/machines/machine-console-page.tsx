@@ -71,6 +71,10 @@ export interface MachineConsoleViewProps {
   machineCode: string
   embedded?: boolean
   active?: boolean
+  /** 默认以观摩只读模式打开远程桌面（如智测对话右侧预览场景），用户仍可手动点击「解锁接管」切换交互模式 */
+  defaultReadOnly?: boolean
+  /** 自动检测机器是否具备图形屏幕：无图形屏幕（screen_available === false）时直接展示交互终端与左侧文件面板 */
+  autoDetectScreen?: boolean
   onStatusChange?: (meta: {
     label?: string
     status?: ConsoleTabStatus
@@ -84,6 +88,8 @@ export function MachineConsoleView({
   machineCode,
   embedded = false,
   active = true,
+  defaultReadOnly = false,
+  autoDetectScreen = false,
   onStatusChange,
   onClose,
 }: MachineConsoleViewProps) {
@@ -98,7 +104,7 @@ export function MachineConsoleView({
 
   const [session, setSession] = useState<MachineConsoleSession | null>(null)
   const [channelPref, setChannelPref] = useState<'auto' | 'hci' | 'agent'>('auto')
-  const [readOnly, setReadOnly] = useState(false)
+  const [readOnly, setReadOnly] = useState(() => Boolean(defaultReadOnly))
   const [scaleViewport, setScaleViewport] = useState(true)
   const [clipboardOpen, setClipboardOpen] = useState(false)
   const [clipboardText, setClipboardText] = useState('')
@@ -111,7 +117,8 @@ export function MachineConsoleView({
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const vncRef = useRef<AgentVncCanvasHandle | null>(null)
   const sessionIdRef = useRef<string>('')
-  const readOnlyRef = useRef<boolean>(false)
+  const readOnlyRef = useRef<boolean>(Boolean(defaultReadOnly))
+  const userOverrodeReadOnlyRef = useRef<boolean>(false)
   const blankDetectedRef = useRef<boolean>(false)
   const autoWakeDoneRef = useRef<boolean>(false)
   const passiveRefreshDoneRef = useRef<boolean>(false)
@@ -153,12 +160,16 @@ export function MachineConsoleView({
   const [drawerTab, setDrawerTab] = useState<'files' | 'debug'>('files')
   const [drawerTerminalMounted, setDrawerTerminalMounted] = useState(false)
 
-  const { data: machine } = useQuery({
+  const { data: machine, isLoading: machineLoading } = useQuery({
     queryKey: ['machine-detail-console', machineCode],
     queryFn: () => api.getMachine(machineCode),
     enabled: Boolean(machineCode),
     refetchInterval: 5000,
   })
+
+  // 无图形屏幕机器（仅在启用 autoDetectScreen 时）跳过远程桌面，直接以交互终端 + 左侧文件面板模式运行
+  const awaitingScreenCheck = autoDetectScreen && machineLoading && !machine
+  const isHeadlessMode = autoDetectScreen && machine !== undefined && machine.screen_available === false
 
   const openConsole = useCallback(
     async (explicitChannel?: 'auto' | 'hci' | 'agent') => {
@@ -177,15 +188,24 @@ export function MachineConsoleView({
           setSharedConsoleReadOnly(prevSid, null)
           void api.closeMachineConsole(machineCode, prevSid).catch(() => {})
         }
+        const effectiveReadOnly =
+          defaultReadOnly && !userOverrodeReadOnlyRef.current
+            ? true
+            : userOverrodeReadOnlyRef.current
+              ? readOnlyRef.current
+              : res.read_only
         if (res.session_id) {
-          setSharedConsoleReadOnly(res.session_id, res.read_only)
+          setSharedConsoleReadOnly(res.session_id, effectiveReadOnly)
+          if (effectiveReadOnly !== res.read_only) {
+            void api.heartbeatMachineConsole(machineCode, res.session_id, effectiveReadOnly).catch(() => {})
+          }
         }
         sessionIdRef.current = res.session_id || ''
-        readOnlyRef.current = res.read_only
+        readOnlyRef.current = effectiveReadOnly
         blankDetectedRef.current = false
         autoWakeDoneRef.current = false
         passiveRefreshDoneRef.current = false
-        setReadOnly(res.read_only)
+        setReadOnly(effectiveReadOnly)
         setSession(res)
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : '打开控制台失败')
@@ -193,25 +213,26 @@ export function MachineConsoleView({
         setConnecting(false)
       }
     },
-    [machineCode, channelPref],
+    [machineCode, channelPref, defaultReadOnly],
   )
 
   useEffect(() => {
+    if (awaitingScreenCheck || isHeadlessMode) return
     void openConsole()
-  }, [openConsole])
+  }, [openConsole, awaitingScreenCheck, isHeadlessMode])
 
   // 若处于 waking（自动拉起关机 VM），每 4 秒轮询直到 ready
   useEffect(() => {
-    if (session?.status !== 'waking') return
+    if (isHeadlessMode || session?.status !== 'waking') return
     const timer = window.setInterval(() => {
       void openConsole()
     }, 4000)
     return () => window.clearInterval(timer)
-  }, [session?.status, openConsole])
+  }, [isHeadlessMode, session?.status, openConsole])
 
   // 每 45 秒续约 120s 活跃保护锁，关闭页面时主动释放
   useEffect(() => {
-    if (!session?.session_id || session.status !== 'ready') return
+    if (isHeadlessMode || !session?.session_id || session.status !== 'ready') return
     const sid = session.session_id
     const timer = window.setInterval(() => {
       void api.heartbeatMachineConsole(machineCode, sid, readOnly).catch(() => {})
@@ -219,7 +240,7 @@ export function MachineConsoleView({
     return () => {
       window.clearInterval(timer)
     }
-  }, [machineCode, session?.session_id, session?.status, readOnly])
+  }, [isHeadlessMode, machineCode, session?.session_id, session?.status, readOnly])
 
   useEffect(() => {
     if (!session?.session_id) return
@@ -269,6 +290,7 @@ export function MachineConsoleView({
         return
       }
     }
+    userOverrodeReadOnlyRef.current = true
     readOnlyRef.current = next
     setReadOnly(next)
     syncIframeReadOnly(next, session?.session_id)
@@ -408,13 +430,21 @@ export function MachineConsoleView({
       {/* 顶部控制栏 */}
       <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-3 text-xs">
         <div className="flex min-w-0 items-center gap-2">
-          {(canFiles || canDebug) && (
+          {(isHeadlessMode ? canFiles : canFiles || canDebug) && (
             <Button
               size="icon"
               variant="ghost"
               className="size-8 text-zinc-300 hover:bg-zinc-800 hover:text-white"
               onClick={() => setSidebarOpen((v) => !v)}
-              title={sidebarOpen ? '收起工具栏' : '展开文件与调试工具栏'}
+              title={
+                isHeadlessMode
+                  ? sidebarOpen
+                    ? '收起文件管理'
+                    : '展开左侧文件管理'
+                  : sidebarOpen
+                    ? '收起工具栏'
+                    : '展开文件与调试工具栏'
+              }
             >
               {sidebarOpen ? <PanelLeftClose className="size-4" /> : <PanelLeftOpen className="size-4" />}
             </Button>
@@ -422,27 +452,38 @@ export function MachineConsoleView({
           <span className="truncate font-semibold">{displayName}</span>
           <span className="hidden font-mono text-[11px] text-zinc-400 sm:inline">{machineCode}</span>
           {machine && <StatusBadge value={machinePrimaryStatusKey(machine)} />}
-          {session?.status === 'ready' && (
+          {isHeadlessMode ? (
             <Badge
               variant="outline"
-              className="border-zinc-700 bg-zinc-800/80 text-[10px] text-zinc-200"
+              className="gap-1 border-zinc-700 bg-zinc-800/80 text-[10px] text-sky-300"
             >
-              {isAgentRfb ? 'Agent RFB' : '超融合'}
-            </Badge>
-          )}
-          {readOnly ? (
-            <Badge className="gap-1 bg-amber-600/20 text-amber-300 hover:bg-amber-600/30">
-              <Eye className="size-3" /> 观摩只读
+              <Terminal className="size-3" /> 无屏 · 交互终端
             </Badge>
           ) : (
-            <Badge className="gap-1 bg-emerald-600/20 text-emerald-300 hover:bg-emerald-600/30">
-              <Unlock className="size-3" /> 交互控制
-            </Badge>
+            <>
+              {session?.status === 'ready' && (
+                <Badge
+                  variant="outline"
+                  className="border-zinc-700 bg-zinc-800/80 text-[10px] text-zinc-200"
+                >
+                  {isAgentRfb ? 'Agent RFB' : '超融合'}
+                </Badge>
+              )}
+              {readOnly ? (
+                <Badge className="gap-1 bg-amber-600/20 text-amber-300 hover:bg-amber-600/30">
+                  <Eye className="size-3" /> 观摩只读
+                </Badge>
+              ) : (
+                <Badge className="gap-1 bg-emerald-600/20 text-emerald-300 hover:bg-emerald-600/30">
+                  <Unlock className="size-3" /> 交互控制
+                </Badge>
+              )}
+            </>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
-          {hasDualChannel && (
+        <div className="flex min-w-0 shrink-0 items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {!isHeadlessMode && hasDualChannel && (
             <div className="mr-1 flex items-center rounded-md border border-zinc-700 bg-zinc-950 p-0.5">
               <button
                 type="button"
@@ -469,22 +510,23 @@ export function MachineConsoleView({
             </div>
           )}
 
-          {readOnly ? (
-            <Button size="sm" variant="secondary" className="h-7 text-xs" onClick={() => void toggleReadOnly(false)}>
-              <Unlock className="mr-1 size-3.5" /> 解锁接管
-            </Button>
-          ) : (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-7 text-xs text-zinc-300 hover:bg-zinc-800 hover:text-white"
-              onClick={() => void toggleReadOnly(true)}
-            >
-              <Lock className="mr-1 size-3.5" /> 切回只读
-            </Button>
-          )}
+          {!isHeadlessMode &&
+            (readOnly ? (
+              <Button size="sm" variant="secondary" className="h-7 text-xs" onClick={() => void toggleReadOnly(false)}>
+                <Unlock className="mr-1 size-3.5" /> 解锁接管
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 text-xs text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                onClick={() => void toggleReadOnly(true)}
+              >
+                <Lock className="mr-1 size-3.5" /> 切回只读
+              </Button>
+            ))}
 
-          {isAgentRfb && session?.status === 'ready' && (
+          {!isHeadlessMode && isAgentRfb && session?.status === 'ready' && (
             <>
               <Button
                 size="sm"
@@ -594,7 +636,7 @@ export function MachineConsoleView({
               </Button>
             </>
           )}
-          {session?.session_id && session.status === 'ready' && (
+          {!isHeadlessMode && session?.session_id && session.status === 'ready' && (
             <Button
               size="sm"
               variant="ghost"
@@ -606,15 +648,17 @@ export function MachineConsoleView({
               <Monitor className="mr-1 size-3.5" /> {readOnly ? '刷新画面' : '唤醒画面'}
             </Button>
           )}
-          <Button
-            size="icon"
-            variant="ghost"
-            className="size-7 text-zinc-300 hover:bg-zinc-800"
-            title="重新连接控制台"
-            onClick={() => void openConsole()}
-          >
-            <RefreshCw className={`size-3.5 ${connecting ? 'animate-spin' : ''}`} />
-          </Button>
+          {!isHeadlessMode && (
+            <Button
+              size="icon"
+              variant="ghost"
+              className="size-7 text-zinc-300 hover:bg-zinc-800"
+              title="重新连接控制台"
+              onClick={() => void openConsole()}
+            >
+              <RefreshCw className={`size-3.5 ${connecting ? 'animate-spin' : ''}`} />
+            </Button>
+          )}
           {embedded && (
             <Button
               size="icon"
@@ -632,72 +676,119 @@ export function MachineConsoleView({
         </div>
       </header>
 
-      {/* 主体：左侧可折叠工具栏 + 右侧全屏远程桌面 */}
+      {/* 主体：左侧可折叠工具栏（文件/终端）+ 右侧远程桌面（无屏机器则直接展示交互终端） */}
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {sidebarOpen && (
-          <aside className="flex w-[420px] shrink-0 flex-col border-r border-zinc-800 bg-background text-foreground">
-            <Tabs
-              value={canFiles && drawerTab === 'files' ? 'files' : canDebug ? 'debug' : 'files'}
-              onValueChange={(v) => {
-                const next = v === 'debug' ? 'debug' : 'files'
-                setDrawerTab(next)
-                if (next === 'debug') setDrawerTerminalMounted(true)
-              }}
-              className="flex h-full flex-col"
-            >
-              <TabsList className="m-2 grid grid-cols-2">
-                {canFiles && (
-                  <TabsTrigger value="files" className="gap-1 text-xs">
-                    <FolderOpen className="size-3.5" /> 文件管理
-                  </TabsTrigger>
-                )}
-                {canDebug && (
-                  <TabsTrigger value="debug" className="gap-1 text-xs">
-                    <Terminal className="size-3.5" /> 交互终端
-                  </TabsTrigger>
-                )}
-              </TabsList>
-
-              {canFiles && (
-                <TabsContent value="files" className="mt-0 flex-1 overflow-hidden px-2.5 pb-2.5">
+          <aside
+            className={cn(
+              'flex shrink-0 flex-col border-r border-zinc-800 bg-background text-foreground',
+              embedded ? 'w-[min(360px,42%)] min-w-[260px]' : 'w-[420px]',
+            )}
+          >
+            {isHeadlessMode ? (
+              <div className="flex h-full flex-col overflow-hidden p-2.5">
+                <div className="mb-2 flex items-center gap-1.5 px-1 text-xs font-medium text-foreground">
+                  <FolderOpen className="size-3.5 text-muted-foreground" />
+                  <span>文件管理</span>
+                </div>
+                <div className="min-h-0 flex-1 overflow-hidden">
                   {online ? (
                     <MachineFilesPanel machineCode={machineCode} compact />
                   ) : (
                     <div className="py-12 text-center text-xs text-muted-foreground">等待 PZAgent 上线后可使用文件管理</div>
                   )}
-                </TabsContent>
-              )}
+                </div>
+              </div>
+            ) : (
+              <Tabs
+                value={canFiles && drawerTab === 'files' ? 'files' : canDebug ? 'debug' : 'files'}
+                onValueChange={(v) => {
+                  const next = v === 'debug' ? 'debug' : 'files'
+                  setDrawerTab(next)
+                  if (next === 'debug') setDrawerTerminalMounted(true)
+                }}
+                className="flex h-full flex-col"
+              >
+                <TabsList className="m-2 grid grid-cols-2">
+                  {canFiles && (
+                    <TabsTrigger value="files" className="gap-1 text-xs">
+                      <FolderOpen className="size-3.5" /> 文件管理
+                    </TabsTrigger>
+                  )}
+                  {canDebug && (
+                    <TabsTrigger value="debug" className="gap-1 text-xs">
+                      <Terminal className="size-3.5" /> 交互终端
+                    </TabsTrigger>
+                  )}
+                </TabsList>
 
-              {canDebug && (
-                <TabsContent
-                  value="debug"
-                  forceMount
-                  className={cn(
-                    'mt-0 flex-1 flex-col overflow-hidden px-2.5 pb-2.5',
-                    (!canFiles || drawerTab === 'debug') ? 'flex' : 'hidden',
-                  )}
-                >
-                  {online ? (
-                    drawerTerminalMounted || !canFiles ? (
-                      <MachineTerminalView
-                        machineCode={machineCode}
-                        machineLabel={displayName}
-                        osType={machine?.os_type}
-                        compact
-                        active={active && sidebarOpen && (!canFiles || drawerTab === 'debug')}
-                      />
-                    ) : null
-                  ) : (
-                    <div className="py-12 text-center text-xs text-muted-foreground">等待 PZAgent 上线后可打开交互终端</div>
-                  )}
-                </TabsContent>
-              )}
-            </Tabs>
+                {canFiles && (
+                  <TabsContent value="files" className="mt-0 flex-1 overflow-hidden px-2.5 pb-2.5">
+                    {online ? (
+                      <MachineFilesPanel machineCode={machineCode} compact />
+                    ) : (
+                      <div className="py-12 text-center text-xs text-muted-foreground">等待 PZAgent 上线后可使用文件管理</div>
+                    )}
+                  </TabsContent>
+                )}
+
+                {canDebug && (
+                  <TabsContent
+                    value="debug"
+                    forceMount
+                    className={cn(
+                      'mt-0 flex-1 flex-col overflow-hidden px-2.5 pb-2.5',
+                      (!canFiles || drawerTab === 'debug') ? 'flex' : 'hidden',
+                    )}
+                  >
+                    {online ? (
+                      drawerTerminalMounted || !canFiles ? (
+                        <MachineTerminalView
+                          machineCode={machineCode}
+                          machineLabel={displayName}
+                          osType={machine?.os_type}
+                          compact
+                          active={active && sidebarOpen && (!canFiles || drawerTab === 'debug')}
+                        />
+                      ) : null
+                    ) : (
+                      <div className="py-12 text-center text-xs text-muted-foreground">等待 PZAgent 上线后可打开交互终端</div>
+                    )}
+                  </TabsContent>
+                )}
+              </Tabs>
+            )}
           </aside>
         )}
 
-        <div className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden bg-black">
-          {errorMsg ? (
+        <div
+          className={cn(
+            'relative flex min-h-0 min-w-0 flex-1 overflow-hidden',
+            isHeadlessMode ? 'flex-col bg-zinc-950 p-2.5' : 'items-center justify-center bg-black',
+          )}
+        >
+          {awaitingScreenCheck ? (
+            <div className="flex items-center gap-2 text-xs text-zinc-400">
+              <RefreshCw className="size-3.5 animate-spin" />
+              <span>正在检测测试机显示模式…</span>
+            </div>
+          ) : isHeadlessMode ? (
+            online && canDebug ? (
+              <MachineTerminalView
+                machineCode={machineCode}
+                machineLabel={displayName}
+                osType={machine?.os_type}
+                compact={embedded}
+                active={active}
+              />
+            ) : (
+              <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-zinc-400">
+                {!canDebug
+                  ? '当前账号无权打开交互终端'
+                  : '该测试机无图形屏幕且 PZAgent 当前离线，请等待上线或开机后再使用交互终端'}
+              </div>
+            )
+          ) : errorMsg ? (
             <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-900 p-6 text-center text-sm">
               <div className="text-red-400">{errorMsg}</div>
               <div className="flex items-center justify-center gap-2">

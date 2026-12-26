@@ -40,35 +40,42 @@ async fn test_non_hci_machine_agent_rfb_console_proxy_and_protocol_readonly() {
                 if tok != expected_token {
                     return (StatusCode::UNAUTHORIZED, "bad console token").into_response();
                 }
-                ws.protocols(["binary"]).on_upgrade(move |mut sock| async move {
-                    // RFB 3.8 握手
-                    let _ = sock.send(AxumWsMsg::Binary(b"RFB 003.008\n".to_vec().into())).await;
-                    let _ = sock.recv().await; // client version
-                    let _ = sock.send(AxumWsMsg::Binary(vec![1u8, 1u8].into())).await;
-                    let _ = sock.recv().await; // select none
-                    let _ = sock.send(AxumWsMsg::Binary(vec![0u8, 0, 0, 0].into())).await;
-                    let _ = sock.recv().await; // ClientInit
-                    // ServerInit (128x64)
-                    let mut init = vec![0, 128, 0, 64, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0];
-                    init.extend_from_slice(&4u32.to_be_bytes());
-                    init.extend_from_slice(b"mock");
-                    let _ = sock.send(AxumWsMsg::Binary(init.into())).await;
+                ws.protocols(["binary"])
+                    .on_upgrade(move |mut sock| async move {
+                        // RFB 3.8 握手
+                        let _ = sock
+                            .send(AxumWsMsg::Binary(b"RFB 003.008\n".to_vec().into()))
+                            .await;
+                        let _ = sock.recv().await; // client version
+                        let _ = sock.send(AxumWsMsg::Binary(vec![1u8, 1u8].into())).await;
+                        let _ = sock.recv().await; // select none
+                        let _ = sock
+                            .send(AxumWsMsg::Binary(vec![0u8, 0, 0, 0].into()))
+                            .await;
+                        let _ = sock.recv().await; // ClientInit
+                                                   // ServerInit (128x64)
+                        let mut init = vec![
+                            0, 128, 0, 64, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
+                        ];
+                        init.extend_from_slice(&4u32.to_be_bytes());
+                        init.extend_from_slice(b"mock");
+                        let _ = sock.send(AxumWsMsg::Binary(init.into())).await;
 
-                    while let Some(Ok(msg)) = sock.recv().await {
-                        if let AxumWsMsg::Binary(data) = msg {
-                            if !data.is_empty() {
-                                let msg_type = data[0];
-                                log.lock().unwrap().push(msg_type);
-                                if msg_type == 3 {
-                                    // 回传极简 FramebufferUpdate（0 rects 标记确认收到）
-                                    let _ = sock
-                                        .send(AxumWsMsg::Binary(vec![0u8, 0, 0, 0].into()))
-                                        .await;
+                        while let Some(Ok(msg)) = sock.recv().await {
+                            if let AxumWsMsg::Binary(data) = msg {
+                                if !data.is_empty() {
+                                    let msg_type = data[0];
+                                    log.lock().unwrap().push(msg_type);
+                                    if msg_type == 3 {
+                                        // 回传极简 FramebufferUpdate（0 rects 标记确认收到）
+                                        let _ = sock
+                                            .send(AxumWsMsg::Binary(vec![0u8, 0, 0, 0].into()))
+                                            .await;
+                                    }
                                 }
                             }
                         }
-                    }
-                })
+                    })
             }
         }),
     );
@@ -188,8 +195,14 @@ async fn test_non_hci_machine_agent_rfb_console_proxy_and_protocol_readonly() {
         .await;
     assert_eq!(resp.status().as_u16(), 200);
     let raw_machine = resp.text().await.unwrap();
-    assert!(raw_machine.contains(r#""agent_rfb_available":true"#), "body={raw_machine}");
-    assert!(!raw_machine.contains(expected_token), "console_token 不得泄露到 API 响应");
+    assert!(
+        raw_machine.contains(r#""agent_rfb_available":true"#),
+        "body={raw_machine}"
+    );
+    assert!(
+        !raw_machine.contains(expected_token),
+        "console_token 不得泄露到 API 响应"
+    );
 
     // 5. 未绑定超融合的机器直接申请远程控制台（默认以只读模式打开）
     let resp = ts
@@ -210,23 +223,38 @@ async fn test_non_hci_machine_agent_rfb_console_proxy_and_protocol_readonly() {
     assert!(console.proxy_url.ends_with("/ws"));
 
     // 6. 模拟浏览器 noVNC 连接同源 WS 代理（自动向 Agent 注入 console_token）
-    let ws_url = format!("{}{}", ts.base_url.replacen("http://", "ws://", 1), console.proxy_url);
+    let ws_url = format!(
+        "{}{}",
+        ts.base_url.replacen("http://", "ws://", 1),
+        console.proxy_url
+    );
     let (mut client_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
 
     // 完成 RFB 3.8 握手
     let ver = client_ws.next().await.unwrap().unwrap();
     assert_eq!(ver.into_data().as_ref(), b"RFB 003.008\n");
-    client_ws.send(TungMsg::Binary(b"RFB 003.008\n".to_vec().into())).await.unwrap();
+    client_ws
+        .send(TungMsg::Binary(b"RFB 003.008\n".to_vec().into()))
+        .await
+        .unwrap();
     let _sec = client_ws.next().await.unwrap().unwrap();
-    client_ws.send(TungMsg::Binary(vec![1u8].into())).await.unwrap();
+    client_ws
+        .send(TungMsg::Binary(vec![1u8].into()))
+        .await
+        .unwrap();
     let _sec_ok = client_ws.next().await.unwrap().unwrap();
-    client_ws.send(TungMsg::Binary(vec![1u8].into())).await.unwrap();
+    client_ws
+        .send(TungMsg::Binary(vec![1u8].into()))
+        .await
+        .unwrap();
     let server_init = client_ws.next().await.unwrap().unwrap().into_data();
     assert_eq!(u16::from_be_bytes([server_init[0], server_init[1]]), 128);
 
     // 7. 只读模式下发送 FBUR + KeyEvent + PointerEvent -> 仅 FBUR (3) 应到达 Agent
     client_ws
-        .send(TungMsg::Binary(vec![3, 0, 0, 0, 0, 0, 0, 128, 0, 64].into()))
+        .send(TungMsg::Binary(
+            vec![3, 0, 0, 0, 0, 0, 0, 128, 0, 64].into(),
+        ))
         .await
         .unwrap();
     let fbu_ack = client_ws.next().await.unwrap().unwrap();
@@ -243,14 +271,21 @@ async fn test_non_hci_machine_agent_rfb_console_proxy_and_protocol_readonly() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     {
         let log = received_c2s_types.lock().unwrap();
-        assert_eq!(*log, vec![3], "观摩只读模式下不得向目标机透传 KeyEvent(4) 或 PointerEvent(5)");
+        assert_eq!(
+            *log,
+            vec![3],
+            "观摩只读模式下不得向目标机透传 KeyEvent(4) 或 PointerEvent(5)"
+        );
     }
 
     // 8. 通过心跳动态切回交互控制模式 (read_only=false)，再发送键鼠应被正常透传
     let resp = ts
         .req(
             Method::POST,
-            &format!("/api/v1/machines/ng-phys-rfb-01/console/{}/heartbeat", console.session_id),
+            &format!(
+                "/api/v1/machines/ng-phys-rfb-01/console/{}/heartbeat",
+                console.session_id
+            ),
             Some(&tester_token),
             Some(&json!({"read_only": false})),
         )
@@ -268,7 +303,11 @@ async fn test_non_hci_machine_agent_rfb_console_proxy_and_protocol_readonly() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     {
         let log = received_c2s_types.lock().unwrap();
-        assert_eq!(*log, vec![3, 4, 5], "切换交互模式后键鼠事件应正常透传给目标机");
+        assert_eq!(
+            *log,
+            vec![3, 4, 5],
+            "切换交互模式后键鼠事件应正常透传给目标机"
+        );
     }
 
     let _ = client_ws.close(None).await;

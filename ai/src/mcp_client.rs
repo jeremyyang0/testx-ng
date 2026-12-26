@@ -43,7 +43,11 @@ pub struct McpProbeResult {
 }
 
 /// 校验远程 MCP URL 合法性（禁止非 http/https、禁止回环元数据地址、遵循管理员域名白名单）。
-pub fn validate_mcp_url(raw_url: &str, allowed_hosts: &[String], is_user_scope: bool) -> Result<Url, String> {
+pub fn validate_mcp_url(
+    raw_url: &str,
+    allowed_hosts: &[String],
+    is_user_scope: bool,
+) -> Result<Url, String> {
     let parsed = Url::parse(raw_url.trim()).map_err(|_| "MCP 服务地址格式不合法".to_string())?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
@@ -82,9 +86,7 @@ pub fn validate_mcp_url(raw_url: &str, allowed_hosts: &[String], is_user_scope: 
             }
         });
         if !matched {
-            return Err(format!(
-                "主机 `{host}` 不在管理员配置的 MCP 外联白名单内"
-            ));
+            return Err(format!("主机 `{host}` 不在管理员配置的 MCP 外联白名单内"));
         }
     }
     Ok(parsed)
@@ -185,8 +187,7 @@ impl RemoteMcpClient {
             parse_last_sse_json(&body)
                 .ok_or_else(|| "MCP SSE 响应未包含合法 JSON-RPC 结果".to_string())?
         } else {
-            serde_json::from_str(&body)
-                .map_err(|e| format!("解析 MCP JSON-RPC 响应失败: {e}"))?
+            serde_json::from_str(&body).map_err(|e| format!("解析 MCP JSON-RPC 响应失败: {e}"))?
         };
 
         if let Some(err) = msg.get("error") {
@@ -351,6 +352,12 @@ impl RemoteMcpClient {
     }
 }
 
+impl Default for RemoteMcpClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn decode_headers(secret_key: &str, ct: &str, nonce: &str) -> BTreeMap<String, String> {
     if ct.trim().is_empty() || nonce.trim().is_empty() {
         return BTreeMap::new();
@@ -453,11 +460,7 @@ impl AgentTool for RemoteMcpTool {
             text_parts.join("\n")
         };
         let (text, truncated, overflow_att_id) = crate::workspace::budget::finalize_text_for_llm(
-            Some((
-                self.attachments.as_ref(),
-                &self.user_id,
-                &self.session_id,
-            )),
+            Some((self.attachments.as_ref(), &self.user_id, &self.session_id)),
             &format!("mcp_{}", self.remote_name),
             &raw_text,
             crate::workspace::budget::DEFAULT_TOOL_OUTPUT_MAX_CHARS,
@@ -469,7 +472,9 @@ impl AgentTool for RemoteMcpTool {
                 obj.insert("overflow_attachment_id".to_string(), json!(att_id));
             }
         }
-        if truncated || text.chars().count() > crate::workspace::budget::AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+        if truncated
+            || text.chars().count() > crate::workspace::budget::AUTO_EXPIRE_RESULT_THRESHOLD_CHARS
+        {
             crate::workspace::budget::attach_provider_retention(
                 &mut details,
                 "mcp",

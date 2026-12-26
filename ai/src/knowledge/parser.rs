@@ -55,14 +55,20 @@ pub struct SpreadsheetSheet {
 
 pub fn is_image_ext(ext: &str) -> bool {
     matches!(
-        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        ext.trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str(),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
     )
 }
 
 pub fn is_spreadsheet_ext(ext: &str) -> bool {
     matches!(
-        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        ext.trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str(),
         "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" | "csv"
     )
 }
@@ -75,10 +81,7 @@ pub async fn parse_document_bytes(
     bytes: Vec<u8>,
     ocr_cfg: &OcrParserConfig,
 ) -> Result<ParsedDocument, String> {
-    let ext = file_ext
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
+    let ext = file_ext.trim().trim_start_matches('.').to_ascii_lowercase();
 
     // 1. 独立图片文件
     if is_image_ext(&ext) || mime_type.starts_with("image/") {
@@ -218,7 +221,9 @@ fn parse_with_anydoc(bytes: &[u8], fmt: Format) -> Result<ParsedDocument, Anydoc
                 return Err(AnydocFailure::NeedsOcr { pages, page_count });
             }
             Err(ConvertError::Encrypted) => {
-                return Err(AnydocFailure::Other("文档已加密或受密码保护，无法解析".to_string()));
+                return Err(AnydocFailure::Other(
+                    "文档已加密或受密码保护，无法解析".to_string(),
+                ));
             }
             Err(err) => {
                 return Err(AnydocFailure::Other(format!("PDF 解析失败: {err}")));
@@ -256,7 +261,9 @@ fn parse_with_anydoc(bytes: &[u8], fmt: Format) -> Result<ParsedDocument, Anydoc
                 }
             }
             if md.trim().is_empty() && assets.is_empty() {
-                return Err(AnydocFailure::Other("文档未提取到有效文本或图片内容".to_string()));
+                return Err(AnydocFailure::Other(
+                    "文档未提取到有效文本或图片内容".to_string(),
+                ));
             }
             Ok(ParsedDocument {
                 markdown: md.replace("\r\n", "\n"),
@@ -265,9 +272,9 @@ fn parse_with_anydoc(bytes: &[u8], fmt: Format) -> Result<ParsedDocument, Anydoc
                 warnings: Vec::new(),
             })
         }
-        Err(ConvertError::Encrypted) => {
-            Err(AnydocFailure::Other("文档已加密或受密码保护，无法解析".to_string()))
-        }
+        Err(ConvertError::Encrypted) => Err(AnydocFailure::Other(
+            "文档已加密或受密码保护，无法解析".to_string(),
+        )),
         Err(err) => Err(AnydocFailure::Other(format!("文档解析失败: {err}"))),
     }
 }
@@ -556,14 +563,20 @@ pub async fn call_external_ocr(
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
         let short: String = text.trim().chars().take(300).collect();
-        return Err(format!("外部 OCR 服务返回 HTTP {}: {short}", status.as_u16()));
+        return Err(format!(
+            "外部 OCR 服务返回 HTTP {}: {short}",
+            status.as_u16()
+        ));
     }
     if let Ok(val) = serde_json::from_str::<Value>(&text) {
         let extracted = val
             .get("markdown")
             .or_else(|| val.get("text"))
             .or_else(|| val.get("content"))
-            .or_else(|| val.get("data").and_then(|d| d.get("markdown").or_else(|| d.get("text"))))
+            .or_else(|| {
+                val.get("data")
+                    .and_then(|d| d.get("markdown").or_else(|| d.get("text")))
+            })
             .and_then(Value::as_str)
             .unwrap_or("");
         if !extracted.trim().is_empty() {
@@ -608,7 +621,10 @@ pub async fn test_external_ocr_connection(url: &str, token: &str) -> Result<(u16
 }
 
 /// 电子表格多 Sheet 提取（供前端 XLSX/XLS/ODS/CSV 在线表格预览，单 Sheet 最多 500 行防卡顿）。
-pub fn extract_spreadsheet_sheets(ext: &str, bytes: &[u8]) -> Result<Vec<SpreadsheetSheet>, String> {
+pub fn extract_spreadsheet_sheets(
+    ext: &str,
+    bytes: &[u8],
+) -> Result<Vec<SpreadsheetSheet>, String> {
     const MAX_PREVIEW_ROWS: usize = 500;
     let ext_lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
     if ext_lower == "csv" {
@@ -750,10 +766,7 @@ fn html_to_markdown(html: &str) -> String {
         .replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&#39;", "'");
-    re_blanks
-        .replace_all(&unescaped, "\n\n")
-        .trim()
-        .to_string()
+    re_blanks.replace_all(&unescaped, "\n\n").trim().to_string()
 }
 
 /// 零依赖读取 PNG / GIF / JPEG / WebP 原始宽高（失败时返回 (0, 0)）。
@@ -779,7 +792,7 @@ pub fn detect_image_dimensions(bytes: &[u8]) -> (i32, i32) {
                 continue;
             }
             let marker = bytes[i + 1];
-            if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
+            if matches!(marker, 0xC0..=0xC2) {
                 let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as i32;
                 let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as i32;
                 return (w, h);

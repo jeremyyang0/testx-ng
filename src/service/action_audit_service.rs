@@ -20,8 +20,8 @@ use crate::command::{
     clean_values, coerce_choice, expand_paths, fill_defaults, format_field_value, get_path,
     get_path_raw, has_path, or_str, parse_bool_string, set_path, unknown_keys, validate_form,
     value_to_string, BatchDiff, BatchFormSpec, BatchItemSpec, Bus, Command, CommandContext,
-    CommandError, FormField, FormSpec, JsonMap, Meta, PlanFormSpec, PlanStepSpec, SummaryItem,
-    TargetInfo, MODE_WRITE, WIDGET_SWITCH,
+    CommandError, CommandResult, FormField, FormSpec, JsonMap, Meta, PlanFormSpec, PlanStepSpec,
+    SummaryItem, TargetInfo, MODE_WRITE, WIDGET_SWITCH,
 };
 use crate::domain;
 use crate::store::{Store, StoreError};
@@ -175,11 +175,7 @@ impl ActionAuditService {
             return Err(CommandError::new(400, "items 与 steps 不能同时传入"));
         }
 
-        let user_id = cctx
-            .user
-            .as_ref()
-            .map(|u| u.id.clone())
-            .unwrap_or_default();
+        let user_id = cctx.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
         let username = cctx.operator_name();
         let now = Utc::now();
         let expires_at = now + ChronoDuration::hours(AUDIT_TTL_HOURS);
@@ -223,9 +219,8 @@ impl ActionAuditService {
                     }))
                     .collect::<Vec<_>>(),
             });
-            let (spec, errors, normalized) = self
-                .build_plan_spec(&draft_state, cctx, true, None)
-                .await?;
+            let (spec, errors, normalized) =
+                self.build_plan_spec(&draft_state, cctx, true, None).await?;
             let previews = previews_from_spec(&spec);
 
             let audit = self
@@ -591,6 +586,117 @@ impl ActionAuditService {
         .await
     }
 
+    /// 面向 `/commands/{id}/execute` 与 `/commands/{id}/submit` 的受审计直执行写路径：
+    /// 始终走完整 `submit_form`（RBAC、未知字段拦截、precheck、默认值补全、表单校验、`check`、`from_form`、`validate`），
+    /// 并落库一条 `command_action_audits` 审计记录，杜绝任何跳过校验或审计的写操作。
+    pub async fn execute_audited_direct(
+        &self,
+        command_id: &str,
+        values: &JsonMap,
+        cctx: &CommandContext,
+        entry_point: &str,
+    ) -> Result<(CommandResult, JsonMap), CommandError> {
+        let cmd = self.bus.require(command_id, cctx).await?;
+        let meta = cmd.meta();
+        let user_id = cctx.user.as_ref().map(|u| u.id.clone()).unwrap_or_default();
+        let username = cctx.operator_name();
+        let title = if !meta.form_title.is_empty() {
+            meta.form_title.clone()
+        } else {
+            meta.label.clone()
+        };
+        let now = Utc::now();
+        let req_data = json!({
+            "command_id": meta.id,
+            "values": values,
+            "source": cctx.source,
+            "entry_point": entry_point,
+        });
+
+        match self.bus.submit_form(&meta.id, values, cctx).await {
+            Ok((res, cleaned)) => {
+                let href = first_href(&res.summary);
+                let outcome = ActionItemOutcome {
+                    index: 0,
+                    id: "item-1".to_string(),
+                    key_label: String::new(),
+                    title: title.clone(),
+                    command_id: meta.id.clone(),
+                    command_label: meta.label.clone(),
+                    ok: true,
+                    status: "success".to_string(),
+                    message: res.message.clone(),
+                    data: res.data.clone(),
+                    field_errors: BTreeMap::new(),
+                    href,
+                };
+                let audit = domain::CommandActionAudit {
+                    id: Uuid::new_v4().to_string(),
+                    user_id,
+                    username,
+                    session_id: cctx.session_id.trim().to_string(),
+                    kind: "single".to_string(),
+                    command_id: meta.id.clone(),
+                    title,
+                    danger: meta.danger,
+                    status: "confirmed".to_string(),
+                    request_data: req_data,
+                    submitted_data: Some(Value::Object(cleaned.clone())),
+                    result_data: Some(json!({
+                        "message": res.message,
+                        "data": res.data,
+                        "summary": res.summary,
+                        "outcomes": [&outcome],
+                    })),
+                    error_message: String::new(),
+                    expires_at: now + ChronoDuration::hours(AUDIT_TTL_HOURS),
+                    created_at: now,
+                    updated_at: now,
+                    confirmed_at: Some(now),
+                };
+                if let Err(err) = self.repo.create_command_action_audit(audit).await {
+                    tracing::error!(
+                        command_id = %meta.id,
+                        entry_point,
+                        error = %err,
+                        "写命令执行后落库审计记录失败"
+                    );
+                }
+                Ok((res, cleaned))
+            }
+            Err(err) => {
+                let audit = domain::CommandActionAudit {
+                    id: Uuid::new_v4().to_string(),
+                    user_id,
+                    username,
+                    session_id: cctx.session_id.trim().to_string(),
+                    kind: "single".to_string(),
+                    command_id: meta.id.clone(),
+                    title,
+                    danger: meta.danger,
+                    status: "failed".to_string(),
+                    request_data: req_data,
+                    submitted_data: Some(Value::Object(values.clone())),
+                    result_data: None,
+                    error_message: err.message.clone(),
+                    expires_at: now + ChronoDuration::hours(AUDIT_TTL_HOURS),
+                    created_at: now,
+                    updated_at: now,
+                    confirmed_at: None,
+                };
+                if let Err(audit_err) = self.repo.create_command_action_audit(audit).await {
+                    tracing::warn!(
+                        command_id = %meta.id,
+                        entry_point,
+                        error = %audit_err,
+                        "写命令失败后落库审计记录失败"
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub async fn confirm(
         &self,
         audit_id: &str,
@@ -637,7 +743,8 @@ impl ActionAuditService {
                 other => CommandError::new(500, other.to_string()),
             })?;
 
-        let exec_cctx = if cctx.session_id.trim().is_empty() && !audit.session_id.trim().is_empty() {
+        let exec_cctx = if cctx.session_id.trim().is_empty() && !audit.session_id.trim().is_empty()
+        {
             let mut copy = cctx.clone();
             copy.session_id = audit.session_id.trim().to_string();
             copy
@@ -986,12 +1093,7 @@ impl ActionAuditService {
                         .submitted_data
                         .as_ref()
                         .and_then(Value::as_object)
-                        .or_else(|| {
-                            audit
-                                .request_data
-                                .get("values")
-                                .and_then(Value::as_object)
-                        })
+                        .or_else(|| audit.request_data.get("values").and_then(Value::as_object))
                         .cloned()
                         .unwrap_or_default()
                 });
@@ -1298,10 +1400,7 @@ impl ActionAuditService {
             let mut original_display = BTreeMap::new();
             for f in &editable_fields {
                 let def_val = f.default.clone().unwrap_or(Value::Null);
-                original_display.insert(
-                    f.key.clone(),
-                    format_field_value(f, f.default.as_ref()),
-                );
+                original_display.insert(f.key.clone(), format_field_value(f, f.default.as_ref()));
                 original_values.insert(f.key.clone(), def_val);
             }
 
@@ -1326,10 +1425,7 @@ impl ActionAuditService {
                 let exp_ov = expand_paths(&raw_ov);
                 let mut ed = extract_present_flat(&exp_ov, &editable_fields);
                 ed.retain(|k, _| !readonly_keys.contains(k.as_str()));
-                let sel = sub
-                    .get("selected")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let sel = sub.get("selected").and_then(Value::as_bool).unwrap_or(true);
                 (ed, sel)
             } else {
                 let mut ed = extract_present_flat(&draft_raw, &editable_fields);
@@ -1437,10 +1533,7 @@ impl ActionAuditService {
             }
 
             let mut diff_keys: Vec<String> = Vec::new();
-            for k in coerced_common_keys
-                .iter()
-                .chain(coerced_overrides.keys())
-            {
+            for k in coerced_common_keys.iter().chain(coerced_overrides.keys()) {
                 if !diff_keys.contains(k) {
                     diff_keys.push(k.clone());
                 }
@@ -1491,7 +1584,10 @@ impl ActionAuditService {
                 .collect();
             return Err(CommandError::new(
                 400,
-                format!("批量预检全部未通过，无法生成操作卡片：{}", reasons.join("；")),
+                format!(
+                    "批量预检全部未通过，无法生成操作卡片：{}",
+                    reasons.join("；")
+                ),
             ));
         }
 
@@ -1525,23 +1621,24 @@ impl ActionAuditService {
                 .collect()
         };
 
-        let batch_mode =
-            if !common_flat_norm.is_empty() || !active_patch_keys.is_empty() || !any_item_has_own_editable
-            {
-                if active_patch_keys.is_empty() && !any_item_has_own_editable {
-                    let req_keys: Vec<String> = editable_sample
-                        .iter()
-                        .filter(|f| f.required)
-                        .map(|f| f.key.clone())
-                        .collect();
-                    if !req_keys.is_empty() {
-                        active_patch_keys = req_keys;
-                    }
+        let batch_mode = if !common_flat_norm.is_empty()
+            || !active_patch_keys.is_empty()
+            || !any_item_has_own_editable
+        {
+            if active_patch_keys.is_empty() && !any_item_has_own_editable {
+                let req_keys: Vec<String> = editable_sample
+                    .iter()
+                    .filter(|f| f.required)
+                    .map(|f| f.key.clone())
+                    .collect();
+                if !req_keys.is_empty() {
+                    active_patch_keys = req_keys;
                 }
-                "uniform".to_string()
-            } else {
-                "per_item".to_string()
-            };
+            }
+            "uniform".to_string()
+        } else {
+            "per_item".to_string()
+        };
 
         let mut editable_keys: Vec<String> = editable_sample
             .iter()
@@ -1846,12 +1943,8 @@ impl ActionAuditService {
             let mut editable_by_key: HashMap<&str, &FormField> = HashMap::new();
             for f in &editable_fields {
                 editable_by_key.insert(f.key.as_str(), f);
-                original_display
-                    .insert(f.key.clone(), format_field_value(f, f.default.as_ref()));
-                original_values.insert(
-                    f.key.clone(),
-                    f.default.clone().unwrap_or(Value::Null),
-                );
+                original_display.insert(f.key.clone(), format_field_value(f, f.default.as_ref()));
+                original_values.insert(f.key.clone(), f.default.clone().unwrap_or(Value::Null));
             }
 
             let mut draft_editable = extract_present_flat(&draft_raw, &editable_fields);
@@ -1887,10 +1980,7 @@ impl ActionAuditService {
                         filtered.insert(k, v);
                     }
                 }
-                let sel = sub
-                    .get("selected")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let sel = sub.get("selected").and_then(Value::as_bool).unwrap_or(true);
                 (filtered, sel)
             } else {
                 let sel = step_entry
@@ -2041,7 +2131,10 @@ impl ActionAuditService {
                 .collect();
             return Err(CommandError::new(
                 400,
-                format!("组合计划预检全部未通过，无法生成操作卡片：{}", reasons.join("；")),
+                format!(
+                    "组合计划预检全部未通过，无法生成操作卡片：{}",
+                    reasons.join("；")
+                ),
             ));
         }
 
@@ -2162,7 +2255,13 @@ impl ActionAuditService {
             require_batchable(&meta)?;
 
             let (spec, errors, _) = self
-                .build_batch_spec(command.as_ref(), &audit.request_data, cctx, false, override_ref)
+                .build_batch_spec(
+                    command.as_ref(),
+                    &audit.request_data,
+                    cctx,
+                    false,
+                    override_ref,
+                )
                 .await?;
             let batch_spec = spec
                 .batch
@@ -2407,10 +2506,7 @@ fn synthesize_override_from_confirm_req(
             .or_else(|| audit.request_data.get("values"))
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let active_patch_keys = audit
-            .request_data
-            .get("active_patch_keys")
-            .cloned();
+        let active_patch_keys = audit.request_data.get("active_patch_keys").cloned();
 
         let items: Vec<Value> = raw_items
             .iter()
@@ -2880,11 +2976,7 @@ mod tests {
             })
         }
 
-        async fn execute(
-            &self,
-            _cctx: &CommandContext,
-            p: &JsonMap,
-        ) -> CmdResult<CommandResult> {
+        async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
             let id = str_val(p, "item_id");
             if self.fail_id.as_deref() == Some(id.as_str()) {
                 return Err(CommandError::new(500, "模拟远端执行失败"));
@@ -2899,7 +2991,9 @@ mod tests {
             }
             entry.note = str_val(p, "note");
             Ok(CommandResult {
-                data: Some(json!({ "id": id, "name": entry.name, "score": entry.score, "note": entry.note })),
+                data: Some(
+                    json!({ "id": id, "name": entry.name, "score": entry.score, "note": entry.note }),
+                ),
                 message: format!("已更新 {}", entry.name),
                 summary: JsonMap::new(),
             })
@@ -2933,11 +3027,7 @@ mod tests {
             ])
         }
 
-        async fn execute(
-            &self,
-            _cctx: &CommandContext,
-            p: &JsonMap,
-        ) -> CmdResult<CommandResult> {
+        async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
             let id = str_val(p, "item_id");
             let tag = str_val(p, "tag");
             self.log.lock().unwrap().push((id.clone(), tag.clone()));
@@ -2969,13 +3059,13 @@ mod tests {
         }
     }
 
-    fn setup_service(
-        fail_id: Option<&str>,
-    ) -> (
+    type FakeServiceFixture = (
         ActionAuditService,
         Arc<Mutex<HashMap<String, FakeItem>>>,
         Arc<Mutex<Vec<(String, String)>>>,
-    ) {
+    );
+
+    fn setup_service(fail_id: Option<&str>) -> FakeServiceFixture {
         let mut db = HashMap::new();
         db.insert(
             "a".into(),
@@ -3052,7 +3142,10 @@ mod tests {
         assert!(batch.items[2].selected);
         assert_eq!(batch.items[0].diffs[0].before, "10");
         assert_eq!(batch.items[0].diffs[0].after, "90");
-        assert!(spec.notices.iter().any(|n| n.contains("保留每个对象各自的原值")));
+        assert!(spec
+            .notices
+            .iter()
+            .any(|n| n.contains("保留每个对象各自的原值")));
 
         // 确认时：对 b 做单行微调 score=95，未改字段 name/note 应各自保留原值！
         let submit_payload: JsonMap = serde_json::from_value(json!({
@@ -3118,9 +3211,15 @@ mod tests {
             .unwrap();
         assert!(!res.ok);
         assert_eq!(res.audit.status, "partial");
-        assert_eq!(res.audit.result_data.as_ref().unwrap()["succeeded_count"], 1);
+        assert_eq!(
+            res.audit.result_data.as_ref().unwrap()["succeeded_count"],
+            1
+        );
         assert_eq!(res.audit.result_data.as_ref().unwrap()["failed_count"], 1);
-        assert_eq!(res.audit.result_data.as_ref().unwrap()["can_retry_failed"], true);
+        assert_eq!(
+            res.audit.result_data.as_ref().unwrap()["can_retry_failed"],
+            true
+        );
         assert_eq!(db.lock().unwrap()["a"].score, 88);
         assert_eq!(db.lock().unwrap()["b"].score, 20);
 
@@ -3176,8 +3275,10 @@ mod tests {
                         },
                         CompositeStepDraft {
                             command_id: "fake.tag".into(),
-                            values: serde_json::from_value(json!({ "item_id": "b", "tag": "smoke" }))
-                                .unwrap(),
+                            values: serde_json::from_value(
+                                json!({ "item_id": "b", "tag": "smoke" }),
+                            )
+                            .unwrap(),
                         },
                     ]),
                     title: Some("更新并打标".into()),

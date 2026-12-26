@@ -6,7 +6,9 @@ use std::sync::RwLock;
 use uuid::Uuid;
 
 use crate::domain::*;
-use crate::store::{AiStore, StoreError, StoreResult};
+use crate::store::{
+    AiStore, SessionMetadataPatch, SessionPromptStartUpdate, StoreError, StoreResult,
+};
 
 #[derive(Default)]
 struct Inner {
@@ -41,7 +43,11 @@ impl AiStore for MemoryAiStore {
     async fn list_models(&self) -> StoreResult<Vec<AiModelRecord>> {
         let g = self.inner.read().unwrap();
         let mut out: Vec<_> = g.models.values().cloned().collect();
-        out.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name)));
+        out.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.cmp(&b.name))
+        });
         Ok(out)
     }
 
@@ -76,7 +82,10 @@ impl AiStore for MemoryAiStore {
             .values()
             .any(|m| m.id != model.id && m.name.eq_ignore_ascii_case(&model.name))
         {
-            return Err(StoreError::Conflict(format!("模型名称已存在: {}", model.name)));
+            return Err(StoreError::Conflict(format!(
+                "模型名称已存在: {}",
+                model.name
+            )));
         }
         if model.is_default {
             for existing in g.models.values_mut() {
@@ -123,7 +132,7 @@ impl AiStore for MemoryAiStore {
             .filter(|p| p.user_id == user_id)
             .cloned()
             .collect();
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         Ok(out)
     }
 
@@ -174,7 +183,7 @@ impl AiStore for MemoryAiStore {
             .filter(|s| s.user_id == user_id && (include_archived || !s.is_archived))
             .cloned()
             .collect();
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         Ok(out)
     }
 
@@ -209,12 +218,173 @@ impl AiStore for MemoryAiStore {
             session.id = Uuid::new_v4().to_string();
         }
         let now = Utc::now();
-        if session.created_at.timestamp() == 0 {
+        if let Some(prev) = g.sessions.get(&session.id) {
+            if prev.last_seq > session.last_seq {
+                session.last_seq = prev.last_seq;
+            }
+            if session.created_at.timestamp() == 0 {
+                session.created_at = prev.created_at;
+            }
+        } else if session.created_at.timestamp() == 0 {
             session.created_at = now;
         }
+        session.target_machine_code = session
+            .target_machine_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        session.target_work_dir = if session.target_machine_code.is_some() {
+            session
+                .target_work_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
         session.updated_at = now;
         g.sessions.insert(session.id.clone(), session.clone());
         Ok(session)
+    }
+
+    async fn patch_session(
+        &self,
+        id: &str,
+        patch: SessionMetadataPatch,
+    ) -> StoreResult<AiSessionRecord> {
+        let mut g = self.inner.write().unwrap();
+        let sess = g.sessions.get_mut(id).ok_or(StoreError::NotFound)?;
+        if let Some(t) = patch.title {
+            if !t.trim().is_empty() {
+                sess.title = t.trim().to_string();
+            }
+        }
+        if let Some(pid) = patch.project_id {
+            sess.project_id = pid;
+        }
+        if let Some(mid) = patch.model_id {
+            sess.model_id = mid;
+        }
+        if let Some(tl) = patch.thinking_level {
+            if !tl.trim().is_empty() {
+                sess.thinking_level = tl;
+            }
+        }
+        if let Some(pm) = patch.permission_mode {
+            if !pm.trim().is_empty() {
+                sess.permission_mode = normalize_permission_mode(&pm);
+            }
+        }
+        if let Some(tmc) = patch.target_machine_code {
+            let next_code = tmc
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if next_code != sess.target_machine_code {
+                sess.target_work_dir = None;
+            }
+            sess.target_machine_code = next_code;
+        }
+        if let Some(twd) = patch.target_work_dir {
+            sess.target_work_dir = if sess.target_machine_code.is_some() {
+                twd.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+        }
+        if sess.target_machine_code.is_none() {
+            sess.target_work_dir = None;
+        }
+        if let Some(ar) = patch.is_archived {
+            sess.is_archived = ar;
+        }
+        sess.updated_at = Utc::now();
+        Ok(sess.clone())
+    }
+
+    async fn set_session_share(
+        &self,
+        id: &str,
+        share_token: Option<String>,
+        shared_at: Option<DateTime<Utc>>,
+    ) -> StoreResult<AiSessionRecord> {
+        let mut g = self.inner.write().unwrap();
+        let sess = g.sessions.get_mut(id).ok_or(StoreError::NotFound)?;
+        sess.share_token = share_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        sess.shared_at = shared_at;
+        sess.updated_at = Utc::now();
+        Ok(sess.clone())
+    }
+
+    async fn apply_prompt_session_update(
+        &self,
+        id: &str,
+        update: SessionPromptStartUpdate,
+    ) -> StoreResult<AiSessionRecord> {
+        let mut g = self.inner.write().unwrap();
+        let sess = g.sessions.get_mut(id).ok_or(StoreError::NotFound)?;
+        if let Some(auto_t) = update
+            .auto_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if sess.title.trim().is_empty() || sess.title == "新对话" {
+                sess.title = auto_t.to_string();
+            }
+        }
+        if sess.message_count == 0 {
+            if let Some(tmc) = update.target_machine_code {
+                let next_code = tmc
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if next_code != sess.target_machine_code {
+                    sess.target_work_dir = None;
+                }
+                sess.target_machine_code = next_code;
+            }
+            if let Some(twd) = update.target_work_dir {
+                sess.target_work_dir = if sess.target_machine_code.is_some() {
+                    twd.as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                };
+            }
+            if sess.target_machine_code.is_none() {
+                sess.target_work_dir = None;
+            }
+        }
+        sess.model_id = update.model_id;
+        sess.thinking_level = update.thinking_level;
+        sess.permission_mode = normalize_permission_mode(&update.permission_mode);
+        sess.message_count += 1;
+        sess.updated_at = Utc::now();
+        Ok(sess.clone())
+    }
+
+    async fn increment_session_message_count(&self, id: &str, delta: i32) -> StoreResult<bool> {
+        let mut g = self.inner.write().unwrap();
+        let Some(sess) = g.sessions.get_mut(id) else {
+            return Ok(false);
+        };
+        sess.message_count = (sess.message_count + delta).max(0);
+        sess.updated_at = Utc::now();
+        Ok(true)
     }
 
     async fn delete_session(&self, id: &str) -> StoreResult<()> {
@@ -254,6 +424,9 @@ impl AiStore for MemoryAiStore {
         mutations: &[Value],
     ) -> StoreResult<i64> {
         let mut g = self.inner.write().unwrap();
+        let Some(prev_last_seq) = g.sessions.get(session_id).map(|s| s.last_seq) else {
+            return Err(StoreError::NotFound);
+        };
         let mut seq = 0i64;
         let mut list = Vec::with_capacity(mutations.len());
         for m in mutations {
@@ -261,17 +434,22 @@ impl AiStore for MemoryAiStore {
             list.push((seq, m.clone()));
         }
         g.mutations.insert(session_id.to_string(), list);
+        let next_last_seq = (prev_last_seq + 1).max(seq);
         if let Some(s) = g.sessions.get_mut(session_id) {
-            s.last_seq = seq;
+            s.last_seq = next_last_seq;
             s.updated_at = Utc::now();
         }
-        Ok(seq)
+        Ok(next_last_seq)
     }
 
     async fn list_global_skills(&self) -> StoreResult<Vec<SkillRecord>> {
         let g = self.inner.read().unwrap();
         let mut out: Vec<_> = g.global_skills.values().cloned().collect();
-        out.sort_by(|a, b| b.is_builtin.cmp(&a.is_builtin).then_with(|| a.slug.cmp(&b.slug)));
+        out.sort_by(|a, b| {
+            b.is_builtin
+                .cmp(&a.is_builtin)
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
         Ok(out)
     }
 
@@ -440,13 +618,14 @@ impl AiStore for MemoryAiStore {
 
     async fn get_user_prefs(&self, user_id: &str) -> StoreResult<UserWorkspacePrefs> {
         let g = self.inner.read().unwrap();
-        Ok(g.user_prefs.get(user_id).cloned().unwrap_or_else(|| {
-            UserWorkspacePrefs {
+        Ok(g.user_prefs
+            .get(user_id)
+            .cloned()
+            .unwrap_or_else(|| UserWorkspacePrefs {
                 user_id: user_id.to_string(),
                 updated_at: Utc::now(),
                 ..Default::default()
-            }
-        }))
+            }))
     }
 
     async fn save_user_prefs(
@@ -496,10 +675,12 @@ impl AiStore for MemoryAiStore {
         let mut out: Vec<_> = g
             .attachments
             .values()
-            .filter(|a| a.user_id == user_id && (session_id.is_empty() || a.session_id == session_id))
+            .filter(|a| {
+                a.user_id == user_id && (session_id.is_empty() || a.session_id == session_id)
+            })
             .cloned()
             .collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         Ok(out)
     }
 
@@ -552,13 +733,10 @@ impl AiStore for MemoryAiStore {
         let mut matched: Vec<UsageLedgerEntry> = g
             .usage
             .iter()
-            .filter(|e| {
-                e.created_at >= cutoff
-                    && user_id.map(|u| e.user_id == u).unwrap_or(true)
-            })
+            .filter(|e| e.created_at >= cutoff && user_id.map(|u| e.user_id == u).unwrap_or(true))
             .cloned()
             .collect();
-        matched.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        matched.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         let mut out = UsageSummaryResponse::default();
         for e in &matched {
             out.total_requests += 1;

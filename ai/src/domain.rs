@@ -205,6 +205,10 @@ pub struct AiSessionRecord {
     pub thinking_level: String,
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_machine_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_work_dir: Option<String>,
     pub parent_session_id: Option<String>,
     pub is_archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

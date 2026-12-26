@@ -29,6 +29,7 @@ export type ToolSummary = {
   removed?: number
   note?: string
   warn?: boolean
+  machineCode?: string
 }
 
 type Args = Record<string, unknown>
@@ -67,6 +68,10 @@ const MACHINE_COMMAND_SUMMARY: Record<string, { icon: ToolIcon; verb: string }> 
   'machine.diagnostic_acquire': { icon: 'bash', verb: '获取并锁定排障测试机' },
   'machine.diagnostic_release': { icon: 'bash', verb: '释放排障测试机' },
   'machine.diagnostic_status': { icon: 'read', verb: '查询排障机状态' },
+  'machine.power_on': { icon: 'bash', verb: '唤醒/开启测试机' },
+  'machine.power_off': { icon: 'bash', verb: '关闭测试机电源' },
+  'machine.reboot': { icon: 'bash', verb: '重启测试机' },
+  'machine.get': { icon: 'read', verb: '查看测试机详情' },
 }
 
 export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSummary {
@@ -136,12 +141,14 @@ export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSumm
           verb: meta.verb,
           ...(target ? { target, full, code: Boolean(cmd || pattern || input || signal) } : {}),
           ...(machine && target !== machine ? { note: machine } : {}),
+          ...(machine ? { machineCode: machine } : {}),
         }
       }
       return {
         icon: 'invoke',
         verb: cid ? '调用平台能力' : '执行平台操作',
         ...(cid ? { target: cid, code: true } : {}),
+        ...(machine ? { machineCode: machine } : {}),
       }
     }
     case 'analytics_meta':
@@ -230,6 +237,27 @@ export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSumm
         verb: '派遣子 Agent',
         ...(target ? { target, full: task || role } : {}),
         ...(mode === 'full' ? { note: '全权限' } : mode === 'readonly' ? { note: '只读' } : {}),
+      }
+    }
+    case 'send_message': {
+      const recipient = str('recipient')
+      const title = str('title')
+      const message = str('message')
+      const toParent = !recipient || recipient.toLowerCase() === 'parent'
+      if (toParent) {
+        const target = title ? oneLine(title) : message ? oneLine(message) : undefined
+        return {
+          icon: 'agent',
+          verb: '汇报主 Agent',
+          ...(target ? { target, full: title || message } : {}),
+        }
+      }
+      return {
+        icon: 'agent',
+        verb: '向子 Agent 发送指令',
+        target: recipient,
+        full: message ? `${recipient}: ${message}` : recipient,
+        code: true,
       }
     }
     default: {

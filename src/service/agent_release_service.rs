@@ -38,11 +38,7 @@ pub struct AgentReleaseService {
 }
 
 impl AgentReleaseService {
-    pub fn new(
-        repo: Arc<dyn Store>,
-        storage_dir: impl AsRef<Path>,
-        public_base_url: &str,
-    ) -> Self {
+    pub fn new(repo: Arc<dyn Store>, storage_dir: impl AsRef<Path>, public_base_url: &str) -> Self {
         Self {
             repo,
             storage_dir: storage_dir.as_ref().to_path_buf(),
@@ -63,8 +59,8 @@ impl AgentReleaseService {
     }
 
     pub async fn get_release(&self, raw_version: &str) -> ServiceResult<domain::AgentRelease> {
-        let ver = domain::normalize_agent_version(raw_version)
-            .map_err(ServiceError::InvalidInput)?;
+        let ver =
+            domain::normalize_agent_version(raw_version).map_err(ServiceError::InvalidInput)?;
         Ok(self.repo.get_agent_release(&ver).await?)
     }
 
@@ -73,8 +69,8 @@ impl AgentReleaseService {
         &self,
         input: UploadArtifactInput,
     ) -> ServiceResult<(domain::AgentRelease, domain::AgentReleaseArtifact)> {
-        let version = domain::normalize_agent_version(&input.version)
-            .map_err(ServiceError::InvalidInput)?;
+        let version =
+            domain::normalize_agent_version(&input.version).map_err(ServiceError::InvalidInput)?;
         let os = domain::normalize_release_os(&input.os).map_err(ServiceError::InvalidInput)?;
         let arch =
             domain::normalize_release_arch(&input.arch).map_err(ServiceError::InvalidInput)?;
@@ -183,16 +179,19 @@ impl AgentReleaseService {
         raw_version: &str,
         notes: &str,
     ) -> ServiceResult<domain::AgentRelease> {
-        let ver = domain::normalize_agent_version(raw_version)
-            .map_err(ServiceError::InvalidInput)?;
+        let ver =
+            domain::normalize_agent_version(raw_version).map_err(ServiceError::InvalidInput)?;
         let mut existing = self.repo.get_agent_release(&ver).await?;
         existing.notes = notes.trim().to_string();
         Ok(self.repo.upsert_agent_release(existing).await?)
     }
 
-    pub async fn set_active_release(&self, raw_version: &str) -> ServiceResult<domain::AgentRelease> {
-        let ver = domain::normalize_agent_version(raw_version)
-            .map_err(ServiceError::InvalidInput)?;
+    pub async fn set_active_release(
+        &self,
+        raw_version: &str,
+    ) -> ServiceResult<domain::AgentRelease> {
+        let ver =
+            domain::normalize_agent_version(raw_version).map_err(ServiceError::InvalidInput)?;
         let existing = self.repo.get_agent_release(&ver).await?;
         if existing.artifacts.is_empty() {
             return Err(ServiceError::InvalidInput(
@@ -203,8 +202,8 @@ impl AgentReleaseService {
     }
 
     pub async fn delete_release(&self, raw_version: &str) -> ServiceResult<()> {
-        let ver = domain::normalize_agent_version(raw_version)
-            .map_err(ServiceError::InvalidInput)?;
+        let ver =
+            domain::normalize_agent_version(raw_version).map_err(ServiceError::InvalidInput)?;
         let existing = self.repo.get_agent_release(&ver).await?;
         if existing.is_active {
             let all = self.repo.list_agent_releases().await?;
@@ -230,8 +229,8 @@ impl AgentReleaseService {
         raw_os: &str,
         raw_arch: &str,
     ) -> ServiceResult<()> {
-        let ver = domain::normalize_agent_version(raw_version)
-            .map_err(ServiceError::InvalidInput)?;
+        let ver =
+            domain::normalize_agent_version(raw_version).map_err(ServiceError::InvalidInput)?;
         let os = domain::normalize_release_os(raw_os).map_err(ServiceError::InvalidInput)?;
         let arch = match raw_arch.trim().to_ascii_lowercase().as_str() {
             "amd64" | "x86_64" | "x64" => "amd64",
@@ -264,15 +263,12 @@ impl AgentReleaseService {
         raw_arch: &str,
     ) -> ServiceResult<ResolvedDownload> {
         let os = domain::normalize_release_os(raw_os).map_err(ServiceError::InvalidInput)?;
-        let arch =
-            domain::normalize_release_arch(raw_arch).map_err(ServiceError::InvalidInput)?;
+        let arch = domain::normalize_release_arch(raw_arch).map_err(ServiceError::InvalidInput)?;
 
         let version = if version_or_latest.trim().eq_ignore_ascii_case("latest") {
-            let active = self
-                .repo
-                .get_active_agent_release()
-                .await?
-                .ok_or_else(|| ServiceError::NotFound("平台尚未配置任何推荐 Agent 版本".to_string()))?;
+            let active = self.repo.get_active_agent_release().await?.ok_or_else(|| {
+                ServiceError::NotFound("平台尚未配置任何推荐 Agent 版本".to_string())
+            })?;
             active.version
         } else {
             domain::normalize_agent_version(version_or_latest)
@@ -283,10 +279,11 @@ impl AgentReleaseService {
             .repo
             .get_agent_release_artifact(&version, os, arch)
             .await
-            .map_err(|_| {
-                ServiceError::NotFound(format!(
+            .map_err(|e| match e {
+                crate::store::StoreError::NotFound => ServiceError::NotFound(format!(
                     "版本 v{version} 尚未上传 {os}/{arch} 平台的安装包"
-                ))
+                )),
+                other => ServiceError::from(other),
             })?;
 
         let file_path = self.resolve_safe_storage_path(&artifact.storage_rel_path)?;
@@ -297,7 +294,10 @@ impl AgentReleaseService {
             )));
         }
 
-        let _ = self.repo.increment_agent_release_download(&artifact.id).await;
+        let _ = self
+            .repo
+            .increment_agent_release_download(&artifact.id)
+            .await;
         Ok(ResolvedDownload {
             artifact,
             file_path,
@@ -310,14 +310,13 @@ impl AgentReleaseService {
         machine: &domain::Machine,
         requested_version: Option<&str>,
     ) -> ServiceResult<(String, domain::AgentReleaseArtifact)> {
-        let os = domain::normalize_machine_os(&machine.os_type, &machine.os_raw).ok_or_else(
-            || {
+        let os =
+            domain::normalize_machine_os(&machine.os_type, &machine.os_raw).ok_or_else(|| {
                 ServiceError::InvalidInput(format!(
                     "无法识别测试机操作系统（os_type={}, os_raw={}），当前仅支持 windows 与 linux",
                     machine.os_type, machine.os_raw
                 ))
-            },
-        )?;
+            })?;
         let raw_arch = domain::normalize_machine_arch(&machine.arch).ok_or_else(|| {
             ServiceError::InvalidInput(format!(
                 "无法识别测试机 CPU 架构（arch={}），当前仅支持 amd64",
@@ -328,24 +327,16 @@ impl AgentReleaseService {
 
         let version = match requested_version.map(str::trim).filter(|s| !s.is_empty()) {
             Some(v) if v.eq_ignore_ascii_case("latest") => {
-                let active = self
-                    .repo
-                    .get_active_agent_release()
-                    .await?
-                    .ok_or_else(|| {
-                        ServiceError::NotFound("平台尚未设置当前推荐 Agent 版本".to_string())
-                    })?;
+                let active = self.repo.get_active_agent_release().await?.ok_or_else(|| {
+                    ServiceError::NotFound("平台尚未设置当前推荐 Agent 版本".to_string())
+                })?;
                 active.version
             }
             Some(v) => domain::normalize_agent_version(v).map_err(ServiceError::InvalidInput)?,
             None => {
-                let active = self
-                    .repo
-                    .get_active_agent_release()
-                    .await?
-                    .ok_or_else(|| {
-                        ServiceError::NotFound("平台尚未设置当前推荐 Agent 版本".to_string())
-                    })?;
+                let active = self.repo.get_active_agent_release().await?.ok_or_else(|| {
+                    ServiceError::NotFound("平台尚未设置当前推荐 Agent 版本".to_string())
+                })?;
                 active.version
             }
         };
@@ -354,10 +345,11 @@ impl AgentReleaseService {
             .repo
             .get_agent_release_artifact(&version, os, arch)
             .await
-            .map_err(|_| {
-                ServiceError::NotFound(format!(
+            .map_err(|e| match e {
+                crate::store::StoreError::NotFound => ServiceError::NotFound(format!(
                     "托管版本 v{version} 缺少 {os}/{arch} 安装包，请先在「Agent 版本」上传"
-                ))
+                )),
+                other => ServiceError::from(other),
             })?;
 
         let file_path = self.resolve_safe_storage_path(&artifact.storage_rel_path)?;
@@ -517,7 +509,10 @@ mod tests {
         assert_eq!(art_win.filename, "pzagent-1.0.1-windows-amd64.exe");
         assert_eq!(art_win.sha256.len(), 64);
 
-        let dl = svc.resolve_download("latest", "windows", "amd64").await.unwrap();
+        let dl = svc
+            .resolve_download("latest", "windows", "amd64")
+            .await
+            .unwrap();
         assert_eq!(dl.artifact.sha256, art_win.sha256);
         assert!(dl.file_path.is_file());
 

@@ -52,6 +52,8 @@ export const aiApi = {
     model_id?: string
     thinking_level?: string
     permission_mode?: string
+    target_machine_code?: string
+    target_work_dir?: string
   }) =>
     request<AiSessionRecord>('/api/v1/ai/workspace/sessions', {
       method: 'POST',
@@ -67,6 +69,8 @@ export const aiApi = {
       model_id?: string
       thinking_level?: string
       permission_mode?: string
+      target_machine_code?: string
+      target_work_dir?: string
       is_archived?: boolean
     },
   ) =>
@@ -89,6 +93,8 @@ export const aiApi = {
       model_id?: string
       thinking_level?: string
       permission_mode?: string
+      target_machine_code?: string
+      target_work_dir?: string
     },
   ) =>
     request<{ accepted: boolean; run_id: string }>(
@@ -308,59 +314,134 @@ export const aiApi = {
     request<UsageSummary>(`/api/v1/ai/admin/usage?days=${days}&limit=${limit}`),
 }
 
+export interface SubscribeSessionEventsOptions {
+  /** 每次成功建立 SSE 连接时触发（isReconnect=true 表示断线重连后的恢复连接）。 */
+  onOpen?: (isReconnect: boolean) => void
+  /** 鉴权失效或会话不存在（401/403/404）等不可恢复错误时触发，停止重连。 */
+  onFatalError?: (status: number, err: Error) => void
+  /** 服务端长时间无任何字节/心跳（半开 TCP 断流）的检测超时毫秒数，默认 45s。 */
+  inactivityTimeoutMs?: number
+}
+
 /**
- * 基于 fetch ReadableStream 的会话 SSE 订阅器（支持 Bearer Header 与断线 after_seq 追帧）。
+ * 基于 fetch ReadableStream 的会话 SSE 订阅器：
+ * - 支持 Bearer Header 与断线 after_seq 追帧；
+ * - 处理正常 EOF（代理超时/服务端重启断开）与半开连接（45s 心跳看门狗）；
+ * - 指数退避 + 抖动重连，遇到 401/403/404 立即停止重试；
+ * - 兼容 CRLF 分隔，并在收到 session_state(resync_required) 时自动重置 seq 游标。
  */
 export function subscribeSessionEvents(
   sessionId: string,
   afterSeq: number,
   onEvent: (event: string, data: unknown, seq: number) => void,
   onError?: (err: unknown) => void,
+  options?: SubscribeSessionEventsOptions,
 ): () => void {
-  const ctrl = new AbortController()
   let lastSeq = afterSeq
   let closed = false
+  let attempt = 0
+  let hasConnectedOnce = false
+  let activeCtrl: AbortController | null = null
+  let retryTimer: number | null = null
+  let watchdogTimer: number | null = null
+  const inactivityTimeoutMs = options?.inactivityTimeoutMs ?? 45_000
+
+  const clearTimers = () => {
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer)
+      retryTimer = null
+    }
+    if (watchdogTimer !== null) {
+      window.clearTimeout(watchdogTimer)
+      watchdogTimer = null
+    }
+  }
+
+  const scheduleReconnect = () => {
+    if (closed) return
+    clearTimers()
+    const baseDelay = Math.min(15_000, 1000 * 2 ** Math.min(attempt, 4))
+    const jitter = Math.floor(Math.random() * 400)
+    attempt += 1
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null
+      if (!closed) void connect()
+    }, baseDelay + jitter)
+  }
 
   const connect = async () => {
+    if (closed) return
+    clearTimers()
+    const connCtrl = new AbortController()
+    activeCtrl = connCtrl
+
+    const armWatchdog = () => {
+      if (watchdogTimer !== null) window.clearTimeout(watchdogTimer)
+      watchdogTimer = window.setTimeout(() => {
+        watchdogTimer = null
+        if (!closed && !connCtrl.signal.aborted) {
+          connCtrl.abort(new Error('SSE heartbeat timeout'))
+        }
+      }, inactivityTimeoutMs)
+    }
+
     const token = getAuthToken()
     const headers: Record<string, string> = { Accept: 'text/event-stream' }
     if (token) headers.Authorization = `Bearer ${token}`
     if (lastSeq > 0) headers['Last-Event-ID'] = String(lastSeq)
 
     try {
+      armWatchdog()
       const resp = await fetch(
         `/api/v1/ai/workspace/sessions/${encodeURIComponent(sessionId)}/events?after_seq=${lastSeq}`,
-        { headers, signal: ctrl.signal },
+        { headers, signal: connCtrl.signal },
       )
       if (!resp.ok || !resp.body) {
-        throw new Error(`SSE HTTP ${resp.status}`)
+        const httpErr = new Error(`SSE HTTP ${resp.status}`)
+        if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
+          closed = true
+          clearTimers()
+          options?.onFatalError?.(resp.status, httpErr)
+          onError?.(httpErr)
+          return
+        }
+        throw httpErr
       }
+
+      const isReconnect = hasConnectedOnce
+      hasConnectedOnce = true
+      attempt = 0
+      options?.onOpen?.(isReconnect)
+
       const reader = resp.body.getReader()
       const decoder = new TextDecoder()
       let buf = ''
 
       while (!closed) {
+        armWatchdog()
         const { value, done } = await reader.read()
         if (done) break
         buf += decoder.decode(value, { stream: true })
-        const frames = buf.split('\n\n')
+        const frames = buf.split(/\r?\n\r?\n/)
         buf = frames.pop() || ''
         for (const frame of frames) {
           let evName = 'message'
           let evId = lastSeq
+          let hasId = false
           const dataLines: string[] = []
-          for (const rawLine of frame.split('\n')) {
-            const line = rawLine.replace(/\r$/, '')
-            if (line.startsWith('event:')) evName = line.slice(6).trim()
-            else if (line.startsWith('id:')) {
-              const parsed = Number(line.slice(3).trim())
-              if (Number.isFinite(parsed) && parsed > 0) evId = parsed
-            } else if (line.startsWith('data:')) {
-              dataLines.push(line.slice(5).trimStart())
+          for (const rawLine of frame.split(/\r?\n/)) {
+            if (rawLine.startsWith('event:')) evName = rawLine.slice(6).trim()
+            else if (rawLine.startsWith('id:')) {
+              const parsed = Number(rawLine.slice(3).trim())
+              if (Number.isFinite(parsed) && parsed > 0) {
+                evId = parsed
+                hasId = true
+              }
+            } else if (rawLine.startsWith('data:')) {
+              dataLines.push(rawLine.slice(5).trimStart())
             }
           }
           if (dataLines.length === 0) continue
-          lastSeq = Math.max(lastSeq, evId)
           const rawData = dataLines.join('\n')
           let parsed: unknown = rawData
           try {
@@ -368,15 +449,38 @@ export function subscribeSessionEvents(
           } catch {
             // keep raw text
           }
-          onEvent(evName, parsed, evId)
+          if (evName === 'session_state' && parsed && typeof parsed === 'object') {
+            const st = parsed as { current_seq?: unknown; resync_required?: unknown }
+            if (typeof st.current_seq === 'number' && Number.isFinite(st.current_seq)) {
+              if (st.resync_required || st.current_seq < lastSeq) {
+                lastSeq = st.current_seq
+              } else {
+                lastSeq = Math.max(lastSeq, st.current_seq)
+              }
+            }
+          } else if (hasId) {
+            lastSeq = Math.max(lastSeq, evId)
+          }
+          onEvent(evName, parsed, hasId ? evId : lastSeq)
         }
       }
+
+      // 服务端重启或反代空闲断开触发的干净 EOF 也必须重连，避免界面永久停留在"运行中"
+      if (!closed) {
+        scheduleReconnect()
+      }
     } catch (err) {
-      if (!closed && !ctrl.signal.aborted) {
+      if (!closed) {
         onError?.(err)
-        window.setTimeout(() => {
-          if (!closed) void connect()
-        }, 2500)
+        scheduleReconnect()
+      }
+    } finally {
+      if (watchdogTimer !== null) {
+        window.clearTimeout(watchdogTimer)
+        watchdogTimer = null
+      }
+      if (activeCtrl === connCtrl) {
+        activeCtrl = null
       }
     }
   }
@@ -384,7 +488,9 @@ export function subscribeSessionEvents(
   void connect()
   return () => {
     closed = true
-    ctrl.abort()
+    clearTimers()
+    activeCtrl?.abort()
+    activeCtrl = null
   }
 }
 

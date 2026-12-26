@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::domain;
 use crate::service::bridge_service::clone_clean_string_map;
 use crate::service::{BridgeService, CreateTaskInput, ServiceError, ServiceResult};
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 
 fn cron5_parser() -> &'static CronParser {
     static PARSER: OnceLock<CronParser> = OnceLock::new();
@@ -187,11 +187,8 @@ impl TemplateService {
             if !tpl.cron_enabled {
                 continue;
             }
-            let stype = normalize_schedule_type(
-                &tpl.schedule_type,
-                &tpl.cron_expr,
-                tpl.interval_minutes,
-            );
+            let stype =
+                normalize_schedule_type(&tpl.schedule_type, &tpl.cron_expr, tpl.interval_minutes);
             if stype == "none" {
                 continue;
             }
@@ -280,7 +277,13 @@ impl TemplateService {
             ));
         }
         if let Err(err) = self.repo.get_project(&tpl.project_id).await {
-            return Err(ServiceError::InvalidInput(format!("所属项目不存在: {err}")));
+            return match err {
+                StoreError::NotFound => Err(ServiceError::InvalidInput(format!(
+                    "所属项目不存在: {}",
+                    tpl.project_id
+                ))),
+                other => Err(ServiceError::from(other)),
+            };
         }
         if tpl.parallelism <= 0 {
             tpl.parallelism = 1;
@@ -356,9 +359,7 @@ fn parse_cron5(expr: &str) -> Result<Cron, String> {
     if trimmed.split_whitespace().count() != 5 {
         return Err("必须为 5 段空格分隔表达式（分 时 日 月 周）".to_string());
     }
-    cron5_parser()
-        .parse(trimmed)
-        .map_err(|e| e.to_string())
+    cron5_parser().parse(trimmed).map_err(|e| e.to_string())
 }
 
 fn truncate_to_minute<Tz: TimeZone>(t: DateTime<Tz>) -> DateTime<Tz> {

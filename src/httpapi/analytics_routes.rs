@@ -11,9 +11,7 @@ use crate::httpapi::commands::web_command_context;
 use crate::httpapi::{
     default_days_14, struct_to_payload, ApiError, ApiJson, ApiResult, AppState, CurrentUser,
 };
-use crate::service::{
-    SemanticMetaResponse, SemanticQueryRequest, SemanticQueryResponse,
-};
+use crate::service::{SemanticMetaResponse, SemanticQueryRequest, SemanticQueryResponse};
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct FailureAnalysisPutRequest {
@@ -227,7 +225,10 @@ async fn run_semantic_analytics_query(
 
 pub fn openapi_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
-        .routes(routes!(get_task_failure_analysis, upsert_task_failure_analysis))
+        .routes(routes!(
+            get_task_failure_analysis,
+            upsert_task_failure_analysis
+        ))
         .routes(routes!(list_failure_analyses))
         .routes(routes!(get_analytics_overview))
         .routes(routes!(get_workbench_timeline))

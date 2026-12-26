@@ -188,6 +188,7 @@ fn canonical_query_string(raw_query: Option<&str>) -> String {
 }
 
 /// 构造深信服 SCP EC2 AWS4-HMAC-SHA256 认证请求头（严禁将 host 纳入签名头）。
+#[allow(clippy::too_many_arguments)]
 pub fn build_ec2_auth_headers(
     method: &str,
     raw_url: &str,
@@ -206,7 +207,11 @@ pub fn build_ec2_auth_headers(
         .as_ref()
         .map(|u| {
             let p = u.path();
-            if p.is_empty() { "/" } else { p }
+            if p.is_empty() {
+                "/"
+            } else {
+                p
+            }
         })
         .unwrap_or("/");
     let canonical_qs = if profile.include_query_string {
@@ -272,7 +277,10 @@ pub fn build_ec2_auth_headers(
     );
     let req_hash = hex::encode(Sha256::digest(canon_req.as_bytes()));
 
-    let cred_scope = format!("{}/{}/{}/aws4_request", date_stamp, profile.region, profile.service);
+    let cred_scope = format!(
+        "{}/{}/{}/aws4_request",
+        date_stamp, profile.region, profile.service
+    );
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{}\n{}\n{}",
         amz_date, cred_scope, req_hash
@@ -316,7 +324,12 @@ pub struct SangforSCPProvider {
 
 impl SangforSCPProvider {
     pub fn new(cfg: ClusterConfig) -> ProviderResult<Self> {
-        let base = cfg.cluster.base_url.trim().trim_end_matches('/').to_string();
+        let base = cfg
+            .cluster
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
         if base.is_empty() {
             return Err(ProviderError::new(
                 ErrorKind::Permanent,
@@ -677,10 +690,7 @@ impl SangforSCPProvider {
             expires_at: Instant::now() + Duration::from_secs(23 * 3600),
             legacy_cookie,
         };
-        scp_tokens_cache()
-            .write()
-            .unwrap()
-            .insert(key, tok.clone());
+        scp_tokens_cache().write().unwrap().insert(key, tok.clone());
         Ok(tok)
     }
 
@@ -777,11 +787,7 @@ impl SangforSCPProvider {
             return Ok(parsed);
         }
         Err(last_auth_err.unwrap_or_else(|| {
-            ProviderError::with_status(
-                ErrorKind::Auth,
-                401,
-                "深信服 SCP EC2 AK/SK 签名认证失败",
-            )
+            ProviderError::with_status(ErrorKind::Auth, 401, "深信服 SCP EC2 AK/SK 签名认证失败")
         }))
     }
 
@@ -981,7 +987,8 @@ impl SangforSCPProvider {
         params.insert("type".into(), "hci".into());
         if let Ok(rows) = self.fetch_all_pages("/janus/20180725/azs", &params).await {
             if let Some(first) = rows.first() {
-                let id = first_non_empty(&[&val_str(first.get("id")), &val_str(first.get("az_id"))]);
+                let id =
+                    first_non_empty(&[&val_str(first.get("id")), &val_str(first.get("az_id"))]);
                 if !id.is_empty() {
                     scp_az_cache()
                         .write()
@@ -1184,7 +1191,10 @@ impl SangforSCPProvider {
             format!("/janus/20240725/servers/{enc}"),
             format!("/janus/20180725/servers/{enc}"),
         ] {
-            match self.request(Method::GET, &ep, &BTreeMap::new(), None, "").await {
+            match self
+                .request(Method::GET, &ep, &BTreeMap::new(), None, "")
+                .await
+            {
                 Ok(data) => {
                     if let Some(obj) = data.as_object() {
                         if let Some(srv) = obj.get("server").and_then(|v| v.as_object()) {
@@ -1506,7 +1516,9 @@ impl Provider for SangforSCPProvider {
                 let mem = h.get("memory").and_then(|v| v.as_object());
                 let reserves = h.get("reserves").and_then(|v| v.as_object());
 
-                let sockets = cpu.map(|c| val_i32(c.get("socket_count")).max(0)).unwrap_or(0);
+                let sockets = cpu
+                    .map(|c| val_i32(c.get("socket_count")).max(0))
+                    .unwrap_or(0);
                 let cores_per_socket = cpu
                     .map(|c| val_i32(c.get("cores_per_socket")).max(0))
                     .unwrap_or(0);
@@ -1535,7 +1547,8 @@ impl Provider for SangforSCPProvider {
                     phys_cores
                 };
 
-                let alloc_ratio = normalize_overcommit_ratio(cpu.and_then(|c| c.get("allocation_ratio")));
+                let alloc_ratio =
+                    normalize_overcommit_ratio(cpu.and_then(|c| c.get("allocation_ratio")));
                 let alloc_max = cpu
                     .map(|c| val_f64(c.get("allocation_max")).max(0.0))
                     .filter(|v| *v > 0.0)
@@ -1562,8 +1575,11 @@ impl Provider for SangforSCPProvider {
                     host_alloc_max_count += 1;
                     host_alloc_max_with_fallback += alloc_max;
                 } else {
-                    host_alloc_max_with_fallback +=
-                        (if logical_cores > 0 { logical_cores } else { phys_cores }) as f64;
+                    host_alloc_max_with_fallback += (if logical_cores > 0 {
+                        logical_cores
+                    } else {
+                        phys_cores
+                    }) as f64;
                 }
 
                 if let Some(c) = cpu {
@@ -1642,14 +1658,12 @@ impl Provider for SangforSCPProvider {
             if mhz_total > 0.0 {
                 cpu_usage_pct = Some(((mhz_used / mhz_total * 100.0) * 100.0).round() / 100.0);
             } else if flat_cpu_n > 0 {
-                cpu_usage_pct =
-                    Some(((flat_cpu_sum / flat_cpu_n as f64) * 100.0).round() / 100.0);
+                cpu_usage_pct = Some(((flat_cpu_sum / flat_cpu_n as f64) * 100.0).round() / 100.0);
             }
             if mem_total > 0.0 && mem_used > 0.0 {
                 mem_usage_pct = Some(((mem_used / mem_total * 100.0) * 100.0).round() / 100.0);
             } else if flat_mem_n > 0 {
-                mem_usage_pct =
-                    Some(((flat_mem_sum / flat_mem_n as f64) * 100.0).round() / 100.0);
+                mem_usage_pct = Some(((flat_mem_sum / flat_mem_n as f64) * 100.0).round() / 100.0);
             }
         }
 
@@ -1696,10 +1710,8 @@ impl Provider for SangforSCPProvider {
                 } else if matches!(rname.as_str(), "memory" | "内存" | "pool_memory")
                     || rkey == "pool_memory"
                 {
-                    let t_mem = first_positive(&[
-                        val_i32(item.get("limit")),
-                        val_i32(item.get("total")),
-                    ]);
+                    let t_mem =
+                        first_positive(&[val_i32(item.get("limit")), val_i32(item.get("total"))]);
                     let raw_tot = val_i32(item.get("total"));
                     let eff_mem = if raw_tot > 0 { raw_tot } else { t_mem };
                     if eff_mem > 0 {
@@ -1736,7 +1748,13 @@ impl Provider for SangforSCPProvider {
             for (idx, ov_params) in attempts.iter().enumerate() {
                 let params_ref = ov_params.clone().unwrap_or_default();
                 match self
-                    .request(Method::GET, "/janus/20180725/overview", &params_ref, None, "")
+                    .request(
+                        Method::GET,
+                        "/janus/20180725/overview",
+                        &params_ref,
+                        None,
+                        "",
+                    )
                     .await
                 {
                     Ok(data)
@@ -1860,12 +1878,16 @@ impl Provider for SangforSCPProvider {
                             }
                         }
                         if total_mem_mb == 0 {
-                            if let Some(t) = c_mem.map(|m| val_i32(m.get("total_mb"))).filter(|v| *v > 0) {
+                            if let Some(t) =
+                                c_mem.map(|m| val_i32(m.get("total_mb"))).filter(|v| *v > 0)
+                            {
                                 total_mem_mb = t;
                             }
                         }
                         if used_mem_mb == 0 {
-                            if let Some(u) = c_mem.map(|m| val_i32(m.get("used_mb"))).filter(|v| *v > 0) {
+                            if let Some(u) =
+                                c_mem.map(|m| val_i32(m.get("used_mb"))).filter(|v| *v > 0)
+                            {
                                 used_mem_mb = u;
                             }
                         }
@@ -1893,7 +1915,10 @@ impl Provider for SangforSCPProvider {
         }
 
         // 2d. 确定当前平台实际开机运行中云主机占用的总 vCPU（已在步骤 1 并发拉取，仅当负载高但 power_state=on 为空时补查全量）
-        if servers_ok && running_servers.is_empty() && cpu_usage_pct.map(|p| p >= 5.0).unwrap_or(false) {
+        if servers_ok
+            && running_servers.is_empty()
+            && cpu_usage_pct.map(|p| p >= 5.0).unwrap_or(false)
+        {
             let retry = self
                 .fetch_running_cluster_servers(&az_id, cpu_usage_pct)
                 .await?;
@@ -2028,7 +2053,11 @@ impl Provider for SangforSCPProvider {
             host_mem_allocation_max_total.round() as i32
         } else {
             let m = az_mem_total_mb.max(overview_mem_total_mb);
-            if m > 0 { m } else { total_mem_mb }
+            if m > 0 {
+                m
+            } else {
+                total_mem_mb
+            }
         };
 
         let available_vcpu = if total_vcpu > 0 {
@@ -2037,9 +2066,8 @@ impl Provider for SangforSCPProvider {
             0
         };
         let realtime_available_vcpu = if total_vcpu > 0 {
-            cpu_usage_pct.map(|pct| {
-                ((total_vcpu as f64) * (1.0 - pct / 100.0).max(0.0)).round() as i32
-            })
+            cpu_usage_pct
+                .map(|pct| ((total_vcpu as f64) * (1.0 - pct / 100.0).max(0.0)).round() as i32)
         } else {
             None
         };
@@ -2279,15 +2307,13 @@ impl Provider for SangforSCPProvider {
             .as_object()
             .and_then(|m| m.get("server").and_then(|v| v.as_object()).or(Some(m)))?;
         let raw_status = val_str(obj.get("status"));
-        if is_deleted_vm_status(&raw_status)
-            || is_truthy_val(obj.get("is_deleted"))
-            || is_truthy_val(obj.get("deleted"))
-            || is_truthy_val(obj.get("in_recycle"))
-            || is_truthy_val(obj.get("recycle"))
-        {
-            return Some(true);
-        }
-        Some(false)
+        Some(
+            is_deleted_vm_status(&raw_status)
+                || is_truthy_val(obj.get("is_deleted"))
+                || is_truthy_val(obj.get("deleted"))
+                || is_truthy_val(obj.get("in_recycle"))
+                || is_truthy_val(obj.get("recycle")),
+        )
     }
 
     async fn power_on(&self, vm_id: &str, request_id: &str) -> ProviderResult<PowerActionResult> {
@@ -2403,11 +2429,9 @@ impl Provider for SangforSCPProvider {
         let Some(dm) = data.as_object() else {
             return Ok(None);
         };
-        let raw_status = first_non_empty(&[
-            &val_str(dm.get("status")),
-            &val_str(dm.get("task_status")),
-        ])
-        .to_ascii_lowercase();
+        let raw_status =
+            first_non_empty(&[&val_str(dm.get("status")), &val_str(dm.get("task_status"))])
+                .to_ascii_lowercase();
         let norm = match raw_status.as_str() {
             "finish" | "finished" | "success" | "succeeded" | "done" | "ok" => "succeeded",
             "failure" | "canceled" | "cancelled" | "fail" | "failed" | "error" | "timeout" => {
@@ -2428,10 +2452,8 @@ impl Provider for SangforSCPProvider {
                 .unwrap_or_default(),
             &val_str(dm.get("object_id")),
         ]);
-        let message = first_non_empty(&[
-            &val_str(dm.get("description")),
-            &val_str(dm.get("message")),
-        ]);
+        let message =
+            first_non_empty(&[&val_str(dm.get("description")), &val_str(dm.get("message"))]);
         Ok(Some(ProviderTaskStatus {
             task_id: provider_task_id.into(),
             status: norm.into(),
@@ -2455,7 +2477,10 @@ impl Provider for SangforSCPProvider {
             {
                 Ok(data) => {
                     if let Value::Array(arr) = data {
-                        raw_snaps = arr.into_iter().filter_map(|v| v.as_object().cloned()).collect();
+                        raw_snaps = arr
+                            .into_iter()
+                            .filter_map(|v| v.as_object().cloned())
+                            .collect();
                         break;
                     }
                     if let Some(arr) = data.get("data").and_then(|v| v.as_array()) {
@@ -2639,11 +2664,7 @@ impl Provider for SangforSCPProvider {
         })
     }
 
-    async fn resize_vm(
-        &self,
-        vm_id: &str,
-        req: ResizeVMRequest,
-    ) -> ProviderResult<ResizeVMResult> {
+    async fn resize_vm(&self, vm_id: &str, req: ResizeVMRequest) -> ProviderResult<ResizeVMResult> {
         let enc = path_escape(vm_id.trim());
         let mut body = Map::new();
         if let Some(ref name) = req.name {
@@ -2961,12 +2982,7 @@ impl Provider for SangforSCPProvider {
         Ok(())
     }
 
-    async fn ensure_vm_group(
-        &self,
-        vm_id: &str,
-        group_id: Option<&str>,
-        request_id: &str,
-    ) -> bool {
+    async fn ensure_vm_group(&self, vm_id: &str, group_id: Option<&str>, request_id: &str) -> bool {
         let Some(target_gid) = self.resolve_target_clone_group_id(group_id, None).await else {
             return false;
         };
@@ -3032,9 +3048,8 @@ impl Provider for SangforSCPProvider {
 
         if self.auth_type == "sangfor_token" {
             if let Ok(tok) = self.acquire_token(false).await {
-                let body =
-                    serde_json::to_vec(&json!({ "os-getVNCConsole": { "type": "novnc" } }))
-                        .unwrap_or_default();
+                let body = serde_json::to_vec(&json!({ "os-getVNCConsole": { "type": "novnc" } }))
+                    .unwrap_or_default();
                 let mut hdrs = BTreeMap::new();
                 hdrs.insert("Accept".into(), "application/json".into());
                 hdrs.insert("Content-Type".into(), "application/json".into());
@@ -3168,7 +3183,10 @@ fn parse_scp_response(status: u16, raw: &[u8]) -> ProviderResult<Value> {
     let parsed: Value = serde_json::from_slice(raw).map_err(|_| {
         ProviderError::new(
             ErrorKind::Permanent,
-            format!("深信服 SCP 返回非 JSON 内容: {}", truncate_text(trimmed, 200)),
+            format!(
+                "深信服 SCP 返回非 JSON 内容: {}",
+                truncate_text(trimmed, 200)
+            ),
         )
     })?;
     unwrap_scp_envelope(parsed)
@@ -3463,9 +3481,14 @@ fn parse_scp_vm(raw: &Map<String, Value>) -> VMInfo {
 
     let vcpu = {
         let c = extract_scp_vm_vcpu(raw);
-        if c > 0 { c } else { 4 }
+        if c > 0 {
+            c
+        } else {
+            4
+        }
     };
-    let mut memory_mb = first_positive(&[val_i32(raw.get("memory_mb")), val_i32(raw.get("mem_mb"))]);
+    let mut memory_mb =
+        first_positive(&[val_i32(raw.get("memory_mb")), val_i32(raw.get("mem_mb"))]);
     if memory_mb == 0 {
         let m = val_f64(raw.get("memory"));
         if m > 0.0 {

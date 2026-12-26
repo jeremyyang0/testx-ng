@@ -672,7 +672,16 @@ pub fn sanitize_relative_path(raw: &str, fallback_file_name: &str) -> String {
         let cleaned: String = seg
             .trim()
             .chars()
-            .filter(|c| !c.is_control() && *c != ':' && *c != '*' && *c != '?' && *c != '"' && *c != '<' && *c != '>' && *c != '|')
+            .filter(|c| {
+                !c.is_control()
+                    && *c != ':'
+                    && *c != '*'
+                    && *c != '?'
+                    && *c != '"'
+                    && *c != '<'
+                    && *c != '>'
+                    && *c != '|'
+            })
             .collect();
         let t = cleaned.trim();
         if t.is_empty() || t == "." || t == ".." {
@@ -697,7 +706,9 @@ pub fn sanitize_file_name(raw: &str) -> String {
         .to_string();
     let cleaned: String = base
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
         .take(200)
         .collect();
     if cleaned.trim().is_empty() {
@@ -728,7 +739,12 @@ pub fn estimate_token_count(text: &str) -> i32 {
 }
 
 pub fn guess_mime_from_ext(ext: &str) -> &'static str {
-    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+    match ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "pdf" => "application/pdf",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "doc" => "application/msword",
@@ -747,8 +763,10 @@ pub fn guess_mime_from_ext(ext: &str) -> &'static str {
         "json" => "application/json; charset=utf-8",
         "xml" => "application/xml; charset=utf-8",
         "yaml" | "yml" => "application/x-yaml; charset=utf-8",
-        "txt" | "log" | "ini" | "toml" | "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "java"
-        | "c" | "cpp" | "h" | "hpp" | "sh" | "ps1" | "sql" | "css" => "text/plain; charset=utf-8",
+        "txt" | "log" | "ini" | "toml" | "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "go"
+        | "java" | "c" | "cpp" | "h" | "hpp" | "sh" | "ps1" | "sql" | "css" => {
+            "text/plain; charset=utf-8"
+        }
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",

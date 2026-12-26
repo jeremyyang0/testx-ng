@@ -14,7 +14,10 @@ use crate::service::{
     aggregate_shards_to_allure_server, resolve_project_branch_commit, AllureServerOutcome,
     CredentialService, Dispatcher, NotifierService, ServiceError, ServiceResult, TokenService,
 };
-use crate::store::Store;
+use crate::store::{
+    AiLeaseAcquireResult, AiLeaseReleaseResult, MachineAiLeaseAcquire, MachineAiLeaseRelease,
+    MachineAiLeaseRollback, MachineExecutionPatch, MachineMetadataPatch, Store, StoreError,
+};
 
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
@@ -160,6 +163,10 @@ impl BridgeService {
         }
     }
 
+    pub fn store(&self) -> Arc<dyn Store> {
+        Arc::clone(&self.repo)
+    }
+
     /// 记录 PZAgent 通过注册/心跳同步的内置 RFB 可用性与鉴权票据（仅存于服务端内存）。
     pub fn update_agent_console_meta(
         &self,
@@ -260,7 +267,10 @@ impl BridgeService {
     async fn try_claim_hci_clone(&self, machine_code: &str) -> bool {
         let cs = self.hci_clone.read().unwrap().clone();
         if let Some(svc) = cs {
-            return svc.claim_cloned_machine(machine_code).await.unwrap_or(false);
+            return svc
+                .claim_cloned_machine(machine_code)
+                .await
+                .unwrap_or(false);
         }
         false
     }
@@ -341,7 +351,8 @@ impl BridgeService {
             } else {
                 format!("任务状态变更为 {}", task.status)
             };
-            svc.on_task_stopped(&task.id, destroy_claimed, &reason).await;
+            svc.on_task_stopped(&task.id, destroy_claimed, &reason)
+                .await;
         }
     }
 
@@ -361,12 +372,20 @@ impl BridgeService {
 
     // --- Projects ---
 
-    pub async fn create_project(&self, mut proj: domain::Project) -> ServiceResult<domain::Project> {
+    pub async fn create_project(
+        &self,
+        mut proj: domain::Project,
+    ) -> ServiceResult<domain::Project> {
         let fw = self
             .repo
             .get_framework(&proj.framework_name)
             .await
-            .map_err(|_| ServiceError::InvalidInput("所选测试框架不存在".to_string()))?;
+            .map_err(|e| match e {
+                StoreError::NotFound => {
+                    ServiceError::InvalidInput("所选测试框架不存在".to_string())
+                }
+                other => ServiceError::from(other),
+            })?;
         if proj.support_distributed && !fw.capabilities.supports_distributed() {
             return Err(ServiceError::InvalidInput(
                 "所选测试框架未声明分布式能力（case_queue_distributed 或 custom_coordinator），不能开启分布式运行"
@@ -382,19 +401,35 @@ impl BridgeService {
         Ok(self.repo.get_project(id).await?)
     }
 
-    pub async fn update_project(&self, mut proj: domain::Project) -> ServiceResult<domain::Project> {
+    pub async fn update_project(&self, proj: domain::Project) -> ServiceResult<domain::Project> {
+        self.update_project_fields(proj, true).await
+    }
+
+    pub async fn update_project_fields(
+        &self,
+        mut proj: domain::Project,
+        sync_machine_codes: bool,
+    ) -> ServiceResult<domain::Project> {
         let fw = self
             .repo
             .get_framework(&proj.framework_name)
             .await
-            .map_err(|_| ServiceError::InvalidInput("所选测试框架不存在".to_string()))?;
+            .map_err(|e| match e {
+                StoreError::NotFound => {
+                    ServiceError::InvalidInput("所选测试框架不存在".to_string())
+                }
+                other => ServiceError::from(other),
+            })?;
         if proj.support_distributed && !fw.capabilities.supports_distributed() {
             return Err(ServiceError::InvalidInput(
                 "所选测试框架未声明分布式能力，不能开启分布式运行".to_string(),
             ));
         }
         proj.framework_name = fw.name;
-        let saved = self.repo.update_project(proj).await?;
+        let saved = self
+            .repo
+            .update_project_fields(proj, sync_machine_codes)
+            .await?;
         self.notify_dispatcher();
         self.notify_hci();
         Ok(saved)
@@ -419,22 +454,31 @@ impl BridgeService {
         machine_code: &str,
         execution_status: &str,
     ) -> ServiceResult<()> {
-        let mut m = self.repo.get_machine(machine_code).await?;
+        let m = self.repo.get_machine(machine_code).await?;
         if m.execution_status == "deleting" && execution_status != "deleting" {
             return Err(ServiceError::InvalidInput(
                 "该机器正在删除中，无法修改状态".to_string(),
             ));
         }
         let now = Utc::now();
-        m.execution_status = execution_status.to_string();
-        if execution_status == "idle" {
-            if m.hci_idle_since.is_none() {
-                m.hci_idle_since = Some(now);
-            }
+        let (hci_idle_since, only_if_empty) = if execution_status == "idle" {
+            (Some(Some(now)), true)
         } else {
-            m.hci_idle_since = None;
-        }
-        let _ = self.repo.upsert_machine(m).await?;
+            (Some(None), false)
+        };
+        let _ = self
+            .repo
+            .update_machine_execution_state(
+                machine_code,
+                MachineExecutionPatch {
+                    execution_status: Some(execution_status.to_string()),
+                    hci_idle_since,
+                    only_if_idle_since_empty: only_if_empty,
+                    preserve_deleting: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
         if execution_status == "idle" {
             self.notify_dispatcher();
             self.notify_hci();
@@ -452,38 +496,36 @@ impl BridgeService {
         session_id: &str,
         idle_ttl_minutes: i32,
     ) -> ServiceResult<domain::Machine> {
-        let mut m = self.repo.get_machine(machine_code).await?;
-        if m.execution_status == "deleting" {
-            return Err(ServiceError::InvalidInput(
-                "该机器正在删除中，无法占用".to_string(),
-            ));
-        }
         let sid = session_id.trim();
         let owner = if sid.is_empty() { "ai-session" } else { sid };
-        if !m.ai_diag_session_id.trim().is_empty() && m.ai_diag_session_id != owner {
-            return Err(ServiceError::Conflict(format!(
-                "机器 {} 正被另一 AI 会话（{}）占用中",
-                m.machine_code, m.ai_diag_session_id
-            )));
-        }
-        let now = Utc::now();
         let ttl = idle_ttl_minutes.clamp(
             crate::hci::AI_DIAGNOSTIC_MIN_TTL_MINUTES,
             crate::hci::AI_DIAGNOSTIC_MAX_TTL_MINUTES,
         );
-        m.execution_status = "maintenance".to_string();
-        m.hci_idle_since = None;
-        m.ai_diag_session_id = owner.to_string();
-        m.ai_diag_acquired_at = Some(now);
-        m.ai_diag_released_at = None;
-        m.ai_diag_idle_ttl_minutes = ttl;
-        // 已被 AI 会话占用时取消/暂停销毁倒计时，销毁计时仅从 AI 释放占用后开始
-        m.hci_auto_destroy_at = None;
-        let saved = self.repo.upsert_machine(m).await?;
-        Ok(saved)
+        match self
+            .repo
+            .acquire_ai_diagnostic_lease(
+                machine_code,
+                MachineAiLeaseAcquire {
+                    session_id: owner.to_string(),
+                    idle_ttl_minutes: ttl,
+                    acquired_at: Utc::now(),
+                },
+            )
+            .await?
+        {
+            AiLeaseAcquireResult::Acquired(saved) => Ok(*saved),
+            AiLeaseAcquireResult::Deleting => Err(ServiceError::InvalidInput(
+                "该机器正在删除中，无法占用".to_string(),
+            )),
+            AiLeaseAcquireResult::OccupiedBy(other) => Err(ServiceError::Conflict(format!(
+                "机器 {machine_code} 正被另一 AI 会话（{other}）占用中"
+            ))),
+        }
     }
 
     /// 回滚因开机失败等原因中断的 AI 排障预占用，恢复机器原先的租期与执行状态。
+    #[allow(clippy::too_many_arguments)]
     pub async fn rollback_ai_diagnostic_lease(
         &self,
         machine_code: &str,
@@ -494,25 +536,19 @@ impl BridgeService {
         prev_released_at: Option<DateTime<Utc>>,
         prev_auto_destroy_at: Option<DateTime<Utc>>,
     ) -> ServiceResult<()> {
-        let mut m = self.repo.get_machine(machine_code).await?;
-        if !expected_session_id.trim().is_empty()
-            && !m.ai_diag_session_id.trim().is_empty()
-            && m.ai_diag_session_id != expected_session_id.trim()
-        {
-            return Ok(());
-        }
-        m.execution_status = if !prev_execution_status.trim().is_empty() {
-            prev_execution_status.to_string()
-        } else if m.agent_status == "online" {
-            "idle".to_string()
-        } else {
-            "unknown".to_string()
-        };
-        m.ai_diag_session_id = prev_session_id.to_string();
-        m.ai_diag_acquired_at = prev_acquired_at;
-        m.ai_diag_released_at = prev_released_at;
-        m.hci_auto_destroy_at = prev_auto_destroy_at;
-        let _ = self.repo.upsert_machine(m).await?;
+        self.repo
+            .rollback_ai_diagnostic_lease(
+                machine_code,
+                MachineAiLeaseRollback {
+                    expected_session_id: expected_session_id.to_string(),
+                    prev_execution_status: prev_execution_status.to_string(),
+                    prev_session_id: prev_session_id.to_string(),
+                    prev_acquired_at,
+                    prev_released_at,
+                    prev_auto_destroy_at,
+                },
+            )
+            .await?;
         Ok(())
     }
 
@@ -526,62 +562,38 @@ impl BridgeService {
         session_id: &str,
         idle_ttl_override: Option<i32>,
     ) -> ServiceResult<domain::Machine> {
-        let mut m = self.repo.get_machine(machine_code).await?;
-        if m.execution_status == "deleting" {
-            return Err(ServiceError::InvalidInput(
-                "该机器正在删除中，无需释放".to_string(),
-            ));
-        }
-        let sid = session_id.trim();
-        if !sid.is_empty()
-            && !m.ai_diag_session_id.trim().is_empty()
-            && m.ai_diag_session_id != sid
+        match self
+            .repo
+            .release_ai_diagnostic_lease(
+                machine_code,
+                MachineAiLeaseRelease {
+                    session_id: session_id.trim().to_string(),
+                    released_at: Utc::now(),
+                    idle_ttl_override,
+                    min_ttl: crate::hci::AI_DIAGNOSTIC_MIN_TTL_MINUTES,
+                    max_ttl: crate::hci::AI_DIAGNOSTIC_MAX_TTL_MINUTES,
+                    default_ttl: crate::hci::AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES,
+                },
+            )
+            .await?
         {
-            return Err(ServiceError::Conflict(format!(
-                "机器 {} 当前由另一 AI 会话（{}）占用，不可越权释放",
-                m.machine_code, m.ai_diag_session_id
-            )));
-        }
-
-        let now = Utc::now();
-        m.ai_diag_session_id.clear();
-        m.ai_diag_acquired_at = None;
-        m.ai_diag_released_at = Some(now);
-
-        let notify_pool = if m.hci_is_cloned {
-            let base_ttl = idle_ttl_override
-                .filter(|&v| v > 0)
-                .or_else(|| (m.ai_diag_idle_ttl_minutes > 0).then_some(m.ai_diag_idle_ttl_minutes))
-                .unwrap_or(crate::hci::AI_DIAGNOSTIC_DEFAULT_TTL_MINUTES)
-                .clamp(
-                    crate::hci::AI_DIAGNOSTIC_MIN_TTL_MINUTES,
-                    crate::hci::AI_DIAGNOSTIC_MAX_TTL_MINUTES,
-                );
-            m.ai_diag_idle_ttl_minutes = base_ttl;
-            m.execution_status = "maintenance".to_string();
-            m.hci_idle_since = None;
-            m.hci_auto_destroy_at = Some(now + chrono::Duration::minutes(base_ttl as i64));
-            false
-        } else {
-            m.hci_auto_destroy_at = None;
-            if m.agent_status == "online" {
-                m.execution_status = "idle".to_string();
-                if m.hci_idle_since.is_none() {
-                    m.hci_idle_since = Some(now);
+            AiLeaseReleaseResult::Released {
+                machine,
+                notify_pool,
+            } => {
+                if notify_pool {
+                    self.notify_dispatcher();
+                    self.notify_hci();
                 }
-                true
-            } else {
-                m.execution_status = "unknown".to_string();
-                false
+                Ok(*machine)
             }
-        };
-
-        let saved = self.repo.upsert_machine(m).await?;
-        if notify_pool {
-            self.notify_dispatcher();
-            self.notify_hci();
+            AiLeaseReleaseResult::Deleting => Err(ServiceError::InvalidInput(
+                "该机器正在删除中，无需释放".to_string(),
+            )),
+            AiLeaseReleaseResult::OccupiedBy(other) => Err(ServiceError::Conflict(format!(
+                "机器 {machine_code} 当前由另一 AI 会话（{other}）占用，不可越权释放"
+            ))),
         }
-        Ok(saved)
     }
 
     pub async fn update_machine(
@@ -589,26 +601,40 @@ impl BridgeService {
         machine_code: &str,
         input: UpdateMachineInput,
     ) -> ServiceResult<domain::Machine> {
-        let mut m = self.repo.get_machine(machine_code).await?;
+        self.update_machine_with_actor(machine_code, input, "")
+            .await
+    }
+
+    pub async fn update_machine_with_actor(
+        &self,
+        machine_code: &str,
+        input: UpdateMachineInput,
+        user_id: &str,
+    ) -> ServiceResult<domain::Machine> {
+        let mut patch = MachineMetadataPatch::default();
         if let Some(name) = input.name {
-            m.name = name.trim().to_string();
-            if !m.name.is_empty() && input.hci_name_locked.is_none() {
-                m.hci_name_locked = true;
+            let trimmed = name.trim().to_string();
+            if !trimmed.is_empty() && input.hci_name_locked.is_none() {
+                patch.hci_name_locked = Some(true);
             }
+            patch.name = Some(trimmed);
         }
         if let Some(desc) = input.description {
-            m.description = desc.trim().to_string();
+            patch.description = Some(desc.trim().to_string());
         }
         if let Some(locked) = input.hci_name_locked {
-            m.hci_name_locked = locked;
+            patch.hci_name_locked = Some(locked);
         }
-        let saved = self.repo.upsert_machine(m).await?;
+        let saved = self
+            .repo
+            .update_machine_metadata(machine_code, patch)
+            .await?;
         if let Some(pids) = input.project_ids {
             self.repo.set_machine_projects(machine_code, &pids).await?;
             self.notify_dispatcher();
             self.notify_hci();
         }
-        Ok(self.enrich_machine("", saved).await.unwrap_or_default())
+        self.enrich_machine(user_id, saved).await
     }
 
     pub async fn delete_machine(&self, machine_code: &str) -> ServiceResult<()> {
@@ -645,9 +671,7 @@ impl BridgeService {
                         )
                         .await
                         .map_err(|e| {
-                            ServiceError::InvalidInput(format!(
-                                "删除超融合克隆虚拟机失败: {e}"
-                            ))
+                            ServiceError::InvalidInput(format!("删除超融合克隆虚拟机失败: {e}"))
                         })?;
                         return Ok(true);
                     }
@@ -681,10 +705,8 @@ impl BridgeService {
             .list_active_allocations()
             .await
             .unwrap_or_default();
-        let active_codes: HashSet<String> = active_allocs
-            .into_iter()
-            .map(|a| a.machine_code)
-            .collect();
+        let active_codes: HashSet<String> =
+            active_allocs.into_iter().map(|a| a.machine_code).collect();
 
         let mut ordered_codes: Vec<String> = Vec::with_capacity(machine_codes.len());
         let mut seen: HashSet<String> = HashSet::new();
@@ -729,36 +751,34 @@ impl BridgeService {
                 );
                 continue;
             }
-            if m.hci_is_cloned && m.is_hci_managed() {
-                if clone_svc.is_some() {
-                    match self.repo.get_hci_cluster(&m.hci_cluster_id).await {
-                        Ok(_) => {
-                            cloned_codes.push(code.clone());
-                            cloned_meta.insert(code.clone(), (display_name, host));
-                            continue;
-                        }
-                        Err(crate::store::StoreError::NotFound) => {
-                            tracing::warn!(
-                                machine_code = %code,
-                                cluster_id = %m.hci_cluster_id,
-                                vm_id = %m.hci_vm_id,
-                                "关联超融合集群已不存在，仅清理平台测试机记录"
-                            );
-                        }
-                        Err(err) => {
-                            by_code.insert(
-                                code.clone(),
-                                BatchDeleteResultItem {
-                                    machine_code: code.clone(),
-                                    name: display_name,
-                                    advertise_host: host,
-                                    ok: false,
-                                    hci_deleted: false,
-                                    error: format!("读取关联超融合集群失败: {err}"),
-                                },
-                            );
-                            continue;
-                        }
+            if m.hci_is_cloned && m.is_hci_managed() && clone_svc.is_some() {
+                match self.repo.get_hci_cluster(&m.hci_cluster_id).await {
+                    Ok(_) => {
+                        cloned_codes.push(code.clone());
+                        cloned_meta.insert(code.clone(), (display_name, host));
+                        continue;
+                    }
+                    Err(crate::store::StoreError::NotFound) => {
+                        tracing::warn!(
+                            machine_code = %code,
+                            cluster_id = %m.hci_cluster_id,
+                            vm_id = %m.hci_vm_id,
+                            "关联超融合集群已不存在，仅清理平台测试机记录"
+                        );
+                    }
+                    Err(err) => {
+                        by_code.insert(
+                            code.clone(),
+                            BatchDeleteResultItem {
+                                machine_code: code.clone(),
+                                name: display_name,
+                                advertise_host: host,
+                                ok: false,
+                                hci_deleted: false,
+                                error: format!("读取关联超融合集群失败: {err}"),
+                            },
+                        );
+                        continue;
                     }
                 }
             }
@@ -842,7 +862,6 @@ impl BridgeService {
             }
         };
         let policy = input.hci_power_policy.trim().to_ascii_lowercase();
-        let proj_map = self.repo.list_machine_project_map().await.unwrap_or_default();
         let mut results = Vec::with_capacity(input.machine_codes.len());
 
         for raw in &input.machine_codes {
@@ -850,7 +869,7 @@ impl BridgeService {
             if code.is_empty() {
                 continue;
             }
-            let Ok(mut m) = self.repo.get_machine(code).await else {
+            let Ok(m) = self.repo.get_machine(code).await else {
                 results.push(BatchEditResultItem {
                     machine_code: code.to_string(),
                     name: String::new(),
@@ -862,6 +881,7 @@ impl BridgeService {
             };
             let display_name = m.display_name().to_string();
             let host = m.advertise_host.clone();
+            let mut patch = MachineMetadataPatch::default();
             let mut machine_dirty = false;
 
             if !policy.is_empty() {
@@ -885,19 +905,19 @@ impl BridgeService {
                     });
                     continue;
                 }
-                m.hci_power_policy = policy.clone();
+                patch.hci_power_policy = Some(policy.clone());
                 machine_dirty = true;
             }
             if let Some(ref desc) = input.description {
-                m.description = desc.trim().to_string();
+                patch.description = Some(desc.trim().to_string());
                 machine_dirty = true;
             }
             if let Some(locked) = input.hci_name_locked {
-                m.hci_name_locked = locked;
+                patch.hci_name_locked = Some(locked);
                 machine_dirty = true;
             }
             if machine_dirty {
-                if let Err(err) = self.repo.upsert_machine(m).await {
+                if let Err(err) = self.repo.update_machine_metadata(code, patch).await {
                     results.push(BatchEditResultItem {
                         machine_code: code.to_string(),
                         name: display_name,
@@ -909,39 +929,25 @@ impl BridgeService {
                 }
             }
             if mode != "keep" {
-                let mut cur_set: HashSet<String> = proj_map
-                    .get(code)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                match mode.as_str() {
+                let res = match mode.as_str() {
                     "replace" => {
-                        cur_set.clear();
-                        for pid in &input.project_ids {
-                            let id = pid.trim();
-                            if !id.is_empty() {
-                                cur_set.insert(id.to_string());
-                            }
-                        }
+                        self.repo
+                            .set_machine_projects(code, &input.project_ids)
+                            .await
                     }
                     "append" => {
-                        for pid in &input.project_ids {
-                            let id = pid.trim();
-                            if !id.is_empty() {
-                                cur_set.insert(id.to_string());
-                            }
-                        }
+                        self.repo
+                            .add_machine_projects(code, &input.project_ids)
+                            .await
                     }
                     "remove" => {
-                        for pid in &input.project_ids {
-                            cur_set.remove(pid.trim());
-                        }
+                        self.repo
+                            .remove_machine_projects(code, &input.project_ids)
+                            .await
                     }
-                    _ => {}
-                }
-                let next_ids: Vec<String> = cur_set.into_iter().collect();
-                if let Err(err) = self.repo.set_machine_projects(code, &next_ids).await {
+                    _ => Ok(()),
+                };
+                if let Err(err) = res {
                     results.push(BatchEditResultItem {
                         machine_code: code.to_string(),
                         name: display_name,
@@ -1027,7 +1033,11 @@ impl BridgeService {
         if list.is_empty() {
             return Ok(list);
         }
-        let proj_map = self.repo.list_machine_project_map().await.unwrap_or_default();
+        let proj_map = self
+            .repo
+            .list_machine_project_map()
+            .await
+            .unwrap_or_default();
         let cluster_names: HashMap<String, String> = self
             .repo
             .list_hci_clusters()
@@ -1047,12 +1057,7 @@ impl BridgeService {
                 .collect()
         };
 
-        let active_release = self
-            .repo
-            .get_active_agent_release()
-            .await
-            .ok()
-            .flatten();
+        let active_release = self.repo.get_active_agent_release().await.ok().flatten();
         let console_meta = self.agent_console_meta.read().unwrap().clone();
 
         let out = list
@@ -1090,58 +1095,24 @@ impl BridgeService {
         m.mac_addresses = macs;
 
         let mut same_running_instance = false;
-        let mut preserve_deleting = false;
-        let mut preserve_ai_diag = false;
-        let mut needs_agent_maint_sync = false;
+        let mut incoming_reported_maint = m.execution_status.trim() == "maintenance";
         if let Ok(existing) = self.repo.get_machine(&m.machine_code).await {
             self.validate_incoming_machine_identity(&existing, &m, now)
                 .await?;
-            preserve_deleting = existing.execution_status == "deleting";
-            preserve_ai_diag = !existing.ai_diag_session_id.trim().is_empty();
             same_running_instance = !existing.agent_instance_id.is_empty()
                 && existing.agent_instance_id == m.agent_instance_id;
-            merge_existing_machine_fields(&mut m, &existing, false);
-            if preserve_deleting {
-                m.execution_status = "deleting".to_string();
-                m.current_execution_id.clear();
-                m.current_task_id.clear();
-                m.hci_idle_since = None;
-            } else if preserve_ai_diag {
-                // AI 排障预占用/唤醒开机上线时，保持维护模式避免被调度器抢占分派常规任务
-                if m.execution_status != "maintenance" {
-                    needs_agent_maint_sync = true;
-                }
-                m.execution_status = "maintenance".to_string();
-                m.hci_idle_since = None;
-            } else if same_running_instance && m.execution_status.is_empty() {
-                // 同一存活 Agent 实例因 DHCP IP 或主机名变更自愈重注册，保留当前执行状态与租约
-                m.execution_status = existing.execution_status.clone();
-                m.current_execution_id = existing.current_execution_id.clone();
-                m.current_task_id = existing.current_task_id.clone();
-            }
+            m.resource_history = existing.resource_history;
         }
         if m.name.trim().is_empty() {
             m.name = m.hostname.trim().to_string();
         }
         m.agent_status = "online".to_string();
-        if m.execution_status.is_empty() {
-            m.execution_status = "idle".to_string();
-        }
         m.last_heartbeat_at = now;
-        if m.is_hci_managed() {
-            m.hci_power_state = domain::HCI_POWER_RUNNING.to_string();
-            m.hci_power_updated_at = Some(now);
-            m.hci_stopped_since = None;
-            m.hci_boot_failures = 0;
-            m.hci_backoff_until = None;
-            if m.execution_status == "idle" && m.hci_idle_since.is_none() {
-                m.hci_idle_since = Some(now);
-            } else if preserve_deleting || preserve_ai_diag {
-                m.hci_idle_since = None;
-            }
-        }
-        let mut saved = self.repo.upsert_machine(m).await?;
-        if needs_agent_maint_sync
+        let mut saved = self.repo.upsert_machine_agent_heartbeat(m, true).await?;
+        let preserve_deleting = saved.execution_status == "deleting";
+        let preserve_ai_diag = !saved.ai_diag_session_id.trim().is_empty();
+        if preserve_ai_diag
+            && !incoming_reported_maint
             && !saved.advertise_host.trim().is_empty()
             && saved.api_port > 0
         {
@@ -1171,6 +1142,10 @@ impl BridgeService {
                     .await;
                 tracing::debug!(machine_code = %mc, session_id = %sid, "已同步维护模式至刚唤醒的 AI 排障机");
             });
+        }
+        let _ = &mut incoming_reported_maint;
+        if let Some(d) = self.dispatcher.read().unwrap().as_ref() {
+            d.clear_machine_backoff(&saved.machine_code);
         }
         if !saved.hci_is_cloned
             && !preserve_deleting
@@ -1222,49 +1197,23 @@ impl BridgeService {
         m.mac_address = mac;
         m.mac_addresses = macs;
 
-        let mut preserve_deleting = false;
         let mut was_online_idle = false;
+        let mut prev_history = Vec::new();
         if let Ok(existing) = self.repo.get_machine(&m.machine_code).await {
             self.validate_incoming_machine_identity(&existing, &m, now)
                 .await?;
             was_online_idle =
                 existing.agent_status == "online" && existing.execution_status == "idle";
-            preserve_deleting = existing.execution_status == "deleting";
-            let preserve_ai_diag = !existing.ai_diag_session_id.trim().is_empty();
-            merge_existing_machine_fields(&mut m, &existing, true);
-            if preserve_deleting {
-                m.execution_status = "deleting".to_string();
-                m.current_execution_id.clear();
-                m.current_task_id.clear();
-                m.hci_idle_since = None;
-            } else if preserve_ai_diag {
-                m.execution_status = "maintenance".to_string();
-                m.hci_idle_since = None;
-            }
+            prev_history = existing.resource_history;
         }
         if m.name.trim().is_empty() {
             m.name = m.hostname.trim().to_string();
         }
         m.agent_status = "online".to_string();
         m.last_heartbeat_at = now;
-        m.resource_history = append_resource_history(&m.resource_history, &m.resources, now);
-        if m.is_hci_managed() {
-            if m.hci_power_state != domain::HCI_POWER_STOPPING {
-                m.hci_power_state = domain::HCI_POWER_RUNNING.to_string();
-                m.hci_power_updated_at = Some(now);
-                m.hci_stopped_since = None;
-            }
-            m.hci_boot_failures = 0;
-            m.hci_backoff_until = None;
-            if m.execution_status == "idle" {
-                if m.hci_idle_since.is_none() {
-                    m.hci_idle_since = Some(now);
-                }
-            } else {
-                m.hci_idle_since = None;
-            }
-        }
-        let mut updated = self.repo.upsert_machine(m).await?;
+        m.resource_history = append_resource_history(&prev_history, &m.resources, now);
+        let mut updated = self.repo.upsert_machine_agent_heartbeat(m, false).await?;
+        let preserve_deleting = updated.execution_status == "deleting";
         let mut claimed_clone = false;
         if !updated.is_hci_managed()
             && !preserve_deleting
@@ -1305,8 +1254,7 @@ impl BridgeService {
         }
 
         let parallelism = input.parallelism.max(1);
-        if parallelism > 1
-            && (!proj.support_distributed || !fw.capabilities.supports_distributed())
+        if parallelism > 1 && (!proj.support_distributed || !fw.capabilities.supports_distributed())
         {
             return Err(ServiceError::InvalidInput(
                 "当前项目或框架不支持分布式执行，并行数必须为 1".to_string(),
@@ -1428,7 +1376,10 @@ impl BridgeService {
         Ok(created)
     }
 
-    pub async fn list_cases_by_task(&self, task_id: &str) -> ServiceResult<Vec<domain::CaseResult>> {
+    pub async fn list_cases_by_task(
+        &self,
+        task_id: &str,
+    ) -> ServiceResult<Vec<domain::CaseResult>> {
         Ok(self.repo.list_cases_by_task(task_id).await?)
     }
 
@@ -1507,12 +1458,20 @@ impl BridgeService {
         if let Some(svc) = hci_clone {
             svc.cancel_task_token(&task.id);
         }
-        let transitioned = !domain::is_terminal_task_status(&task.status);
+        let mut transitioned = !domain::is_terminal_task_status(&task.status);
         if transitioned {
             task.status = "cancelled".to_string();
             task.error_message = reason.trim().to_string();
             task.completed_at = Some(Utc::now());
-            self.repo.update_task(task.clone()).await?;
+            match self.repo.update_task(task.clone()).await {
+                Ok(()) => {}
+                Err(StoreError::Conflict) => {
+                    // 并发收敛已先一步落入终态：重读权威终态，绝不覆写也不报错
+                    task = self.repo.get_task(task_id).await?;
+                    transitioned = false;
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
         let _ = self.tokens.revoke_task(&task.id, "task_cancelled").await;
         let disp = self.dispatcher.read().unwrap().clone();
@@ -1761,17 +1720,22 @@ impl BridgeService {
                         .tokens
                         .revoke_allocation(&alloc_id, "worker_exited")
                         .await;
-                    if let Ok(mut m) = self.repo.get_machine(&input.machine_code).await {
-                        if m.execution_status != "deleting" {
-                            m.execution_status = "idle".to_string();
-                            m.hci_idle_since = Some(now);
-                        } else {
-                            m.hci_idle_since = None;
-                        }
-                        m.current_execution_id.clear();
-                        m.current_task_id.clear();
-                        let _ = self.repo.upsert_machine(m).await;
-                    }
+                    let _ = self
+                        .repo
+                        .update_machine_execution_state(
+                            &input.machine_code,
+                            MachineExecutionPatch {
+                                execution_status: Some("idle".to_string()),
+                                current_execution_id: Some(String::new()),
+                                current_task_id: Some(String::new()),
+                                hci_idle_since: Some(Some(now)),
+                                preserve_deleting: true,
+                                preserve_maintenance: true,
+                                preserve_ai_diag: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
 
                     if collect_failed {
                         let hci_clone = self.hci_clone.read().unwrap().clone();
@@ -1789,13 +1753,18 @@ impl BridgeService {
                                 input.machine_code, fail_reason_snapshot
                             )
                         };
-                        let transitioned = !domain::is_terminal_task_status(&task.status);
+                        let mut transitioned = !domain::is_terminal_task_status(&task.status);
                         if transitioned {
                             task.status = "error".to_string();
                             task.result = "error".to_string();
                             task.error_message = abort_reason.clone();
                             task.completed_at = Some(now);
-                            let _ = self.repo.update_task(task.clone()).await;
+                            if self.repo.update_task(task.clone()).await.is_err() {
+                                transitioned = false;
+                                if let Ok(fresh) = self.repo.get_task(&task.id).await {
+                                    task = fresh;
+                                }
+                            }
                         }
                         let _ = self.tokens.revoke_task(&task.id, "collect_failed").await;
                         let disp = self.dispatcher.read().unwrap().clone();
@@ -1815,9 +1784,7 @@ impl BridgeService {
                 }
 
                 // standalone / master / aggregator 退出：按退出码兜底收敛
-                let is_aggregator = alloc_opt
-                    .as_ref()
-                    .is_some_and(|a| a.role == "aggregator")
+                let is_aggregator = alloc_opt.as_ref().is_some_and(|a| a.role == "aggregator")
                     || task.status == "aggregating"
                     || input.stage.eq_ignore_ascii_case("aggregate");
 
@@ -1884,8 +1851,9 @@ impl BridgeService {
                                 base_summary
                             };
                         }
-                        let _ = self.repo.update_task(task.clone()).await;
-                        self.notify_terminal(task.clone()).await;
+                        if self.repo.update_task(task.clone()).await.is_ok() {
+                            self.notify_terminal(task.clone()).await;
+                        }
                     } else {
                         let (status, result, msg) = domain::settle_from_process_exit(
                             &task,
@@ -1911,9 +1879,10 @@ impl BridgeService {
                                     spec = spec.merge_with(&proj.execution_spec_override);
                                 }
                                 match spec.effective_aggregate_mode() {
-                                    domain::EffectiveAggregateMode::AllureServer { url, version } => {
-                                        Some((url, version))
-                                    }
+                                    domain::EffectiveAggregateMode::AllureServer {
+                                        url,
+                                        version,
+                                    } => Some((url, version)),
                                     _ => None,
                                 }
                             } else {
@@ -1980,9 +1949,7 @@ impl BridgeService {
                                     }
                                     Ok(AllureServerOutcome::NoShards) => {}
                                     Err(err) => {
-                                        let note = format!(
-                                            "报告合并失败（不影响任务结果）：{err}"
-                                        );
+                                        let note = format!("报告合并失败（不影响任务结果）：{err}");
                                         t.summary = if t.summary.trim().is_empty() {
                                             note
                                         } else {
@@ -1990,18 +1957,20 @@ impl BridgeService {
                                         };
                                     }
                                 }
-                                let _ = repo.update_task(t.clone()).await;
-                                if let Some(cs) = hci_clone {
-                                    let destroy_claimed = domain::is_aborted_task_status(&t.status);
-                                    let reason = if !t.error_message.trim().is_empty() {
-                                        t.error_message.trim().to_string()
-                                    } else {
-                                        format!("任务状态变更为 {}", t.status)
-                                    };
-                                    cs.on_task_stopped(&t.id, destroy_claimed, &reason).await;
-                                }
-                                if let Some(n) = notifier {
-                                    n.notify_task_terminal(t).await;
+                                if repo.update_task(t.clone()).await.is_ok() {
+                                    if let Some(cs) = hci_clone {
+                                        let destroy_claimed =
+                                            domain::is_aborted_task_status(&t.status);
+                                        let reason = if !t.error_message.trim().is_empty() {
+                                            t.error_message.trim().to_string()
+                                        } else {
+                                            format!("任务状态变更为 {}", t.status)
+                                        };
+                                        cs.on_task_stopped(&t.id, destroy_claimed, &reason).await;
+                                    }
+                                    if let Some(n) = notifier {
+                                        n.notify_task_terminal(t).await;
+                                    }
                                 }
                             });
                         } else {
@@ -2014,8 +1983,9 @@ impl BridgeService {
                             if status == "completed" && task.progress < 100 {
                                 task.progress = 100;
                             }
-                            let _ = self.repo.update_task(task.clone()).await;
-                            self.notify_terminal(task.clone()).await;
+                            if self.repo.update_task(task.clone()).await.is_ok() {
+                                self.notify_terminal(task.clone()).await;
+                            }
                         }
                     }
                 }
@@ -2035,17 +2005,22 @@ impl BridgeService {
                     alloc.released_at = Some(now);
                     let _ = self.repo.update_allocation(alloc).await;
                 }
-                if let Ok(mut m) = self.repo.get_machine(&input.machine_code).await {
-                    if m.execution_status != "deleting" {
-                        m.execution_status = "idle".to_string();
-                        m.hci_idle_since = Some(now);
-                    } else {
-                        m.hci_idle_since = None;
-                    }
-                    m.current_execution_id.clear();
-                    m.current_task_id.clear();
-                    let _ = self.repo.upsert_machine(m).await;
-                }
+                let _ = self
+                    .repo
+                    .update_machine_execution_state(
+                        &input.machine_code,
+                        MachineExecutionPatch {
+                            execution_status: Some("idle".to_string()),
+                            current_execution_id: Some(String::new()),
+                            current_task_id: Some(String::new()),
+                            hci_idle_since: Some(Some(now)),
+                            preserve_deleting: true,
+                            preserve_maintenance: true,
+                            preserve_ai_diag: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
                 if !spawned_standalone_allure_agg {
                     let _ = self.tokens.revoke_task(&task.id, "owner_exited").await;
                 } else {
@@ -2089,53 +2064,6 @@ fn append_resource_history(
         next.drain(0..next.len() - MAX_SAMPLES);
     }
     next
-}
-
-fn merge_existing_machine_fields(
-    target: &mut domain::Machine,
-    existing: &domain::Machine,
-    is_heartbeat: bool,
-) {
-    target.description = existing.description.clone();
-    target.resource_history = existing.resource_history.clone();
-    target.hci_cluster_id = existing.hci_cluster_id.clone();
-    target.hci_vm_id = existing.hci_vm_id.clone();
-    target.hci_vm_name = existing.hci_vm_name.clone();
-    target.hci_power_policy = existing.effective_hci_power_policy().to_string();
-    target.hci_power_state = existing.hci_power_state.clone();
-    target.hci_vcpu = existing.hci_vcpu;
-    target.hci_memory_mb = existing.hci_memory_mb;
-    target.hci_power_updated_at = existing.hci_power_updated_at;
-    target.hci_last_boot_at = existing.hci_last_boot_at;
-    target.hci_idle_since = existing.hci_idle_since;
-    target.hci_stopped_since = existing.hci_stopped_since;
-    target.hci_boot_failures = existing.hci_boot_failures;
-    target.hci_backoff_until = existing.hci_backoff_until;
-    target.hci_last_error = existing.hci_last_error.clone();
-    target.hci_console_active_until = existing.hci_console_active_until;
-    target.hci_template_id = existing.hci_template_id.clone();
-    target.hci_is_cloned = existing.hci_is_cloned;
-    target.hci_name_locked = existing.hci_name_locked;
-    target.hci_clone_purpose = existing.hci_clone_purpose.clone();
-    target.hci_auto_destroy_at = existing.hci_auto_destroy_at;
-    target.ai_diag_session_id = existing.ai_diag_session_id.clone();
-    target.ai_diag_acquired_at = existing.ai_diag_acquired_at;
-    target.ai_diag_released_at = existing.ai_diag_released_at;
-    target.ai_diag_idle_ttl_minutes = existing.ai_diag_idle_ttl_minutes;
-
-    if existing.hci_name_locked || !existing.name.trim().is_empty() {
-        target.name = existing.name.clone();
-    }
-    if is_heartbeat {
-        target.os_type = existing.os_type.clone();
-        target.os_raw = existing.os_raw.clone();
-        target.arch = existing.arch.clone();
-        target.agent_version = existing.agent_version.clone();
-    }
-    if target.mac_address.is_empty() && target.mac_addresses.is_empty() {
-        target.mac_address = existing.mac_address.clone();
-        target.mac_addresses = existing.mac_addresses.clone();
-    }
 }
 
 pub(crate) fn clone_clean_string_map(m: &BTreeMap<String, String>) -> BTreeMap<String, String> {

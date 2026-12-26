@@ -74,7 +74,10 @@ impl PostgresStore {
         Ok(out)
     }
 
-    pub(crate) async fn pg_get_agent_release(&self, version: &str) -> StoreResult<domain::AgentRelease> {
+    pub(crate) async fn pg_get_agent_release(
+        &self,
+        version: &str,
+    ) -> StoreResult<domain::AgentRelease> {
         let row = sqlx::query(
             "SELECT version, notes, is_active, published_by, created_at, updated_at
              FROM agent_releases
@@ -187,12 +190,14 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await
             .map_err(map_pg_err)?;
-        sqlx::query("UPDATE agent_releases SET is_active = TRUE, updated_at = $2 WHERE version = $1")
-            .bind(version)
-            .bind(Utc::now())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_pg_err)?;
+        sqlx::query(
+            "UPDATE agent_releases SET is_active = TRUE, updated_at = $2 WHERE version = $1",
+        )
+        .bind(version)
+        .bind(Utc::now())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
         tx.commit().await.map_err(map_pg_err)?;
         self.pg_get_agent_release(version).await
     }

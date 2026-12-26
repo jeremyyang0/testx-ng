@@ -79,7 +79,11 @@ pub trait KbStore: Send + Sync {
         limit_chars: i64,
     ) -> StoreResult<(String, i64)>;
     /// 追加文档的路径别名（相同内容以新相对路径上传时复用已有文档并保留跨文件链接目标）。
-    async fn add_document_path_alias(&self, doc_id: &str, alias: &str) -> StoreResult<KbDocumentRecord>;
+    async fn add_document_path_alias(
+        &self,
+        doc_id: &str,
+        alias: &str,
+    ) -> StoreResult<KbDocumentRecord>;
     async fn find_document_by_hash(
         &self,
         kb_id: &str,
@@ -139,7 +143,8 @@ pub trait KbStore: Send + Sync {
         limit: i64,
     ) -> StoreResult<(Vec<KbChunkRecord>, i64)>;
     /// 查找目标 `chunk_index` 在按 `chunk_index ASC` 排序中的 0-based 位置，用于证据跳转精准翻页。
-    async fn find_chunk_position(&self, doc_id: &str, chunk_index: i32) -> StoreResult<Option<i64>>;
+    async fn find_chunk_position(&self, doc_id: &str, chunk_index: i32)
+        -> StoreResult<Option<i64>>;
     async fn get_chunk(&self, chunk_id: &str) -> StoreResult<KbChunkRecord>;
     async fn get_chunks_by_ids(&self, chunk_ids: &[String]) -> StoreResult<Vec<KbChunkRecord>>;
     async fn update_chunk_content(
@@ -151,7 +156,11 @@ pub trait KbStore: Send + Sync {
         embedding: Option<Vec<f32>>,
         updated_by: &str,
     ) -> StoreResult<KbChunkRecord>;
-    async fn set_chunk_enabled(&self, chunk_id: &str, is_enabled: bool) -> StoreResult<KbChunkRecord>;
+    async fn set_chunk_enabled(
+        &self,
+        chunk_id: &str,
+        is_enabled: bool,
+    ) -> StoreResult<KbChunkRecord>;
     async fn list_all_searchable_chunks(&self) -> StoreResult<Vec<KbChunkRecord>>;
     async fn ensure_kb_vector_index(&self, kb_id: &str, dim: i32) -> StoreResult<()>;
     async fn vector_search_chunks(
@@ -466,9 +475,7 @@ fn push_doc_filter_clauses<'a>(
     if let Some(ref folder) = normalized_folder {
         if folder.is_empty() {
             if !query.recursive {
-                qb.push(" AND ")
-                    .push(DOC_FOLDER_PATH_SQL)
-                    .push(" = ''");
+                qb.push(" AND ").push(DOC_FOLDER_PATH_SQL).push(" = ''");
             }
         } else if query.recursive {
             let prefix = folder_prefix_like.as_deref().unwrap_or("");
@@ -490,7 +497,12 @@ fn push_doc_filter_clauses<'a>(
     }
 }
 
-fn doc_matches_query(doc: &KbDocumentRecord, query: &KbDocumentQuery, normalized_folder: &Option<String>, q_lower: &str) -> bool {
+fn doc_matches_query(
+    doc: &KbDocumentRecord,
+    query: &KbDocumentQuery,
+    normalized_folder: &Option<String>,
+    q_lower: &str,
+) -> bool {
     let status = query.status.trim();
     if !status.is_empty() && doc.parse_status != status {
         return false;
@@ -812,13 +824,14 @@ impl KbStore for PostgresKbStore {
     async fn move_base(&self, kb_id: &str, target_space_id: &str) -> StoreResult<KbBaseRecord> {
         let mut tx = self.pool.begin().await.map_err(map_pg)?;
         let now = Utc::now();
-        let res = sqlx::query("UPDATE ai.kb_bases SET space_id = $2, updated_at = $3 WHERE id = $1")
-            .bind(kb_id)
-            .bind(target_space_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_pg)?;
+        let res =
+            sqlx::query("UPDATE ai.kb_bases SET space_id = $2, updated_at = $3 WHERE id = $1")
+                .bind(kb_id)
+                .bind(target_space_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_pg)?;
         if res.rows_affected() == 0 {
             return Err(StoreError::NotFound);
         }
@@ -996,8 +1009,9 @@ impl KbStore for PostgresKbStore {
         let page_size = query.page_size.unwrap_or(100).clamp(1, 200);
         let offset = page.saturating_sub(1).saturating_mul(page_size);
 
-        let mut list_qb: QueryBuilder<'_, Postgres> =
-            QueryBuilder::new(format!("SELECT {DOC_META_SELECT_COLS} FROM ai.kb_documents"));
+        let mut list_qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+            "SELECT {DOC_META_SELECT_COLS} FROM ai.kb_documents"
+        ));
         push_doc_filter_clauses(
             &mut list_qb,
             kb_id,
@@ -1147,7 +1161,11 @@ impl KbStore for PostgresKbStore {
         Ok((slice, total))
     }
 
-    async fn add_document_path_alias(&self, doc_id: &str, alias: &str) -> StoreResult<KbDocumentRecord> {
+    async fn add_document_path_alias(
+        &self,
+        doc_id: &str,
+        alias: &str,
+    ) -> StoreResult<KbDocumentRecord> {
         let (mut doc, _) = self.get_document_meta(doc_id).await?;
         let trimmed = alias.trim();
         if !trimmed.is_empty()
@@ -1408,7 +1426,7 @@ impl KbStore for PostgresKbStore {
         let (parents, children): (Vec<&KbChunkRecord>, Vec<&KbChunkRecord>) =
             chunks.iter().partition(|c| c.parent_id.is_none());
 
-        for c in parents.into_iter().chain(children.into_iter()) {
+        for c in parents.into_iter().chain(children) {
             let emb: Option<Vector> = c.embedding.as_ref().map(|v| Vector::from(v.clone()));
             let emb_dim = c.embedding.as_ref().map(|v| v.len() as i32).unwrap_or(0);
             sqlx::query(
@@ -1508,7 +1526,12 @@ impl KbStore for PostgresKbStore {
                 .collect::<StoreResult<Vec<_>>>()?;
             Ok((items, total))
         } else {
-            let pattern = format!("%{}%", kw.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            let pattern = format!(
+                "%{}%",
+                kw.replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            );
             let total: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*)::bigint FROM ai.kb_chunks WHERE doc_id = $1 AND (content ILIKE $2 ESCAPE '\\' OR heading_path ILIKE $2 ESCAPE '\\')",
             )
@@ -1536,7 +1559,11 @@ impl KbStore for PostgresKbStore {
         }
     }
 
-    async fn find_chunk_position(&self, doc_id: &str, chunk_index: i32) -> StoreResult<Option<i64>> {
+    async fn find_chunk_position(
+        &self,
+        doc_id: &str,
+        chunk_index: i32,
+    ) -> StoreResult<Option<i64>> {
         let exists: Option<i32> = sqlx::query_scalar(
             "SELECT chunk_index FROM ai.kb_chunks WHERE doc_id = $1 AND chunk_index = $2 LIMIT 1",
         )
@@ -1618,7 +1645,11 @@ impl KbStore for PostgresKbStore {
         self.get_chunk(chunk_id).await
     }
 
-    async fn set_chunk_enabled(&self, chunk_id: &str, is_enabled: bool) -> StoreResult<KbChunkRecord> {
+    async fn set_chunk_enabled(
+        &self,
+        chunk_id: &str,
+        is_enabled: bool,
+    ) -> StoreResult<KbChunkRecord> {
         let res = sqlx::query(
             "UPDATE ai.kb_chunks SET is_enabled = $2, updated_at = NOW() WHERE id = $1",
         )
@@ -1920,7 +1951,10 @@ impl KbStore for MemoryKbStore {
     async fn create_space(&self, space: KbSpaceRecord) -> StoreResult<KbSpaceRecord> {
         let mut g = self.inner.write().unwrap();
         if g.spaces.values().any(|s| s.name == space.name) {
-            return Err(StoreError::Conflict(format!("知识空间 `{}` 已存在", space.name)));
+            return Err(StoreError::Conflict(format!(
+                "知识空间 `{}` 已存在",
+                space.name
+            )));
         }
         g.spaces.insert(space.id.clone(), space.clone());
         Ok(space)
@@ -1935,7 +1969,10 @@ impl KbStore for MemoryKbStore {
             .values()
             .any(|s| s.id != space.id && s.name == space.name)
         {
-            return Err(StoreError::Conflict(format!("知识空间 `{}` 已存在", space.name)));
+            return Err(StoreError::Conflict(format!(
+                "知识空间 `{}` 已存在",
+                space.name
+            )));
         }
         space.updated_at = Utc::now();
         g.spaces.insert(space.id.clone(), space.clone());
@@ -2006,14 +2043,8 @@ impl KbStore for MemoryKbStore {
     }
 
     async fn list_bases(&self) -> StoreResult<Vec<KbBaseRecord>> {
-        let mut list: Vec<KbBaseRecord> = self
-            .inner
-            .read()
-            .unwrap()
-            .bases
-            .values()
-            .cloned()
-            .collect();
+        let mut list: Vec<KbBaseRecord> =
+            self.inner.read().unwrap().bases.values().cloned().collect();
         list.sort_by_key(|b| b.created_at);
         Ok(list)
     }
@@ -2210,11 +2241,8 @@ impl KbStore for MemoryKbStore {
         let page = query.page.unwrap_or(1).max(1);
         let page_size = query.page_size.unwrap_or(100).clamp(1, 200);
         let offset = page.saturating_sub(1).saturating_mul(page_size);
-        let items: Vec<KbDocumentRecord> = filtered
-            .into_iter()
-            .skip(offset)
-            .take(page_size)
-            .collect();
+        let items: Vec<KbDocumentRecord> =
+            filtered.into_iter().skip(offset).take(page_size).collect();
         let has_more = offset.saturating_add(items.len()) < total;
         Ok(KbDocumentPage {
             items,
@@ -2297,7 +2325,11 @@ impl KbStore for MemoryKbStore {
         Ok((slice, total))
     }
 
-    async fn add_document_path_alias(&self, doc_id: &str, alias: &str) -> StoreResult<KbDocumentRecord> {
+    async fn add_document_path_alias(
+        &self,
+        doc_id: &str,
+        alias: &str,
+    ) -> StoreResult<KbDocumentRecord> {
         let mut g = self.inner.write().unwrap();
         let doc = g.documents.get_mut(doc_id).ok_or(StoreError::NotFound)?;
         let trimmed = alias.trim();
@@ -2533,7 +2565,11 @@ impl KbStore for MemoryKbStore {
         Ok((items, total))
     }
 
-    async fn find_chunk_position(&self, doc_id: &str, chunk_index: i32) -> StoreResult<Option<i64>> {
+    async fn find_chunk_position(
+        &self,
+        doc_id: &str,
+        chunk_index: i32,
+    ) -> StoreResult<Option<i64>> {
         let list = self.list_document_chunks(doc_id).await?;
         Ok(list
             .iter()
@@ -2581,7 +2617,11 @@ impl KbStore for MemoryKbStore {
         Ok(c.clone())
     }
 
-    async fn set_chunk_enabled(&self, chunk_id: &str, is_enabled: bool) -> StoreResult<KbChunkRecord> {
+    async fn set_chunk_enabled(
+        &self,
+        chunk_id: &str,
+        is_enabled: bool,
+    ) -> StoreResult<KbChunkRecord> {
         let mut g = self.inner.write().unwrap();
         let c = g.chunks.get_mut(chunk_id).ok_or(StoreError::NotFound)?;
         c.is_enabled = is_enabled;
@@ -2664,7 +2704,7 @@ impl KbStore for MemoryKbStore {
             .get(chunk_id)
             .cloned()
             .unwrap_or_default();
-        list.sort_by(|a, b| b.version.cmp(&a.version));
+        list.sort_by_key(|a| std::cmp::Reverse(a.version));
         Ok(list)
     }
 
@@ -2740,11 +2780,26 @@ mod tests {
     #[tokio::test]
     async fn memory_pagination_folder_summary_and_ids() {
         let store = MemoryKbStore::new();
-        store.create_document(mk_doc("d1", "root.md", "root.md", "completed")).await.unwrap();
-        store.create_document(mk_doc("d2", "a/b/c1.md", "c1.md", "processing")).await.unwrap();
-        store.create_document(mk_doc("d3", "a/b/c2.md", "c2.md", "completed")).await.unwrap();
-        store.create_document(mk_doc("d4", "a/b/c3.md", "c3.md", "completed")).await.unwrap();
-        store.create_document(mk_doc("d5", r#"x\y\z.md"#, "z.md", "pending")).await.unwrap();
+        store
+            .create_document(mk_doc("d1", "root.md", "root.md", "completed"))
+            .await
+            .unwrap();
+        store
+            .create_document(mk_doc("d2", "a/b/c1.md", "c1.md", "processing"))
+            .await
+            .unwrap();
+        store
+            .create_document(mk_doc("d3", "a/b/c2.md", "c2.md", "completed"))
+            .await
+            .unwrap();
+        store
+            .create_document(mk_doc("d4", "a/b/c3.md", "c3.md", "completed"))
+            .await
+            .unwrap();
+        store
+            .create_document(mk_doc("d5", r#"x\y\z.md"#, "z.md", "pending"))
+            .await
+            .unwrap();
 
         let summary = store.summarize_document_folders("kb1").await.unwrap();
         assert_eq!(summary.kb_total, 5);

@@ -167,8 +167,7 @@ pub fn chunk_markdown(
             }
             let parent_id = Uuid::new_v4().to_string();
             let p_assets = extract_asset_indices(&p_text);
-            let p_search =
-                build_search_text(&sec.heading_path, &p_text, &p_assets, asset_captions);
+            let p_search = build_search_text(&sec.heading_path, &p_text, &p_assets, asset_captions);
             out.push(KbChunkRecord {
                 id: parent_id.clone(),
                 doc_id: doc_id.to_string(),
@@ -409,7 +408,8 @@ fn split_by_markdown_headings(markdown: &str, max_level: usize) -> Vec<SectionBl
                 if lvl <= max_level {
                     // 若当前缓冲仅有上级标题而尚无正文（例如 `# 第一章\n## 1.1 概述`），不产出空标题碎块，直接归并向下携带
                     let prev_top = heading_stack.last().map(|(l, _)| *l).unwrap_or(0);
-                    let is_empty_parent_carry = !cur_has_body && !cur_buf.trim().is_empty() && lvl > prev_top;
+                    let is_empty_parent_carry =
+                        !cur_has_body && !cur_buf.trim().is_empty() && lvl > prev_top;
                     if !is_empty_parent_carry {
                         flush(
                             &mut sections,
@@ -560,7 +560,8 @@ fn split_by_heuristic_structure(markdown: &str) -> Vec<SectionBlock> {
                 parse_atx_heading(trimmed).or_else(|| parse_heuristic_heading(trimmed))
             {
                 let prev_top = heading_stack.last().map(|(l, _)| *l).unwrap_or(0);
-                let is_empty_parent_carry = !cur_has_body && !cur_buf.trim().is_empty() && lvl > prev_top;
+                let is_empty_parent_carry =
+                    !cur_has_body && !cur_buf.trim().is_empty() && lvl > prev_top;
                 if !is_empty_parent_carry {
                     flush(
                         &mut sections,
@@ -640,7 +641,13 @@ fn split_legacy_pages(markdown: &str) -> Vec<SectionBlock> {
         let line_chars = raw_line.chars().count();
         let trimmed = raw_line.trim();
         if raw_line.contains('\x0C') {
-            flush(&mut sections, &mut cur_buf, cur_page, cur_start, char_cursor);
+            flush(
+                &mut sections,
+                &mut cur_buf,
+                cur_page,
+                cur_start,
+                char_cursor,
+            );
             cur_page = Some(cur_page.unwrap_or(1) + 1);
             cur_start = char_cursor;
             let cleaned = raw_line.replace('\x0C', "");
@@ -652,7 +659,13 @@ fn split_legacy_pages(markdown: &str) -> Vec<SectionBlock> {
         }
         if let Some(caps) = re_page.captures(trimmed) {
             if let Ok(p) = caps[1].parse::<i32>() {
-                flush(&mut sections, &mut cur_buf, cur_page, cur_start, char_cursor);
+                flush(
+                    &mut sections,
+                    &mut cur_buf,
+                    cur_page,
+                    cur_start,
+                    char_cursor,
+                );
                 cur_page = Some(p);
                 cur_start = char_cursor + line_chars;
                 char_cursor += line_chars;
@@ -666,7 +679,13 @@ fn split_legacy_pages(markdown: &str) -> Vec<SectionBlock> {
         char_cursor += line_chars;
     }
 
-    flush(&mut sections, &mut cur_buf, cur_page, cur_start, char_cursor);
+    flush(
+        &mut sections,
+        &mut cur_buf,
+        cur_page,
+        cur_start,
+        char_cursor,
+    );
     sections
 }
 
@@ -709,7 +728,7 @@ fn parse_setext_heading(title_line: &str, underline: &str) -> Option<(usize, Str
 /// 启发式章节标题识别（用于无 Markdown `#` 标记的 PDF/Word/技术规范）。
 fn parse_heuristic_heading(trimmed: &str) -> Option<(usize, String)> {
     let char_len = trimmed.chars().count();
-    if char_len < 2 || char_len > 80 {
+    if !(2..=80).contains(&char_len) {
         return None;
     }
     // 排除明显是普通句子（以句号/问号/逗号/分号结尾）或表格/列表
@@ -734,7 +753,8 @@ fn parse_heuristic_heading(trimmed: &str) -> Option<(usize, String)> {
     }
 
     static RE_CN_ENUM: OnceLock<Regex> = OnceLock::new();
-    let re_cn_enum = RE_CN_ENUM.get_or_init(|| Regex::new(r"^[一二三四五六七八九十]+、\S+").unwrap());
+    let re_cn_enum =
+        RE_CN_ENUM.get_or_init(|| Regex::new(r"^[一二三四五六七八九十]+、\S+").unwrap());
     if re_cn_enum.is_match(trimmed) {
         return Some((2, trimmed.to_string()));
     }
@@ -747,7 +767,11 @@ fn parse_heuristic_heading(trimmed: &str) -> Option<(usize, String)> {
         let num_part = &caps[1];
         let depth = num_part.split('.').count().clamp(1, 4);
         // 避免误判日期（如 2026.12.19）或纯数字金额
-        if let Some(first) = num_part.split('.').next().and_then(|s| s.parse::<u32>().ok()) {
+        if let Some(first) = num_part
+            .split('.')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+        {
             if first <= 99 {
                 return Some((depth, trimmed.to_string()));
             }
@@ -757,9 +781,10 @@ fn parse_heuristic_heading(trimmed: &str) -> Option<(usize, String)> {
     // 全大写英文标题行（如 `SYSTEM ARCHITECTURE`）
     let ascii_letters: usize = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
     let all_upper = ascii_letters >= 4
-        && trimmed
-            .chars()
-            .all(|c| !c.is_ascii_lowercase() && (c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '&' | '/')));
+        && trimmed.chars().all(|c| {
+            !c.is_ascii_lowercase()
+                && (c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '&' | '/'))
+        });
     if all_upper {
         return Some((2, trimmed.to_string()));
     }
@@ -865,7 +890,15 @@ mod tests {
             chunk_overlap: 80,
             ..KbBaseConfig::default()
         };
-        let chunks = chunk_markdown("d1", "k1", "s1", sample_md(), &cfg, &HashMap::new(), "admin");
+        let chunks = chunk_markdown(
+            "d1",
+            "k1",
+            "s1",
+            sample_md(),
+            &cfg,
+            &HashMap::new(),
+            "admin",
+        );
         // `# 第一章` 无正文直接归并到 `## 1.1 接入层`，`### 1.1.1` > max_level=2 保留在 1.1 节内
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].heading_path, "第一章 系统架构 > 1.1 接入层");
@@ -883,10 +916,21 @@ mod tests {
             chunk_overlap: 80,
             ..KbBaseConfig::default()
         };
-        let chunks = chunk_markdown("d1", "k1", "s1", sample_md(), &cfg, &HashMap::new(), "admin");
+        let chunks = chunk_markdown(
+            "d1",
+            "k1",
+            "s1",
+            sample_md(),
+            &cfg,
+            &HashMap::new(),
+            "admin",
+        );
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].heading_path, "第一章 系统架构 > 1.1 接入层");
-        assert_eq!(chunks[1].heading_path, "第一章 系统架构 > 1.1 接入层 > 1.1.1 网关限流");
+        assert_eq!(
+            chunks[1].heading_path,
+            "第一章 系统架构 > 1.1 接入层 > 1.1.1 网关限流"
+        );
         assert_eq!(chunks[2].heading_path, "第一章 系统架构 > 1.2 检索引擎");
     }
 
@@ -899,7 +943,15 @@ mod tests {
             chunk_overlap: 0,
             ..KbBaseConfig::default()
         };
-        let chunks = chunk_markdown("d1", "k1", "s1", sample_md(), &cfg, &HashMap::new(), "admin");
+        let chunks = chunk_markdown(
+            "d1",
+            "k1",
+            "s1",
+            sample_md(),
+            &cfg,
+            &HashMap::new(),
+            "admin",
+        );
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].heading_path, "");
     }
@@ -909,7 +961,10 @@ mod tests {
         let plain = "第一章 总则\n本规范适用于全部测试环境。\n1.1 权限原则\n默认最小权限。\n1.2 审计原则\n全程留痕。\n";
         assert_eq!(resolve_effective_strategy(plain, "auto"), "heuristic");
         assert_eq!(resolve_effective_strategy(sample_md(), "auto"), "heading");
-        assert_eq!(resolve_effective_strategy("纯普通段落，没有任何标题结构。", "auto"), "legacy");
+        assert_eq!(
+            resolve_effective_strategy("纯普通段落，没有任何标题结构。", "auto"),
+            "legacy"
+        );
 
         let cfg = KbBaseConfig {
             chunk_strategy: "auto".to_string(),

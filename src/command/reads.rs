@@ -33,6 +33,7 @@ const READ_LOG_GREP_REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 const READ_LOG_GREP_LINE_CLIP: usize = 500;
 const READ_LOG_GREP_CTX_CLIP: usize = 300;
 
+#[allow(clippy::too_many_arguments)]
 fn read_meta(
     id: &str,
     dom: &str,
@@ -118,7 +119,11 @@ fn project_task_list_item(t: &domain::Task) -> Value {
     Value::Object(obj)
 }
 
-fn project_task_detail(t: &domain::Task, include_scripts: bool, include_retry_targets: bool) -> Value {
+fn project_task_detail(
+    t: &domain::Task,
+    include_scripts: bool,
+    include_retry_targets: bool,
+) -> Value {
     let mut obj = Map::new();
     obj.insert("id".into(), json!(t.id));
     obj.insert("name".into(), json!(t.name));
@@ -136,7 +141,11 @@ fn project_task_detail(t: &domain::Task, include_scripts: bool, include_retry_ta
     insert_non_empty(&mut obj, "result_url", &t.result_url);
     obj.insert("execution_mode".into(), json!(t.execution_mode));
     obj.insert("parallelism".into(), json!(t.parallelism));
-    insert_non_empty(&mut obj, "preferred_machine_code", &t.preferred_machine_code);
+    insert_non_empty(
+        &mut obj,
+        "preferred_machine_code",
+        &t.preferred_machine_code,
+    );
     if !t.target_os_types.is_empty() {
         obj.insert("target_os_types".into(), json!(t.target_os_types));
     }
@@ -362,7 +371,11 @@ fn project_template_list_item(tpl: &domain::TaskTemplate) -> Value {
     obj.insert("project_id".into(), json!(tpl.project_id));
     insert_non_empty(&mut obj, "branch", &tpl.branch);
     obj.insert("parallelism".into(), json!(tpl.parallelism));
-    insert_non_empty(&mut obj, "preferred_machine_code", &tpl.preferred_machine_code);
+    insert_non_empty(
+        &mut obj,
+        "preferred_machine_code",
+        &tpl.preferred_machine_code,
+    );
     if !tpl.target_os_types.is_empty() {
         obj.insert("target_os_types".into(), json!(tpl.target_os_types));
     }
@@ -840,7 +853,9 @@ fn build_framework_execution_context(
             let eff_teardown_env =
                 merge_and_render_env_map(&rc.teardown_env, &task.teardown_env, task);
 
-            if primary_setup_command.is_empty() && (!eff_setup.trim().is_empty() || !eff_setup_env.is_empty()) {
+            if primary_setup_command.is_empty()
+                && (!eff_setup.trim().is_empty() || !eff_setup_env.is_empty())
+            {
                 primary_setup_source = if has_task_setup {
                     "task".to_string()
                 } else {
@@ -923,7 +938,10 @@ fn build_framework_execution_context(
     out.insert("framework_name".into(), json!(fw.name));
     insert_non_empty(&mut out, "display_name", &fw.display_name);
     out.insert("workdir".into(), json!(workdir));
-    out.insert("effective_cwd_relative".into(), json!(effective_cwd_relative));
+    out.insert(
+        "effective_cwd_relative".into(),
+        json!(effective_cwd_relative),
+    );
     insert_non_empty(&mut out, "shell", &merged_spec.shell);
     insert_non_empty(&mut out, "batch_mode", &merged_spec.batch_mode);
     out.insert("capabilities".into(), json!(fw.capabilities));
@@ -1243,7 +1261,12 @@ async fn enrich_task_detail_context(deps: &Deps, task: &domain::Task, detail: &m
         po.insert("workspace_subdir".into(), json!(workspace_subdir));
         po.insert("machine_count".into(), json!(p.machine_codes.len()));
         if !p.machine_codes.is_empty() {
-            let sample: Vec<&str> = p.machine_codes.iter().take(20).map(String::as_str).collect();
+            let sample: Vec<&str> = p
+                .machine_codes
+                .iter()
+                .take(20)
+                .map(String::as_str)
+                .collect();
             po.insert("machine_codes".into(), json!(sample));
             if p.machine_codes.len() > 20 {
                 po.insert("machine_codes_truncated".into(), json!(true));
@@ -1578,7 +1601,9 @@ impl Command for ExecutionCasesCmd {
                 let mut obj = Map::new();
                 obj.insert("case_id".into(), json!(cs.case_id));
                 obj.insert("case_key".into(), json!(cs.case_key));
-                if !cs.display_name.trim().is_empty() && cs.display_name.trim() != cs.case_key.trim() {
+                if !cs.display_name.trim().is_empty()
+                    && cs.display_name.trim() != cs.case_key.trim()
+                {
                     obj.insert("display_name".into(), json!(cs.display_name.trim()));
                 }
                 obj.insert("status".into(), json!(cs.status));
@@ -1587,7 +1612,12 @@ impl Command for ExecutionCasesCmd {
                     obj.insert("execution_time".into(), json!(et));
                 }
                 insert_non_empty(&mut obj, "error_type", &cs.error_type);
-                insert_clipped(&mut obj, "error_message", &cs.error_message, READ_MAX_ERR_RUNES);
+                insert_clipped(
+                    &mut obj,
+                    "error_message",
+                    &cs.error_message,
+                    READ_MAX_ERR_RUNES,
+                );
                 Value::Object(obj)
             })
             .collect();
@@ -1654,9 +1684,12 @@ impl Command for ExecutionLogsCmd {
         let kw = str_val(p, "keyword");
         let has_kw = !kw.is_empty();
         let default_batches = if has_kw { 1000 } else { 200 };
-        let tail_batches =
-            clamp_int(int_val(p, "tail_batches", default_batches), 50, 2000, default_batches)
-                as usize;
+        let tail_batches = clamp_int(
+            int_val(p, "tail_batches", default_batches),
+            50,
+            2000,
+            default_batches,
+        ) as usize;
 
         let log_page = bridge
             .query_logs_by_task(
@@ -1719,7 +1752,10 @@ impl Command for ExecutionLogsCmd {
                 if !mc.is_empty() {
                     obj.insert("machine_code".into(), json!(mc));
                 }
-                obj.insert("text".into(), json!(clip_text(line_text, READ_LOG_GREP_LINE_CLIP)));
+                obj.insert(
+                    "text".into(),
+                    json!(clip_text(line_text, READ_LOG_GREP_LINE_CLIP)),
+                );
                 if context_lines > 0 {
                     let lo = idx.saturating_sub(context_lines);
                     let before: Vec<Value> = (lo..idx)
@@ -2183,7 +2219,10 @@ impl Command for FrameworkGetCmd {
         insert_clipped(&mut obj, "description", &fw.description, 500);
         obj.insert("is_active".into(), json!(fw.is_active));
         obj.insert("capabilities".into(), json!(fw.capabilities));
-        obj.insert("execution_spec".into(), project_execution_spec(&merged_spec));
+        obj.insert(
+            "execution_spec".into(),
+            project_execution_spec(&merged_spec),
+        );
         if !fw.retry_config.target_param.trim().is_empty()
             || !fw.retry_config.clear_params.is_empty()
             || !fw.retry_config.override_params.is_empty()
@@ -2270,8 +2309,8 @@ impl Command for TemplateListCmd {
                     }
                 }
                 if !kw.is_empty() {
-                    let hay = format!("{} {} {}", tpl.name, tpl.id, tpl.description)
-                        .to_ascii_lowercase();
+                    let hay =
+                        format!("{} {} {}", tpl.name, tpl.id, tpl.description).to_ascii_lowercase();
                     if !hay.contains(&kw) {
                         return false;
                     }
@@ -2469,7 +2508,11 @@ impl Command for MachineFileListCmd {
     }
 
     async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
-        require_fields(p, "缺少必填查询参数", &[("machine_code", "请填写 machine_code")])
+        require_fields(
+            p,
+            "缺少必填查询参数",
+            &[("machine_code", "请填写 machine_code")],
+        )
     }
 
     async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
@@ -2814,7 +2857,15 @@ impl Command for MachineScreenshotCmd {
             "截取测试机实时屏幕截图",
             "采集目标测试机当前桌面屏幕画面（PNG），用于排查 UI 卡死、弹窗报错或桌面状态",
             "/api/v1/machines/{machine_code}/screenshot",
-            &["截屏", "截图", "屏幕", "弹窗", "桌面", "screenshot", "screen"],
+            &[
+                "截屏",
+                "截图",
+                "屏幕",
+                "弹窗",
+                "桌面",
+                "screenshot",
+                "screen",
+            ],
             json!({
                 "machine_code": { "type": "string", "description": "目标测试机机器码" }
             }),
@@ -2823,7 +2874,11 @@ impl Command for MachineScreenshotCmd {
     }
 
     async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
-        require_fields(p, "缺少必填查询参数", &[("machine_code", "请填写 machine_code")])
+        require_fields(
+            p,
+            "缺少必填查询参数",
+            &[("machine_code", "请填写 machine_code")],
+        )
     }
 
     async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
@@ -2911,7 +2966,11 @@ impl Command for MachineTerminalListCmd {
     }
 
     async fn validate(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<()> {
-        require_fields(p, "缺少必填查询参数", &[("machine_code", "请填写 machine_code")])
+        require_fields(
+            p,
+            "缺少必填查询参数",
+            &[("machine_code", "请填写 machine_code")],
+        )
     }
 
     async fn execute(&self, _cctx: &CommandContext, p: &JsonMap) -> CmdResult<CommandResult> {
@@ -2927,7 +2986,11 @@ impl Command for MachineTerminalListCmd {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(map_pzagent_terminal_http_error(status, &text, "列出交互终端会话"));
+            return Err(map_pzagent_terminal_http_error(
+                status,
+                &text,
+                "列出交互终端会话",
+            ));
         }
         let mut parsed: Value = serde_json::from_str(&text)
             .map_err(|e| CommandError::new(502, format!("解析 PZAgent 返回失败: {e}")))?;
@@ -2983,7 +3046,10 @@ impl Command for MachineTerminalReadCmd {
             }
         }
         if let Some(mc) = p.get("max_chars").and_then(parse_number) {
-            q.push(("max_chars", clamp_int(mc as i32, 512, 100000, 20000).to_string()));
+            q.push((
+                "max_chars",
+                clamp_int(mc as i32, 512, 100000, 20000).to_string(),
+            ));
         }
         if bool_val(p, "raw", false) {
             q.push(("raw", "true".to_string()));
@@ -3002,7 +3068,11 @@ impl Command for MachineTerminalReadCmd {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(map_pzagent_terminal_http_error(status, &text, "读取交互终端输出"));
+            return Err(map_pzagent_terminal_http_error(
+                status,
+                &text,
+                "读取交互终端输出",
+            ));
         }
         let mut parsed: Value = serde_json::from_str(&text)
             .map_err(|e| CommandError::new(502, format!("解析 PZAgent 返回失败: {e}")))?;
@@ -3053,7 +3123,15 @@ impl Command for AnalyticsQueryCmd {
             "执行多维语义统计查询",
             "按受控数据集、度量、维度、过滤与时间范围执行只读聚合分析，并自动推荐可视化图表类型",
             "/api/v1/analytics/semantic/query",
-            &["统计", "报表", "聚合", "排行", "趋势", "分析", "semantic query"],
+            &[
+                "统计",
+                "报表",
+                "聚合",
+                "排行",
+                "趋势",
+                "分析",
+                "semantic query",
+            ],
             json!({
                 "dataset": { "type": "string", "description": "数据集名：tasks / task_cases / projects / machines / failure_analyses / templates / alerts" },
                 "measures": { "type": "array", "items": { "type": "string" } },
@@ -3181,9 +3259,9 @@ impl Command for MachineDiagnosticStatusCmd {
             if let Some(ref bridge) = self.0.bridge {
                 match bridge.get_machine(&mc).await {
                     Ok(m) => {
-                        let remaining_secs = m.hci_auto_destroy_at.map(|exp| {
-                            (exp - chrono::Utc::now()).num_seconds().max(0)
-                        });
+                        let remaining_secs = m
+                            .hci_auto_destroy_at
+                            .map(|exp| (exp - chrono::Utc::now()).num_seconds().max(0));
                         let occupied = !m.ai_diag_session_id.trim().is_empty();
                         let ready_for_diagnostics = m.agent_status == "online"
                             && !m.advertise_host.trim().is_empty()
@@ -3470,24 +3548,51 @@ mod tests {
         assert_eq!(data["project"]["workspace_subdir"], "Demo Suite");
         assert_eq!(data["allocations"][0]["machine_code"], "win10-clone-1");
         assert_eq!(data["machine_templates"][0]["id"], "tpl-win10");
-        assert_eq!(data["machine_templates"][0]["source_machine"]["machine_code"], "win10-src");
-        assert_eq!(data["machine_templates"][0]["cloned_machines"][0]["machine_code"], "win10-clone-1");
-        assert_eq!(data["framework_execution"]["retry_config"]["target_param"], "--cases");
+        assert_eq!(
+            data["machine_templates"][0]["source_machine"]["machine_code"],
+            "win10-src"
+        );
+        assert_eq!(
+            data["machine_templates"][0]["cloned_machines"][0]["machine_code"],
+            "win10-clone-1"
+        );
+        assert_eq!(
+            data["framework_execution"]["retry_config"]["target_param"],
+            "--cases"
+        );
         let run_cmd = data["framework_execution"]["resolved_commands"][0]["run_command"]
             .as_str()
             .unwrap();
         assert!(run_cmd.contains("markrunner run"), "run_cmd={run_cmd}");
         assert!(run_cmd.contains("-e"), "run_cmd={run_cmd}");
         assert!(run_cmd.contains("--reruns 2"), "run_cmd={run_cmd}");
-        assert_eq!(data["framework_execution"]["resolved_commands"][0]["env"]["API_TOKEN"], "***");
-        assert_eq!(data["framework_execution"]["resolved_commands"][0]["env"]["APP_ENV"], "staging");
-        assert_eq!(data["framework_execution"]["effective_cwd_relative"], "Demo Suite/tests");
-        assert_eq!(data["framework_execution"]["resolved_commands"][0]["setup_shell"], "powershell");
+        assert_eq!(
+            data["framework_execution"]["resolved_commands"][0]["env"]["API_TOKEN"],
+            "***"
+        );
+        assert_eq!(
+            data["framework_execution"]["resolved_commands"][0]["env"]["APP_ENV"],
+            "staging"
+        );
+        assert_eq!(
+            data["framework_execution"]["effective_cwd_relative"],
+            "Demo Suite/tests"
+        );
+        assert_eq!(
+            data["framework_execution"]["resolved_commands"][0]["setup_shell"],
+            "powershell"
+        );
         assert_eq!(
             data["framework_execution"]["resolved_commands"][0]["setup_env"]["PIP_SECRET_TOKEN"],
             "***"
         );
-        assert_eq!(data["framework_execution"]["params"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            data["framework_execution"]["params"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
 
         // execution_pipeline 即使在默认 include_scripts=false 时也必须完整暴露项目目录、前置建虚拟环境脚本、框架参数与严禁回退规则
         let pipe = &data["execution_pipeline"];
@@ -3498,7 +3603,10 @@ mod tests {
         assert_eq!(pipe["effective_cwd_relative"], "Demo Suite/tests");
         assert_eq!(pipe["setup"]["source"], "task");
         assert_eq!(pipe["setup"]["shell"], "powershell");
-        assert!(pipe["setup"]["command"].as_str().unwrap().contains("uv venv .venv"));
+        assert!(pipe["setup"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("uv venv .venv"));
         assert_eq!(pipe["setup"]["env"]["VENV_DIR"], ".venv");
         assert_eq!(pipe["setup"]["env"]["PIP_SECRET_TOKEN"], "***");
         assert_eq!(pipe["run"]["framework_params"].as_array().unwrap().len(), 2);
@@ -3514,11 +3622,20 @@ mod tests {
         let mut fp = JsonMap::new();
         fp.insert("name".into(), json!("markrunner"));
         fp.insert("project_id".into(), json!("proj-1"));
-        let fres = fw_cmd.execute(&CommandContext::default(), &fp).await.unwrap();
+        let fres = fw_cmd
+            .execute(&CommandContext::default(), &fp)
+            .await
+            .unwrap();
         let fdata = fres.data.unwrap();
-        assert_eq!(fdata["execution_spec"]["commands"]["run"]["windows"], "markrunner run {{cli_args}}");
+        assert_eq!(
+            fdata["execution_spec"]["commands"]["run"]["windows"],
+            "markrunner run {{cli_args}}"
+        );
         assert_eq!(fdata["merged_project"]["workspace_subdir"], "Demo Suite");
-        assert_eq!(fdata["merged_project"]["effective_cwd_relative"], "Demo Suite/tests");
+        assert_eq!(
+            fdata["merged_project"]["effective_cwd_relative"],
+            "Demo Suite/tests"
+        );
     }
 
     #[test]
@@ -3664,7 +3781,10 @@ mod tests {
             )
             .await
             .expect("AI diagnostic clone should bypass template max_cloned_vms");
-        assert_eq!(op.trigger_source, crate::hci::HCI_CLONE_PURPOSE_AI_DIAGNOSTIC);
+        assert_eq!(
+            op.trigger_source,
+            crate::hci::HCI_CLONE_PURPOSE_AI_DIAGNOSTIC
+        );
         assert_eq!(op.requested_by_session_id, "sess-A");
         assert_eq!(op.idle_ttl_minutes, 30);
         assert!(op.auto_destroy_at.is_some());
@@ -3717,7 +3837,10 @@ mod tests {
         assert!(claimed);
         let claimed_m = store.get_machine("ai-cloned-m1").await.unwrap();
         assert!(claimed_m.hci_is_cloned);
-        assert_eq!(claimed_m.hci_clone_purpose, crate::hci::HCI_CLONE_PURPOSE_AI_DIAGNOSTIC);
+        assert_eq!(
+            claimed_m.hci_clone_purpose,
+            crate::hci::HCI_CLONE_PURPOSE_AI_DIAGNOSTIC
+        );
         assert_eq!(claimed_m.execution_status, "maintenance");
         assert_eq!(claimed_m.ai_diag_session_id, "sess-A");
         assert_eq!(claimed_m.ai_diag_idle_ttl_minutes, 30);
@@ -3734,7 +3857,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(conflict.to_string().contains("sess-A"), "err={conflict}");
-        let reaped_while_occupied = hci.clone_service().reap_expired_ai_diagnostic_clones().await;
+        let reaped_while_occupied = hci
+            .clone_service()
+            .reap_expired_ai_diagnostic_clones()
+            .await;
         assert_eq!(reaped_while_occupied, 0);
 
         // 6) sess-A 释放占用：不立即销毁克隆机，仅释放占用并从此刻起开始 30 分钟销毁倒计时
@@ -3746,7 +3872,10 @@ mod tests {
         assert_eq!(released.execution_status, "maintenance");
         assert!(released.ai_diag_released_at.is_some());
         assert!(released.hci_auto_destroy_at.is_some());
-        let reaped_before = hci.clone_service().reap_expired_ai_diagnostic_clones().await;
+        let reaped_before = hci
+            .clone_service()
+            .reap_expired_ai_diagnostic_clones()
+            .await;
         assert_eq!(reaped_before, 0);
 
         // 7) 在回收倒计时到期前，另一个 AI 会话 sess-B 温热复用该克隆机 -> 重新占用并取消销毁倒计时
@@ -3757,7 +3886,12 @@ mod tests {
         assert_eq!(reused.ai_diag_session_id, "sess-B");
         assert!(reused.hci_auto_destroy_at.is_none());
         assert_eq!(reused.ai_diag_idle_ttl_minutes, 20);
-        assert_eq!(hci.clone_service().reap_expired_ai_diagnostic_clones().await, 0);
+        assert_eq!(
+            hci.clone_service()
+                .reap_expired_ai_diagnostic_clones()
+                .await,
+            0
+        );
 
         // 8) sess-B 释放占用后若无人接手且倒计时到期 -> 看门狗自动销毁该克隆机
         let released_b = bridge
@@ -3771,7 +3905,10 @@ mod tests {
         expired_m.hci_auto_destroy_at = Some(chrono::Utc::now() - chrono::Duration::minutes(5));
         store.upsert_machine(expired_m).await.unwrap();
 
-        let reaped_after = hci.clone_service().reap_expired_ai_diagnostic_clones().await;
+        let reaped_after = hci
+            .clone_service()
+            .reap_expired_ai_diagnostic_clones()
+            .await;
         assert_eq!(reaped_after, 1);
         assert!(store.get_machine("ai-cloned-m1").await.is_err());
         // 原普通克隆机不受影响
@@ -3804,7 +3941,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn diagnostic_acquire_boots_stopped_existing_machine_instead_of_cloning_and_preserves_maintenance_on_register() {
+    async fn diagnostic_acquire_boots_stopped_existing_machine_instead_of_cloning_and_preserves_maintenance_on_register(
+    ) {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let tokens = Arc::new(crate::service::TokenService::new(Arc::clone(&store)));
         let bridge = Arc::new(crate::service::BridgeService::new(
@@ -3965,11 +4103,17 @@ mod tests {
         let adata = ares.data.unwrap();
         assert_eq!(adata["action"], "booting_in_progress");
         assert_eq!(adata["machine_code"], "stopped-m1");
-        let power_op_id = adata["power_operation_id"].as_str().unwrap_or("").to_string();
+        let power_op_id = adata["power_operation_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
         assert!(!power_op_id.is_empty());
 
         // 确认没有触发任何克隆单
-        let clone_ops = hci.list_clone_operations_by_task("task-stopped-1").await.unwrap();
+        let clone_ops = hci
+            .list_clone_operations_by_task("task-stopped-1")
+            .await
+            .unwrap();
         assert!(clone_ops.is_empty(), "关机但未销毁的机器不应触发克隆");
 
         // 3) 模拟该机唤醒后 PZAgent 以 idle 注册上线：必须自动保持 maintenance 与 AI 排障占用，不被常规调度抢走
@@ -4007,7 +4151,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_records_git_commit_on_create_and_lifecycle_and_exposes_it_to_execution_pipeline() {
+    async fn task_records_git_commit_on_create_and_lifecycle_and_exposes_it_to_execution_pipeline()
+    {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let tokens = Arc::new(crate::service::TokenService::new(Arc::clone(&store)));
         let bridge = Arc::new(crate::service::BridgeService::new(
@@ -4162,7 +4307,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(store.get_task(&t2.id).await.unwrap().git_commit, reported_sha);
+        assert_eq!(
+            store.get_task(&t2.id).await.unwrap().git_commit,
+            reported_sha
+        );
 
         // 后续二次回报不同 commit 不得覆盖已锁定的 commit
         bridge
@@ -4177,6 +4325,9 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(store.get_task(&t2.id).await.unwrap().git_commit, reported_sha);
+        assert_eq!(
+            store.get_task(&t2.id).await.unwrap().git_commit,
+            reported_sha
+        );
     }
 }

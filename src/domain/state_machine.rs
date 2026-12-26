@@ -19,6 +19,38 @@ pub fn is_aborted_task_status(status: &str) -> bool {
     )
 }
 
+/// 返回任务状态的单调推进等级：
+/// `queued(0) < preparing(1) < collecting(2) < running(3) < aggregating(4) < terminal(5)`。
+pub fn task_status_rank(status: &str) -> i32 {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "queued" => 0,
+        "preparing" => 1,
+        "collecting" => 2,
+        "running" => 3,
+        "aggregating" => 4,
+        "completed" | "failed" | "error" | "cancelled" | "timeout" => 5,
+        _ => -1,
+    }
+}
+
+/// 判断任务状态是否允许从 `current` 迁移到 `incoming`：
+/// - 终态严格不可逆（不允许退出终态，也不允许被另一种终态覆盖）；
+/// - 非终态只能单调前进或保持当前阶段。
+pub fn can_transition_task_status(current: &str, incoming: &str) -> bool {
+    let in_rank = task_status_rank(incoming);
+    if in_rank < 0 {
+        return false;
+    }
+    if current.trim().is_empty() {
+        return true;
+    }
+    if is_terminal_task_status(current) {
+        return false;
+    }
+    let cur_rank = task_status_rank(current);
+    in_rank >= cur_rank
+}
+
 /// 返回用例状态的单调收敛等级：`pending(0) < running(1) < terminal(2)`。
 pub fn case_status_rank(status: &str) -> i32 {
     match status.trim().to_ascii_lowercase().as_str() {
@@ -109,11 +141,11 @@ pub fn evaluate_batch_watchdog(
 
     for c in batch_cases {
         if let Some(claimed) = c.lease_claimed_at {
-            if batch_started_at.map_or(true, |cur| claimed < cur) {
+            if batch_started_at.is_none_or(|cur| claimed < cur) {
                 batch_started_at = Some(claimed);
             }
         }
-        if c.status != "pending" && last_progress_at.map_or(true, |cur| c.updated_at > cur) {
+        if c.status != "pending" && last_progress_at.is_none_or(|cur| c.updated_at > cur) {
             last_progress_at = Some(c.updated_at);
         }
         if c.status == "running" && running_case.is_none() {
@@ -209,8 +241,7 @@ pub fn split_batch_for_settle(
     }
 
     let mut blame_error = running;
-    let skip_pending_blame =
-        error_type == "worker_between_cases_timeout" && !completed.is_empty();
+    let skip_pending_blame = error_type == "worker_between_cases_timeout" && !completed.is_empty();
     if blame_error.is_empty() && !pending.is_empty() && !skip_pending_blame {
         blame_error.push(pending.remove(0));
     }
@@ -233,6 +264,27 @@ mod tests {
     use super::*;
     use crate::domain::{FrameworkCapabilities, FrameworkSnapshot};
     use chrono::Duration as ChronoDuration;
+
+    #[test]
+    fn test_task_status_monotonicity() {
+        assert!(can_transition_task_status("", "queued"));
+        assert!(can_transition_task_status("queued", "preparing"));
+        assert!(can_transition_task_status("preparing", "collecting"));
+        assert!(can_transition_task_status("collecting", "running"));
+        assert!(can_transition_task_status("running", "running"));
+        assert!(can_transition_task_status("running", "aggregating"));
+        assert!(can_transition_task_status("queued", "cancelled"));
+        assert!(can_transition_task_status("aggregating", "completed"));
+        // 非终态不可回退
+        assert!(!can_transition_task_status("running", "preparing"));
+        assert!(!can_transition_task_status("aggregating", "running"));
+        // 终态严格不可逆，也不能被其他终态覆盖
+        assert!(!can_transition_task_status("cancelled", "preparing"));
+        assert!(!can_transition_task_status("cancelled", "running"));
+        assert!(!can_transition_task_status("cancelled", "completed"));
+        assert!(!can_transition_task_status("completed", "cancelled"));
+        assert!(!can_transition_task_status("failed", "error"));
+    }
 
     #[test]
     fn test_case_status_monotonicity() {

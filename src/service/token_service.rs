@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::domain;
 use crate::service::{ServiceError, ServiceResult};
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 
 /// TokenService 负责签发、哈希校验与即时吊销单次任务角色 run_token。
 pub struct TokenService {
@@ -64,7 +64,10 @@ impl TokenService {
             .repo
             .get_run_token_by_hash(&hash_token(raw))
             .await
-            .map_err(|_| ServiceError::TokenInvalid)?;
+            .map_err(|e| match e {
+                StoreError::NotFound => ServiceError::TokenInvalid,
+                other => ServiceError::from(other),
+            })?;
         if tok.task_id != expected_task_id {
             return Err(ServiceError::TokenInvalid);
         }

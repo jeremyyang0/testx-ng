@@ -49,7 +49,13 @@ pub fn supported_provider_types() -> Vec<ProviderTypeOption> {
 
 /// 按集群配置构造对应的超融合驱动实例。
 pub fn build_provider(cfg: ClusterConfig) -> ProviderResult<Box<dyn Provider>> {
-    match cfg.cluster.provider_type.trim().to_ascii_lowercase().as_str() {
+    match cfg
+        .cluster
+        .provider_type
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         domain::HCI_PROVIDER_SANGFOR_SCP => Ok(Box::new(SangforSCPProvider::new(cfg)?)),
         domain::HCI_PROVIDER_GENERIC_HTTP => Ok(Box::new(GenericHTTPProvider::new(cfg)?)),
         domain::HCI_PROVIDER_MOCK => Ok(Box::new(MockProvider::new(cfg))),

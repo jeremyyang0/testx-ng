@@ -11,10 +11,7 @@ use crate::serde_helpers::{deserialize_null_default, is_false, is_zero_i32, is_z
 /// 校验并归一化 Git Commit SHA（接受 7~64 位十六进制，去除空白并转小写；非法值返回空串）。
 pub fn normalize_git_commit(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 7
-        && trimmed.len() <= 64
-        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if trimmed.len() >= 7 && trimmed.len() <= 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         trimmed.to_ascii_lowercase()
     } else {
         String::new()

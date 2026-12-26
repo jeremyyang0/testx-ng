@@ -71,7 +71,7 @@ async fn create_git_credential(
         .await
         .map_err(|e| match e {
             ServiceError::Conflict(_) => ApiError::conflict("凭据名称已存在"),
-            other => ApiError::bad_request(other.to_string()),
+            other => ApiError::from_service_error(other, ""),
         })?;
     Ok((StatusCode::CREATED, Json(cred)))
 }
@@ -171,7 +171,7 @@ async fn create_webhook(
             ..Default::default()
         })
         .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .map_err(|e| ApiError::from_service_error(e, ""))?;
     Ok((StatusCode::CREATED, Json(hook)))
 }
 
@@ -265,6 +265,7 @@ async fn test_webhook(
         .await
         .map_err(|e| match e {
             ServiceError::NotFound(_) => ApiError::not_found("通知配置不存在"),
+            ServiceError::Internal(m) => ApiError::internal(m),
             other => ApiError::bad_request(format!("发送测试通知失败: {other}")),
         })?;
     Ok(Json(SimpleAck {
@@ -568,6 +569,13 @@ async fn upload_hosted_report(
             )
                 .into_response();
         }
+        Err(ServiceError::Internal(m)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "service_unavailable", "detail": format!("令牌校验服务暂时不可用: {m}") })),
+            )
+                .into_response();
+        }
         Err(err) => {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -652,7 +660,7 @@ async fn upload_hosted_report(
             })),
         )
             .into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        Err(err) => ApiError::from_service_error(err, "任务不存在").into_response(),
     }
 }
 

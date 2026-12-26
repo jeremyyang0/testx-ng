@@ -405,8 +405,7 @@ fn merge_shard_zips_and_backfill(
     if file_count == 0 || zip_len == 0 {
         return Ok((Vec::new(), 0, 0));
     }
-    let zip_bytes =
-        fs::read(&out_zip_path).map_err(|e| format!("读取聚合压缩包失败: {e}"))?;
+    let zip_bytes = fs::read(&out_zip_path).map_err(|e| format!("读取聚合压缩包失败: {e}"))?;
     Ok((zip_bytes, file_count, synthetic_count))
 }
 
@@ -659,14 +658,18 @@ fn backfill_missing_allure_results(
 
     // Pass 2b：若同 fullName 仍有剩余原生槽位（例如重跑导致状态口径略有差异），按非错误优先核销剩余槽位，防止总量超出预期
     let mut pass2b_indices: Vec<usize> = (0..terminal_cases.len())
-        .filter(|&i| !covered[i] && nodeid_test_name(terminal_cases[i].case_key.trim()).contains('['))
+        .filter(|&i| {
+            !covered[i] && nodeid_test_name(terminal_cases[i].case_key.trim()).contains('[')
+        })
         .collect();
-    pass2b_indices.sort_by_key(|&i| match map_case_status_to_allure(&terminal_cases[i].status) {
-        "passed" => 0,
-        "skipped" => 1,
-        "failed" => 2,
-        _ => 3,
-    });
+    pass2b_indices.sort_by_key(
+        |&i| match map_case_status_to_allure(&terminal_cases[i].status) {
+            "passed" => 0,
+            "skipped" => 1,
+            "failed" => 2,
+            _ => 3,
+        },
+    );
     for idx in pass2b_indices {
         let nodeid = terminal_cases[idx].case_key.trim();
         for cand in allure_full_name_candidates(nodeid) {
@@ -704,8 +707,7 @@ fn backfill_missing_allure_results(
         let out_path = merged_dir.join(format!("{result_uuid}-result.json"));
         let raw = serde_json::to_vec(&payload)
             .map_err(|e| format!("序列化 synthetic Allure 结果失败: {e}"))?;
-        fs::write(&out_path, raw)
-            .map_err(|e| format!("写入 synthetic Allure 结果失败: {e}"))?;
+        fs::write(&out_path, raw).map_err(|e| format!("写入 synthetic Allure 结果失败: {e}"))?;
         coverage.mark_synthesized(nodeid, case_hash);
         written += 1;
     }
@@ -722,7 +724,11 @@ fn build_synthetic_allure_result(case: &domain::CaseResult, fallback_now_ms: i64
         .filter(|s| !s.is_empty())
         .or_else(|| {
             let dn = case.display_name.trim();
-            if dn.is_empty() { None } else { Some(dn) }
+            if dn.is_empty() {
+                None
+            } else {
+                Some(dn)
+            }
         })
         .unwrap_or(nodeid);
     let module_path = parts.first().copied().unwrap_or(nodeid);
@@ -875,7 +881,10 @@ fn allure_full_name_candidates(nodeid: &str) -> Vec<String> {
         format!(".{}", class_parts.join("."))
     };
 
-    vec![format!("{module_part}{class_part}#{test_part}"), trimmed.to_string()]
+    vec![
+        format!("{module_part}{class_part}#{test_part}"),
+        trimmed.to_string(),
+    ]
 }
 
 fn decode_unicode_escapes(input: &str) -> String {
@@ -951,10 +960,9 @@ fn zip_directory_to_file(src_dir: &Path, zip_path: &Path) -> Result<usize, Strin
             .large_file(file_len >= SINGLE_FILE_ZIP64_THRESHOLD);
         zw.start_file(&arcname, opts)
             .map_err(|e| format!("写入压缩条目 {arcname} 失败: {e}"))?;
-        let mut src = fs::File::open(&file_path)
-            .map_err(|e| format!("打开聚合文件 {arcname} 失败: {e}"))?;
-        std::io::copy(&mut src, &mut zw)
-            .map_err(|e| format!("压缩文件 {arcname} 失败: {e}"))?;
+        let mut src =
+            fs::File::open(&file_path).map_err(|e| format!("打开聚合文件 {arcname} 失败: {e}"))?;
+        std::io::copy(&mut src, &mut zw).map_err(|e| format!("压缩文件 {arcname} 失败: {e}"))?;
         count += 1;
     }
 
@@ -1068,8 +1076,8 @@ async fn upload_and_generate_report(
             preview
         ));
     }
-    let up_json: Value = serde_json::from_str(&up_text)
-        .map_err(|e| format!("解析上传响应 JSON 失败: {e}"))?;
+    let up_json: Value =
+        serde_json::from_str(&up_text).map_err(|e| format!("解析上传响应 JSON 失败: {e}"))?;
     let result_uuid = up_json
         .get("uuid")
         .and_then(|v| v.as_str())
@@ -1122,8 +1130,8 @@ async fn upload_and_generate_report(
             preview
         ));
     }
-    let gen_json: Value = serde_json::from_str(&gen_text)
-        .map_err(|e| format!("解析生成报告响应 JSON 失败: {e}"))?;
+    let gen_json: Value =
+        serde_json::from_str(&gen_text).map_err(|e| format!("解析生成报告响应 JSON 失败: {e}"))?;
     let raw_url = gen_json
         .get("url")
         .and_then(|v| v.as_str())
@@ -1139,7 +1147,9 @@ async fn upload_and_generate_report(
         raw_url.to_string()
     };
     if !is_safe_http_url(&final_url) {
-        return Err(format!("Allure 报告服务器返回的 URL 协议不合法: {final_url}"));
+        return Err(format!(
+            "Allure 报告服务器返回的 URL 协议不合法: {final_url}"
+        ));
     }
     Ok(final_url)
 }
@@ -1269,7 +1279,10 @@ mod tests {
             .find(|v| v["fullName"] == "tests/sub/test_crash.py::test_timeout")
             .expect("synthetic crashed result present");
         assert_eq!(crashed["status"], "broken");
-        assert_eq!(crashed["statusDetails"]["message"], "TimeoutError: exceeded 300s");
+        assert_eq!(
+            crashed["statusDetails"]["message"],
+            "TimeoutError: exceeded 300s"
+        );
         assert!(crashed["statusDetails"]["trace"]
             .as_str()
             .unwrap()
@@ -1337,7 +1350,11 @@ mod tests {
         let src = dir.join("merged");
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("video-attachment.mp4"), vec![0xABu8; 4096]).unwrap();
-        fs::write(src.join("case-result.json"), br#"{"uuid":"1","status":"failed"}"#).unwrap();
+        fs::write(
+            src.join("case-result.json"),
+            br#"{"uuid":"1","status":"failed"}"#,
+        )
+        .unwrap();
 
         let out_zip = dir.join("out.zip");
         let n = zip_directory_to_file(&src, &out_zip).unwrap();
@@ -1350,8 +1367,14 @@ mod tests {
             let entry = archive.by_index(i).unwrap();
             methods.insert(entry.name().to_string(), entry.compression());
         }
-        assert_eq!(methods.get("video-attachment.mp4"), Some(&CompressionMethod::Stored));
-        assert_eq!(methods.get("case-result.json"), Some(&CompressionMethod::Deflated));
+        assert_eq!(
+            methods.get("video-attachment.mp4"),
+            Some(&CompressionMethod::Stored)
+        );
+        assert_eq!(
+            methods.get("case-result.json"),
+            Some(&CompressionMethod::Deflated)
+        );
     }
 
     #[tokio::test]

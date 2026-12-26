@@ -41,10 +41,7 @@ pub fn knowledge_routes() -> Router<AppState> {
             "/api/v1/ai/admin/knowledge/settings",
             get(admin_get_kb_settings).put(admin_save_kb_settings),
         )
-        .route(
-            "/api/v1/ai/admin/knowledge/ocr/test",
-            post(admin_test_ocr),
-        )
+        .route("/api/v1/ai/admin/knowledge/ocr/test", post(admin_test_ocr))
         // --- 目录树与检索 ---
         .route("/api/v1/knowledge/tree", get(kb_tree))
         .route("/api/v1/knowledge/search", post(kb_search))
@@ -72,7 +69,10 @@ pub fn knowledge_routes() -> Router<AppState> {
             get(kb_get_base).put(kb_update_base).delete(kb_delete_base),
         )
         .route("/api/v1/knowledge/bases/{id}/move", post(kb_move_base))
-        .route("/api/v1/knowledge/bases/{id}/rebuild", post(kb_rebuild_base))
+        .route(
+            "/api/v1/knowledge/bases/{id}/rebuild",
+            post(kb_rebuild_base),
+        )
         .route(
             "/api/v1/knowledge/bases/{id}/members",
             get(kb_list_base_members).put(kb_update_base_members),
@@ -527,7 +527,12 @@ async fn kb_list_documents(
     let total = items.len();
     let active_count = items
         .iter()
-        .filter(|d| matches!(d.parse_status.as_str(), "pending" | "processing" | "finalizing"))
+        .filter(|d| {
+            matches!(
+                d.parse_status.as_str(),
+                "pending" | "processing" | "finalizing"
+            )
+        })
         .count();
     let has_folders = items
         .iter()
@@ -623,7 +628,10 @@ async fn kb_upload_document(
             }
         } else if name == "overwrite" {
             if let Ok(txt) = field.text().await {
-                overwrite = matches!(txt.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+                overwrite = matches!(
+                    txt.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes"
+                );
             }
         } else if name == "file" {
             file_name = field.file_name().unwrap_or("document").to_string();
@@ -640,7 +648,9 @@ async fn kb_upload_document(
     }
 
     let Some(bytes) = file_bytes else {
-        return Err(map_kb_err(KbError::BadRequest("缺少上传字段 `file`".to_string())));
+        return Err(map_kb_err(KbError::BadRequest(
+            "缺少上传字段 `file`".to_string(),
+        )));
     };
 
     let item = state

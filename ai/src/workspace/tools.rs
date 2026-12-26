@@ -10,6 +10,7 @@
 //! - `subagent`（基于 `rpi-harness::AgentHarness::create_independent_run` 的独立上下文子 Agent 委派工具，支持并发、实时进度流与只读/全权限隔离）。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ use rpi_harness::session::memory::{InMemorySessionStorage, SystemClock};
 use rpi_harness::session::session::{DefaultIdGenerator, Session};
 use rpi_harness::session::types::SessionMetadata;
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, Mutex, Semaphore};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -41,12 +42,59 @@ use crate::store::AiStore;
 use crate::testx_client::TestXCoreClient;
 use crate::workspace::budget::{
     attach_provider_retention, clip_chars, clip_text_for_llm, finalize_json_for_llm,
-    finalize_text_for_llm, is_persistent_context_command, slim_analytics_query_payload,
-    slim_command_describe_payload, slim_command_search_payload, AUTO_EXPIRE_RESULT_THRESHOLD_CHARS,
-    DEFAULT_TOOL_OUTPUT_MAX_CHARS, DISCOVERY_TOOL_MAX_CHARS, PERSISTENT_CONTEXT_RETENTION_TURNS,
+    is_persistent_context_command, slim_analytics_query_payload, slim_command_describe_payload,
+    slim_command_search_payload, AUTO_EXPIRE_RESULT_THRESHOLD_CHARS, DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+    DISCOVERY_TOOL_MAX_CHARS, PERSISTENT_CONTEXT_RETENTION_TURNS,
 };
+use crate::workspace::subagent_trace::{SubagentMailboxItem, SubagentRunRecord, SubagentRunStore};
 
 pub type EventCallback = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+/// 运行中子 Agent 的作用域身份信息（按 `ToolExecutionScope` 指针索引，区分主/子调用者）。
+#[derive(Debug, Clone)]
+pub struct ChildScopeIdentity {
+    pub tool_call_id: String,
+    pub subagent_id: String,
+    pub role: String,
+    pub mode: String,
+    pub sent_to_parent_this_cycle: Arc<AtomicBool>,
+}
+
+/// 存活子 Agent 句柄（支持主 Agent 通过 `send_message` 向已启动子 Agent 续发指令，并在中止/删除会话时级联取消）。
+#[derive(Clone)]
+pub struct LiveSubagentHandle {
+    pub tool_call_id: String,
+    pub subagent_id: String,
+    pub role: String,
+    pub mode: String,
+    pub inbox_tx: mpsc::UnboundedSender<String>,
+    pub cancel: CancellationToken,
+    pub sent_to_parent_this_cycle: Arc<AtomicBool>,
+}
+
+/// 异步子 Agent 邮箱桥接接口（解耦工具层与编排层：负责子→主投递与唤醒、主→子续发、以及终态轨迹落盘）。
+#[async_trait]
+pub trait SubagentMailboxBridge: Send + Sync {
+    async fn deliver_to_parent(&self, item: SubagentMailboxItem) -> Result<Value, String>;
+    async fn send_to_child(&self, recipient: &str, message: &str) -> Result<Value, String>;
+    async fn persist_trace_snapshot(&self, record: SubagentRunRecord);
+}
+
+#[derive(Default)]
+pub struct NoopSubagentMailboxBridge;
+
+#[async_trait]
+impl SubagentMailboxBridge for NoopSubagentMailboxBridge {
+    async fn deliver_to_parent(&self, item: SubagentMailboxItem) -> Result<Value, String> {
+        Ok(json!({ "ok": true, "id": item.id, "waking_parent": false }))
+    }
+
+    async fn send_to_child(&self, recipient: &str, _message: &str) -> Result<Value, String> {
+        Err(format!("未找到活跃的子 Agent `{recipient}`"))
+    }
+
+    async fn persist_trace_snapshot(&self, _record: SubagentRunRecord) {}
+}
 
 #[derive(Clone)]
 pub struct ToolRuntimeContext {
@@ -61,10 +109,17 @@ pub struct ToolRuntimeContext {
     pub knowledge: Arc<KnowledgeService>,
     pub active_skills: Vec<SkillRecord>,
     pub emit_event: EventCallback,
-    pub pending_ui: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    pub emit_live_event: EventCallback,
+    pub pending_ui: crate::workspace::PendingUiMap,
     pub parent_harness: Arc<StdMutex<Option<WeakAgentHarness>>>,
     pub readonly_child_scopes: Arc<StdMutex<HashSet<usize>>>,
+    pub scope_identities: Arc<StdMutex<HashMap<usize, ChildScopeIdentity>>>,
+    pub live_subagents: Arc<StdMutex<HashMap<String, LiveSubagentHandle>>>,
     pub subagent_semaphore: Arc<Semaphore>,
+    pub subagent_runs: Arc<SubagentRunStore>,
+    pub subagents_cancel: CancellationToken,
+    pub subagent_bridge: Arc<dyn SubagentMailboxBridge>,
+    pub tool_timeout_secs: u64,
 }
 
 /// 为单个工具调用强制施加执行超时，并在超时时级联取消子 `CancellationToken`。
@@ -242,12 +297,18 @@ impl AgentTool for CapabilityDescribeTool {
             .await
             .map_err(|(_, m)| AgentError::Tool(m))?;
 
-        let mode = val["command"]["mode"].as_str().unwrap_or("write").to_string();
+        let mode = val["command"]["mode"]
+            .as_str()
+            .unwrap_or("write")
+            .to_string();
         let batchable = val["command"]["batchable"].as_bool().unwrap_or(false);
 
         // 若提供了联动字段值且为写命令，刷新一次草稿以返回依赖项目的动态框架参数与实时选项
         if mode == "write" {
-            if let Some(vals) = params.get("values").filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
+            if let Some(vals) = params
+                .get("values")
+                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+            {
                 if let Ok(draft) = self
                     .ctx
                     .core_client
@@ -428,7 +489,11 @@ impl AgentTool for CapabilityInvokeTool {
         let items_opt = params.get("items").and_then(Value::as_array);
         let has_steps = steps_opt.is_some();
         let has_items = items_opt.is_some();
-        let cmd_id = params["command_id"].as_str().unwrap_or("").trim().to_string();
+        let cmd_id = params["command_id"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let values = params
             .get("values")
             .or_else(|| params.get("payload"))
@@ -452,19 +517,20 @@ impl AgentTool for CapabilityInvokeTool {
                 ));
             }
         } else if cmd_id.is_empty() {
-            return Err(AgentError::Tool("未传入 steps 时必须提供 command_id".into()));
+            return Err(AgentError::Tool(
+                "未传入 steps 时必须提供 command_id".into(),
+            ));
         }
 
-        let is_readonly_subagent = rpi_agent::tool_execution_scope::current_scope().is_some_and(
-            |scope| {
+        let is_readonly_subagent =
+            rpi_agent::tool_execution_scope::current_scope().is_some_and(|scope| {
                 let ptr = Arc::as_ptr(&scope) as usize;
                 self.ctx
                     .readonly_child_scopes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .contains(&ptr)
-            },
-        );
+            });
         let is_bypass = self.ctx.permission_mode == "bypass" && !is_readonly_subagent;
 
         // 分支 A：同构批量（items）— 只读或 Bypass 模式直接作为工具聚合执行；Request Review 写操作走单卡批量审批
@@ -1212,12 +1278,6 @@ impl AgentTool for AskUserTool {
     ) -> Result<AgentToolResult, AgentError> {
         let request_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel::<Value>();
-        self.ctx
-            .pending_ui
-            .lock()
-            .await
-            .insert(request_id.clone(), tx);
-
         let payload = json!({
             "request_id": request_id,
             "question": params["question"].as_str().unwrap_or("请确认下一步操作"),
@@ -1225,6 +1285,11 @@ impl AgentTool for AskUserTool {
             "multi_select": params.get("multi_select").and_then(Value::as_bool).unwrap_or(false),
             "allow_custom": params.get("allow_custom").and_then(Value::as_bool).unwrap_or(true),
         });
+        self.ctx
+            .pending_ui
+            .lock()
+            .await
+            .insert(request_id.clone(), (payload.clone(), tx));
         (self.ctx.emit_event)("ui_request", payload);
 
         let answer = tokio::select! {
@@ -1403,9 +1468,13 @@ impl AgentTool for ReadAttachmentTool {
             .read_text_slice(&rec, offset, limit)
             .await
             .map_err(AgentError::Tool)?;
-        let (text, truncated, _) =
-            finalize_json_for_llm(None, "read_attachment", &slice, DEFAULT_TOOL_OUTPUT_MAX_CHARS)
-                .await;
+        let (text, truncated, _) = finalize_json_for_llm(
+            None,
+            "read_attachment",
+            &slice,
+            DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+        )
+        .await;
         if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
             attach_provider_retention(&mut slice, "attachment", "read_attachment", id, 4);
         }
@@ -1495,7 +1564,10 @@ impl AgentTool for ListAttachmentsTool {
             }
             obj.insert("created_at".into(), json!(rec.created_at.to_rfc3339()));
             if !rec.text_preview.trim().is_empty() {
-                obj.insert("preview".into(), json!(clip_chars(rec.text_preview.trim(), 160)));
+                obj.insert(
+                    "preview".into(),
+                    json!(clip_chars(rec.text_preview.trim(), 160)),
+                );
             }
             items.push(Value::Object(obj));
         }
@@ -1572,7 +1644,10 @@ impl AgentTool for GrepAttachmentTool {
         let is_regex = params["is_regex"].as_bool().unwrap_or(false);
         let case_insensitive = params["case_insensitive"].as_bool().unwrap_or(true);
         let line_start = params["line_start"].as_u64().unwrap_or(1).max(1) as usize;
-        let line_end = params["line_end"].as_u64().filter(|&v| v > 0).map(|v| v as usize);
+        let line_end = params["line_end"]
+            .as_u64()
+            .filter(|&v| v > 0)
+            .map(|v| v as usize);
         let context_lines = params["context_lines"].as_u64().unwrap_or(1).min(5) as usize;
         let max_matches = params["max_matches"].as_u64().unwrap_or(30).clamp(1, 100) as usize;
         let count_only = params["count_only"].as_bool().unwrap_or(false);
@@ -1617,7 +1692,8 @@ impl AgentTool for GrepAttachmentTool {
                 .into_iter()
                 .filter(|r| {
                     r.kind != "image"
-                        && (filename_glob.is_empty() || glob_matches(filename_glob, &r.filename, true))
+                        && (filename_glob.is_empty()
+                            || glob_matches(filename_glob, &r.filename, true))
                 })
                 .take(40)
                 .collect();
@@ -1678,9 +1754,13 @@ impl AgentTool for GrepAttachmentTool {
             })
         };
 
-        let (text, truncated, _) =
-            finalize_json_for_llm(None, "grep_attachment", &payload, DEFAULT_TOOL_OUTPUT_MAX_CHARS)
-                .await;
+        let (text, truncated, _) = finalize_json_for_llm(
+            None,
+            "grep_attachment",
+            &payload,
+            DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+        )
+        .await;
         if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
             let item_key = if att_id.is_empty() { "session" } else { att_id };
             attach_provider_retention(&mut payload, "attachment", "grep_attachment", item_key, 4);
@@ -1951,11 +2031,7 @@ impl AgentTool for CreateDownloadableFileTool {
         if raw_name.is_empty() {
             return Err(AgentError::Tool("filename 不能为空".to_string()));
         }
-        let base_name = raw_name
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("")
-            .trim();
+        let base_name = raw_name.rsplit(['/', '\\']).next().unwrap_or("").trim();
         if base_name.is_empty() || base_name == "." || base_name == ".." {
             return Err(AgentError::Tool("filename 不合法".to_string()));
         }
@@ -2020,10 +2096,12 @@ impl AgentTool for CreateDownloadableFileTool {
             .collect::<Vec<_>>()
             .join("\n");
         let preview_chars: Vec<char> = preview_raw.chars().collect();
-        let preview_truncated =
-            line_count > GENERATED_FILE_PREVIEW_MAX_LINES || preview_chars.len() > GENERATED_FILE_PREVIEW_MAX_CHARS;
+        let preview_truncated = line_count > GENERATED_FILE_PREVIEW_MAX_LINES
+            || preview_chars.len() > GENERATED_FILE_PREVIEW_MAX_CHARS;
         let preview: String = if preview_chars.len() > GENERATED_FILE_PREVIEW_MAX_CHARS {
-            preview_chars[..GENERATED_FILE_PREVIEW_MAX_CHARS].iter().collect()
+            preview_chars[..GENERATED_FILE_PREVIEW_MAX_CHARS]
+                .iter()
+                .collect()
         } else {
             preview_raw
         };
@@ -2204,9 +2282,13 @@ impl AgentTool for KnowledgeCatalogTool {
             tree.into_iter().filter(|s| s.id == space_id).collect()
         };
         let mut payload = json!({ "spaces": filtered });
-        let (text, _, _) =
-            finalize_json_for_llm(None, "knowledge_catalog", &payload, DISCOVERY_TOOL_MAX_CHARS)
-                .await;
+        let (text, _, _) = finalize_json_for_llm(
+            None,
+            "knowledge_catalog",
+            &payload,
+            DISCOVERY_TOOL_MAX_CHARS,
+        )
+        .await;
         attach_provider_retention(&mut payload, "discovery", "knowledge_catalog", "tree", 1);
         Ok(text_result(text, payload))
     }
@@ -2437,12 +2519,16 @@ impl AgentTool for KnowledgeReadDocumentTool {
             .await
             .map_err(|e| AgentError::Tool(e.to_string()))?;
 
-        let readable = select_readable_chunks(&all_chunks, around_chunk, context, start_chunk, limit);
+        let readable =
+            select_readable_chunks(&all_chunks, around_chunk, context, start_chunk, limit);
 
         let mut evidences = Vec::new();
         let mut text = format!(
             "文档「{}」（path: `{}`, 总分块: {}, 内嵌图片: {}）\n",
-            doc.file_name, doc.relative_path, all_chunks.len(), assets.len()
+            doc.file_name,
+            doc.relative_path,
+            all_chunks.len(),
+            assets.len()
         );
         if !doc.summary.is_empty() {
             text.push_str(&format!("摘要：{}\n", doc.summary));
@@ -2584,7 +2670,12 @@ impl AgentTool for KnowledgeReadImageTool {
         };
         let meta_text = format!(
             "已加载文档图片资产 #{}（origin: `{}`, 尺寸: {}x{}, 压缩后 {}B）{}",
-            asset.asset_index, asset.origin_part, asset.width, asset.height, comp.byte_len, caption_note
+            asset.asset_index,
+            asset.origin_part,
+            asset.width,
+            asset.height,
+            comp.byte_len,
+            caption_note
         );
 
         Ok(AgentToolResult {
@@ -2618,13 +2709,13 @@ impl AgentTool for KnowledgeReadImageTool {
 /// 在文档全部分块中选出适合精读的连续内容块：
 /// - 若存在 parent 分块，优先以 parent 序列阅读避免父子重复；
 /// - 当 `around_chunk` 或 `start_chunk` 指向某个 child 分块时，自动解析回所属 parent 位置，避免跳过包含该命中片段的父块。
-fn select_readable_chunks<'a>(
-    all_chunks: &'a [KbChunkRecord],
+fn select_readable_chunks(
+    all_chunks: &[KbChunkRecord],
     around_chunk: Option<i32>,
     context: usize,
     start_chunk: i32,
     limit: usize,
-) -> Vec<&'a KbChunkRecord> {
+) -> Vec<&KbChunkRecord> {
     let has_parents = all_chunks
         .iter()
         .any(|c| c.is_enabled && c.chunk_kind == "parent");
@@ -2667,10 +2758,11 @@ fn select_readable_chunks<'a>(
         .collect()
 }
 
-// 16. subagent（基于 rpi-harness 独立子运行上下文的专项子 Agent 委派工具）
+// 16. subagent（基于 rpi-harness 独立子运行上下文的异步后台子 Agent 委派工具，配合 send_message 实现完整双向邮箱）
 const SUBAGENT_DEFAULT_MAX_TURNS: u32 = 20;
 const SUBAGENT_MAX_TURNS_UPPER: u32 = 32;
-const SUBAGENT_PROGRESS_MAX_LINES: usize = 40;
+const SUBAGENT_IDLE_TTL_SECS: u64 = 900;
+const SUBAGENT_MAX_MESSAGE_CHARS: usize = 32_000;
 
 struct ReadonlyScopeGuard {
     scopes: Arc<StdMutex<HashSet<usize>>>,
@@ -2686,99 +2778,87 @@ impl Drop for ReadonlyScopeGuard {
     }
 }
 
+struct ScopeIdentityGuard {
+    identities: Arc<StdMutex<HashMap<usize, ChildScopeIdentity>>>,
+    key: usize,
+}
+
+impl Drop for ScopeIdentityGuard {
+    fn drop(&mut self) {
+        self.identities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+struct LiveSubagentGuard {
+    live_subagents: Arc<StdMutex<HashMap<String, LiveSubagentHandle>>>,
+    subagent_id: String,
+}
+
+impl Drop for LiveSubagentGuard {
+    fn drop(&mut self) {
+        self.live_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.subagent_id);
+    }
+}
+
 struct SubagentProgressState {
     turns: usize,
     tool_calls: usize,
-    lines: Vec<String>,
     last_assistant_text: String,
 }
 
 struct SubagentProgressEmitter {
-    role: String,
-    mode: String,
+    run_key: String,
     state: StdMutex<SubagentProgressState>,
-    on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    subagent_runs: Arc<SubagentRunStore>,
+    emit_live_event: EventCallback,
 }
 
 impl SubagentProgressEmitter {
     fn new(
-        role: String,
-        mode: String,
-        on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+        run_key: String,
+        subagent_runs: Arc<SubagentRunStore>,
+        emit_live_event: EventCallback,
     ) -> Self {
         Self {
-            role,
-            mode,
+            run_key,
             state: StdMutex::new(SubagentProgressState {
                 turns: 0,
                 tool_calls: 0,
-                lines: Vec::new(),
                 last_assistant_text: String::new(),
             }),
-            on_update,
+            subagent_runs,
+            emit_live_event,
         }
     }
 
-    fn push_line(&self, line: String) {
-        let snapshot = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.lines.push(line);
-            if st.lines.len() > SUBAGENT_PROGRESS_MAX_LINES {
-                let drop_n = st.lines.len() - SUBAGENT_PROGRESS_MAX_LINES;
-                st.lines.drain(0..drop_n);
-            }
-            format!(
-                "[子 Agent: {} | 模式: {} | 第 {} 轮 | 已调工具 {} 次]\n{}",
-                self.role,
-                self.mode,
-                st.turns.max(1),
-                st.tool_calls,
-                st.lines.join("\n")
-            )
-        };
-        (self.on_update)(AgentToolResult::text(snapshot));
+    fn reset_cycle_output(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_assistant_text.clear();
     }
 
-    fn snapshot_summary(&self) -> (usize, usize, Vec<String>, String) {
+    fn snapshot_summary(&self) -> (usize, usize, String) {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            st.turns,
-            st.tool_calls,
-            st.lines.clone(),
-            st.last_assistant_text.clone(),
-        )
+        (st.turns, st.tool_calls, st.last_assistant_text.clone())
     }
 
     fn forward(&self, ev: &AgentEvent) {
+        if let Some(delta_payload) = self.subagent_runs.apply_agent_event(&self.run_key, ev) {
+            (self.emit_live_event)("subagent_event", delta_payload);
+        }
         match ev {
             AgentEvent::TurnStart => {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.turns += 1;
             }
-            AgentEvent::ToolExecutionStart {
-                tool_name, args, ..
-            } => {
-                let turn = {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.tool_calls += 1;
-                    st.turns.max(1)
-                };
-                let brief = summarize_subagent_tool_call(tool_name, args);
-                self.push_line(format!("▸ [第 {turn} 轮] 调用 {brief}…"));
-            }
-            AgentEvent::ToolExecutionEnd {
-                tool_name,
-                is_error,
-                ..
-            } => {
-                let turn = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .turns
-                    .max(1);
-                let mark = if *is_error { "✗" } else { "✓" };
-                self.push_line(format!("  [第 {turn} 轮] {mark} {tool_name}"));
+            AgentEvent::ToolExecutionStart { .. } => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.tool_calls += 1;
             }
             AgentEvent::TurnEnd {
                 message: AgentMessage::Assistant(a),
@@ -2820,23 +2900,6 @@ fn extract_assistant_message_text(content: &[Content]) -> String {
         .join("\n")
 }
 
-fn summarize_subagent_tool_call(tool_name: &str, args: &Value) -> String {
-    if tool_name == "capability_invoke" {
-        if let Some(cid) = args.get("command_id").and_then(Value::as_str) {
-            return format!("{tool_name}({cid})");
-        }
-    }
-    if let Some(q) = args
-        .get("query")
-        .or_else(|| args.get("pattern"))
-        .or_else(|| args.get("keyword"))
-        .and_then(Value::as_str)
-    {
-        return format!("{tool_name}({})", clip_chars(q, 48));
-    }
-    tool_name.to_string()
-}
-
 pub struct SubagentTool {
     ctx: ToolRuntimeContext,
     schema: Tool,
@@ -2848,7 +2911,7 @@ impl SubagentTool {
             ctx,
             schema: Tool {
                 name: "subagent".into(),
-                description: "派遣一个拥有独立上下文窗口的子 Agent 并行执行复杂专项子任务（如多台测试机并行排障、多类失败用例分头分析、海量日志/附件深挖、知识库专项查证、或在 Bypass 模式下按框架命令复现单条失败用例），完成后返回精炼结论以节省主对话上下文。支持在同一轮并发调用多个 subagent；不支持子 Agent 再次递归嵌套。".into(),
+                description: "在后台异步启动一个拥有独立上下文窗口的子 Agent（立即返回 subagent_id，不阻塞主对话）。适合多台测试机并行排障、多类失败用例分头分析、海量日志/附件深挖、知识库专项查证、或在 Bypass 模式下按框架命令复现单条失败用例。子 Agent 完成、遇到阶段进展或阻塞时会主动通过 `send_message` 回传消息并自动唤醒主 Agent，无需轮询；如需给已启动的子 Agent 补充指令，请调用 `send_message(recipient=subagent_id, message=...)` 复用其上下文，无需重新创建。不支持子 Agent 递归嵌套。".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -2873,14 +2936,14 @@ impl SubagentTool {
                         "tools": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "可选：限定子 Agent 可用的工具名称子集（留空则继承主 Agent 除 subagent 和 ask_user 外的全部工具）"
+                            "description": "可选：限定子 Agent 可用的工具名称子集（留空则继承主 Agent 除 subagent 和 ask_user 外的全部工具；send_message 始终保留）"
                         },
                         "max_turns": {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 32,
                             "default": 20,
-                            "description": "子 Agent 最大模型轮次（1..=32，默认 20）"
+                            "description": "子 Agent 单轮唤醒的最大模型轮次（1..=32，默认 20）"
                         }
                     },
                     "required": ["role", "task"]
@@ -2904,11 +2967,14 @@ impl AgentTool for SubagentTool {
 
     async fn execute(
         &self,
-        _tool_call_id: &str,
+        tool_call_id: &str,
         params: Value,
         signal: CancellationToken,
-        on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
     ) -> Result<AgentToolResult, AgentError> {
+        if signal.is_cancelled() {
+            return Err(AgentError::Abort);
+        }
         if rpi_agent::tool_execution_scope::is_child_execution() {
             return Err(AgentError::Tool(
                 "子 Agent 内不允许再次递归派遣子 Agent，请直接使用当前可用工具完成任务。".into(),
@@ -2952,14 +3018,6 @@ impl AgentTool for SubagentTool {
             .map(|v| (v as u32).clamp(1, SUBAGENT_MAX_TURNS_UPPER))
             .unwrap_or(SUBAGENT_DEFAULT_MAX_TURNS);
 
-        // 并发度控制（默认最多 4 个子 Agent 同时运行）
-        let _permit = tokio::select! {
-            _ = signal.cancelled() => return Err(AgentError::Abort),
-            res = Arc::clone(&self.ctx.subagent_semaphore).acquire_owned() => {
-                res.map_err(|_| AgentError::Tool("子 Agent 调度信号量已关闭".into()))?
-            }
-        };
-
         let parent = {
             let guard = self
                 .ctx
@@ -2973,7 +3031,7 @@ impl AgentTool for SubagentTool {
         let parent_ctx = parent
             .execution_context()
             .map_err(|e| AgentError::Tool(format!("读取主 Agent 工具上下文失败: {e}")))?;
-        let mut allowed_tools: Vec<String> = parent_ctx["tools"]
+        let parent_tools: Vec<String> = parent_ctx["tools"]
             .as_array()
             .map(|arr| {
                 arr.iter()
@@ -2983,6 +3041,8 @@ impl AgentTool for SubagentTool {
                     .collect()
             })
             .unwrap_or_default();
+        let parent_has_send_message = parent_tools.iter().any(|n| n == "send_message");
+        let mut allowed_tools = parent_tools;
 
         if let Some(req_arr) = params.get("tools").and_then(Value::as_array) {
             let requested_set: HashSet<String> = req_arr
@@ -2993,19 +3053,38 @@ impl AgentTool for SubagentTool {
                 .collect();
             if !requested_set.is_empty() {
                 allowed_tools.retain(|name| requested_set.contains(name));
+                if parent_has_send_message && !allowed_tools.iter().any(|n| n == "send_message") {
+                    allowed_tools.push("send_message".to_string());
+                }
             }
         }
 
-        let child_session_id = format!(
-            "sub-{}-{}",
-            self.ctx.session_id,
-            &Uuid::new_v4().simple().to_string()[..8]
+        let subagent_id = format!("sub-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let run_key = if tool_call_id.trim().is_empty() {
+            subagent_id.clone()
+        } else {
+            tool_call_id.to_string()
+        };
+        let started_at = chrono::Utc::now().timestamp_millis();
+        let initial_record = self.ctx.subagent_runs.start_run(
+            &run_key,
+            &subagent_id,
+            &role,
+            &task,
+            &extra_ctx,
+            effective_mode,
+            downgraded_from_full,
+            started_at,
         );
+        if let Ok(payload) = serde_json::to_value(&initial_record) {
+            (self.ctx.emit_event)("subagent_start", payload);
+        }
+
         let child_session = Session::new(
             Arc::new(InMemorySessionStorage::new(
                 SessionMetadata {
-                    id: child_session_id.clone(),
-                    created_at: chrono::Utc::now().timestamp_millis(),
+                    id: subagent_id.clone(),
+                    created_at: started_at,
                     parent_session_id: Some(self.ctx.session_id.clone()),
                 },
                 Arc::new(SystemClock),
@@ -3015,22 +3094,12 @@ impl AgentTool for SubagentTool {
         );
 
         let progress = Arc::new(SubagentProgressEmitter::new(
-            role.clone(),
-            effective_mode.to_string(),
-            Arc::clone(&on_update),
-        ));
-        progress.push_line(format!(
-            "已启动（工具集 {} 个，上限 {} 轮{}）",
-            allowed_tools.len(),
-            max_turns,
-            if downgraded_from_full {
-                "，主会话非 Bypass 已自动降级为 readonly"
-            } else {
-                ""
-            }
+            run_key.clone(),
+            Arc::clone(&self.ctx.subagent_runs),
+            Arc::clone(&self.ctx.emit_live_event),
         ));
 
-        let child = parent
+        let child = match parent
             .create_independent_run(
                 child_session,
                 Arc::clone(&progress) as Arc<dyn AgentEmitter>,
@@ -3038,164 +3107,555 @@ impl AgentTool for SubagentTool {
                 Some(allowed_tools),
             )
             .await
-            .map_err(|e| AgentError::Tool(format!("启动子 Agent `{role}` 失败: {e}")))?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let err_msg = format!("启动子 Agent `{role}` 失败: {e}");
+                if let Some(done_rec) = self.ctx.subagent_runs.finish_run(
+                    &run_key,
+                    "failed",
+                    "启动失败",
+                    None,
+                    None,
+                    None,
+                    Some(err_msg.clone()),
+                ) {
+                    if let Ok(payload) = serde_json::to_value(&done_rec) {
+                        (self.ctx.emit_event)("subagent_end", payload);
+                    }
+                }
+                return Err(AgentError::Tool(err_msg));
+            }
+        };
 
-        let _readonly_guard = if effective_mode == "readonly" {
-            let key = Arc::as_ptr(&child.execution_scope) as usize;
+        let scope_ptr = Arc::as_ptr(&child.execution_scope) as usize;
+        let sent_flag = Arc::new(AtomicBool::new(false));
+        let child_cancel = self.ctx.subagents_cancel.child_token();
+        let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<String>();
+
+        let readonly_guard = if effective_mode == "readonly" {
             self.ctx
                 .readonly_child_scopes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(key);
+                .insert(scope_ptr);
             Some(ReadonlyScopeGuard {
                 scopes: Arc::clone(&self.ctx.readonly_child_scopes),
-                key,
+                key: scope_ptr,
             })
         } else {
             None
         };
 
+        self.ctx
+            .scope_identities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                scope_ptr,
+                ChildScopeIdentity {
+                    tool_call_id: run_key.clone(),
+                    subagent_id: subagent_id.clone(),
+                    role: role.clone(),
+                    mode: effective_mode.to_string(),
+                    sent_to_parent_this_cycle: Arc::clone(&sent_flag),
+                },
+            );
+        let identity_guard = ScopeIdentityGuard {
+            identities: Arc::clone(&self.ctx.scope_identities),
+            key: scope_ptr,
+        };
+
+        self.ctx
+            .live_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                subagent_id.clone(),
+                LiveSubagentHandle {
+                    tool_call_id: run_key.clone(),
+                    subagent_id: subagent_id.clone(),
+                    role: role.clone(),
+                    mode: effective_mode.to_string(),
+                    inbox_tx,
+                    cancel: child_cancel.clone(),
+                    sent_to_parent_this_cycle: Arc::clone(&sent_flag),
+                },
+            );
+        let live_guard = LiveSubagentGuard {
+            live_subagents: Arc::clone(&self.ctx.live_subagents),
+            subagent_id: subagent_id.clone(),
+        };
+
         let mode_rule = if effective_mode == "full" {
             "当前子 Agent 处于全权限模式（Bypass）：允许直接调用 `machine.diagnostic_acquire` / `machine.power_on` / `machine.terminal_open` / `machine.terminal_exec` / `machine.terminal_send` / `machine.terminal_close` / `machine.exec` / `machine.file_edit` / `machine.file_write` 等工具完成单用例复现或诊断；复现前必须先读懂任务 `execution.get` 返回的 `execution_pipeline`（位于对应项目目录 `effective_cwd_relative`、**先核对测试机仓库 `git rev-parse HEAD` 是否与任务记录的 `git_commit` 一致，若不一致必须先 `git fetch --all --prune && git checkout --force <git_commit>` 对齐代码版本**、先理解 `setup` 做了哪些环境准备动作并检查现场是否具备——缺失按 setup 补齐、已有则复用/激活、严格使用任务绑定驱动框架且非 pytest 框架严禁改用裸 pytest）；获取排障机时若原测试机仅关机休眠但尚未销毁，应直接开启唤醒该测试机排查（`machine.diagnostic_acquire` 会自动优先唤醒关机原机，返回 `booting_in_progress` 时轮询 `machine.diagnostic_status` 等待上线），不要克隆新机；排查具体用例失败时应按 `load_skill(slug=\"case-live-debugging\")` 像人一样精准恢复现场：先探测驱动框架是否提供可导入运行的原生 SDK 接口（如 Python 框架的 `Run` 类）以进程内打 `pdb` 断点单步排障；无法走导入接口时在报错步骤前与报错后（`teardown` 前）插入阻塞暂停函数（`input()`/文件门闩）配合前后双截屏与测试报告联动排查，结束后清理所有临时调试代码与文件（`_ai_debug_*`），并仅在由本子 Agent 独立申请排障机时调用 `machine.diagnostic_release` 释放会话占用（克隆机无需主动销毁）；**严禁重跑整个测试任务**（`execution.retry` 默认/full、`template.run`、`execution.create`），除非下方任务目标明确转达了用户要求。"
         } else {
-            "当前子 Agent 处于只读模式（readonly）：只允许执行只读查询、日志/文件检索、截屏、附件分析和知识库检索；严禁调用写操作命令。如需写操作，请在结论中给出明确建议供主 Agent 处理。"
+            "当前子 Agent 处于只读模式（readonly）：只允许执行只读查询、日志/文件检索、截屏、附件分析和知识库检索；严禁调用写操作命令。如需写操作，请在报告中给出明确建议供主 Agent 处理。"
         };
-        let mut sub_prompt = format!(
-            "你是主 Agent 委派的独立子 Agent，拥有独立上下文窗口。\n\
+        let mut initial_prompt = format!(
+            "你是主 Agent 委派的独立后台子 Agent（subagent_id=`{subagent_id}`），拥有独立上下文窗口。\n\
              - 角色：{role}\n\
              - 权限规则：{mode_rule}\n\
-             - 要求：直接自主调用可用工具完成任务，不要向用户提问；完成后输出结构化、精炼、带可验证依据（任务 ID、机器码、文件路径、行号、命令与报错片段）的结论供主 Agent 汇总。\n\n\
+             - 异步汇报规范：\n\
+               1. 直接自主调用可用工具完成任务，绝不要向用户直接提问；\n\
+               2. 完成排查、遇到需要主 Agent 拍板的阻塞点或有关键阶段结论时，**请务必调用 `send_message(recipient=\"parent\", title=\"简短标题\", message=\"结构化 Markdown 报告\", status=\"done\"|\"progress\"|\"blocked\")` 将结论发回主 Agent**；\n\
+               3. 报告必须带可验证依据（任务 ID、机器码、文件路径、行号、命令与报错片段）；调用 `send_message` 回传最终结果后，用一句话简短收尾即可结束本轮。\n\n\
              ## 子任务目标\n\
              {task}"
         );
         if !extra_ctx.is_empty() {
-            sub_prompt.push_str("\n\n## 补充上下文\n");
-            sub_prompt.push_str(&extra_ctx);
+            initial_prompt.push_str("\n\n## 补充上下文\n");
+            initial_prompt.push_str(&extra_ctx);
         }
 
-        let run_fut = child.harness.prompt_text(&sub_prompt, vec![]);
-        let run_res = tokio::select! {
-            biased;
-            _ = signal.cancelled() => {
-                let _ = child.harness.abort().await;
-                let _ = child.harness.close().await;
-                return Err(AgentError::Abort);
-            }
-            _ = child.scope.cancelled() => {
-                let _ = child.harness.abort().await;
-                let _ = child.harness.close().await;
-                return Err(AgentError::Abort);
-            }
-            res = run_fut => res,
-        };
-        let _ = child.harness.close().await;
+        // 后台异步运行子 Agent，并在完成后等待主 Agent 可能的 send_message 续发指令
+        let semaphore = Arc::clone(&self.ctx.subagent_semaphore);
+        let subagent_runs = Arc::clone(&self.ctx.subagent_runs);
+        let subagent_bridge = Arc::clone(&self.ctx.subagent_bridge);
+        let emit_event = Arc::clone(&self.ctx.emit_event);
+        let emit_live_event = Arc::clone(&self.ctx.emit_live_event);
+        let run_key_bg = run_key.clone();
+        let subagent_id_bg = subagent_id.clone();
+        let role_bg = role.clone();
+        let mode_bg = effective_mode.to_string();
+        let cycle_timeout_secs = self
+            .ctx
+            .tool_timeout_secs
+            .saturating_mul(max_turns.clamp(1, 16) as u64)
+            .clamp(300, 3600);
 
-        let (turns, tool_calls, steps_log, fallback_text) = progress.snapshot_summary();
+        tokio::spawn(async move {
+            // RAII 护栏随后台子 Agent 整个生命周期持有，确保退出/中止/panic 时自动清理
+            let _readonly_guard = readonly_guard;
+            let _identity_guard = identity_guard;
+            let _live_guard = live_guard;
+            let _keep_scope_alive = child.execution_scope;
 
-        let (status_label, raw_answer) = match run_res {
-            Ok(done) => match done.outcome {
-                HarnessRunOutcome::Completed { final_message, .. } => {
-                    let txt = extract_assistant_message_text(&final_message.content);
-                    let answer = if txt.trim().is_empty() {
-                        fallback_text
-                    } else {
-                        txt
-                    };
-                    ("已完成", answer)
-                }
-                HarnessRunOutcome::Aborted { final_message, .. } => {
-                    if signal.is_cancelled() || child.scope.is_cancelled() {
-                        return Err(AgentError::Abort);
+            let mut current_prompt = initial_prompt;
+            loop {
+                sent_flag.store(false, Ordering::SeqCst);
+                progress.reset_cycle_output();
+
+                let permit = tokio::select! {
+                    biased;
+                    _ = child_cancel.cancelled() => break,
+                    res = Arc::clone(&semaphore).acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
                     }
-                    let txt = extract_assistant_message_text(&final_message.content);
-                    let answer = if txt.trim().is_empty() {
-                        fallback_text
-                    } else {
-                        txt
-                    };
-                    ("已中止（部分结论）", answer)
-                }
-                HarnessRunOutcome::Failed {
-                    error,
-                    final_message,
-                    ..
-                } => {
-                    let partial = final_message
-                        .as_ref()
-                        .map(|m| extract_assistant_message_text(&m.content))
-                        .unwrap_or_default();
-                    if partial.trim().is_empty() && fallback_text.trim().is_empty() {
-                        return Err(AgentError::Tool(format!(
-                            "子 Agent `{role}` 执行失败: {}",
-                            error.message
-                        )));
-                    }
-                    let body = if !partial.trim().is_empty() {
-                        partial
-                    } else {
-                        fallback_text
-                    };
-                    (
-                        "部分失败",
-                        format!(
-                            "执行中途出错：{}\n\n已获取的阶段性结论：\n{body}",
-                            error.message
-                        ),
-                    )
-                }
-                HarnessRunOutcome::Suspended { .. } => ("已挂起（部分结论）", fallback_text),
-            },
-            Err(err) => {
-                return Err(AgentError::Tool(format!(
-                    "子 Agent `{role}` 运行异常: {err}"
-                )));
-            }
-        };
+                };
 
-        let body = if raw_answer.trim().is_empty() {
-            "（子 Agent 已达到轮次上限或未产出文本总结，请参考执行步骤日志继续排查）".to_string()
-        } else {
-            raw_answer
-        };
+                let cycle_started = chrono::Utc::now().timestamp_millis();
+                let run_fut = child.harness.prompt_text(&current_prompt, vec![]);
+                let run_res = tokio::select! {
+                    biased;
+                    _ = child_cancel.cancelled() => {
+                        let _ = child.harness.abort().await;
+                        let (turns, tool_calls, fallback_text) = progress.snapshot_summary();
+                        if let Some(done_rec) = subagent_runs.finish_run(
+                            &run_key_bg,
+                            "aborted",
+                            "已中止",
+                            Some(turns),
+                            Some(tool_calls),
+                            Some(&fallback_text),
+                            None,
+                        ) {
+                            if let Ok(payload) = serde_json::to_value(&done_rec) {
+                                (emit_event)("subagent_end", payload);
+                            }
+                            subagent_bridge.persist_trace_snapshot(done_rec).await;
+                        }
+                        drop(permit);
+                        break;
+                    }
+                    res = tokio::time::timeout(Duration::from_secs(cycle_timeout_secs), run_fut) => res,
+                };
+                drop(permit);
+
+                let (turns, tool_calls, fallback_text) = progress.snapshot_summary();
+                let (status_key, status_label, raw_answer, run_err, was_cancelled) = match run_res {
+                    Ok(Ok(done)) => match done.outcome {
+                        HarnessRunOutcome::Completed { final_message, .. } => {
+                            let txt = extract_assistant_message_text(&final_message.content);
+                            let answer = if txt.trim().is_empty() {
+                                fallback_text
+                            } else {
+                                txt
+                            };
+                            ("done", "已完成", answer, None, false)
+                        }
+                        HarnessRunOutcome::Aborted { final_message, .. } => {
+                            if child_cancel.is_cancelled() {
+                                ("aborted", "已中止", fallback_text, None, true)
+                            } else {
+                                let txt = extract_assistant_message_text(&final_message.content);
+                                let answer = if txt.trim().is_empty() {
+                                    fallback_text
+                                } else {
+                                    txt
+                                };
+                                ("aborted", "已中止（部分结论）", answer, None, false)
+                            }
+                        }
+                        HarnessRunOutcome::Failed {
+                            error,
+                            final_message,
+                            ..
+                        } => {
+                            let partial = final_message
+                                .as_ref()
+                                .map(|m| extract_assistant_message_text(&m.content))
+                                .unwrap_or_default();
+                            let body = if !partial.trim().is_empty() {
+                                format!(
+                                    "执行中途出错：{}\n\n已获取的阶段性结论：\n{partial}",
+                                    error.message
+                                )
+                            } else if !fallback_text.trim().is_empty() {
+                                format!(
+                                    "执行中途出错：{}\n\n已获取的阶段性结论：\n{fallback_text}",
+                                    error.message
+                                )
+                            } else {
+                                format!("子 Agent `{role_bg}` 执行失败：{}", error.message)
+                            };
+                            ("failed", "执行失败", body, Some(error.message), false)
+                        }
+                        HarnessRunOutcome::Suspended { .. } => {
+                            ("aborted", "已挂起（部分结论）", fallback_text, None, false)
+                        }
+                    },
+                    Ok(Err(err)) => {
+                        let msg = format!("子 Agent `{role_bg}` 运行异常：{err}");
+                        ("failed", "运行异常", msg, Some(err.to_string()), false)
+                    }
+                    Err(_) => {
+                        let _ = child.harness.abort().await;
+                        let msg = format!(
+                            "子 Agent `{role_bg}` 单轮执行超时（超过 {cycle_timeout_secs} 秒）"
+                        );
+                        ("failed", "执行超时", msg.clone(), Some(msg), false)
+                    }
+                };
+
+                let did_explicit_send = sent_flag.load(Ordering::SeqCst);
+                let body = if raw_answer.trim().is_empty() {
+                    if did_explicit_send {
+                        String::new()
+                    } else {
+                        "（子 Agent 已完成本轮运行或达到轮次上限，但未产出文本结论，可点击右侧对话查看详情）"
+                            .to_string()
+                    }
+                } else {
+                    raw_answer
+                };
+
+                let done_rec = subagent_runs.finish_run(
+                    &run_key_bg,
+                    status_key,
+                    status_label,
+                    Some(turns),
+                    Some(tool_calls),
+                    (!body.is_empty()).then_some(body.as_str()),
+                    run_err,
+                );
+                if let Some(ref rec) = done_rec {
+                    if let Ok(payload) = serde_json::to_value(rec) {
+                        (emit_event)("subagent_end", payload);
+                    }
+                }
+
+                // 自动兜底投递：若子 Agent 未主动调用 send_message 且未被用户主动中止，自动将其最终结论/错误发回主 Agent 并唤醒
+                if !was_cancelled && !did_explicit_send {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let msg_id = format!("smsg-{}", &Uuid::new_v4().simple().to_string()[..12]);
+                    let auto_body = clip_chars(&body, SUBAGENT_MAX_MESSAGE_CHARS);
+                    if let Some((_, ev)) = subagent_runs.record_report_sent(
+                        &run_key_bg,
+                        &msg_id,
+                        "",
+                        &auto_body,
+                        status_key,
+                        now,
+                    ) {
+                        (emit_live_event)("subagent_event", ev);
+                    }
+                    let latest_trace = subagent_runs.get_run(&run_key_bg).or(done_rec.clone());
+                    let item = SubagentMailboxItem {
+                        id: msg_id,
+                        tool_call_id: run_key_bg.clone(),
+                        subagent_id: subagent_id_bg.clone(),
+                        role: role_bg.clone(),
+                        mode: mode_bg.clone(),
+                        title: String::new(),
+                        message: auto_body,
+                        status: status_key.to_string(),
+                        turns,
+                        tool_calls,
+                        duration_ms: latest_trace
+                            .as_ref()
+                            .and_then(|r| r.duration_ms)
+                            .or_else(|| Some(now.saturating_sub(cycle_started).max(0))),
+                        timestamp: now,
+                        subagent_trace: latest_trace,
+                    };
+                    let _ = subagent_bridge.deliver_to_parent(item).await;
+                } else if let Some(rec) = done_rec {
+                    subagent_bridge.persist_trace_snapshot(rec).await;
+                }
+
+                if was_cancelled {
+                    break;
+                }
+
+                // 保持子 Agent 上下文存活一段时间，等待主 Agent 通过 send_message 续发指令
+                let next_msg = tokio::select! {
+                    biased;
+                    _ = child_cancel.cancelled() => None,
+                    _ = tokio::time::sleep(Duration::from_secs(SUBAGENT_IDLE_TTL_SECS)) => None,
+                    msg = inbox_rx.recv() => msg,
+                };
+                match next_msg {
+                    Some(followup) => {
+                        current_prompt = format!(
+                            "[来自主 Agent 的后续指令]\n{followup}\n\n（请基于已有上下文继续处理，完成后务必通过 `send_message(recipient=\"parent\", ...)` 回传结果。）"
+                        );
+                    }
+                    None => break,
+                }
+            }
+
+            let _ = child.harness.close().await;
+        });
+
         let downgrade_note = if downgraded_from_full {
-            "（注：主会话非 Bypass 模式，已自动以 readonly 执行）"
+            "（注：主会话非 Bypass 模式，已自动以 readonly 启动）"
         } else {
             ""
         };
-        let combined = format!(
-            "[子 Agent {status_label}] 角色：{role} | 模式：{effective_mode} | 轮次：{turns} | 工具调用：{tool_calls} 次{downgrade_note}\n---\n{body}"
+        let immediate_text = format!(
+            "已启动后台子 Agent「{role}」(subagent_id={subagent_id}, mode={effective_mode}){downgrade_note}。\n\
+             该子 Agent 正在后台独立运行，完成后会通过 `send_message` 主动汇报并自动唤醒你，无需轮询。你可以继续并行启动其他子 Agent、执行其他工作，或简短告知用户当前派发情况并结束本轮等待通知；后续若需向该子 Agent 补充指令，可调用 `send_message(recipient=\"{subagent_id}\", message=\"...\")`。"
         );
 
-        let (text, truncated, overflow_att_id) = finalize_text_for_llm(
-            Some((
-                self.ctx.attachments.as_ref(),
-                &self.ctx.user_id,
-                &self.ctx.session_id,
-            )),
-            &format!("subagent_{child_session_id}"),
-            &combined,
-            DEFAULT_TOOL_OUTPUT_MAX_CHARS,
-        )
-        .await;
-
         let mut details = json!({
+            "tool_call_id": run_key,
+            "child_session_id": subagent_id,
+            "subagent_id": subagent_id,
             "role": role,
             "mode": effective_mode,
             "downgraded_from_full": downgraded_from_full,
-            "status": status_label,
-            "turns": turns,
-            "tool_calls": tool_calls,
-            "steps_log": steps_log,
+            "status": "running",
+            "status_label": "运行中",
+            "async": true,
         });
-        if let Some(att_id) = overflow_att_id {
+        if let Ok(trace_val) = serde_json::to_value(&initial_record) {
             if let Some(obj) = details.as_object_mut() {
-                obj.insert("overflow_attachment_id".to_string(), json!(att_id));
+                obj.insert("subagent_trace".to_string(), trace_val);
             }
         }
-        if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
-            attach_provider_retention(&mut details, "subagent", "subagent", &child_session_id, 6);
+        Ok(text_result(immediate_text, details))
+    }
+}
+
+// 17. send_message（主 Agent ↔ 子 Agent 双向异步邮箱通信工具）
+pub struct SendMessageTool {
+    ctx: ToolRuntimeContext,
+    schema: Tool,
+}
+
+impl SendMessageTool {
+    pub fn new(ctx: ToolRuntimeContext) -> Self {
+        Self {
+            ctx,
+            schema: Tool {
+                name: "send_message".into(),
+                description: "在主 Agent 与子 Agent 之间发送异步邮箱消息（不是直接发给用户的渠道）：\n\
+                              - 当你是子 Agent 时：调用 `send_message(recipient=\"parent\", title=\"...\", message=\"...\", status=\"done\"|\"progress\"|\"blocked\")` 将阶段进展、阻塞说明或最终排查报告投递给主 Agent 并自动唤醒主 Agent；\n\
+                              - 当你是主 Agent 时：调用 `send_message(recipient=\"<subagent_id>\", message=\"...\")` 向已启动的子 Agent 发送后续追问或补充指令（复用其原有上下文，无需重新创建）。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "recipient": {
+                            "type": "string",
+                            "description": "接收方标识：子 Agent 向主 Agent 汇报时填 \"parent\"；主 Agent 给子 Agent 发指令时填 `subagent` 返回的 `subagent_id`（如 \"sub-a1b2c3d4\"）"
+                        },
+                        "message": {
+                            "type": "string",
+                            "description": "消息正文（支持结构化 Markdown，包含关键 ID、机器码、文件路径、行号、报错与结论）"
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "可选：简短标题（例如“排查报告：task-99 数据库连接超时”），便于主对话卡片预览"
+                        },
+                        "status": {
+                            "type": "string",
+                            "enum": ["done", "progress", "blocked"],
+                            "default": "done",
+                            "description": "可选（仅子 Agent 汇报时生效）：done（已完成任务）/ progress（阶段进展）/ blocked（遇到阻塞需主 Agent 协助）"
+                        }
+                    },
+                    "required": ["recipient", "message"]
+                })
+                .into(),
+                constrained_sampling: None,
+            },
         }
-        Ok(text_result(text, details))
+    }
+}
+
+#[async_trait]
+impl AgentTool for SendMessageTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+
+    fn label(&self) -> &str {
+        "发送 Agent 邮箱消息"
+    }
+
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        _signal: CancellationToken,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        let recipient = params["recipient"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default();
+        let raw_message = params["message"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default();
+        if raw_message.is_empty() {
+            return Err(AgentError::Tool("请提供非空的 message 消息内容".into()));
+        }
+        let title = params["title"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default()
+            .chars()
+            .take(160)
+            .collect::<String>();
+        let status = match params["status"]
+            .as_str()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("progress") => "progress",
+            Some("blocked") => "blocked",
+            _ => "done",
+        };
+        let message = clip_chars(raw_message, SUBAGENT_MAX_MESSAGE_CHARS);
+
+        let caller_child = rpi_agent::tool_execution_scope::current_scope().and_then(|scope| {
+            let ptr = Arc::as_ptr(&scope) as usize;
+            self.ctx
+                .scope_identities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&ptr)
+                .cloned()
+        });
+
+        if let Some(child) = caller_child {
+            // 子 Agent -> 主 Agent
+            let target_norm = recipient.to_ascii_lowercase();
+            if !target_norm.is_empty()
+                && target_norm != "parent"
+                && target_norm != "main"
+                && target_norm != "coordinator"
+            {
+                return Err(AgentError::Tool(
+                    "子 Agent 仅支持向主 Agent 发送消息，请将 recipient 设为 \"parent\"。".into(),
+                ));
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            let msg_id = format!("smsg-{}", &Uuid::new_v4().simple().to_string()[..12]);
+            child
+                .sent_to_parent_this_cycle
+                .store(true, Ordering::SeqCst);
+
+            let trace_snap = if let Some((rec, ev)) = self.ctx.subagent_runs.record_report_sent(
+                &child.tool_call_id,
+                &msg_id,
+                &title,
+                &message,
+                status,
+                now,
+            ) {
+                (self.ctx.emit_live_event)("subagent_event", ev);
+                Some(rec)
+            } else {
+                self.ctx.subagent_runs.get_run(&child.tool_call_id)
+            };
+
+            let turns = trace_snap.as_ref().map(|r| r.turns).unwrap_or(0);
+            let tool_calls = trace_snap.as_ref().map(|r| r.tool_calls).unwrap_or(0);
+            let duration_ms = trace_snap
+                .as_ref()
+                .map(|r| now.saturating_sub(r.started_at).max(0));
+
+            let item = SubagentMailboxItem {
+                id: msg_id.clone(),
+                tool_call_id: child.tool_call_id.clone(),
+                subagent_id: child.subagent_id.clone(),
+                role: child.role.clone(),
+                mode: child.mode.clone(),
+                title: title.clone(),
+                message,
+                status: status.to_string(),
+                turns,
+                tool_calls,
+                duration_ms,
+                timestamp: now,
+                subagent_trace: trace_snap,
+            };
+
+            let delivery = self
+                .ctx
+                .subagent_bridge
+                .deliver_to_parent(item)
+                .await
+                .map_err(AgentError::Tool)?;
+
+            let reply = if status == "progress" {
+                format!("阶段进展已投递给主 Agent（msg_id={msg_id}），请继续执行剩余排查工作。")
+            } else {
+                format!("报告已投递给主 Agent（msg_id={msg_id}）。若已完成全部委派任务，可用一句话简短确认并结束本轮。")
+            };
+            Ok(text_result(
+                reply,
+                json!({
+                    "direction": "child_to_parent",
+                    "msg_id": msg_id,
+                    "status": status,
+                    "delivery": delivery,
+                }),
+            ))
+        } else {
+            // 主 Agent -> 子 Agent
+            if recipient.is_empty() || recipient.eq_ignore_ascii_case("parent") {
+                return Err(AgentError::Tool(
+                    "当前你是主 Agent：请将 recipient 设为目标子 Agent 的 subagent_id（由 subagent 工具返回）；若要回复用户请直接输出正文，不要调用 send_message。".into(),
+                ));
+            }
+            let res = self
+                .ctx
+                .subagent_bridge
+                .send_to_child(recipient, &message)
+                .await
+                .map_err(AgentError::Tool)?;
+            let role = res["role"].as_str().unwrap_or("子 Agent");
+            let sub_id = res["subagent_id"].as_str().unwrap_or(recipient);
+            let reply = format!(
+                "已向子 Agent「{role}」(subagent_id={sub_id}) 投递后续指令。该子 Agent 已在原有上下文中恢复运行，完成后将通过 send_message 自动通知你，无需轮询。"
+            );
+            Ok(text_result(reply, res))
+        }
     }
 }
 
@@ -3301,7 +3761,10 @@ mod tests {
             .await
             .expect_err("slow tool must time out");
         let msg = err.to_string();
-        assert!(msg.contains("slow_demo") && msg.contains("超时"), "got: {msg}");
+        assert!(
+            msg.contains("slow_demo") && msg.contains("超时"),
+            "got: {msg}"
+        );
     }
 
     #[tokio::test]
@@ -3354,10 +3817,17 @@ mod tests {
             emit_event: Arc::new(move |ev, data| {
                 emitted_cb.lock().unwrap().push((ev.to_string(), data));
             }),
-            pending_ui: Arc::new(Mutex::new(HashMap::new())),
+            emit_live_event: Arc::new(|_, _| {}),
+            pending_ui: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             parent_harness: Arc::new(StdMutex::new(None)),
             readonly_child_scopes: Arc::new(StdMutex::new(HashSet::new())),
+            scope_identities: Arc::new(StdMutex::new(HashMap::new())),
+            live_subagents: Arc::new(StdMutex::new(HashMap::new())),
             subagent_semaphore: Arc::new(Semaphore::new(4)),
+            subagent_runs: Arc::new(SubagentRunStore::new()),
+            subagents_cancel: CancellationToken::new(),
+            subagent_bridge: Arc::new(NoopSubagentMailboxBridge),
+            tool_timeout_secs: 60,
         };
 
         let tool = CreateDownloadableFileTool::new(ctx);
@@ -3379,7 +3849,10 @@ mod tests {
         let card = &patch_res.details["file_card"];
         assert_eq!(card["filename"], "fix_login.patch");
         assert_eq!(card["extension"], "patch");
-        assert!(card["download_url"].as_str().unwrap().ends_with("?download=1"));
+        assert!(card["download_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("?download=1"));
         assert_eq!(emitted.lock().unwrap().len(), 1);
         assert_eq!(emitted.lock().unwrap()[0].0, "file_generated");
 
@@ -3399,7 +3872,10 @@ mod tests {
         let csv_id = csv_res.details["attachment_id"].as_str().unwrap();
         let rec = store.get_attachment(csv_id).await.unwrap();
         let raw = attachments.read_bytes(&rec).await.unwrap();
-        assert!(raw.starts_with(&[0xEF, 0xBB, 0xBF]), "csv must include UTF-8 BOM");
+        assert!(
+            raw.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "csv must include UTF-8 BOM"
+        );
 
         // 3) 拦截二进制扩展名与 NUL 字节
         let bin_err = tool

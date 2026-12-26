@@ -22,7 +22,12 @@ pub struct GenericHTTPProvider {
 
 impl GenericHTTPProvider {
     pub fn new(cfg: ClusterConfig) -> ProviderResult<Self> {
-        let base = cfg.cluster.base_url.trim().trim_end_matches('/').to_string();
+        let base = cfg
+            .cluster
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
         if base.is_empty() {
             return Err(ProviderError::new(
                 ErrorKind::Permanent,
@@ -49,7 +54,14 @@ impl GenericHTTPProvider {
                 req = req.header(k.as_str(), v.as_str());
             }
         }
-        match self.cfg.cluster.auth_type.trim().to_ascii_lowercase().as_str() {
+        match self
+            .cfg
+            .cluster
+            .auth_type
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "bearer_token" => {
                 if !self.cfg.plain_auth_secret.is_empty() {
                     req = req.header(
@@ -111,28 +123,40 @@ impl GenericHTTPProvider {
             return Err(ProviderError::with_status(
                 ErrorKind::Auth,
                 status,
-                format!("超融合适配器认证失败 (HTTP {status}): {}", truncate_text(&raw_text, 240)),
+                format!(
+                    "超融合适配器认证失败 (HTTP {status}): {}",
+                    truncate_text(&raw_text, 240)
+                ),
             ));
         }
         if status == 404 {
             return Err(ProviderError::with_status(
                 ErrorKind::NotFound,
                 status,
-                format!("超融合资源不存在 (HTTP 404): {}", truncate_text(&raw_text, 240)),
+                format!(
+                    "超融合资源不存在 (HTTP 404): {}",
+                    truncate_text(&raw_text, 240)
+                ),
             ));
         }
         if status == 408 || status == 429 || status >= 500 {
             return Err(ProviderError::with_status(
                 ErrorKind::Transient,
                 status,
-                format!("超融合适配器暂不可用 (HTTP {status}): {}", truncate_text(&raw_text, 240)),
+                format!(
+                    "超融合适配器暂不可用 (HTTP {status}): {}",
+                    truncate_text(&raw_text, 240)
+                ),
             ));
         }
         if status >= 400 {
             return Err(ProviderError::with_status(
                 ErrorKind::Permanent,
                 status,
-                format!("超融合适配器拒绝请求 (HTTP {status}): {}", truncate_text(&raw_text, 240)),
+                format!(
+                    "超融合适配器拒绝请求 (HTTP {status}): {}",
+                    truncate_text(&raw_text, 240)
+                ),
             ));
         }
         if raw_text.trim().is_empty() {
@@ -230,7 +254,12 @@ impl Provider for GenericHTTPProvider {
 
     async fn get_vm(&self, vm_id: &str) -> ProviderResult<VMInfo> {
         let raw = self
-            .do_json(Method::GET, &format!("/vms/{}", path_escape(vm_id)), None, "")
+            .do_json(
+                Method::GET,
+                &format!("/vms/{}", path_escape(vm_id)),
+                None,
+                "",
+            )
             .await?;
         let mut vm: VMInfo = serde_json::from_value(raw).map_err(|e| {
             ProviderError::new(ErrorKind::Permanent, format!("解析虚拟机详情失败: {e}"))

@@ -269,7 +269,11 @@ async fn test_command_bus_dynamic_form_draft_submit_and_mcp_tools() {
     assert_eq!(resp.status().as_u16(), 200);
     let mcp_resp: Value = resp.json().await.unwrap();
     let tools = mcp_resp["tools"].as_array().unwrap();
-    assert!(tools.len() >= 20, "expected >= 20 MCP tools, got {}", tools.len());
+    assert!(
+        tools.len() >= 20,
+        "expected >= 20 MCP tools, got {}",
+        tools.len()
+    );
     let found_create = tools.iter().any(|t| {
         t["name"] == json!("testx_execution_create")
             && t["annotations"]["readOnlyHint"] == json!(false)
@@ -706,7 +710,13 @@ async fn test_read_commands_pagination_filters_and_compact_projections() {
         .await;
     assert_eq!(resp_full.status().as_u16(), 200);
     let mg_full: Value = resp_full.json().await.unwrap();
-    assert_eq!(mg_full["data"]["resource_history"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        mg_full["data"]["resource_history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
 
     // 4. project.list 返回精简投影（machine_count=12，省略超长 machine_codes 与 execution_spec_override）
     let resp = ts
@@ -722,7 +732,9 @@ async fn test_read_commands_pagination_filters_and_compact_projections() {
     assert_eq!(pl["data"]["total"], json!(1));
     assert_eq!(pl["data"]["items"][0]["machine_count"], json!(12));
     assert!(pl["data"]["items"][0].get("machine_codes").is_none());
-    assert!(pl["data"]["items"][0].get("execution_spec_override").is_none());
+    assert!(pl["data"]["items"][0]
+        .get("execution_spec_override")
+        .is_none());
 
     // 5. execution.get 默认省略长脚本正本，仅返回 has_setup_script 标志；传 include_scripts=true 返回正文
     let task_resp = ts
@@ -768,7 +780,10 @@ async fn test_read_commands_pagination_filters_and_compact_projections() {
         .json()
         .await
         .unwrap();
-    assert_eq!(eg_scripts["data"]["setup_script"], json!("echo hello_world_setup"));
+    assert_eq!(
+        eg_scripts["data"]["setup_script"],
+        json!("echo hello_world_setup")
+    );
 }
 
 #[tokio::test]
@@ -834,7 +849,12 @@ async fn test_machine_glob_grep_and_execution_logs_search() {
     let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
     let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
     let rbac_svc = Arc::new(RBACService::new(Arc::clone(&repo)).await.unwrap());
-    let auth_svc = Arc::new(AuthService::new(true, "admin", "admin123", "cmdbus-search-secret"));
+    let auth_svc = Arc::new(AuthService::new(
+        true,
+        "admin",
+        "admin123",
+        "cmdbus-search-secret",
+    ));
     auth_svc.set_rbac(Arc::clone(&rbac_svc));
     let bridge_svc = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
     let router = build_router(Dependencies {
@@ -870,7 +890,12 @@ async fn test_machine_glob_grep_and_execution_logs_search() {
 
     // 验证 capability search 能检索到 machine.file_glob 与 machine.file_grep
     let catalog: Value = ts
-        .req(Method::GET, "/api/v1/commands?domain=machine&mode=read", Some(&admin_token), None)
+        .req(
+            Method::GET,
+            "/api/v1/commands?domain=machine&mode=read",
+            Some(&admin_token),
+            None,
+        )
         .await
         .json()
         .await
@@ -881,8 +906,14 @@ async fn test_machine_glob_grep_and_execution_logs_search() {
         .iter()
         .filter_map(|it| it["id"].as_str().map(str::to_string))
         .collect();
-    assert!(ids.contains("machine.file_glob"), "missing machine.file_glob in {ids:?}");
-    assert!(ids.contains("machine.file_grep"), "missing machine.file_grep in {ids:?}");
+    assert!(
+        ids.contains("machine.file_glob"),
+        "missing machine.file_glob in {ids:?}"
+    );
+    assert!(
+        ids.contains("machine.file_grep"),
+        "missing machine.file_grep in {ids:?}"
+    );
 
     // 执行 machine.file_glob
     let glob_resp: Value = ts
@@ -1008,9 +1039,18 @@ async fn test_machine_glob_grep_and_execution_logs_search() {
         .await
         .unwrap();
     assert_eq!(log_lit["data"]["total_matches"], json!(1));
-    assert_eq!(log_lit["data"]["matches"][0]["machine_code"], json!("m-search-01"));
-    assert_eq!(log_lit["data"]["matches"][0]["before"][0]["text"], json!("boot ok"));
-    assert_eq!(log_lit["data"]["matches"][0]["after"][0]["text"], json!("retry scheduled"));
+    assert_eq!(
+        log_lit["data"]["matches"][0]["machine_code"],
+        json!("m-search-01")
+    );
+    assert_eq!(
+        log_lit["data"]["matches"][0]["before"][0]["text"],
+        json!("boot ok")
+    );
+    assert_eq!(
+        log_lit["data"]["matches"][0]["after"][0]["text"],
+        json!("retry scheduled")
+    );
 
     // 正则跨机器搜索 TimeoutError|OOMKilled
     let log_re: Value = ts
@@ -1028,4 +1068,107 @@ async fn test_machine_glob_grep_and_execution_logs_search() {
         .unwrap();
     assert_eq!(log_re["data"]["total_matches"], json!(2));
     assert_eq!(log_re["data"]["returned_matches"], json!(2));
+}
+
+#[tokio::test]
+async fn test_execute_write_command_enforces_form_validation_and_audits() {
+    let (ts, _, fw_svc) = setup_command_bus_server(true, true).await;
+    let admin_token = ts.login("admin", "admin123").await;
+    fw_svc.ensure_default_frameworks().await.unwrap();
+
+    // 注册一台测试机与一个项目
+    let reg = ts
+        .req(
+            Method::POST,
+            "/api/v1/agent/machines/register",
+            None,
+            Some(&json!({
+                "machine_code": "m-audit-01",
+                "agent_instance_id": "inst-audit-01",
+                "hostname": "audit-host",
+                "os_type": "linux",
+                "arch": "amd64",
+                "advertise_host": "127.0.0.1",
+                "api_port": 18999
+            })),
+        )
+        .await;
+    assert_eq!(reg.status().as_u16(), 200);
+
+    let proj: Value = ts
+        .req(
+            Method::POST,
+            "/api/v1/projects",
+            Some(&admin_token),
+            Some(&json!({ "name": "audit-proj", "framework_name": "pytest" })),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let proj_id = proj["id"].as_str().unwrap().to_string();
+
+    // 1. /execute 直执行写命令传入未知字段必须被表单校验拦截（422），并落库 failed 审计
+    let bad_resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/machine.update/execute",
+            Some(&admin_token),
+            Some(&json!({
+                "payload": {
+                    "machine_code": "m-audit-01",
+                    "unknown_field_xyz": "boom"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(bad_resp.status().as_u16(), 422);
+
+    // 2. /execute 直执行写命令携带合法字段（含 hci_name_locked 与 project_ids）成功，返回完整 Machine 并落库 confirmed 审计
+    let ok_resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/machine.update/execute",
+            Some(&admin_token),
+            Some(&json!({
+                "payload": {
+                    "machine_code": "m-audit-01",
+                    "name": "审计测试机",
+                    "hci_name_locked": true,
+                    "project_ids": [proj_id]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(ok_resp.status().as_u16(), 200);
+    let ok_json: Value = ok_resp.json().await.unwrap();
+    assert_eq!(ok_json["data"]["name"], json!("审计测试机"));
+    assert_eq!(ok_json["data"]["hci_name_locked"], json!(true));
+    assert_eq!(ok_json["data"]["project_ids"], json!([proj_id]));
+
+    // 3. 查询审计表验证两条直执行写记录（failed + confirmed）均已落库
+    let audits: Value = ts
+        .req(
+            Method::GET,
+            "/api/v1/commands/actions?limit=20",
+            Some(&admin_token),
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let items = audits["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|a| a["command_id"] == "machine.update" && a["status"] == "failed"),
+        "expected failed audit record for rejected /execute write, got: {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|a| a["command_id"] == "machine.update" && a["status"] == "confirmed"),
+        "expected confirmed audit record for succeeded /execute write, got: {items:?}"
+    );
 }

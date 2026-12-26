@@ -495,7 +495,11 @@ pub async fn finalize_text_for_llm(
                         .unwrap_or_else(|_| raw_text.to_string());
                     (format!("tool_{base}.json"), "application/json", pretty)
                 } else {
-                    (format!("tool_{base}.txt"), "text/plain", raw_text.to_string())
+                    (
+                        format!("tool_{base}.txt"),
+                        "text/plain",
+                        raw_text.to_string(),
+                    )
                 };
 
             if !content.is_empty() && content.len() <= MAX_OVERFLOW_ATTACHMENT_BYTES {
@@ -571,15 +575,24 @@ mod tests {
         });
 
         let slim = slim_command_describe_payload(&raw, true, "test note");
-        assert!(slim.get("parameters").is_none(), "write describe must not duplicate input_schema");
+        assert!(
+            slim.get("parameters").is_none(),
+            "write describe must not duplicate input_schema"
+        );
         let fields = slim["fields"].as_array().unwrap();
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0]["options_total"], json!(120));
-        assert_eq!(fields[0]["options_sample"].as_array().unwrap().len(), DESCRIBE_OPTIONS_SAMPLE);
+        assert_eq!(
+            fields[0]["options_sample"].as_array().unwrap().len(),
+            DESCRIBE_OPTIONS_SAMPLE
+        );
         assert_eq!(fields[0]["options_truncated"], json!(true));
         let raw_len = serde_json::to_string_pretty(&raw).unwrap().len();
         let slim_len = serde_json::to_string(&slim).unwrap().len();
-        assert!(slim_len * 5 < raw_len, "expected >5x reduction: raw={raw_len}, slim={slim_len}");
+        assert!(
+            slim_len * 5 < raw_len,
+            "expected >5x reduction: raw={raw_len}, slim={slim_len}"
+        );
     }
 
     #[test]
@@ -614,7 +627,8 @@ mod tests {
         assert!(raw_chars > 100_000);
         assert!(out.chars().count() <= 4000);
         assert!(out.contains("\"_truncated\":true"));
-        let parsed: Value = serde_json::from_str(&out).expect("structurally shrunk output stays valid JSON");
+        let parsed: Value =
+            serde_json::from_str(&out).expect("structurally shrunk output stays valid JSON");
         assert_eq!(parsed["total"], json!(500));
     }
 
@@ -622,8 +636,14 @@ mod tests {
     fn provider_retention_directive_attaches_and_strips_cleanly() {
         let mut details = json!({ "total": 10 });
         attach_provider_retention(&mut details, "discovery", "capability_search", "search", 1);
-        assert_eq!(details[PROVIDER_CONTEXT_DIRECTIVE_KEY]["action"], json!("retain"));
-        assert_eq!(details[PROVIDER_CONTEXT_DIRECTIVE_KEY]["additionalTurns"], json!(1));
+        assert_eq!(
+            details[PROVIDER_CONTEXT_DIRECTIVE_KEY]["action"],
+            json!("retain")
+        );
+        assert_eq!(
+            details[PROVIDER_CONTEXT_DIRECTIVE_KEY]["additionalTurns"],
+            json!(1)
+        );
         let cleaned = strip_internal_details(&details);
         assert!(cleaned.get(PROVIDER_CONTEXT_DIRECTIVE_KEY).is_none());
         assert_eq!(cleaned["total"], json!(10));

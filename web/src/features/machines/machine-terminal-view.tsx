@@ -206,7 +206,7 @@ export function MachineTerminalView({
       fontSize: compact ? 12 : 13.5,
       lineHeight: 1.25,
       fontFamily:
-        "'Cascadia Code', 'JetBrains Mono', 'Fira Code', Consolas, 'Sarasa Mono SC', 'Microsoft YaHei Mono', monospace",
+        "'Google Sans Code Variable', 'Cascadia Code', 'JetBrains Mono', 'Fira Code', Consolas, 'Sarasa Mono SC', 'Microsoft YaHei Mono', monospace",
       scrollback: 5000,
       convertEol: false,
       allowProposedApi: false,

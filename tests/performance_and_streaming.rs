@@ -14,9 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 
 use testx::domain;
-use testx::hci::{
-    reset_sangfor_scp_caches, ClusterConfig, Provider, SangforSCPProvider,
-};
+use testx::hci::{reset_sangfor_scp_caches, ClusterConfig, Provider, SangforSCPProvider};
 use testx::httpapi::{build_router, Dependencies};
 use testx::service::{
     AlertService, AnalyticsService, AuthService, BridgeService, FrameworkService, HCIService,
@@ -25,7 +23,14 @@ use testx::service::{
 use testx::store::memory::MemoryStore;
 use testx::store::Store;
 
-async fn spawn_full_app(auth_enabled: bool) -> (common::TestServer, Arc<dyn Store>, Arc<BridgeService>, Arc<RBACService>) {
+async fn spawn_full_app(
+    auth_enabled: bool,
+) -> (
+    common::TestServer,
+    Arc<dyn Store>,
+    Arc<BridgeService>,
+    Arc<RBACService>,
+) {
     let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
     let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
     let frameworks = Arc::new(FrameworkService::new(Arc::clone(&repo)));
@@ -209,7 +214,10 @@ async fn test_manual_clone_async_enqueue_is_instant_even_with_slow_scp() {
     let clone_resp = srv
         .req(
             Method::POST,
-            &format!("/api/v1/system/hci-clusters/{cluster_id}/templates/{}/clone", tpl.id),
+            &format!(
+                "/api/v1/system/hci-clusters/{cluster_id}/templates/{}/clone",
+                tpl.id
+            ),
             None,
             Some(&json!({ "count": 1 })),
         )
@@ -387,7 +395,12 @@ async fn test_task_logs_tail_cursor_sse_stream_and_streaming_download() {
 
     // A. 尾读最近 30 批
     let tail_resp = srv
-        .req(Method::GET, "/api/v1/tasks/task-log-1/logs?tail=30", None, None)
+        .req(
+            Method::GET,
+            "/api/v1/tasks/task-log-1/logs?tail=30",
+            None,
+            None,
+        )
         .await;
     assert_eq!(tail_resp.status().as_u16(), 200);
     let tail_json: Value = tail_resp.json().await.unwrap();
@@ -416,17 +429,18 @@ async fn test_task_logs_tail_cursor_sse_stream_and_streaming_download() {
     assert_eq!(prev_json["has_more_before"].as_bool(), Some(true));
 
     // C. SSE 实时推送：建立连接后并发写入新日志，验证毫秒级收到 `event: batch`
-    let sse_url = format!("{}/api/v1/tasks/task-log-1/logs/stream?after_id={last_id}", srv.base_url);
+    let sse_url = format!(
+        "{}/api/v1/tasks/task-log-1/logs/stream?after_id={last_id}",
+        srv.base_url
+    );
     let sse_resp = srv.client.get(&sse_url).send().await.unwrap();
     assert_eq!(sse_resp.status().as_u16(), 200);
-    assert!(
-        sse_resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .starts_with("text/event-stream")
-    );
+    assert!(sse_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .starts_with("text/event-stream"));
 
     let bridge_bg = Arc::clone(&bridge);
     tokio::spawn(async move {
@@ -472,7 +486,12 @@ async fn test_task_logs_tail_cursor_sse_stream_and_streaming_download() {
 
     // D. 后端全量流式下载（验证包含第 1 条到最后 1 条实时日志）
     let dl_resp = srv
-        .req(Method::GET, "/api/v1/tasks/task-log-1/logs/download", None, None)
+        .req(
+            Method::GET,
+            "/api/v1/tasks/task-log-1/logs/download",
+            None,
+            None,
+        )
         .await;
     assert_eq!(dl_resp.status().as_u16(), 200);
     let dl_text = dl_resp.text().await.unwrap();
@@ -609,7 +628,9 @@ async fn test_http_gzip_etag_304_and_rbac_cache_invalidation() {
         .unwrap();
     assert_eq!(r1.status().as_u16(), 200);
     assert_eq!(
-        r1.headers().get("content-encoding").and_then(|v| v.to_str().ok()),
+        r1.headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
         Some("gzip")
     );
     let etag = r1
@@ -645,7 +666,12 @@ async fn test_http_gzip_etag_304_and_rbac_cache_invalidation() {
 
     // 3. RBAC 写失效缓存验证：普通用户热请求命中缓存后被管理员立即禁用 -> 下次请求立刻 401
     let roles = rbac.list_roles().await.unwrap();
-    let viewer_id = roles.iter().find(|r| r.code == "viewer").unwrap().id.clone();
+    let viewer_id = roles
+        .iter()
+        .find(|r| r.code == "viewer")
+        .unwrap()
+        .id
+        .clone();
     let u = rbac
         .create_user(testx::service::CreateUserInput {
             username: "cache_tester".into(),

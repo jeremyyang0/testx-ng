@@ -10,7 +10,7 @@ use tokio::sync::RwLock as AsyncRwLock;
 
 use crate::domain;
 use crate::service::{ServiceError, ServiceResult};
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 
 const CASBIN_RBAC_MODEL_TEXT: &str = r#"
 [request_definition]
@@ -490,7 +490,10 @@ impl RBACService {
                 .await?;
             let mut enf = self.enforcer.write().await;
             let _ = enf
-                .add_grouping_policy(vec![user_subject(&created.id), role_subject(&admin_role.id)])
+                .add_grouping_policy(vec![
+                    user_subject(&created.id),
+                    role_subject(&admin_role.id),
+                ])
                 .await;
         }
         Ok(())
@@ -520,12 +523,19 @@ impl RBACService {
 
     // --- Authentication & Enforcement ---
 
-    pub async fn authenticate(&self, username: &str, password: &str) -> ServiceResult<domain::User> {
+    pub async fn authenticate(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> ServiceResult<domain::User> {
         let mut u = self
             .repo
             .get_user_by_username(username)
             .await
-            .map_err(|_| ServiceError::Unauthorized)?;
+            .map_err(|e| match e {
+                StoreError::NotFound => ServiceError::Unauthorized,
+                other => ServiceError::from(other),
+            })?;
         if !u.is_active {
             return Err(ServiceError::UserDisabled);
         }
@@ -548,11 +558,10 @@ impl RBACService {
                 return Ok(cached);
             }
         }
-        let u = self
-            .repo
-            .get_user(user_id)
-            .await
-            .map_err(|_| ServiceError::Unauthorized)?;
+        let u = self.repo.get_user(user_id).await.map_err(|e| match e {
+            StoreError::NotFound => ServiceError::Unauthorized,
+            other => ServiceError::from(other),
+        })?;
         if !u.is_active {
             self.invalidate_user_cache(user_id);
             return Err(ServiceError::UserDisabled);
@@ -685,7 +694,8 @@ impl RBACService {
                 ..Default::default()
             })
             .await?;
-        self.replace_user_roles(&created.id, &valid_role_ids).await?;
+        self.replace_user_roles(&created.id, &valid_role_ids)
+            .await?;
         self.invalidate_user_cache(&created.id);
         Ok(self.hydrate_user(created).await)
     }
@@ -696,13 +706,14 @@ impl RBACService {
         input: UpdateUserInput,
     ) -> ServiceResult<domain::User> {
         let mut existing = self.repo.get_user(id).await?;
-        if existing.is_superuser && existing.is_active && (!input.is_superuser || !input.is_active)
+        if existing.is_superuser
+            && existing.is_active
+            && (!input.is_superuser || !input.is_active)
+            && self.count_active_superusers().await.unwrap_or(0) <= 1
         {
-            if self.count_active_superusers().await.unwrap_or(0) <= 1 {
-                return Err(ServiceError::InvalidInput(
-                    "系统至少保留一名启用的超级管理员".to_string(),
-                ));
-            }
+            return Err(ServiceError::InvalidInput(
+                "系统至少保留一名启用的超级管理员".to_string(),
+            ));
         }
         let valid_role_ids = self.validate_role_ids(&input.role_ids).await?;
         existing.display_name = input.display_name.trim().to_string();
@@ -710,7 +721,8 @@ impl RBACService {
         existing.is_active = input.is_active;
         existing.is_superuser = input.is_superuser;
         let updated = self.repo.update_user(existing).await?;
-        self.replace_user_roles(&updated.id, &valid_role_ids).await?;
+        self.replace_user_roles(&updated.id, &valid_role_ids)
+            .await?;
         self.invalidate_user_cache(&updated.id);
         Ok(self.hydrate_user(updated).await)
     }
@@ -725,15 +737,18 @@ impl RBACService {
 
     pub async fn delete_user(&self, id: &str, operator_user_id: &str) -> ServiceResult<()> {
         if !operator_user_id.is_empty() && id == operator_user_id {
-            return Err(ServiceError::InvalidInput("不能删除当前登录账号".to_string()));
+            return Err(ServiceError::InvalidInput(
+                "不能删除当前登录账号".to_string(),
+            ));
         }
         let existing = self.repo.get_user(id).await?;
-        if existing.is_superuser && existing.is_active {
-            if self.count_active_superusers().await.unwrap_or(0) <= 1 {
-                return Err(ServiceError::InvalidInput(
-                    "系统至少保留一名启用的超级管理员".to_string(),
-                ));
-            }
+        if existing.is_superuser
+            && existing.is_active
+            && self.count_active_superusers().await.unwrap_or(0) <= 1
+        {
+            return Err(ServiceError::InvalidInput(
+                "系统至少保留一名启用的超级管理员".to_string(),
+            ));
         }
         self.repo.delete_user(id).await?;
         let mut enf = self.enforcer.write().await;
@@ -1089,7 +1104,7 @@ fn is_viewer_default_api(a: &domain::APIRoute) -> bool {
 }
 
 fn is_tester_default_api(a: &domain::APIRoute) -> bool {
-    if a.path.starts_with("/api/v1/rbac/")
+    !(a.path.starts_with("/api/v1/rbac/")
         || a.path.starts_with("/api/v1/system/hci-clusters")
         || a.path.starts_with("/api/v1/git-credentials")
         || a.path.starts_with("/api/v1/webhooks")
@@ -1099,11 +1114,7 @@ fn is_tester_default_api(a: &domain::APIRoute) -> bool {
         || a.path.ends_with("/hci-spec")
         || a.path.ends_with("/hci-clone")
         || (a.method.eq_ignore_ascii_case("DELETE") && a.path == "/api/v1/machines/{machine_code}")
-        || (a.method.eq_ignore_ascii_case("POST") && a.path == "/api/v1/machines/batch-delete")
-    {
-        return false;
-    }
-    true
+        || (a.method.eq_ignore_ascii_case("POST") && a.path == "/api/v1/machines/batch-delete"))
 }
 
 pub fn hash_password(plain: &str) -> ServiceResult<String> {

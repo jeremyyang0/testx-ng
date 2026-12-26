@@ -99,9 +99,7 @@ async fn spawn_mock_ai_sidecar(expected_internal: String) -> common::TestServer 
     let app = Router::new()
         .route(
             "/healthz",
-            get(|| async {
-                Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
-            }),
+            get(|| async { Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") })) }),
         )
         .route(
             "/api/v1/ai/workspace/echo",
@@ -202,7 +200,9 @@ async fn test_semantic_analytics_action_audits_machine_commands_and_ai_proxy() {
         })
         .await
         .unwrap();
-    let _ = bridge_svc.update_machine_status("win7-box-01", "busy").await;
+    let _ = bridge_svc
+        .update_machine_status("win7-box-01", "busy")
+        .await;
 
     let router = build_router(Dependencies {
         frameworks: Some(fw_svc),
@@ -225,9 +225,7 @@ async fn test_semantic_analytics_action_audits_machine_commands_and_ai_proxy() {
     let admin_tok = ts.login("admin", "admin123").await;
 
     // 1. /api/v1/ai/status 匿名可查
-    let status_resp = ts
-        .req(Method::GET, "/api/v1/ai/status", None, None)
-        .await;
+    let status_resp = ts.req(Method::GET, "/api/v1/ai/status", None, None).await;
     assert_eq!(status_resp.status().as_u16(), 200);
     let status_json: Value = status_resp.json().await.unwrap();
     assert_eq!(status_json["enabled"], json!(true));
@@ -329,7 +327,10 @@ async fn test_semantic_analytics_action_audits_machine_commands_and_ai_proxy() {
         .await;
     assert_eq!(list_resp.status().as_u16(), 200);
     let list_json: Value = list_resp.json().await.unwrap();
-    assert_eq!(list_json["data"]["entries"][0]["name"], json!("config.toml"));
+    assert_eq!(
+        list_json["data"]["entries"][0]["name"],
+        json!("config.toml")
+    );
 
     let read_resp = ts
         .req(
@@ -362,7 +363,10 @@ async fn test_semantic_analytics_action_audits_machine_commands_and_ai_proxy() {
     assert_eq!(shot_json["data"]["width"], json!(1280));
     assert_eq!(shot_json["data"]["height"], json!(720));
     assert_eq!(shot_json["data"]["mime_type"], json!("image/png"));
-    assert!(!shot_json["data"]["image_base64"].as_str().unwrap().is_empty());
+    assert!(!shot_json["data"]["image_base64"]
+        .as_str()
+        .unwrap()
+        .is_empty());
 
     // 5. 写操作审批草稿 + Diff 预览 + busy 告警 + 防重放幂等确认
     let draft_resp = ts

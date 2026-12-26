@@ -88,7 +88,15 @@ pub fn provider_presets() -> Vec<ProviderPresetInfo> {
             key: "openai",
             label: "OpenAI",
             base_url: "https://api.openai.com/v1",
-            compat: compat("openai", "max_completion_tokens", true, true, true, true, false),
+            compat: compat(
+                "openai",
+                "max_completion_tokens",
+                true,
+                true,
+                true,
+                true,
+                false,
+            ),
             supports_images: true,
             supports_reasoning: true,
             thinking_levels: &["off", "minimal", "low", "medium", "high", "xhigh"],
@@ -172,7 +180,15 @@ pub fn provider_presets() -> Vec<ProviderPresetInfo> {
             key: "openrouter",
             label: "OpenRouter",
             base_url: "https://openrouter.ai/api/v1",
-            compat: compat("openrouter", "max_completion_tokens", false, true, true, true, false),
+            compat: compat(
+                "openrouter",
+                "max_completion_tokens",
+                false,
+                true,
+                true,
+                true,
+                false,
+            ),
             supports_images: false,
             supports_reasoning: true,
             thinking_levels: &["off", "minimal", "low", "medium", "high", "xhigh"],
@@ -184,7 +200,15 @@ pub fn provider_presets() -> Vec<ProviderPresetInfo> {
             key: "vllm",
             label: "vLLM / SGLang",
             base_url: "http://127.0.0.1:8000/v1",
-            compat: compat("qwen-chat-template", "max_tokens", false, false, true, false, false),
+            compat: compat(
+                "qwen-chat-template",
+                "max_tokens",
+                false,
+                false,
+                true,
+                false,
+                false,
+            ),
             supports_images: false,
             supports_reasoning: true,
             thinking_levels: &["off", "low", "medium", "high"],
@@ -275,10 +299,7 @@ pub fn resolve_compat(provider: &str, overrides: &Map<String, Value>) -> ModelCo
 }
 
 /// 过滤掉网关锁定字段，确保自定义请求覆盖无法破坏流式协议或消息体结构。
-pub fn scrub_request_overrides(
-    raw: &Map<String, Value>,
-    wire_api: &str,
-) -> Map<String, Value> {
+pub fn scrub_request_overrides(raw: &Map<String, Value>, wire_api: &str) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, v) in raw {
         if RESERVED_BODY_KEYS.contains(&k.as_str()) {
@@ -293,6 +314,7 @@ pub fn scrub_request_overrides(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_call_preview(
     provider: &str,
     model_type: &str,

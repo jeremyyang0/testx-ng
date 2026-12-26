@@ -18,7 +18,7 @@ use testx::service::{
     UpdateMachineInput,
 };
 use testx::store::memory::MemoryStore;
-use testx::store::Store;
+use testx::store::{Store, StoreError};
 
 #[tokio::test]
 async fn test_cli_param_assembly_clear_on_retry_and_default_seeds() {
@@ -116,7 +116,14 @@ async fn test_cli_param_assembly_clear_on_retry_and_default_seeds() {
 
     // Linux 单引号安全转义
     let linux_cmds = resolve_execution_commands_with_extra(
-        &mr, &proj, "run", "Ubuntu", &params, &[], "main", "",
+        &mr,
+        &proj,
+        "run",
+        "Ubuntu",
+        &params,
+        &[],
+        "main",
+        "",
     )
     .expect("resolve linux cmds");
     assert!(
@@ -158,7 +165,10 @@ async fn test_cli_param_assembly_clear_on_retry_and_default_seeds() {
         "-x",
     )
     .unwrap();
-    assert_eq!(ml_cmds.run_command, "echo step1\nmarkrunner run --no-report");
+    assert_eq!(
+        ml_cmds.run_command,
+        "echo step1\nmarkrunner run --no-report"
+    );
 
     // 3. 验证 clear_on_retry 在重跑时自动清空 -k / -p，保留 --reruns / --job-start
     let src_task = bridge
@@ -173,10 +183,7 @@ async fn test_cli_param_assembly_clear_on_retry_and_default_seeds() {
         .await
         .expect("create_task");
     let retry_task = bridge
-        .retry_cases(
-            &src_task.id,
-            &["tests/order/test_a.py::test_1".to_string()],
-        )
+        .retry_cases(&src_task.id, &["tests/order/test_a.py::test_1".to_string()])
         .await
         .expect("retry_cases");
     assert!(!retry_task.params.contains_key("-k"));
@@ -304,16 +311,9 @@ fn test_resolve_execution_commands_cross_os_and_override() {
         r".venv\Scripts\pytest -p pytest_testx -q"
     );
 
-    let linux_cmd = resolve_execution_commands(
-        &fw,
-        &proj,
-        "run",
-        "Ubuntu",
-        &BTreeMap::new(),
-        &[],
-        "main",
-    )
-    .expect("linux resolve");
+    let linux_cmd =
+        resolve_execution_commands(&fw, &proj, "run", "Ubuntu", &BTreeMap::new(), &[], "main")
+            .expect("linux resolve");
     assert_eq!(linux_cmd.setup_command, "uv sync");
 }
 
@@ -377,11 +377,23 @@ async fn test_platform_native_xrun_case_queue_lifecycle() {
     assert_eq!(task.queue_state, "collecting");
 
     let (_, w1_tok) = tokens
-        .issue(&task.id, "alloc-1", "m-1", "worker", Duration::from_secs(3600))
+        .issue(
+            &task.id,
+            "alloc-1",
+            "m-1",
+            "worker",
+            Duration::from_secs(3600),
+        )
         .await
         .unwrap();
     let (_, w2_tok) = tokens
-        .issue(&task.id, "alloc-2", "m-2", "worker", Duration::from_secs(3600))
+        .issue(
+            &task.id,
+            "alloc-2",
+            "m-2",
+            "worker",
+            Duration::from_secs(3600),
+        )
         .await
         .unwrap();
 
@@ -615,7 +627,10 @@ async fn test_platform_native_xrun_aggregator_auto_orchestration() {
         assert_eq!(log.len(), 2);
         assert_eq!(log[1]["role"], json!("aggregator"));
         assert_eq!(log[1]["dispatch_mode"], json!("oneshot"));
-        assert_eq!(log[1]["run_command"], json!("markrunner open-run --aggregate"));
+        assert_eq!(
+            log[1]["run_command"],
+            json!("markrunner open-run --aggregate")
+        );
         log[1]["run_token"].as_str().unwrap().to_string()
     };
 
@@ -624,7 +639,10 @@ async fn test_platform_native_xrun_aggregator_auto_orchestration() {
         .verify(&format!("Bearer {agg_tok_raw}"), &task.id)
         .await
         .unwrap();
-    let shards = open_svc.list_shards(&agg_tok, "allure_results").await.unwrap();
+    let shards = open_svc
+        .list_shards(&agg_tok, "allure_results")
+        .await
+        .unwrap();
     assert_eq!(shards.len(), 1);
 
     open_svc
@@ -726,7 +744,10 @@ async fn test_task_and_template_hooks_dispatch_payload() {
 
     // 2. 通过模板触发任务并验证继承
     let task = tpl_svc.run_template(&tpl.id, "模板触发任务").await.unwrap();
-    assert_eq!(task.template_pre_clone_script, tpl.template_pre_clone_script);
+    assert_eq!(
+        task.template_pre_clone_script,
+        tpl.template_pre_clone_script
+    );
     assert_eq!(task.template_pre_clone_shell, "powershell");
     assert!(!task.template_pre_clone_done);
     assert_eq!(task.setup_script, tpl.setup_script);
@@ -771,7 +792,10 @@ async fn test_task_and_template_hooks_dispatch_payload() {
         exec_payload["teardown_command"],
         json!("echo clean1\necho clean2-staging")
     );
-    assert_eq!(exec_payload["setup_env"]["HOOK_ENV"], json!("setup-staging"));
+    assert_eq!(
+        exec_payload["setup_env"]["HOOK_ENV"],
+        json!("setup-staging")
+    );
     assert_eq!(exec_payload["teardown_env"]["CLEAN_MODE"], json!("strict"));
 
     // 4. 验证聚合节点（aggregate）不会重复执行任务级 setup_script / teardown_script
@@ -808,14 +832,23 @@ async fn test_task_and_template_hooks_dispatch_payload() {
         .retry_cases(&task.id, &["tests/test_a.py::test_1".to_string()])
         .await
         .unwrap();
-    assert_eq!(retry_task.template_pre_clone_script, task.template_pre_clone_script);
-    assert_eq!(retry_task.template_pre_clone_shell, task.template_pre_clone_shell);
+    assert_eq!(
+        retry_task.template_pre_clone_script,
+        task.template_pre_clone_script
+    );
+    assert_eq!(
+        retry_task.template_pre_clone_shell,
+        task.template_pre_clone_shell
+    );
     assert!(!retry_task.template_pre_clone_done);
     assert_eq!(retry_task.setup_script, task.setup_script);
     assert_eq!(retry_task.teardown_script, task.teardown_script);
     assert_eq!(
         retry_task.setup_env,
-        BTreeMap::from([("HOOK_ENV".to_string(), "setup-{{params.env_name}}".to_string())])
+        BTreeMap::from([(
+            "HOOK_ENV".to_string(),
+            "setup-{{params.env_name}}".to_string()
+        )])
     );
     assert_eq!(
         retry_task.teardown_env,
@@ -1341,7 +1374,11 @@ async fn test_allure_server_mode_aggregates_shards_and_backfills_url() {
         final_task = bridge_svc.get_task(&task.id).await.unwrap();
     }
 
-    assert_eq!(dispatched.lock().unwrap().len(), 1, "Allure Server 模式不应派发 aggregator 执行机");
+    assert_eq!(
+        dispatched.lock().unwrap().len(),
+        1,
+        "Allure Server 模式不应派发 aggregator 执行机"
+    );
     assert_eq!(final_task.status, "completed");
     assert_eq!(final_task.result, "passed");
     assert_eq!(
@@ -1366,7 +1403,10 @@ async fn test_allure_server_mode_aggregates_shards_and_backfills_url() {
             _ => {}
         }
     }
-    assert!(has_a && has_b, "merged zip should contain both shard results");
+    assert!(
+        has_a && has_b,
+        "merged zip should contain both shard results"
+    );
     assert!(env_content.contains("10.0.0.1=Win11"));
     assert!(env_content.contains("10.0.0.2=Ubuntu22"));
 }
@@ -1957,11 +1997,17 @@ async fn test_rerun_modes_full_failed_selected_and_bare_process() {
     assert!(rerun_full.retry_targets.is_empty());
 
     // 二次整任务重跑不重复叠加 (重跑) 后缀
-    let rerun_full_again = bridge.retry_task(&rerun_full.id, &[], "full").await.unwrap();
+    let rerun_full_again = bridge
+        .retry_task(&rerun_full.id, &[], "full")
+        .await
+        .unwrap();
     assert_eq!(rerun_full_again.name, "全通过任务 (重跑)");
 
     // 仅重跑失败/错误用例在无失败用例时应返回 InvalidInput
-    let err_no_failed = bridge.retry_task(&t_pass.id, &[], "failed").await.unwrap_err();
+    let err_no_failed = bridge
+        .retry_task(&t_pass.id, &[], "failed")
+        .await
+        .unwrap_err();
     assert!(matches!(err_no_failed, ServiceError::InvalidInput(_)));
 
     // 选中已通过的用例仍可重跑，并清理 clear_on_retry 参数
@@ -2041,7 +2087,10 @@ async fn test_rerun_modes_full_failed_selected_and_bare_process() {
     keys.sort();
     assert_eq!(
         keys,
-        vec!["tests/t.py::err".to_string(), "tests/t.py::fail".to_string()]
+        vec![
+            "tests/t.py::err".to_string(),
+            "tests/t.py::fail".to_string()
+        ]
     );
 
     // 3. 已取消 / 0 用例错误任务均可整任务重跑
@@ -2081,7 +2130,10 @@ async fn test_rerun_modes_full_failed_selected_and_bare_process() {
         .expect("whole-task rerun must work even when case_retry=false");
     assert_eq!(rerun_bare.extra_cli_args, "--flag=1");
 
-    let err_bare_failed = bridge.retry_task(&t_bare.id, &[], "failed").await.unwrap_err();
+    let err_bare_failed = bridge
+        .retry_task(&t_bare.id, &[], "failed")
+        .await
+        .unwrap_err();
     assert!(matches!(err_bare_failed, ServiceError::CapabilityDisabled));
     let err_bare_sel = bridge
         .retry_task(&t_bare.id, &["case_1".to_string()], "selected")
@@ -2191,7 +2243,10 @@ async fn test_strict_machine_project_binding_blocks_unbound_machines() {
         0,
         "unbound machine must NEVER receive tasks"
     );
-    assert_eq!(bridge_svc.get_task(&task_b.id).await.unwrap().status, "queued");
+    assert_eq!(
+        bridge_svc.get_task(&task_b.id).await.unwrap().status,
+        "queued"
+    );
 
     // 2. 项目 A 仅派发给已关联的 m-only-a，绝不派发给 m-unbound
     let task_a = bridge_svc
@@ -2206,16 +2261,17 @@ async fn test_strict_machine_project_binding_blocks_unbound_machines() {
 
     disp.reconcile_once().await;
     assert_eq!(dispatched.lock().unwrap().len(), 1);
-    let allocs_a = bridge_svc.list_allocations_by_task(&task_a.id).await.unwrap();
+    let allocs_a = bridge_svc
+        .list_allocations_by_task(&task_a.id)
+        .await
+        .unwrap();
     assert_eq!(allocs_a.len(), 1);
     assert_eq!(allocs_a[0].machine_code, "m-only-a");
-    assert!(
-        bridge_svc
-            .list_allocations_by_task(&task_b.id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(bridge_svc
+        .list_allocations_by_task(&task_b.id)
+        .await
+        .unwrap()
+        .is_empty());
 
     // 3. 在机器管理中将 m-unbound 关联到项目 B 后，对账即可正常派发任务 B 到 m-unbound
     bridge_svc
@@ -2230,7 +2286,10 @@ async fn test_strict_machine_project_binding_blocks_unbound_machines() {
         .unwrap();
 
     disp.reconcile_once().await;
-    let allocs_b = bridge_svc.list_allocations_by_task(&task_b.id).await.unwrap();
+    let allocs_b = bridge_svc
+        .list_allocations_by_task(&task_b.id)
+        .await
+        .unwrap();
     assert_eq!(allocs_b.len(), 1);
     assert_eq!(allocs_b[0].machine_code, "m-unbound");
 }
@@ -2396,7 +2455,8 @@ async fn stale_upsert_cannot_regress_heartbeat_and_same_instance_reregister_keep
 }
 
 #[tokio::test]
-async fn collect_command_failure_immediately_aborts_entire_distributed_task_and_cancels_other_workers() {
+async fn collect_command_failure_immediately_aborts_entire_distributed_task_and_cancels_other_workers(
+) {
     let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
     let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
     fw_svc.ensure_default_frameworks().await.unwrap();
@@ -2873,9 +2933,15 @@ async fn test_allure_server_backfills_missing_cases_and_dispatches_shard_artifac
             );
         }
     }
-    assert_eq!(result_files.len(), 3, "merged report must contain all 3 cases");
     assert_eq!(
-        synthetic_statuses.get("tests.test_mix#test_native_ok").map(String::as_str),
+        result_files.len(),
+        3,
+        "merged report must contain all 3 cases"
+    );
+    assert_eq!(
+        synthetic_statuses
+            .get("tests.test_mix#test_native_ok")
+            .map(String::as_str),
         Some("passed")
     );
     assert_eq!(
@@ -3004,8 +3070,7 @@ async fn test_allure_server_backfills_missing_cases_and_dispatches_shard_artifac
         final_task2 = bridge_svc.get_task(&task2.id).await.unwrap();
     }
     assert_eq!(
-        final_task2.result_url,
-        "http://10.0.10.121:8000/reports/uuid-backfill-2",
+        final_task2.result_url, "http://10.0.10.121:8000/reports/uuid-backfill-2",
         "standalone timeout task with terminal cases must still publish synthetic Allure report"
     );
     assert!(
@@ -3013,4 +3078,175 @@ async fn test_allure_server_backfills_missing_cases_and_dispatches_shard_artifac
         "summary2={}",
         final_task2.summary
     );
+}
+
+#[tokio::test]
+async fn test_data_consistency_monotonic_task_partial_machine_project_and_backoff() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
+    fw_svc.ensure_default_frameworks().await.unwrap();
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let bridge = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    let dispatcher = Arc::new(Dispatcher::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+        "http://127.0.0.1:18090/api/v1/open",
+        Duration::from_secs(30),
+    ));
+    bridge.set_dispatcher(Arc::clone(&dispatcher));
+
+    // 1) 创建项目与测试机
+    let proj = bridge
+        .create_project(domain::Project {
+            name: "consistency-proj".to_string(),
+            framework_name: "pytest".to_string(),
+            support_distributed: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 绑定到一个不可达端口的在线测试机
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = listener.local_addr().unwrap().port() as i32;
+    drop(listener);
+
+    bridge
+        .register_machine(domain::Machine {
+            machine_code: "m-race-1".to_string(),
+            hostname: "host-race-1".to_string(),
+            os_type: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            advertise_host: "127.0.0.1".to_string(),
+            api_port: dead_port,
+            agent_instance_id: "inst-1".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 2) update_project_fields(false) 绝不覆写并发 set_machine_projects 绑定
+    repo.set_machine_projects("m-race-1", std::slice::from_ref(&proj.id))
+        .await
+        .unwrap();
+    let mut stale_proj = proj.clone();
+    stale_proj.description = "updated description".to_string();
+    stale_proj.machine_codes.clear(); // 模拟旧快照缺少新绑定
+    let saved_proj = bridge
+        .update_project_fields(stale_proj, false)
+        .await
+        .unwrap();
+    assert!(
+        saved_proj.machine_codes.iter().any(|c| c == "m-race-1"),
+        "update_project_fields(false) must preserve machine binding"
+    );
+
+    // 3) 心跳局部更新绝不抹掉 AI 排障租约、控制台租期与备注
+    bridge
+        .update_machine(
+            "m-race-1",
+            testx::service::UpdateMachineInput {
+                description: Some("keep-me".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let leased = bridge
+        .acquire_ai_diagnostic_lease("m-race-1", "ai-sess-1", 30)
+        .await
+        .unwrap();
+    assert_eq!(leased.ai_diag_session_id, "ai-sess-1");
+    assert_eq!(leased.execution_status, "maintenance");
+    let console_until = Utc::now() + chrono::Duration::minutes(10);
+    repo.update_machine_console_activity("m-race-1", Some(console_until))
+        .await
+        .unwrap();
+
+    // 模拟 Agent 以 idle 上报心跳
+    let (after_hb, _) = bridge
+        .machine_heartbeat(domain::Machine {
+            machine_code: "m-race-1".to_string(),
+            hostname: "host-race-1".to_string(),
+            advertise_host: "127.0.0.1".to_string(),
+            api_port: dead_port,
+            execution_status: "idle".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_hb.ai_diag_session_id, "ai-sess-1");
+    assert_eq!(after_hb.execution_status, "maintenance");
+    assert_eq!(after_hb.description, "keep-me");
+    assert!(after_hb.hci_console_active_until.is_some());
+
+    // 释放租约让机器回到 idle 参与不可达退避测试
+    let released = bridge
+        .release_ai_diagnostic_lease("m-race-1", "ai-sess-1", None)
+        .await
+        .unwrap();
+    assert_eq!(released.execution_status, "idle");
+
+    // 4) 不可达测试机退避测试：连续 5 次 reconcile_once 只产生 1 条取消的分配记录（且带 released_at）
+    let task = bridge
+        .create_task(CreateTaskInput {
+            name: "backoff-task".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        dispatcher.reconcile_once().await;
+    }
+    let allocs = repo.list_allocations_by_task(&task.id).await.unwrap();
+    assert_eq!(
+        allocs.len(),
+        1,
+        "unreachable machine must enter exponential backoff after first failure"
+    );
+    assert_eq!(allocs[0].status, "cancelled");
+    assert!(allocs[0].released_at.is_some());
+    assert!(dispatcher.is_machine_backed_off("m-race-1"));
+
+    // 5) 任务终态单调不可逆：取消后不能回退到 preparing/running，也不能新建活跃租约
+    let cancelled = bridge.cancel_task(&task.id, "user abort").await.unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    let mut stale_task = task.clone();
+    stale_task.status = "preparing".to_string();
+    assert!(
+        matches!(
+            repo.update_task(stale_task).await,
+            Err(StoreError::Conflict)
+        ),
+        "cancelled task must reject reversion to preparing"
+    );
+    let mut overwrite_terminal = cancelled.clone();
+    overwrite_terminal.status = "completed".to_string();
+    assert!(
+        matches!(
+            repo.update_task(overwrite_terminal).await,
+            Err(StoreError::Conflict)
+        ),
+        "cancelled task must reject overwrite by another terminal status"
+    );
+    assert!(
+        matches!(
+            repo.create_allocation(domain::Allocation {
+                id: "late-alloc".to_string(),
+                task_id: task.id.clone(),
+                machine_code: "m-race-1".to_string(),
+                role: "worker".to_string(),
+                status: "allocated".to_string(),
+                allocated_at: Utc::now(),
+                ..Default::default()
+            })
+            .await,
+            Err(StoreError::Conflict)
+        ),
+        "cancelled task must reject new active allocation"
+    );
+    let final_t = repo.get_task(&task.id).await.unwrap();
+    assert_eq!(final_t.status, "cancelled");
 }

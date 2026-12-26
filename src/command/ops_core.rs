@@ -144,7 +144,10 @@ async fn build_run_config_fields(
     if let Some(ref proj) = selected_proj {
         if let Some(ref fw) = selected_fw {
             if !fw.is_active {
-                notices.push(format!("项目绑定的框架 {} 当前处于停用状态", fw.display_name));
+                notices.push(format!(
+                    "项目绑定的框架 {} 当前处于停用状态",
+                    fw.display_name
+                ));
             }
         }
         if eligible.is_empty() && proj.machine_codes.is_empty() {
@@ -167,7 +170,11 @@ async fn build_run_config_fields(
             {
                 Ok(res) if !res.branches.is_empty() => {
                     default_branch_opt = res.default_branch;
-                    branch_opts = res.branches.into_iter().map(|b| opt(b.clone(), &b)).collect();
+                    branch_opts = res
+                        .branches
+                        .into_iter()
+                        .map(|b| opt(b.clone(), &b))
+                        .collect();
                     let saved = str_val(defaults, "branch");
                     if !saved.is_empty() && !branch_opts.iter().any(|o| o.value == json!(saved)) {
                         branch_opts.push(opt(saved.clone(), &saved));
@@ -371,12 +378,13 @@ async fn build_run_config_fields(
     Ok((fields, selected_proj, selected_fw, notices))
 }
 
-fn framework_param_form_fields(
-    params: &[domain::ParamSpec],
-    defaults: &JsonMap,
-) -> Vec<FormField> {
+fn framework_param_form_fields(params: &[domain::ParamSpec], defaults: &JsonMap) -> Vec<FormField> {
     let mut sorted = params.to_vec();
-    sorted.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.key.cmp(&b.key)));
+    sorted.sort_by(|a, b| {
+        a.sort_order
+            .cmp(&b.sort_order)
+            .then_with(|| a.key.cmp(&b.key))
+    });
 
     let mut out = Vec::with_capacity(sorted.len());
     for p in sorted {
@@ -549,7 +557,10 @@ async fn run_config_target(deps: &Deps, values: &JsonMap) -> CmdResult<TargetInf
 fn task_target_info(t: &domain::Task) -> TargetInfo {
     let mut refs = JsonMap::new();
     refs.insert("task_id".to_string(), json!(t.id));
-    refs.insert("task_path".to_string(), json!(format!("/test/execution/{}", t.id)));
+    refs.insert(
+        "task_path".to_string(),
+        json!(format!("/test/execution/{}", t.id)),
+    );
     TargetInfo {
         items: vec![
             SummaryItem {
@@ -577,7 +588,10 @@ fn task_target_info(t: &domain::Task) -> TargetInfo {
 fn task_result(t: &domain::Task, msg: &str) -> CommandResult {
     let mut summary = JsonMap::new();
     summary.insert("task_id".to_string(), json!(t.id));
-    summary.insert("task_path".to_string(), json!(format!("/test/execution/{}", t.id)));
+    summary.insert(
+        "task_path".to_string(),
+        json!(format!("/test/execution/{}", t.id)),
+    );
     CommandResult {
         data: serde_json::to_value(t).ok(),
         message: msg.to_string(),
@@ -595,11 +609,22 @@ impl Command for ExecCreateCmd {
             id: "execution.create".into(),
             domain: "execution".into(),
             label: "新建测试任务".into(),
-            summary: "按项目、目标系统、并行数、代码分支、任务前后脚本和框架动态参数创建并派发测试任务".into(),
-            keywords: ["执行", "运行", "跑", "测试", "新建任务", "创建任务", "run", "execute"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+            summary:
+                "按项目、目标系统、并行数、代码分支、任务前后脚本和框架动态参数创建并派发测试任务"
+                    .into(),
+            keywords: [
+                "执行",
+                "运行",
+                "跑",
+                "测试",
+                "新建任务",
+                "创建任务",
+                "run",
+                "execute",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
             mode: MODE_WRITE.into(),
             batchable: true,
             permission: Permission::new("POST", "/api/v1/tasks"),
@@ -610,8 +635,7 @@ impl Command for ExecCreateCmd {
     }
 
     async fn fields(&self, _cctx: &CommandContext, v: &JsonMap) -> CmdResult<Vec<FormField>> {
-        let (run_fields, proj, _, _) =
-            build_run_config_fields(&self.0, v, &JsonMap::new()).await?;
+        let (run_fields, proj, _, _) = build_run_config_fields(&self.0, v, &JsonMap::new()).await?;
         let name_def = proj.map(|p| {
             Value::String(format!(
                 "{} - {}",
@@ -1020,7 +1044,15 @@ impl Command for ExecFailureHandleCmd {
                 failure_cat_options(),
                 "",
             ),
-            f_text("owner", "责任人", "失败归因", false, nil_if_empty(&fa.owner), 100, ""),
+            f_text(
+                "owner",
+                "责任人",
+                "失败归因",
+                false,
+                nil_if_empty(&fa.owner),
+                100,
+                "",
+            ),
             f_area(
                 "root_cause",
                 "根因分析",
@@ -1281,7 +1313,15 @@ async fn tpl_form(deps: &Deps, v: &JsonMap, is_update: bool) -> CmdResult<Vec<Fo
         Some(t) => (Some(json!(t.name)), Some(json!(t.description))),
         None => (None, None),
     };
-    head.push(f_text("name", "模板名称", "基础信息", true, name_def, 150, ""));
+    head.push(f_text(
+        "name",
+        "模板名称",
+        "基础信息",
+        true,
+        name_def,
+        150,
+        "",
+    ));
     head.push(f_area(
         "description",
         "模板描述",

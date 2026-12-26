@@ -1,13 +1,14 @@
 @import 'tailwindcss';
 @import 'tw-animate-css';
 @import 'shadcn/tailwind.css';
-@import '@fontsource-variable/geist';
+@import './fonts.css';
 
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
   --font-heading: var(--font-sans);
-  --font-sans: 'Geist Variable', sans-serif;
+  --font-sans: 'Google Sans Variable', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', system-ui, sans-serif;
+  --font-mono: 'Google Sans Code Variable', 'SF Mono', ui-monospace, 'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei UI', monospace;
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -136,11 +137,11 @@
   --ws-ring: rgba(255, 252, 245, 0.09);
   --ws-ring-strong: rgba(255, 252, 245, 0.18);
   --ws-ring-soft: rgba(255, 252, 245, 0.05);
-  --font-weight-normal: 380;
-  --font-weight-medium: 480;
-  --font-weight-semibold: 580;
-  --font-weight-bold: 660;
-  font-weight: 380;
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 700;
+  font-weight: 400;
   --pet-ceramic-hi: #353533;
   --pet-ceramic-mid: #272725;
   --pet-ceramic-lo: #1d1d1b;
@@ -159,14 +160,22 @@
   }
   body {
     @apply bg-background text-foreground;
+    font-weight: 400;
   }
   html {
     @apply font-sans;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  code,
+  kbd,
+  samp,
+  pre {
+    font-family: var(--font-mono);
   }
 }
 
 @theme inline {
-  --font-sans: 'Geist Variable', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   --radius-xl: 0.625rem;
   --radius-2xl: 0.75rem;
   --color-success: var(--success);
@@ -519,7 +528,7 @@ html:has(.page-fill) {
   height: 36px;
   padding: 6px 14px;
   font-size: 11.5px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--muted-foreground);
 }
 .table-scroll td {
@@ -771,8 +780,7 @@ html:has(.page-fill) {
   border: 1px solid var(--border);
   border-radius: 6px;
   font:
-    12px/1.7 Consolas,
-    monospace;
+    12px/1.7 var(--font-mono);
 }
 .dark .log-console {
   --ansi-black: #71717a;
@@ -2512,12 +2520,47 @@ a.bars-row:hover .bars-label b {
     transition: none;
   }
 }
+.ws-chat {
+  font-family: var(--font-sans);
+  font-weight: 400;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+.ws-prose {
+  font-weight: 400;
+  letter-spacing: -0.003em;
+}
 .ws-prose :is(p, li, blockquote) {
   text-wrap: pretty;
 }
 .ws-prose :is(p, li, a, span) > svg {
   display: inline-block;
   vertical-align: -0.125em;
+}
+/* 行内代码胶囊：对齐 AGY 视觉风格（圆角、轻底色、细描边、统一 regular 字重与中英文基线协调） */
+.ws-prose :not(pre) > code {
+  display: inline;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: color-mix(in oklab, var(--muted) 80%, transparent);
+  padding: 0.1em 0.36em;
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  font-weight: 400;
+  line-height: inherit;
+  color: color-mix(in oklab, var(--foreground) 90%, transparent);
+  overflow-wrap: anywhere;
+}
+.ws-prose pre code {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: inherit;
+  font-weight: 400;
+  line-height: inherit;
+  color: inherit;
 }
 
 /* 输入框：静止时只有一圈极淡的环，聚焦时不加 outline，加深为内外双环，形成“咬合”感。 */

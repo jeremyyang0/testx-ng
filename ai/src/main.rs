@@ -50,7 +50,10 @@ async fn main() {
         }
     } else {
         info!("未配置 TESTX_AI_DATABASE_URL / TESTX_DATABASE_URL，使用内存仓储启动");
-        (Arc::new(MemoryAiStore::new()), Arc::new(MemoryKbStore::new()))
+        (
+            Arc::new(MemoryAiStore::new()),
+            Arc::new(MemoryKbStore::new()),
+        )
     };
 
     ensure_builtin_skills(&store).await;

@@ -125,7 +125,11 @@ async fn delete_project(
     payload.insert("project_id".into(), json!(id));
     let _ = state
         .commands()?
-        .run("project.delete", &payload, &web_command_context(&state, cur))
+        .run(
+            "project.delete",
+            &payload,
+            &web_command_context(&state, cur),
+        )
         .await
         .map_err(ApiError::from_command_error)?;
     Ok(StatusCode::NO_CONTENT)

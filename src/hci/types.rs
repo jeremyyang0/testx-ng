@@ -67,11 +67,7 @@ impl ProviderError {
         }
     }
 
-    pub fn with_code(
-        kind: ErrorKind,
-        code: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
+    pub fn with_code(kind: ErrorKind, code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             kind,
             status_code: 0,
@@ -179,7 +175,9 @@ pub fn is_hci_busy_retryable_message(message: &str) -> bool {
     if text.is_empty() {
         return false;
     }
-    HCI_BUSY_RETRYABLE_KEYWORDS.iter().any(|kw| text.contains(kw))
+    HCI_BUSY_RETRYABLE_KEYWORDS
+        .iter()
+        .any(|kw| text.contains(kw))
 }
 
 pub fn is_hci_busy_retryable_error(err: &ProviderError) -> bool {
@@ -617,10 +615,7 @@ pub trait Provider: Send + Sync {
 
 /// 将各厂商常见的虚拟机电源状态别名归一化为标准状态（含深信服 SCP 的 `stoping` 与 `suspend`）。
 pub fn normalize_power_state(raw: &str) -> String {
-    let cleaned = raw
-        .trim()
-        .to_ascii_lowercase()
-        .replace(['-', ' '], "_");
+    let cleaned = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     match cleaned.as_str() {
         "running" | "on" | "active" | "powered_on" | "poweredon" | "started" | "power_on" => {
             domain::HCI_POWER_RUNNING.to_string()
@@ -640,8 +635,10 @@ pub fn normalize_power_state(raw: &str) -> String {
     }
 }
 
-fn pooled_hci_http_clients() -> &'static RwLock<HashMap<(bool, u64, bool), reqwest::Client>> {
-    static CLIENTS: OnceLock<RwLock<HashMap<(bool, u64, bool), reqwest::Client>>> = OnceLock::new();
+type PooledHciClientMap = RwLock<HashMap<(bool, u64, bool), reqwest::Client>>;
+
+fn pooled_hci_http_clients() -> &'static PooledHciClientMap {
+    static CLIENTS: OnceLock<PooledHciClientMap> = OnceLock::new();
     CLIENTS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -770,7 +767,7 @@ pub fn truncate_text(s: &str, max_bytes: usize) -> String {
     format!("{}...", &trimmed[..end])
 }
 
-pub fn first_non_empty<'a>(vals: &[&'a str]) -> String {
+pub fn first_non_empty(vals: &[&str]) -> String {
     for v in vals {
         let s = v.trim();
         if !s.is_empty() {

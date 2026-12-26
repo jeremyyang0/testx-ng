@@ -13,7 +13,7 @@ use crate::service::{
     is_safe_http_url, Dispatcher, NotifierService, ReportArchiveMeta, ReportStorage,
     ReportUploadOptions, ServiceError, ServiceResult, TokenService,
 };
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 
 /// OpenRunService 处理所有来自测试框架与 PZAgent 认领循环的 Open Run Protocol v1.1.0 接口。
 pub struct OpenRunService {
@@ -147,13 +147,14 @@ impl OpenRunService {
             .unwrap()
             .clone()
             .ok_or_else(|| ServiceError::InvalidInput("平台未启用报告托管存储".to_string()))?;
-        let mut task = self.repo.get_task(&tok.task_id).await?;
+        let task = self.repo.get_task(&tok.task_id).await?;
         if !task.framework_snapshot.capabilities.report_link {
             return Err(ServiceError::CapabilityDisabled);
         }
         let meta = reports.save_report_archive_with_options(&task.id, zip_bytes, opts)?;
-        task.result_url = meta.entry_url.clone();
-        self.repo.update_task(task).await?;
+        self.repo
+            .update_task_result_url(&task.id, &meta.entry_url)
+            .await?;
         Ok(meta)
     }
 
@@ -181,6 +182,15 @@ impl OpenRunService {
         }
 
         if !input.status.is_empty() {
+            if domain::task_status_rank(&input.status) < 0 {
+                return Err(ServiceError::InvalidInput(format!(
+                    "不支持的任务状态: {}",
+                    input.status
+                )));
+            }
+            if !domain::can_transition_task_status(&task.status, &input.status) {
+                return Err(ServiceError::TaskAlreadyClosed);
+            }
             if (input.status == "running" || input.status == "collecting")
                 && task.started_at.is_none()
             {
@@ -197,7 +207,11 @@ impl OpenRunService {
 
         let task_id = task.id.clone();
         let status = task.status.clone();
-        self.repo.update_task(task).await?;
+        match self.repo.update_task(task).await {
+            Ok(()) => {}
+            Err(StoreError::Conflict) => return Err(ServiceError::TaskAlreadyClosed),
+            Err(err) => return Err(err.into()),
+        }
         Ok(RunAck {
             task_id,
             status,
@@ -283,8 +297,7 @@ impl OpenRunService {
             } else if task.framework_snapshot.capabilities.case_results {
                 if task.failed_cases > 0
                     || task.error_cases > 0
-                    || (!is_aggregator
-                        && (input.status == "failed" || input.status == "error"))
+                    || (!is_aggregator && (input.status == "failed" || input.status == "error"))
                 {
                     task.result = "failed".to_string();
                 } else {
@@ -302,7 +315,19 @@ impl OpenRunService {
 
         let task_id = task.id.clone();
         let status = task.status.clone();
-        self.repo.update_task(task.clone()).await?;
+        match self.repo.update_task(task.clone()).await {
+            Ok(()) => {}
+            Err(StoreError::Conflict) => {
+                let latest = self.repo.get_task(&task_id).await?;
+                return Ok(RunAck {
+                    task_id: latest.id,
+                    status: latest.status,
+                    accepted: false,
+                    ignored_reason: "task_already_terminal".to_string(),
+                });
+            }
+            Err(err) => return Err(err.into()),
+        }
         let _ = self.tokens.revoke_task(&task_id, "task_terminal").await;
         let hci_clone = self.hci_clone.read().unwrap().clone();
         if let Some(cs) = hci_clone {
@@ -357,10 +382,15 @@ impl OpenRunService {
             })
             .collect();
 
-        let (registered, total_cases, queue_state) = self
+        let (registered, total_cases, queue_state) = match self
             .repo
             .register_cases(&task.id, &normalized, is_final)
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(StoreError::Conflict) => return Err(ServiceError::TaskAlreadyClosed),
+            Err(err) => return Err(err.into()),
+        };
         if is_final {
             self.notify_dispatcher();
         }
@@ -434,7 +464,7 @@ impl OpenRunService {
         batch_id: &str,
         input: domain::BatchSettleInput,
     ) -> ServiceResult<domain::BatchSettleResult> {
-        let mut task = self.repo.get_task(&tok.task_id).await?;
+        let task = self.repo.get_task(&tok.task_id).await?;
         if domain::is_terminal_task_status(&task.status) {
             return Ok(domain::BatchSettleResult {
                 batch_id: batch_id.to_string(),
@@ -443,14 +473,14 @@ impl OpenRunService {
         }
 
         let (res, summary) = self.repo.settle_batch(&task.id, batch_id, &input).await?;
-        let progress = summary.progress();
-        task.total_cases = summary.total;
-        task.passed_cases = summary.passed;
-        task.failed_cases = summary.failed;
-        task.error_cases = summary.errored;
-        task.skipped_cases = summary.skipped;
-        task.progress = progress;
-        self.repo.update_task(task).await?;
+        match self
+            .repo
+            .update_task_case_progress(&task.id, &summary, false)
+            .await
+        {
+            Ok(()) | Err(StoreError::Conflict) => {}
+            Err(err) => return Err(err.into()),
+        }
 
         if summary.all_terminal() || res.requeued_cases > 0 {
             self.notify_dispatcher();
@@ -482,7 +512,7 @@ impl OpenRunService {
         batch_id: &str,
         items: Vec<domain::CaseResult>,
     ) -> ServiceResult<CaseBatchOutput> {
-        let mut task = self.repo.get_task(&tok.task_id).await?;
+        let task = self.repo.get_task(&tok.task_id).await?;
         if !task.framework_snapshot.capabilities.case_results {
             return Err(ServiceError::CapabilityDisabled);
         }
@@ -510,21 +540,16 @@ impl OpenRunService {
         let (upserted, ignored, summary) =
             self.repo.batch_upsert_cases(&task.id, &normalized).await?;
         let progress = summary.progress();
-
-        task.total_cases = summary.total;
-        task.passed_cases = summary.passed;
-        task.failed_cases = summary.failed;
-        task.error_cases = summary.errored;
-        task.skipped_cases = summary.skipped;
-        task.progress = progress;
-        if matches!(task.status.as_str(), "queued" | "preparing" | "collecting") {
-            task.status = "running".to_string();
-            if task.started_at.is_none() {
-                task.started_at = Some(Utc::now());
-            }
-        }
         let task_id = task.id.clone();
-        self.repo.update_task(task).await?;
+        match self
+            .repo
+            .update_task_case_progress(&task_id, &summary, true)
+            .await
+        {
+            Ok(()) => {}
+            Err(StoreError::Conflict) => return Err(ServiceError::TaskAlreadyClosed),
+            Err(err) => return Err(err.into()),
+        }
 
         if summary.all_terminal() {
             self.notify_dispatcher();
@@ -615,7 +640,7 @@ impl OpenRunService {
         if tok.role != "master" {
             return Err(ServiceError::ForbiddenRole);
         }
-        let mut task = self.repo.get_task(&tok.task_id).await?;
+        let task = self.repo.get_task(&tok.task_id).await?;
         if !task.framework_snapshot.capabilities.custom_coordinator {
             return Err(ServiceError::CapabilityDisabled);
         }
@@ -626,8 +651,15 @@ impl OpenRunService {
         if info.remaining_work == Some(0) {
             info.accept_more_workers = false;
         }
-        task.coordinator_info = info.clone();
-        self.repo.update_task(task).await?;
+        match self
+            .repo
+            .update_task_coordinator_info(&task.id, &info)
+            .await
+        {
+            Ok(()) => {}
+            Err(StoreError::Conflict) => return Err(ServiceError::TaskAlreadyClosed),
+            Err(err) => return Err(err.into()),
+        }
         Ok(info)
     }
 

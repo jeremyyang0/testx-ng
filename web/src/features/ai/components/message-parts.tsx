@@ -15,6 +15,8 @@ export type ActivityItem = {
   text: string
   args?: string
   pending?: boolean
+  startedAt?: number
+  durationMs?: number
   tool?: ToolView
 }
 
@@ -137,15 +139,17 @@ function markdownComponents(
   evidenceClickRef: { current?: EvidenceHandler },
 ): Components {
   return {
-    p: ({ children, id }) => <p id={id} className="mb-2 last:mb-0">{children}</p>,
-    h1: ({ children, id }) => <h1 id={id} className="mb-2 text-base font-semibold">{children}</h1>,
-    h2: ({ children, id }) => <h2 id={id} className="mb-2 text-sm font-semibold">{children}</h2>,
-    h3: ({ children, id }) => <h3 id={id} className="mb-1 text-sm font-semibold">{children}</h3>,
-    ul: ({ children, id }) => <ul id={id} className="mb-2 flex list-disc flex-col gap-1 pl-5 last:mb-0">{children}</ul>,
-    ol: ({ children, id }) => <ol id={id} className="mb-2 flex list-decimal flex-col gap-1 pl-5 last:mb-0">{children}</ol>,
+    p: ({ children, id }) => <p id={id} className="mb-3 last:mb-0">{children}</p>,
+    h1: ({ children, id }) => <h1 id={id} className="mt-5 mb-2.5 text-[17px] font-semibold leading-[1.4] tracking-[-0.015em] first:mt-0">{children}</h1>,
+    h2: ({ children, id }) => <h2 id={id} className="mt-4 mb-2 text-[15.5px] font-semibold leading-[1.45] tracking-[-0.01em] first:mt-0">{children}</h2>,
+    h3: ({ children, id }) => <h3 id={id} className="mt-3.5 mb-1.5 text-[14px] font-semibold leading-[1.5] first:mt-0">{children}</h3>,
+    strong: ({ children, id }) => <strong id={id} className="font-semibold text-foreground">{children}</strong>,
+    ul: ({ children, id }) => <ul id={id} className="mb-3 flex list-disc flex-col gap-1.5 pl-5 last:mb-0">{children}</ul>,
+    ol: ({ children, id }) => <ol id={id} className="mb-3 flex list-decimal flex-col gap-1.5 pl-5 last:mb-0">{children}</ol>,
     blockquote: ({ children, id }) => (
-      <blockquote id={id} className="my-2 border-l-2 border-border pl-3 text-muted-foreground">{children}</blockquote>
+      <blockquote id={id} className="my-3 border-l-2 border-border pl-3.5 text-muted-foreground">{children}</blockquote>
     ),
+    hr: ({ id }) => <hr id={id} className="my-4 border-border" />,
     a: ({ children, href, id, title }) => {
       if (href?.startsWith('#evidence:')) {
         const refId = href.slice('#evidence:'.length)
@@ -192,20 +196,20 @@ function markdownComponents(
       )
     },
     pre: ({ children, id }) => (
-      <pre id={id} className="my-2 overflow-x-auto rounded-md bg-muted/70 p-3 text-xs">{children}</pre>
+      <pre id={id} className="my-3 overflow-x-auto rounded-lg border border-border/70 bg-muted/55 px-3.5 py-3 font-mono text-[12.5px] font-normal leading-[1.6]">{children}</pre>
     ),
     code: ({ children, className, id }) => (
-      <code id={id} className={className ? `${className} text-xs` : 'rounded bg-muted/80 px-1 py-0.5 text-xs'}>
+      <code id={id} className={className}>
         {children}
       </code>
     ),
     table: ({ children, id }) => (
-      <div className="my-2 overflow-x-auto">
-        <table id={id} className="w-full border-collapse text-xs">{children}</table>
+      <div className="my-3 overflow-x-auto">
+        <table id={id} className="w-full border-collapse text-[13px] leading-[1.5]">{children}</table>
       </div>
     ),
-    th: ({ children, id }) => <th id={id} className="border bg-muted/60 px-2 py-1 text-left font-medium">{children}</th>,
-    td: ({ children, id }) => <td id={id} className="border px-2 py-1 align-top">{children}</td>,
+    th: ({ children, id }) => <th id={id} className="border border-border bg-muted/60 px-2.5 py-1.5 text-left font-medium">{children}</th>,
+    td: ({ children, id }) => <td id={id} className="border border-border px-2.5 py-1.5 align-top">{children}</td>,
   }
 }
 
@@ -292,7 +296,15 @@ function SmoothCollapsible({
   )
 }
 
-export function ActivityBlock({ item }: { item: ActivityItem }) {
+export function ActivityBlock({
+  item,
+  clockOffsetMs = 0,
+  onOpenMachine,
+}: {
+  item: ActivityItem
+  clockOffsetMs?: number
+  onOpenMachine?: (machineCode: string) => void
+}) {
   const [expanded, setExpanded] = useState(false)
   const isTool = item.role === 'tool'
   const rawOutput = item.text || ''
@@ -306,9 +318,20 @@ export function ActivityBlock({ item }: { item: ActivityItem }) {
     <SmoothCollapsible open={expanded} onOpenChange={setExpanded}>
       <CollapsibleTrigger
         disabled={!hasDetail}
-        className="group inline-flex max-w-full cursor-pointer items-center gap-1 rounded-sm py-0.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:hover:text-muted-foreground"
+        className="group inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-sm py-0.5 text-left text-[13.5px] font-normal leading-[1.55] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:hover:text-muted-foreground"
       >
-        {item.tool ? <ToolLine tool={item.tool} /> : <span className="min-w-0 [overflow-wrap:anywhere]">{title}</span>}
+        {item.tool ? (
+          <ToolLine tool={item.tool} onOpenMachine={onOpenMachine} />
+        ) : (
+          <span className="min-w-0 [overflow-wrap:anywhere]">{title}</span>
+        )}
+        {isTool && item.pending ? (
+          <Elapsed startedAt={item.startedAt} clockOffsetMs={clockOffsetMs} />
+        ) : isTool && typeof item.durationMs === 'number' && item.durationMs >= 0 ? (
+          <span className="shrink-0 font-mono text-[11px] font-normal tabular-nums text-muted-foreground/65">
+            {formatDuration(item.durationMs)}
+          </span>
+        ) : null}
         {hasDetail && (
           <ChevronRight
             aria-hidden="true"
@@ -343,7 +366,9 @@ export function ActivityBlock({ item }: { item: ActivityItem }) {
               ) : null}
             </div>
           ) : (
-            <div className="whitespace-pre-wrap [overflow-wrap:anywhere] [text-wrap:pretty]">{item.text}</div>
+            <div className="text-[13px] leading-[1.65] whitespace-pre-wrap [overflow-wrap:anywhere] [text-wrap:pretty]">
+              {item.text}
+            </div>
           )}
         </SmoothContent>
       )}
@@ -351,17 +376,43 @@ export function ActivityBlock({ item }: { item: ActivityItem }) {
   )
 }
 
-function Elapsed() {
-  const [start] = useState(() => Date.now())
-  const [now, setNow] = useState(start)
+function formatSeconds(totalSeconds: number): string {
+  const seconds = Math.max(0, totalSeconds)
+  if (seconds < 60) return `${seconds}s`
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+  const hours = Math.floor(seconds / 3600)
+  const mins = Math.floor((seconds % 3600) / 60)
+  return `${hours}h ${mins}m`
+}
+
+export function formatDuration(ms: number): string {
+  const safe = Math.max(0, ms)
+  if (safe < 1000) return `${Math.round(safe)}ms`
+  if (safe < 10_000) return `${(safe / 1000).toFixed(1)}s`
+  return formatSeconds(Math.floor(safe / 1000))
+}
+
+export function Elapsed({ startedAt, clockOffsetMs = 0 }: { startedAt?: number; clockOffsetMs?: number }) {
+  const fallbackRef = useRef<number>(0)
+  if (fallbackRef.current === 0) {
+    fallbackRef.current = Date.now()
+  }
+  const effectiveStart =
+    typeof startedAt === 'number' && Number.isFinite(startedAt) && startedAt > 0
+      ? startedAt
+      : fallbackRef.current
+  const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
+    setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [])
-  const seconds = Math.floor((now - start) / 1000)
+  }, [effectiveStart])
+  const offset =
+    typeof startedAt === 'number' && Number.isFinite(startedAt) && startedAt > 0 ? clockOffsetMs : 0
+  const seconds = Math.max(0, Math.floor((now + offset - effectiveStart) / 1000))
   return (
-    <span className="font-mono text-[11px] tabular-nums text-muted-foreground/70">
-      {seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`}
+    <span className="shrink-0 font-mono text-[11px] font-normal tabular-nums text-muted-foreground/70">
+      {formatSeconds(seconds)}
     </span>
   )
 }
@@ -437,13 +488,25 @@ export function ActivityGroup({
   items,
   pending = false,
   placeholder,
+  startedAt,
+  durationMs,
+  clockOffsetMs = 0,
+  onOpenMachine,
 }: {
   items: ActivityItem[]
   pending?: boolean
   placeholder?: string
+  startedAt?: number
+  durationMs?: number
+  clockOffsetMs?: number
+  onOpenMachine?: (machineCode: string) => void
 }) {
   const [expanded, setExpanded] = useState(false)
   const tools = items.filter((item) => item.role === 'tool').length
+  const hasOnlyThinking = items.length > 0 && tools === 0 && items.every((item) => item.role === 'thinking')
+  const hasExpandableContent = hasOnlyThinking
+    ? items.some((item) => Boolean(item.text.trim()))
+    : items.length > 0
   const current = items.filter((item) => item.pending).at(-1)
   const lastTool = items.filter((item) => item.role === 'tool').at(-1)
   const title = pending
@@ -455,8 +518,8 @@ export function ActivityGroup({
   return (
     <SmoothCollapsible open={expanded} onOpenChange={setExpanded}>
       <CollapsibleTrigger
-        disabled={items.length === 0}
-        className="group inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-sm py-0.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
+        disabled={!hasExpandableContent}
+        className="group inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-sm py-0.5 text-left text-[13.5px] font-normal leading-[1.55] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
       >
         {pending && title === THINKING_TITLE ? (
           <span key={title} className="ws-swap pointer-events-none inline-flex">
@@ -470,19 +533,47 @@ export function ActivityGroup({
             </span>
           </span>
         )}
-        {pending && <Elapsed />}
-        {items.length > 0 && (
+        {pending ? (
+          <Elapsed startedAt={startedAt} clockOffsetMs={clockOffsetMs} />
+        ) : typeof durationMs === 'number' && durationMs >= 0 ? (
+          <span className="shrink-0 font-mono text-[11px] font-normal tabular-nums text-muted-foreground/65">
+            {formatDuration(durationMs)}
+          </span>
+        ) : null}
+        {hasExpandableContent && (
           <ChevronRight
             aria-hidden="true"
             className="pointer-events-none size-3.5 shrink-0 opacity-60 transition duration-200 group-data-[state=open]:rotate-90 group-data-[state=open]:opacity-100"
           />
         )}
       </CollapsibleTrigger>
-      <SmoothContent className="mt-1.5 flex flex-col gap-1 border-l border-border pl-3">
-        {items.map((item) => (
-          <ActivityBlock key={item.id} item={item} />
-        ))}
-      </SmoothContent>
+      {hasExpandableContent && (
+        <SmoothContent className="mt-1.5 flex flex-col gap-1 border-l border-border pl-3">
+          {hasOnlyThinking ? (
+            <div className="flex flex-col gap-3 py-0.5 text-[13px] font-normal leading-[1.65] text-muted-foreground">
+              {items.map((item) =>
+                item.text.trim() ? (
+                  <div
+                    key={item.id}
+                    className="whitespace-pre-wrap [overflow-wrap:anywhere] [text-wrap:pretty]"
+                  >
+                    {item.text}
+                  </div>
+                ) : null,
+              )}
+            </div>
+          ) : (
+            items.map((item) => (
+              <ActivityBlock
+                key={item.id}
+                item={item}
+                clockOffsetMs={clockOffsetMs}
+                onOpenMachine={onOpenMachine}
+              />
+            ))
+          )}
+        </SmoothContent>
+      )}
     </SmoothCollapsible>
   )
 }

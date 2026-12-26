@@ -269,30 +269,36 @@ async fn end_to_end_gateway_failover_rpi_tools_screenshot_action_and_tree() {
     };
 
     // 4. 测试 11 项服务商预设 + 纯内存草稿探测（绝不写库）
-    let prov_resp: Value = admin_req(client.get(format!("{ai_base}/api/v1/ai/admin/models/providers")))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let prov_resp: Value =
+        admin_req(client.get(format!("{ai_base}/api/v1/ai/admin/models/providers")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
     assert_eq!(prov_resp["providers"].as_array().unwrap().len(), 11);
 
-    let probe_resp: Value = admin_req(client.post(format!("{ai_base}/api/v1/ai/admin/models/probe-draft")))
-        .json(&json!({
-            "provider": "vllm",
-            "model_id": "qwen-coder",
-            "base_url": format!("{healthy_upstream}/v1"),
-            "api_key": "sk-never-saved"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let probe_resp: Value =
+        admin_req(client.post(format!("{ai_base}/api/v1/ai/admin/models/probe-draft")))
+            .json(&json!({
+                "provider": "vllm",
+                "model_id": "qwen-coder",
+                "base_url": format!("{healthy_upstream}/v1"),
+                "api_key": "sk-never-saved"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
     assert_eq!(probe_resp["ok"], json!(true));
-    assert_eq!(store.list_models().await.unwrap().len(), 0, "probe-draft must not persist model");
+    assert_eq!(
+        store.list_models().await.unwrap().len(),
+        0,
+        "probe-draft must not persist model"
+    );
 
     // 5. 创建支持视觉 + 主故障/备健康多端点 Model（验证 Failover + 密文保护）
     let created_model: Value = admin_req(client.post(format!("{ai_base}/api/v1/ai/admin/models")))
@@ -331,26 +337,29 @@ async fn end_to_end_gateway_failover_rpi_tools_screenshot_action_and_tree() {
         .unwrap();
     let sid = sess["id"].as_str().unwrap().to_string();
 
-    let prompt_resp = admin_req(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
-        .json(&json!({
-            "text": "帮我看看 win7-01 截图、统计机器 OS，并把 a.ini 改成 a=2",
-            "page_context": { "route": "/test/machines", "machine_code": "win7-01" }
-        }))
-        .send()
-        .await
-        .unwrap();
+    let prompt_resp = admin_req(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt"
+    )))
+    .json(&json!({
+        "text": "帮我看看 win7-01 截图、统计机器 OS，并把 a.ini 改成 a=2",
+        "page_context": { "route": "/test/machines", "machine_code": "win7-01" }
+    }))
+    .send()
+    .await
+    .unwrap();
     assert_eq!(prompt_resp.status().as_u16(), 200);
 
     // 轮询会话运行完成
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let detail: Value = admin_req(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let detail: Value =
+            admin_req(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         if !detail["running"].as_bool().unwrap_or(true)
             && detail["messages"].as_array().unwrap().len() >= 2
         {
@@ -365,7 +374,11 @@ async fn end_to_end_gateway_failover_rpi_tools_screenshot_action_and_tree() {
     // 验证第 2 次发往上游 LLM 的请求中：主端点 503 已故障转移至备用端点，且携带了截图 image_url！
     {
         let reqs = recorded_llm_reqs.lock().unwrap();
-        assert!(reqs.len() >= 3, "expected probe + 2 turn-1 calls, got {}", reqs.len());
+        assert!(
+            reqs.len() >= 3,
+            "expected probe + 2 turn-1 calls, got {}",
+            reqs.len()
+        );
         let turn1_second = serde_json::to_string(&reqs[2]).unwrap();
         assert!(
             turn1_second.contains("data:image/png;base64,")
@@ -375,9 +388,9 @@ async fn end_to_end_gateway_failover_rpi_tools_screenshot_action_and_tree() {
     }
 
     // 7. 确认审批卡片 -> 写入 platform_action 自定义条目 -> 发起第 2 轮提问验证上下文投影
-    let confirm_resp: Value = admin_req(
-        client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/actions/audit-100/confirm")),
-    )
+    let confirm_resp: Value = admin_req(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid}/actions/audit-100/confirm"
+    )))
     .json(&json!({}))
     .send()
     .await
@@ -387,24 +400,27 @@ async fn end_to_end_gateway_failover_rpi_tools_screenshot_action_and_tree() {
     .unwrap();
     assert_eq!(confirm_resp["ok"], json!(true));
 
-    let prompt2 = admin_req(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
-        .json(&json!({ "text": "刚才的修改确认好了吗？" }))
-        .send()
-        .await
-        .unwrap();
+    let prompt2 = admin_req(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt"
+    )))
+    .json(&json!({ "text": "刚才的修改确认好了吗？" }))
+    .send()
+    .await
+    .unwrap();
     assert_eq!(prompt2.status().as_u16(), 200);
 
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let req_count = recorded_llm_reqs.lock().unwrap().len();
         if req_count >= 4 {
-            let detail: Value = admin_req(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+            let detail: Value =
+                admin_req(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
             if !detail["running"].as_bool().unwrap_or(true) {
                 break;
             }
@@ -422,23 +438,26 @@ async fn end_to_end_gateway_failover_rpi_tools_screenshot_action_and_tree() {
     }
 
     // 8. 验证 Fork / Clone / Export Markdown / Usage Ledger / Skills ZIP / MCP SSRF Guard
-    let forked: Value = admin_req(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/fork")))
-        .json(&json!({ "title": "分叉排障" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let forked: Value =
+        admin_req(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/fork")))
+            .json(&json!({ "title": "分叉排障" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
     assert_eq!(forked["parent_session_id"], json!(sid));
 
-    let exported = admin_req(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/export")))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let exported = admin_req(client.get(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid}/export"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
     assert!(exported.contains("## 小测"));
 
     let usage: Value = admin_req(client.get(format!("{ai_base}/api/v1/ai/admin/usage?days=7")))
@@ -466,12 +485,20 @@ async fn end_to_end_gateway_failover_rpi_tools_screenshot_action_and_tree() {
     let (slug, _, _, body, files) = parse_skill_zip(&zip_buf.into_inner()).unwrap();
     assert_eq!(slug, "demo-skill");
     assert!(body.contains("hello"));
-    assert!(files.is_empty(), "non-markdown script files must be stripped");
+    assert!(
+        files.is_empty(),
+        "non-markdown script files must be stripped"
+    );
 
     // 验证个人 MCP SSRF 防护与白名单
     assert!(validate_mcp_url("http://127.0.0.1:9000/mcp", &[], true).is_err());
     assert!(validate_mcp_url("http://169.254.169.254/latest", &[], false).is_err());
-    assert!(validate_mcp_url("https://mcp.internal.local/v1", &["*.internal.local".into()], true).is_ok());
+    assert!(validate_mcp_url(
+        "https://mcp.internal.local/v1",
+        &["*.internal.local".into()],
+        true
+    )
+    .is_ok());
     assert!(validate_mcp_url("https://evil.com/mcp", &["*.internal.local".into()], true).is_err());
 }
 
@@ -510,7 +537,11 @@ async fn per_model_thinking_levels_and_bypass_mode_auto_executes_write_commands(
                     .unwrap()
                     .pop_front()
                     .unwrap_or_else(|| "data: [DONE]\n\n".to_string());
-                ([(header::CONTENT_TYPE, "text/event-stream")], Body::from(sse)).into_response()
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from(sse),
+                )
+                    .into_response()
             }
         }),
     ))
@@ -697,26 +728,29 @@ async fn per_model_thinking_levels_and_bypass_mode_auto_executes_write_commands(
     let sid = sess["id"].as_str().unwrap().to_string();
 
     // 发送请求（故意传一个不在 allowed 里的 "medium"，应自动回落到模型默认 "xhigh"）
-    let p_resp = req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
-        .json(&json!({
-            "text": "帮我在 win7-01 执行 whoami",
-            "thinking_level": "medium",
-            "permission_mode": "bypass"
-        }))
-        .send()
-        .await
-        .unwrap();
+    let p_resp = req_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt"
+    )))
+    .json(&json!({
+        "text": "帮我在 win7-01 执行 whoami",
+        "thinking_level": "medium",
+        "permission_mode": "bypass"
+    }))
+    .send()
+    .await
+    .unwrap();
     assert_eq!(p_resp.status().as_u16(), 200);
 
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let detail: Value = req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let detail: Value =
+            req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         if !detail["running"].as_bool().unwrap_or(true)
             && detail["messages"].as_array().unwrap().len() >= 2
         {
@@ -739,15 +773,19 @@ async fn per_model_thinking_levels_and_bypass_mode_auto_executes_write_commands(
         0,
         "bypass mode must NOT confirm approval cards"
     );
-    let detail: Value = req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let detail: Value =
+        req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
     assert!(
-        detail["audits"].as_array().map(|a| a.is_empty()).unwrap_or(true),
+        detail["audits"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(true),
         "bypass mode must not produce approval card audits: {}",
         detail["audits"]
     );
@@ -811,7 +849,11 @@ async fn tool_output_budget_overflow_attachment_expiry_and_context_usage() {
                     .unwrap()
                     .pop_front()
                     .unwrap_or_else(|| "data: [DONE]\n\n".to_string());
-                ([(header::CONTENT_TYPE, "text/event-stream")], Body::from(sse)).into_response()
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from(sse),
+                )
+                    .into_response()
             }
         }),
     ))
@@ -1029,20 +1071,28 @@ async fn tool_output_budget_overflow_attachment_expiry_and_context_usage() {
     };
 
     // Turn 1
-    req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
-        .json(&json!({ "text": "查一下机器池并看看新建任务参数" }))
-        .send()
-        .await
-        .unwrap();
+    req_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt"
+    )))
+    .json(&json!({ "text": "查一下机器池并看看新建任务参数" }))
+    .send()
+    .await
+    .unwrap();
     let detail1 = wait_idle(2).await;
 
     // 校验会话详情包含准确的 context_usage 和自动落盘的溢出附件
     assert_eq!(detail1["context_usage"]["context_window"], json!(200000));
-    assert_eq!(detail1["context_usage"]["compaction_threshold"], json!(156000));
+    assert_eq!(
+        detail1["context_usage"]["compaction_threshold"],
+        json!(156000)
+    );
     assert!(detail1["context_usage"]["used_tokens"].as_i64().unwrap() > 0);
     let atts = detail1["attachments"].as_array().unwrap();
     assert!(
-        atts.iter().any(|a| a["filename"].as_str().unwrap_or("").starts_with("tool_machine_list")),
+        atts.iter().any(|a| a["filename"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("tool_machine_list")),
         "expected overflow attachment saved for huge machine.list output: {atts:?}"
     );
 
@@ -1065,11 +1115,21 @@ async fn tool_output_budget_overflow_attachment_expiry_and_context_usage() {
         assert!(!t1.contains("\"input_schema\""));
 
         let t2 = tool_contents.iter().find(|(id, _)| *id == "t2").unwrap().1;
-        assert!(t2.chars().count() <= 17_000, "machine.list output must be capped, got {} chars", t2.chars().count());
-        assert!(t2.contains("attachment_id="), "truncated output must link overflow attachment: {t2}");
+        assert!(
+            t2.chars().count() <= 17_000,
+            "machine.list output must be capped, got {} chars",
+            t2.chars().count()
+        );
+        assert!(
+            t2.contains("attachment_id="),
+            "truncated output must link overflow attachment: {t2}"
+        );
 
         let t3 = tool_contents.iter().find(|(id, _)| *id == "t3").unwrap().1;
-        assert!(!t3.contains("\"data_view\""), "analytics_query must not duplicate data_view in LLM text: {t3}");
+        assert!(
+            !t3.contains("\"data_view\""),
+            "analytics_query must not duplicate data_view in LLM text: {t3}"
+        );
         let detail_cards = detail1["cards"].as_array().cloned().unwrap_or_default();
         assert!(
             !detail_cards.iter().any(|c| c["type"] == "data_view"),
@@ -1078,18 +1138,22 @@ async fn tool_output_budget_overflow_attachment_expiry_and_context_usage() {
     }
 
     // Turn 2 + Turn 3：验证 capability_describe 在超过 additionalTurns=1 后自动过期折叠
-    req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
-        .json(&json!({ "text": "继续第二轮" }))
-        .send()
-        .await
-        .unwrap();
+    req_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt"
+    )))
+    .json(&json!({ "text": "继续第二轮" }))
+    .send()
+    .await
+    .unwrap();
     let _ = wait_idle(3).await;
 
-    req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
-        .json(&json!({ "text": "继续第三轮" }))
-        .send()
-        .await
-        .unwrap();
+    req_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt"
+    )))
+    .json(&json!({ "text": "继续第三轮" }))
+    .send()
+    .await
+    .unwrap();
     let _ = wait_idle(4).await;
 
     {
@@ -1145,7 +1209,11 @@ async fn attachment_search_list_grep_and_query_json_e2e() {
                     .unwrap()
                     .pop_front()
                     .unwrap_or_else(|| "data: [DONE]\n\n".to_string());
-                ([(header::CONTENT_TYPE, "text/event-stream")], Body::from(sse)).into_response()
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from(sse),
+                )
+                    .into_response()
             }
         }),
     ))
@@ -1167,17 +1235,19 @@ async fn attachment_search_list_grep_and_query_json_e2e() {
         Router::new()
             .route(
                 "/api/v1/commands/{id}",
-                get(move |axum::extract::Path(id): axum::extract::Path<String>| async move {
-                    Json(json!({
-                        "command": {
-                            "id": id,
-                            "domain": "machine",
-                            "label": "查询机器列表",
-                            "mode": "read",
-                            "batchable": true
-                        }
-                    }))
-                }),
+                get(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                        Json(json!({
+                            "command": {
+                                "id": id,
+                                "domain": "machine",
+                                "label": "查询机器列表",
+                                "mode": "read",
+                                "batchable": true
+                            }
+                        }))
+                    },
+                ),
             )
             .route(
                 "/api/v1/commands/{id}/execute",
@@ -1285,29 +1355,37 @@ async fn attachment_search_list_grep_and_query_json_e2e() {
     let sid = sess["id"].as_str().unwrap().to_string();
 
     // Turn 1: 触发溢出 + list_attachments + grep_attachment
-    req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
-        .json(&json!({ "text": "查一下机器池里 win-host-399 的状态" }))
-        .send()
-        .await
-        .unwrap();
+    req_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt"
+    )))
+    .json(&json!({ "text": "查一下机器池里 win-host-399 的状态" }))
+    .send()
+    .await
+    .unwrap();
 
     let mut overflow_att_id = String::new();
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if recorded_llm_reqs.lock().unwrap().len() >= 3 {
-            let detail: Value = req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+            let detail: Value =
+                req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
             if !detail["running"].as_bool().unwrap_or(true) {
                 overflow_att_id = detail["attachments"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .find(|a| a["filename"].as_str().unwrap_or("").starts_with("tool_machine_list"))
+                    .find(|a| {
+                        a["filename"]
+                            .as_str()
+                            .unwrap_or("")
+                            .starts_with("tool_machine_list")
+                    })
                     .and_then(|a| a["id"].as_str())
                     .unwrap_or("")
                     .to_string();
@@ -1315,7 +1393,10 @@ async fn attachment_search_list_grep_and_query_json_e2e() {
             }
         }
     }
-    assert!(!overflow_att_id.is_empty(), "expected overflow attachment saved");
+    assert!(
+        !overflow_att_id.is_empty(),
+        "expected overflow attachment saved"
+    );
 
     // 校验 list_attachments 与 grep_attachment 返回给模型的精简命中结果
     {
@@ -1326,14 +1407,20 @@ async fn attachment_search_list_grep_and_query_json_e2e() {
             .find(|m| m["role"] == "tool" && m["tool_call_id"] == "c2")
             .and_then(|m| m["content"].as_str())
             .unwrap_or("");
-        assert!(c2.contains(&overflow_att_id) && c2.contains("tool_machine_list.json"), "list_attachments output: {c2}");
+        assert!(
+            c2.contains(&overflow_att_id) && c2.contains("tool_machine_list.json"),
+            "list_attachments output: {c2}"
+        );
 
         let c3 = msgs
             .iter()
             .find(|m| m["role"] == "tool" && m["tool_call_id"] == "c3")
             .and_then(|m| m["content"].as_str())
             .unwrap_or("");
-        assert!(c3.contains("win-host-399") && c3.contains("\"total_matches\":1"), "grep_attachment output: {c3}");
+        assert!(
+            c3.contains("win-host-399") && c3.contains("\"total_matches\":1"),
+            "grep_attachment output: {c3}"
+        );
     }
 
     // Turn 2: 注入 query_attachment_json 调用（过滤 offline 机器 + 按 os_type 分组聚合）
@@ -1362,22 +1449,25 @@ async fn attachment_search_list_grep_and_query_json_e2e() {
         ].concat());
     }
 
-    req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
-        .json(&json!({ "text": "统计各系统机器数并找出离线机器" }))
-        .send()
-        .await
-        .unwrap();
+    req_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt"
+    )))
+    .json(&json!({ "text": "统计各系统机器数并找出离线机器" }))
+    .send()
+    .await
+    .unwrap();
 
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if recorded_llm_reqs.lock().unwrap().len() >= 5 {
-            let detail: Value = req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+            let detail: Value =
+                req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
             if !detail["running"].as_bool().unwrap_or(true) {
                 break;
             }
@@ -1395,7 +1485,10 @@ async fn attachment_search_list_grep_and_query_json_e2e() {
     assert_eq!(c4_json["path"], json!("data.items"));
     assert_eq!(c4_json["matched_total"], json!(1));
     assert_eq!(c4_json["items"][0]["machine_code"], json!("m-399"));
-    assert!(c4_json["items"][0].get("extra_blob").is_none(), "fields projection must omit extra_blob");
+    assert!(
+        c4_json["items"][0].get("extra_blob").is_none(),
+        "fields projection must omit extra_blob"
+    );
 
     let c5 = msgs
         .iter()
@@ -1403,59 +1496,105 @@ async fn attachment_search_list_grep_and_query_json_e2e() {
         .and_then(|m| m["content"].as_str())
         .unwrap_or("");
     let c5_json: Value = serde_json::from_str(c5).expect("c5 should be compact valid JSON");
-    assert_eq!(c5_json["groups"][0], json!({ "value": "windows", "count": 300 }));
-    assert_eq!(c5_json["groups"][1], json!({ "value": "linux", "count": 100 }));
+    assert_eq!(
+        c5_json["groups"][0],
+        json!({ "value": "windows", "count": 300 })
+    );
+    assert_eq!(
+        c5_json["groups"][1],
+        json!({ "value": "linux", "count": 100 })
+    );
 }
 
 #[tokio::test]
 async fn subagent_tool_runs_isolated_child_and_enforces_readonly() {
-    let recorded_llm_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let parent_llm_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let child_llm_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
     let read_hits = Arc::new(Mutex::new(0usize));
     let submit_hits = Arc::new(Mutex::new(0usize));
 
-    let llm_queue = Arc::new(Mutex::new(VecDeque::from(vec![
-        // Req 0 (Parent Turn 1): 派遣只读子 Agent 排查任务
+    let parent_queue = Arc::new(Mutex::new(VecDeque::from(vec![
+        // Parent Req 0: 异步派遣只读子 Agent 排查任务
         [
             sse_chunk(json!({"id":"p1","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"sub1","type":"function","function":{"name":"subagent","arguments":"{\"role\":\"日志排查专家\",\"task\":\"排查 task-99 失败原因，注意不要改动测试机\",\"mode\":\"readonly\",\"max_turns\":4}"}}]},"finish_reason":null}]})),
             sse_chunk(json!({"id":"p1","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":500,"completion_tokens":40,"total_tokens":540}})),
             "data: [DONE]\n\n".to_string(),
         ].concat(),
-        // Req 1 (Child Turn 1): 子 Agent 调用只读 execution.get + 尝试写操作 machine.exec（后者必须被只读护栏拦截）
+        // Parent Req 1: subagent 立即返回后先结束本轮等待后台自动唤醒
+        [
+            sse_chunk(json!({"id":"p2","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"已派遣日志排查专家在后台分析 task-99，收到汇报后立即汇总。"},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"p2","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":620,"completion_tokens":28,"total_tokens":648}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+        // Parent Req 2: 后台子 Agent 结束后通过邮箱自动唤醒主 Agent 进行最终总结
+        [
+            sse_chunk(json!({"id":"p3","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"经子 Agent 排查，task-99 失败原因为数据库连接超时。"},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"p3","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":760,"completion_tokens":30,"total_tokens":790}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+    ])));
+
+    let child_queue = Arc::new(Mutex::new(VecDeque::from(vec![
+        // Child Req 0: 子 Agent 调用只读 execution.get + 尝试写操作 machine.exec（后者必须被只读护栏拦截）
         [
             sse_chunk(json!({"id":"ch1","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"ct1","type":"function","function":{"name":"capability_invoke","arguments":"{\"command_id\":\"execution.get\",\"payload\":{\"task_id\":\"task-99\"}}"}}]},"finish_reason":null}]})),
             sse_chunk(json!({"id":"ch1","model":"qwen-200k","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"ct2","type":"function","function":{"name":"capability_invoke","arguments":"{\"command_id\":\"machine.exec\",\"payload\":{\"machine_code\":\"win-1\",\"command\":\"whoami\"}}"}}]},"finish_reason":null}]})),
             sse_chunk(json!({"id":"ch1","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":400,"completion_tokens":50,"total_tokens":450}})),
             "data: [DONE]\n\n".to_string(),
         ].concat(),
-        // Req 2 (Child Turn 2): 子 Agent 总结结论返回给主 Agent
+        // Child Req 1: 子 Agent 未显式调用 send_message 直接输出文本 -> 自动兜底投递邮箱并唤醒空闲主 Agent
         [
             sse_chunk(json!({"id":"ch2","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"根因已定位：数据库连接超时（仅执行只读分析）。"},"finish_reason":null}]})),
             sse_chunk(json!({"id":"ch2","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":600,"completion_tokens":30,"total_tokens":630}})),
             "data: [DONE]\n\n".to_string(),
         ].concat(),
-        // Req 3 (Parent Turn 2): 主 Agent 收到子 Agent 精炼结论后向用户作答
-        [
-            sse_chunk(json!({"id":"p2","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"经子 Agent 排查，task-99 失败原因为数据库连接超时。"},"finish_reason":null}]})),
-            sse_chunk(json!({"id":"p2","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":700,"completion_tokens":30,"total_tokens":730}})),
-            "data: [DONE]\n\n".to_string(),
-        ].concat(),
     ])));
 
-    let rec_clone = Arc::clone(&recorded_llm_reqs);
-    let q_clone = Arc::clone(&llm_queue);
+    let p_rec = Arc::clone(&parent_llm_reqs);
+    let c_rec = Arc::clone(&child_llm_reqs);
+    let pq = Arc::clone(&parent_queue);
+    let cq = Arc::clone(&child_queue);
     let llm_upstream = spawn_router(Router::new().route(
         "/v1/chat/completions",
         post(move |Json(body): Json<Value>| {
-            let rec = Arc::clone(&rec_clone);
-            let q = Arc::clone(&q_clone);
+            let p_rec = Arc::clone(&p_rec);
+            let c_rec = Arc::clone(&c_rec);
+            let pq = Arc::clone(&pq);
+            let cq = Arc::clone(&cq);
             async move {
-                rec.lock().unwrap().push(body);
-                let sse = q
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .unwrap_or_else(|| "data: [DONE]\n\n".to_string());
-                ([(header::CONTENT_TYPE, "text/event-stream")], Body::from(sse)).into_response()
+                let is_parent = body["tools"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|t| t["function"]["name"] == "subagent"));
+                if is_parent {
+                    p_rec.lock().unwrap().push(body);
+                    let sse = pq
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| "data: [DONE]\n\n".to_string());
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from(sse),
+                    )
+                        .into_response()
+                } else {
+                    // 略微延迟子 Agent 首轮，确保主 Agent 已结束本轮进入空闲态，验证真正的空闲自动唤醒
+                    let is_first_child = c_rec.lock().unwrap().is_empty();
+                    if is_first_child {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    c_rec.lock().unwrap().push(body);
+                    let sse = cq
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| "data: [DONE]\n\n".to_string());
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from(sse),
+                    )
+                        .into_response()
+                }
             }
         }),
     ))
@@ -1467,10 +1606,16 @@ async fn subagent_tool_runs_isolated_child_and_enforces_readonly() {
         Router::new()
             .route(
                 "/api/v1/commands/{id}",
-                get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
-                    let mode = if id == "execution.get" { "read" } else { "write" };
-                    Json(json!({ "command": { "id": id, "mode": mode, "batchable": false } }))
-                }),
+                get(
+                    |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                        let mode = if id == "execution.get" {
+                            "read"
+                        } else {
+                            "write"
+                        };
+                        Json(json!({ "command": { "id": id, "mode": mode, "batchable": false } }))
+                    },
+                ),
             )
             .route(
                 "/api/v1/commands/execution.get/execute",
@@ -1592,67 +1737,459 @@ async fn subagent_tool_runs_isolated_child_and_enforces_readonly() {
         .unwrap();
     let sid = sess["id"].as_str().unwrap().to_string();
 
-    req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
-        .json(&json!({
-            "text": "帮我复杂排查 task-99",
-            "permission_mode": "bypass"
-        }))
-        .send()
-        .await
-        .unwrap();
+    req_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt"
+    )))
+    .json(&json!({
+        "text": "帮我复杂排查 task-99",
+        "permission_mode": "bypass"
+    }))
+    .send()
+    .await
+    .unwrap();
 
-    for _ in 0..80 {
+    for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let detail: Value = req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+        let p_len = parent_llm_reqs.lock().unwrap().len();
+        let c_len = child_llm_reqs.lock().unwrap().len();
+        let detail: Value =
+            req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        if !detail["running"].as_bool().unwrap_or(true) && p_len >= 3 && c_len >= 2 {
+            break;
+        }
+    }
+
+    assert_eq!(
+        *read_hits.lock().unwrap(),
+        1,
+        "readonly subagent must be able to execute read commands"
+    );
+    assert_eq!(
+        *submit_hits.lock().unwrap(),
+        0,
+        "readonly subagent MUST block write commands even in parent bypass mode"
+    );
+
+    {
+        let p_reqs = parent_llm_reqs.lock().unwrap();
+        let c_reqs = child_llm_reqs.lock().unwrap();
+        assert_eq!(
+            p_reqs.len(),
+            3,
+            "expected 3 parent LLM calls (spawn -> ack -> auto-wake on subagent report)"
+        );
+        assert_eq!(c_reqs.len(), 2, "expected 2 child LLM calls");
+
+        // 验证子 Agent 工具列表中不含 subagent 和 ask_user，但包含 send_message 与 capability_invoke
+        let child_tool_names: Vec<&str> = c_reqs[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(
+            !child_tool_names.contains(&"subagent"),
+            "child must not receive subagent tool"
+        );
+        assert!(
+            !child_tool_names.contains(&"ask_user"),
+            "child must not receive ask_user tool"
+        );
+        assert!(child_tool_names.contains(&"send_message"));
+        assert!(child_tool_names.contains(&"capability_invoke"));
+
+        // 验证子 Agent 收到了只读拦截提示
+        let child_req2_str = serde_json::to_string(&c_reqs[1]).unwrap();
+        assert!(
+            child_req2_str.contains("只读模式") && child_req2_str.contains("禁止执行写操作"),
+            "expected readonly write block feedback in child turn 2: {child_req2_str}"
+        );
+
+        // 验证主 Agent Turn 2 立即收到了异步启动回执（含 subagent_id）
+        let parent_req2_msgs = p_reqs[1]["messages"].as_array().unwrap();
+        let sub_tool_msg = parent_req2_msgs
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "sub1")
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        assert!(
+            sub_tool_msg.contains("已启动后台子 Agent")
+                && sub_tool_msg.contains("subagent_id=sub-"),
+            "expected immediate async subagent launch receipt: {sub_tool_msg}"
+        );
+
+        // 验证主 Agent Turn 3 自动唤醒后收到了子 Agent 的邮箱报告
+        let parent_req3_str = serde_json::to_string(&p_reqs[2]).unwrap();
+        assert!(
+            parent_req3_str.contains("[子 Agent 消息回传]")
+                && parent_req3_str.contains("日志排查专家")
+                && parent_req3_str.contains("数据库连接超时"),
+            "expected subagent mailbox report delivered to woken parent: {parent_req3_str}"
+        );
+    }
+
+    // 验证 GET /sessions/{id} 返回完整 subagent_runs 轨迹与持久化 subagent_message 卡片消息
+    let detail: Value =
+        req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        if !detail["running"].as_bool().unwrap_or(true)
-            && recorded_llm_reqs.lock().unwrap().len() >= 4
-        {
+    let live_trace = &detail["subagent_runs"]["sub1"];
+    assert_eq!(live_trace["role"], "日志排查专家");
+    assert_eq!(live_trace["status"], "done");
+    assert!(live_trace["tool_calls"].as_u64().unwrap_or(0) >= 2);
+    assert!(live_trace["blocks"]
+        .as_array()
+        .is_some_and(|b| b.len() >= 3));
+
+    let sub_msg = detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "subagent_message")
+        .expect("persisted subagent_message display entry");
+    assert_eq!(sub_msg["data"]["role"], "日志排查专家");
+    assert_eq!(sub_msg["data"]["tool_call_id"], "sub1");
+    assert!(sub_msg["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("数据库连接超时"));
+}
+
+#[tokio::test]
+async fn subagent_async_mailbox_bidirectional_send_message_and_followup() {
+    let parent_llm_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let child_llm_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let discovered_subagent_id = Arc::new(Mutex::new(String::new()));
+
+    let p_rec = Arc::clone(&parent_llm_reqs);
+    let c_rec = Arc::clone(&child_llm_reqs);
+    let sub_id_holder = Arc::clone(&discovered_subagent_id);
+
+    let llm_upstream = spawn_router(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let p_rec = Arc::clone(&p_rec);
+            let c_rec = Arc::clone(&c_rec);
+            let sub_id_holder = Arc::clone(&sub_id_holder);
+            async move {
+                let is_parent = body["tools"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|t| t["function"]["name"] == "subagent"));
+                if is_parent {
+                    let turn_idx = {
+                        let mut guard = p_rec.lock().unwrap();
+                        let idx = guard.len();
+                        guard.push(body.clone());
+                        idx
+                    };
+                    // 从 Parent Turn 1 的工具结果里解析真实的 subagent_id 供 Turn 2 续发
+                    if turn_idx == 1 {
+                        if let Some(msgs) = body["messages"].as_array() {
+                            if let Some(txt) = msgs
+                                .iter()
+                                .find(|m| m["role"] == "tool" && m["tool_call_id"] == "sub-bi-1")
+                                .and_then(|m| m["content"].as_str())
+                            {
+                                if let Some(pos) = txt.find("subagent_id=") {
+                                    let rest = &txt[pos + "subagent_id=".len()..];
+                                    let id: String = rest
+                                        .chars()
+                                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                                        .collect();
+                                    *sub_id_holder.lock().unwrap() = id;
+                                }
+                            }
+                        }
+                    }
+                    let sse = match turn_idx {
+                        0 => [
+                            sse_chunk(json!({"id":"bp0","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"sub-bi-1","type":"function","function":{"name":"subagent","arguments":"{\"role\":\"数据库诊断员\",\"task\":\"分析数据库超时原因\",\"mode\":\"readonly\",\"max_turns\":6}"}}]},"finish_reason":null}]})),
+                            sse_chunk(json!({"id":"bp0","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":300,"completion_tokens":30,"total_tokens":330}})),
+                            "data: [DONE]\n\n".to_string(),
+                        ].concat(),
+                        1 => [
+                            sse_chunk(json!({"id":"bp1","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"已派发数据库诊断员后台分析，等待初步汇报。"},"finish_reason":null}]})),
+                            sse_chunk(json!({"id":"bp1","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":360,"completion_tokens":20,"total_tokens":380}})),
+                            "data: [DONE]\n\n".to_string(),
+                        ].concat(),
+                        2 => {
+                            let target_sub = sub_id_holder.lock().unwrap().clone();
+                            let args_str = json!({
+                                "recipient": target_sub,
+                                "message": "请继续核实慢查询 TOP3 并回传结果"
+                            })
+                            .to_string();
+                            [
+                                sse_chunk(json!({"id":"bp2","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"sm-p1","type":"function","function":{"name":"send_message","arguments":args_str}}]},"finish_reason":null}]})),
+                                sse_chunk(json!({"id":"bp2","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":500,"completion_tokens":30,"total_tokens":530}})),
+                                "data: [DONE]\n\n".to_string(),
+                            ].concat()
+                        }
+                        3 => [
+                            sse_chunk(json!({"id":"bp3","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"已通知数据库诊断员继续核实慢查询，等待二次汇报。"},"finish_reason":null}]})),
+                            sse_chunk(json!({"id":"bp3","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":580,"completion_tokens":22,"total_tokens":602}})),
+                            "data: [DONE]\n\n".to_string(),
+                        ].concat(),
+                        _ => [
+                            sse_chunk(json!({"id":"bp4","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"汇总完成：连接池耗尽 + audit_logs 慢查询 8.4s。"},"finish_reason":null}]})),
+                            sse_chunk(json!({"id":"bp4","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":720,"completion_tokens":28,"total_tokens":748}})),
+                            "data: [DONE]\n\n".to_string(),
+                        ].concat(),
+                    };
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from(sse),
+                    )
+                        .into_response()
+                } else {
+                    let turn_idx = {
+                        let mut guard = c_rec.lock().unwrap();
+                        let idx = guard.len();
+                        guard.push(body);
+                        idx
+                    };
+                    if turn_idx == 0 || turn_idx == 2 {
+                        // 稍作等待让父节点先落回空闲态，验证两次空闲自动唤醒
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    let sse = match turn_idx {
+                        0 => {
+                            let args_str = json!({
+                                "recipient": "parent",
+                                "title": "初步排查报告",
+                                "message": "发现连接池耗尽，max_connections=20。",
+                                "status": "done"
+                            })
+                            .to_string();
+                            [
+                                sse_chunk(json!({"id":"bc0","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"sm-c1","type":"function","function":{"name":"send_message","arguments":args_str}}]},"finish_reason":null}]})),
+                                sse_chunk(json!({"id":"bc0","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":240,"completion_tokens":32,"total_tokens":272}})),
+                                "data: [DONE]\n\n".to_string(),
+                            ].concat()
+                        }
+                        1 => [
+                            sse_chunk(json!({"id":"bc1","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"初步报告已发送给主节点。"},"finish_reason":null}]})),
+                            sse_chunk(json!({"id":"bc1","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":310,"completion_tokens":14,"total_tokens":324}})),
+                            "data: [DONE]\n\n".to_string(),
+                        ].concat(),
+                        2 => {
+                            let args_str = json!({
+                                "recipient": "parent",
+                                "title": "慢查询核实完成",
+                                "message": "TOP1 为 SELECT * FROM audit_logs 耗时 8.4s。",
+                                "status": "done"
+                            })
+                            .to_string();
+                            [
+                                sse_chunk(json!({"id":"bc2","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"sm-c2","type":"function","function":{"name":"send_message","arguments":args_str}}]},"finish_reason":null}]})),
+                                sse_chunk(json!({"id":"bc2","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":410,"completion_tokens":36,"total_tokens":446}})),
+                                "data: [DONE]\n\n".to_string(),
+                            ].concat()
+                        }
+                        _ => [
+                            sse_chunk(json!({"id":"bc3","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"慢查询核实报告已发送。"},"finish_reason":null}]})),
+                            sse_chunk(json!({"id":"bc3","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":480,"completion_tokens":14,"total_tokens":494}})),
+                            "data: [DONE]\n\n".to_string(),
+                        ].concat(),
+                    };
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from(sse),
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let mock_core = spawn_router(Router::new().route(
+        "/api/v1/commands/actions",
+        get(|| async { Json(json!({ "items": [] })) }),
+    ))
+    .await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn AiStore> = Arc::new(MemoryAiStore::new());
+    let gateway = Arc::new(ModelGateway::new(Arc::clone(&store), "test-secret"));
+    let attachments = Arc::new(AttachmentService::new(
+        Arc::clone(&store),
+        tmp_dir.path().to_path_buf(),
+        24,
+        String::new(),
+        String::new(),
+    ));
+    let core_client = TestXCoreClient::new(&mock_core);
+    let kb_store: Arc<dyn KbStore> = Arc::new(MemoryKbStore::new());
+    let bm25 = Arc::new(TantivyBm25Index::open_in_ram().unwrap());
+    let knowledge = Arc::new(KnowledgeService::new(
+        kb_store,
+        Arc::clone(&gateway),
+        bm25,
+        tmp_dir.path().join("kb_sub_bi"),
+        "test-secret",
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_base = format!("http://{}", listener.local_addr().unwrap());
+    let internal_token = "tok-subagent-bi".to_string();
+
+    let orchestrator = Arc::new(WorkspaceOrchestrator::new(
+        Arc::clone(&store),
+        Arc::clone(&gateway),
+        core_client.clone(),
+        Arc::clone(&attachments),
+        Arc::clone(&knowledge),
+        format!("{ai_base}/v1"),
+        internal_token.clone(),
+    ));
+    let app = build_router(AppState {
+        store: Arc::clone(&store),
+        gateway,
+        orchestrator,
+        attachments,
+        knowledge,
+        core_client,
+        mcp_client: RemoteMcpClient::new(),
+        internal_token: internal_token.clone(),
+        secret_key: "test-secret".to_string(),
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let req_hdr = |rb: reqwest::RequestBuilder| {
+        rb.header("X-TestX-Internal-Token", &internal_token)
+            .header("X-TestX-User-Id", "u-bi")
+            .header("X-TestX-Username", "tester")
+            .header("X-TestX-Is-Superuser", "true")
+            .header("X-TestX-Delegated-Auth", "Bearer fake-jwt")
+    };
+
+    let model: Value = req_hdr(client.post(format!("{ai_base}/api/v1/ai/admin/models")))
+        .json(&json!({
+            "name": "Qwen-Bi",
+            "provider": "openai",
+            "model_type": "chat",
+            "model_id": "qwen-200k",
+            "base_url": format!("{llm_upstream}/v1"),
+            "supports_reasoning": false,
+            "context_window": 200000,
+            "is_default": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let sess: Value = req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions")))
+        .json(&json!({ "model_id": model["id"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess["id"].as_str().unwrap().to_string();
+
+    req_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt"
+    )))
+    .json(&json!({ "text": "排查数据库超时并核实慢查询" }))
+    .send()
+    .await
+    .unwrap();
+
+    for _ in 0..120 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let p_len = parent_llm_reqs.lock().unwrap().len();
+        let c_len = child_llm_reqs.lock().unwrap().len();
+        let detail: Value =
+            req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        if !detail["running"].as_bool().unwrap_or(true) && p_len >= 5 && c_len >= 4 {
             break;
         }
     }
 
-    assert_eq!(*read_hits.lock().unwrap(), 1, "readonly subagent must be able to execute read commands");
-    assert_eq!(*submit_hits.lock().unwrap(), 0, "readonly subagent MUST block write commands even in parent bypass mode");
+    {
+        let p_reqs = parent_llm_reqs.lock().unwrap();
+        let c_reqs = child_llm_reqs.lock().unwrap();
+        assert_eq!(
+            p_reqs.len(),
+            5,
+            "expected 5 parent LLM calls across 2 wakeups"
+        );
+        assert_eq!(
+            c_reqs.len(),
+            4,
+            "expected 4 child LLM calls across 2 cycles"
+        );
 
-    let reqs = recorded_llm_reqs.lock().unwrap();
-    assert_eq!(reqs.len(), 4, "expected 2 parent LLM calls + 2 child LLM calls");
+        // 关键验证：子 Agent 第 2 次被主 Agent send_message 唤醒时保留了第 1 次上下文历史
+        let child_cycle2_str = serde_json::to_string(&c_reqs[2]).unwrap();
+        assert!(
+            child_cycle2_str.contains("初步排查报告")
+                && child_cycle2_str.contains("请继续核实慢查询 TOP3"),
+            "child must retain previous context when resumed by send_message: {child_cycle2_str}"
+        );
+    }
 
-    // 验证子 Agent 工具列表中不含 subagent 和 ask_user（禁止递归嵌套与子代理弹窗）
-    let child_tool_names: Vec<&str> = reqs[1]["tools"]
+    let detail: Value =
+        req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+    // 验证主对话历史中恰好持久化了两条不重复的 subagent_message 卡片（显式 send_message 不重复触发兜底投递）
+    let sub_msgs: Vec<&Value> = detail["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|t| t["function"]["name"].as_str())
+        .filter(|m| m["role"] == "subagent_message")
         .collect();
-    assert!(!child_tool_names.contains(&"subagent"), "child must not receive subagent tool");
-    assert!(!child_tool_names.contains(&"ask_user"), "child must not receive ask_user tool");
-    assert!(child_tool_names.contains(&"capability_invoke"));
-
-    // 验证子 Agent 收到了只读拦截提示
-    let child_req2_str = serde_json::to_string(&reqs[2]).unwrap();
-    assert!(
-        child_req2_str.contains("只读模式") && child_req2_str.contains("禁止执行写操作"),
-        "expected readonly write block feedback in child turn 2: {child_req2_str}"
+    assert_eq!(
+        sub_msgs.len(),
+        2,
+        "expected exactly 2 subagent_message cards: {sub_msgs:?}"
     );
+    assert_eq!(sub_msgs[0]["data"]["title"], "初步排查报告");
+    assert_eq!(sub_msgs[1]["data"]["title"], "慢查询核实完成");
 
-    // 验证主 Agent 收到了子 Agent 的精炼总结，而非子 Agent 内部原始工具调用细节
-    let parent_req2_msgs = reqs[3]["messages"].as_array().unwrap();
-    let sub_tool_msg = parent_req2_msgs
-        .iter()
-        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "sub1")
-        .and_then(|m| m["content"].as_str())
-        .unwrap_or("");
-    assert!(
-        sub_tool_msg.contains("[子 Agent 已完成]")
-            && sub_tool_msg.contains("日志排查专家")
-            && sub_tool_msg.contains("数据库连接超时"),
-        "expected subagent summary returned to parent: {sub_tool_msg}"
+    // 验证子 Agent 右侧轨迹包含：两次 report 块 + 中间一次主 Agent 下发的 user 续发块
+    let blocks = detail["subagent_runs"]["sub-bi-1"]["blocks"]
+        .as_array()
+        .expect("subagent trace blocks");
+    let report_count = blocks.iter().filter(|b| b["kind"] == "report").count();
+    let parent_msg_count = blocks.iter().filter(|b| b["kind"] == "user").count();
+    assert_eq!(
+        report_count, 2,
+        "expected 2 report blocks in child trace: {blocks:?}"
+    );
+    assert_eq!(
+        parent_msg_count, 1,
+        "expected 1 parent follow-up user block in child trace: {blocks:?}"
     );
 }
 
@@ -1808,21 +2345,24 @@ async fn public_session_share_link_allows_anonymous_read_export_scoped_attachmen
         .unwrap();
     let sid_b = sess_b["id"].as_str().unwrap().to_string();
 
-    owner_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/prompt")))
-        .json(&json!({ "text": "为什么登录用例失败了？" }))
-        .send()
-        .await
-        .unwrap();
+    owner_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/prompt"
+    )))
+    .json(&json!({ "text": "为什么登录用例失败了？" }))
+    .send()
+    .await
+    .unwrap();
 
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let detail: Value = owner_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}")))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let detail: Value =
+            owner_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}")))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         if !detail["running"].as_bool().unwrap_or(true)
             && detail["messages"].as_array().map(|a| a.len()).unwrap_or(0) >= 2
         {
@@ -1832,7 +2372,13 @@ async fn public_session_share_link_allows_anonymous_read_export_scoped_attachmen
 
     // 为会话 A 和 B 各存一份附件，校验跨会话隔离
     let att_a = attachments
-        .save_upload("owner-1", &sid_a, "fix.patch", "text/plain", b"--- a/x\n+++ b/x\n")
+        .save_upload(
+            "owner-1",
+            &sid_a,
+            "fix.patch",
+            "text/plain",
+            b"--- a/x\n+++ b/x\n",
+        )
         .await
         .unwrap();
     let att_b = attachments
@@ -1842,7 +2388,9 @@ async fn public_session_share_link_allows_anonymous_read_export_scoped_attachmen
 
     // 2) 非本人用户（非超管）不可为他人会话开启分享
     let forbid = client
-        .post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share"))
+        .post(format!(
+            "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share"
+        ))
         .header("X-TestX-Internal-Token", &internal_token)
         .header("X-TestX-User-Id", "other-user")
         .header("X-TestX-Username", "bob")
@@ -1854,26 +2402,30 @@ async fn public_session_share_link_allows_anonymous_read_export_scoped_attachmen
     assert_eq!(forbid.status(), reqwest::StatusCode::FORBIDDEN);
 
     // 3) 拥有者开启分享（重复调用幂等返回同一 token）
-    let sh1: Value = owner_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share")))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let sh1: Value = owner_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share"
+    )))
+    .json(&json!({}))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
     let tok1 = sh1["share_token"].as_str().unwrap().to_string();
     assert!(!tok1.is_empty());
     assert_eq!(sh1["share_path"], format!("/share/ai/{tok1}"));
 
-    let sh1_again: Value = owner_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share")))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let sh1_again: Value = owner_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share"
+    )))
+    .json(&json!({}))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
     assert_eq!(sh1_again["share_token"], tok1);
 
     // 4) 匿名免鉴权读取公开分享视图、Markdown 导出与同会话附件下载
@@ -1888,12 +2440,15 @@ async fn public_session_share_link_allows_anonymous_read_export_scoped_attachmen
     assert_eq!(pub_view["session"]["title"], "排查登录超时记录");
     assert_eq!(pub_view["session"]["username"], "alice");
     let msgs = pub_view["messages"].as_array().unwrap();
-    assert!(msgs.iter().any(|m| m["text"].as_str().unwrap_or("").contains("已定位超时原因")));
+    assert!(msgs
+        .iter()
+        .any(|m| m["text"].as_str().unwrap_or("").contains("已定位超时原因")));
 
-    let export_resp = anon_hdr(client.get(format!("{ai_base}/api/v1/ai/public/shares/{tok1}/export")))
-        .send()
-        .await
-        .unwrap();
+    let export_resp =
+        anon_hdr(client.get(format!("{ai_base}/api/v1/ai/public/shares/{tok1}/export")))
+            .send()
+            .await
+            .unwrap();
     assert_eq!(export_resp.status(), reqwest::StatusCode::OK);
     let md = export_resp.text().await.unwrap();
     assert!(md.contains("排查登录超时记录") && md.contains("已定位超时原因"));
@@ -1919,14 +2474,16 @@ async fn public_session_share_link_allows_anonymous_read_export_scoped_attachmen
     assert_eq!(att_cross.status(), reqwest::StatusCode::NOT_FOUND);
 
     // 5) 重置链接后旧 token 失效、新 token 可用
-    let sh2: Value = owner_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share")))
-        .json(&json!({ "regenerate": true }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let sh2: Value = owner_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share"
+    )))
+    .json(&json!({ "regenerate": true }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
     let tok2 = sh2["share_token"].as_str().unwrap().to_string();
     assert_ne!(tok2, tok1);
 
@@ -1943,10 +2500,12 @@ async fn public_session_share_link_allows_anonymous_read_export_scoped_attachmen
     assert_eq!(new_ok.status(), reqwest::StatusCode::OK);
 
     // 6) 停止分享后新 token 立即失效
-    let rev = owner_hdr(client.delete(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share")))
-        .send()
-        .await
-        .unwrap();
+    let rev = owner_hdr(client.delete(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share"
+    )))
+    .send()
+    .await
+    .unwrap();
     assert_eq!(rev.status(), reqwest::StatusCode::OK);
 
     let after_revoke = anon_hdr(client.get(format!("{ai_base}/api/v1/ai/public/shares/{tok2}")))

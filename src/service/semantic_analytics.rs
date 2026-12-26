@@ -736,18 +736,22 @@ impl SemanticAnalyticsService {
         SemanticMetaResponse { datasets }
     }
 
-    pub async fn query(&self, mut req: SemanticQueryRequest) -> ServiceResult<SemanticQueryResponse> {
+    pub async fn query(
+        &self,
+        mut req: SemanticQueryRequest,
+    ) -> ServiceResult<SemanticQueryResponse> {
         let ds_name = req.dataset.trim().to_ascii_lowercase();
-        let ds = DATASETS
-            .iter()
-            .find(|d| d.name == ds_name)
-            .ok_or_else(|| {
-                ServiceError::InvalidInput(format!(
-                    "不支持的数据集 `{}`，可选: {}",
-                    req.dataset,
-                    DATASETS.iter().map(|d| d.name).collect::<Vec<_>>().join(", ")
-                ))
-            })?;
+        let ds = DATASETS.iter().find(|d| d.name == ds_name).ok_or_else(|| {
+            ServiceError::InvalidInput(format!(
+                "不支持的数据集 `{}`，可选: {}",
+                req.dataset,
+                DATASETS
+                    .iter()
+                    .map(|d| d.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })?;
         req.dataset = ds.name.to_string();
 
         if req.measures.is_empty() && req.dimensions.is_empty() {
@@ -771,12 +775,16 @@ impl SemanticAnalyticsService {
 
         let mut selected_dims: Vec<&DimensionDef> = Vec::new();
         for name in &req.dimensions {
-            let dim = ds.dimensions.iter().find(|d| d.name == name.trim()).ok_or_else(|| {
-                ServiceError::InvalidInput(format!(
-                    "数据集 `{}` 不存在维度 `{}`",
-                    ds.name, name
-                ))
-            })?;
+            let dim = ds
+                .dimensions
+                .iter()
+                .find(|d| d.name == name.trim())
+                .ok_or_else(|| {
+                    ServiceError::InvalidInput(format!(
+                        "数据集 `{}` 不存在维度 `{}`",
+                        ds.name, name
+                    ))
+                })?;
             if !selected_dims.iter().any(|x| x.name == dim.name) {
                 selected_dims.push(dim);
             }
@@ -784,12 +792,16 @@ impl SemanticAnalyticsService {
 
         let mut selected_measures: Vec<&MeasureDef> = Vec::new();
         for name in &req.measures {
-            let m = ds.measures.iter().find(|m| m.name == name.trim()).ok_or_else(|| {
-                ServiceError::InvalidInput(format!(
-                    "数据集 `{}` 不存在度量 `{}`",
-                    ds.name, name
-                ))
-            })?;
+            let m = ds
+                .measures
+                .iter()
+                .find(|m| m.name == name.trim())
+                .ok_or_else(|| {
+                    ServiceError::InvalidInput(format!(
+                        "数据集 `{}` 不存在度量 `{}`",
+                        ds.name, name
+                    ))
+                })?;
             if !selected_measures.iter().any(|x| x.name == m.name) {
                 selected_measures.push(m);
             }
@@ -882,7 +894,8 @@ impl SemanticAnalyticsService {
         }
         let mut binds: Vec<BindVal> = Vec::new();
 
-        if let (Some(proj_col), Some(allowed)) = (ds.project_col, req.allowed_project_ids.as_ref()) {
+        if let (Some(proj_col), Some(allowed)) = (ds.project_col, req.allowed_project_ids.as_ref())
+        {
             binds.push(BindVal::TextList(allowed.clone()));
             where_parts.push(format!("{proj_col} = ANY(${})", binds.len()));
         }
@@ -965,8 +978,8 @@ impl SemanticAnalyticsService {
         let mut order_parts: Vec<String> = Vec::new();
         for o in &req.order {
             let member = o.member.trim();
-            let valid = dims.iter().any(|d| d.name == member)
-                || measures.iter().any(|m| m.name == member);
+            let valid =
+                dims.iter().any(|d| d.name == member) || measures.iter().any(|m| m.name == member);
             if !valid {
                 return Err(ServiceError::InvalidInput(format!(
                     "排序字段 `{member}` 必须在本次查询的维度或度量内"
@@ -1091,7 +1104,10 @@ impl SemanticAnalyticsService {
                             json!(t.created_at.format("%G-W%V").to_string()),
                         );
                         m.insert("_total_cases".into(), json!(t.total_cases));
-                        m.insert("_failed_cases".into(), json!(t.failed_cases + t.error_cases));
+                        m.insert(
+                            "_failed_cases".into(),
+                            json!(t.failed_cases + t.error_cases),
+                        );
                         if let Some(d) = dur {
                             m.insert("_duration_secs".into(), json!(d));
                         }
@@ -1186,7 +1202,9 @@ impl SemanticAnalyticsService {
                     .map_err(|e| ServiceError::Internal(e.to_string()))?;
                 items
                     .into_iter()
-                    .filter(|tpl| allow_project(&tpl.project_id, req.allowed_project_ids.as_deref()))
+                    .filter(|tpl| {
+                        allow_project(&tpl.project_id, req.allowed_project_ids.as_deref())
+                    })
                     .map(|tpl| {
                         let mut m = HashMap::new();
                         m.insert("project_id".into(), json!(tpl.project_id));
@@ -1287,12 +1305,32 @@ impl SemanticAnalyticsService {
                     "contains" => f
                         .values
                         .first()
-                        .map(|v| actual.to_ascii_lowercase().contains(&v.to_ascii_lowercase()))
+                        .map(|v| {
+                            actual
+                                .to_ascii_lowercase()
+                                .contains(&v.to_ascii_lowercase())
+                        })
                         .unwrap_or(false),
-                    "gt" => f.values.first().map(|v| actual > v.as_str()).unwrap_or(false),
-                    "gte" => f.values.first().map(|v| actual >= v.as_str()).unwrap_or(false),
-                    "lt" => f.values.first().map(|v| actual < v.as_str()).unwrap_or(false),
-                    "lte" => f.values.first().map(|v| actual <= v.as_str()).unwrap_or(false),
+                    "gt" => f
+                        .values
+                        .first()
+                        .map(|v| actual > v.as_str())
+                        .unwrap_or(false),
+                    "gte" => f
+                        .values
+                        .first()
+                        .map(|v| actual >= v.as_str())
+                        .unwrap_or(false),
+                    "lt" => f
+                        .values
+                        .first()
+                        .map(|v| actual < v.as_str())
+                        .unwrap_or(false),
+                    "lte" => f
+                        .values
+                        .first()
+                        .map(|v| actual <= v.as_str())
+                        .unwrap_or(false),
                     _ => {
                         return Err(ServiceError::InvalidInput(format!(
                             "不支持的过滤操作符 `{}`",
@@ -1346,7 +1384,12 @@ impl SemanticAnalyticsService {
         let sort_key = req
             .order
             .first()
-            .map(|o| (o.member.trim().to_string(), o.direction.eq_ignore_ascii_case("asc")))
+            .map(|o| {
+                (
+                    o.member.trim().to_string(),
+                    o.direction.eq_ignore_ascii_case("asc"),
+                )
+            })
             .or_else(|| {
                 dims.iter()
                     .find(|d| d.is_time)
@@ -1357,7 +1400,11 @@ impl SemanticAnalyticsService {
         if let Some((col, asc)) = sort_key {
             out_rows.sort_by(|a, b| {
                 let ord = compare_json_val(a.get(&col), b.get(&col));
-                if asc { ord } else { ord.reverse() }
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         }
 
@@ -1367,27 +1414,21 @@ impl SemanticAnalyticsService {
     }
 }
 
-fn eval_memory_measure(
-    dataset: &str,
-    measure: &str,
-    rows: &[&HashMap<String, Value>],
-) -> Value {
+fn eval_memory_measure(dataset: &str, measure: &str, rows: &[&HashMap<String, Value>]) -> Value {
     let total = rows.len() as i64;
     match (dataset, measure) {
         (_, "count") => json!(total),
-        ("tasks", "passed_tasks") => json!(
-            rows.iter()
-                .filter(|r| r.get("result").and_then(Value::as_str) == Some("passed"))
-                .count() as i64
-        ),
-        ("tasks", "failed_tasks") => json!(
-            rows.iter()
-                .filter(|r| matches!(
-                    r.get("result").and_then(Value::as_str),
-                    Some("failed" | "error")
-                ))
-                .count() as i64
-        ),
+        ("tasks", "passed_tasks") => json!(rows
+            .iter()
+            .filter(|r| r.get("result").and_then(Value::as_str) == Some("passed"))
+            .count() as i64),
+        ("tasks", "failed_tasks") => json!(rows
+            .iter()
+            .filter(|r| matches!(
+                r.get("result").and_then(Value::as_str),
+                Some("failed" | "error")
+            ))
+            .count() as i64),
         ("tasks", "pass_rate") => {
             let terminal = rows
                 .iter()
@@ -1409,16 +1450,14 @@ fn eval_memory_measure(
             };
             json!(pct)
         }
-        ("tasks", "total_cases_sum") => json!(
-            rows.iter()
-                .filter_map(|r| r.get("_total_cases").and_then(Value::as_i64))
-                .sum::<i64>()
-        ),
-        ("tasks", "failed_cases_sum") => json!(
-            rows.iter()
-                .filter_map(|r| r.get("_failed_cases").and_then(Value::as_i64))
-                .sum::<i64>()
-        ),
+        ("tasks", "total_cases_sum") => json!(rows
+            .iter()
+            .filter_map(|r| r.get("_total_cases").and_then(Value::as_i64))
+            .sum::<i64>()),
+        ("tasks", "failed_cases_sum") => json!(rows
+            .iter()
+            .filter_map(|r| r.get("_failed_cases").and_then(Value::as_i64))
+            .sum::<i64>()),
         ("tasks", "avg_duration_secs") => {
             let vals: Vec<f64> = rows
                 .iter()
@@ -1431,26 +1470,26 @@ fn eval_memory_measure(
             };
             json!(avg)
         }
-        ("task_cases", "passed_count") => json!(
-            rows.iter()
-                .filter(|r| r.get("status").and_then(Value::as_str) == Some("passed"))
-                .count() as i64
-        ),
-        ("task_cases", "failed_count") => json!(
-            rows.iter()
-                .filter(|r| matches!(
-                    r.get("status").and_then(Value::as_str),
-                    Some("failed" | "error")
-                ))
-                .count() as i64
-        ),
+        ("task_cases", "passed_count") => json!(rows
+            .iter()
+            .filter(|r| r.get("status").and_then(Value::as_str) == Some("passed"))
+            .count() as i64),
+        ("task_cases", "failed_count") => json!(rows
+            .iter()
+            .filter(|r| matches!(
+                r.get("status").and_then(Value::as_str),
+                Some("failed" | "error")
+            ))
+            .count() as i64),
         ("task_cases", "fail_rate") => {
             let failed = rows
                 .iter()
-                .filter(|r| matches!(
-                    r.get("status").and_then(Value::as_str),
-                    Some("failed" | "error")
-                ))
+                .filter(|r| {
+                    matches!(
+                        r.get("status").and_then(Value::as_str),
+                        Some("failed" | "error")
+                    )
+                })
                 .count();
             let pct = if rows.is_empty() {
                 0.0
@@ -1483,24 +1522,21 @@ fn eval_memory_measure(
             };
             json!(avg)
         }
-        ("machines", "online_count") => json!(
-            rows.iter()
-                .filter(|r| r.get("agent_status").and_then(Value::as_str) == Some("online"))
-                .count() as i64
-        ),
-        ("machines", "busy_count") => json!(
-            rows.iter()
-                .filter(|r| r.get("execution_status").and_then(Value::as_str) == Some("busy"))
-                .count() as i64
-        ),
-        ("machines", "idle_count") => json!(
-            rows.iter()
-                .filter(|r| {
-                    r.get("agent_status").and_then(Value::as_str) == Some("online")
-                        && r.get("execution_status").and_then(Value::as_str) == Some("idle")
-                })
-                .count() as i64
-        ),
+        ("machines", "online_count") => json!(rows
+            .iter()
+            .filter(|r| r.get("agent_status").and_then(Value::as_str) == Some("online"))
+            .count() as i64),
+        ("machines", "busy_count") => json!(rows
+            .iter()
+            .filter(|r| r.get("execution_status").and_then(Value::as_str) == Some("busy"))
+            .count() as i64),
+        ("machines", "idle_count") => json!(rows
+            .iter()
+            .filter(|r| {
+                r.get("agent_status").and_then(Value::as_str) == Some("online")
+                    && r.get("execution_status").and_then(Value::as_str) == Some("idle")
+            })
+            .count() as i64),
         _ => json!(0),
     }
 }
@@ -1542,10 +1578,12 @@ fn allow_project(pid: &str, allowed: Option<&[String]>) -> bool {
     }
 }
 
+type TimeBounds = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+
 fn resolve_time_bounds(
     ds: &DatasetDef,
     tr: Option<&SemanticTimeRange>,
-) -> ServiceResult<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
+) -> ServiceResult<TimeBounds> {
     if ds.default_time_col.is_none() {
         return Ok((None, None));
     }
@@ -1565,15 +1603,16 @@ fn resolve_time_bounds(
             .filter(|s| !s.trim().is_empty())
             .map(parse_date_start)
             .transpose()?;
-        let to = r
-            .to
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(parse_date_end)
-            .transpose()?;
+        let to =
+            r.to.as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(parse_date_end)
+                .transpose()?;
         if let (Some(f), Some(t)) = (from, to) {
             if f > t {
-                return Err(ServiceError::InvalidInput("时间范围 from 不能晚于 to".into()));
+                return Err(ServiceError::InvalidInput(
+                    "时间范围 from 不能晚于 to".into(),
+                ));
             }
             if (t - f).num_days() > MAX_RANGE_DAYS {
                 return Err(ServiceError::InvalidInput(format!(

@@ -101,7 +101,9 @@ pub fn validate_repository_address(repository: &str) -> Result<String, String> {
 }
 
 /// 解析 `git ls-remote --symref <repo> HEAD refs/heads/*` 输出，并将默认分支排在首位。
-pub fn parse_ls_remote_output(stdout: &str) -> (Vec<String>, Option<String>, BTreeMap<String, String>) {
+pub fn parse_ls_remote_output(
+    stdout: &str,
+) -> (Vec<String>, Option<String>, BTreeMap<String, String>) {
     let mut branches = HashSet::new();
     let mut commits = BTreeMap::new();
     let mut default_branch: Option<String> = None;
@@ -320,7 +322,10 @@ fn run_ls_remote_blocking(
                 .env("GIT_CONFIG_KEY_0", "credential.helper")
                 .env("GIT_CONFIG_VALUE_0", "")
                 .env("GIT_CONFIG_KEY_1", format!("http.{origin}.extraHeader"))
-                .env("GIT_CONFIG_VALUE_1", format!("Authorization: Basic {encoded}"));
+                .env(
+                    "GIT_CONFIG_VALUE_1",
+                    format!("Authorization: Basic {encoded}"),
+                );
         }
     }
 
@@ -491,7 +496,13 @@ fn run_ls_remote_commit_blocking(
     branch: &str,
 ) -> Result<String, String> {
     let mut cmd = Command::new("git");
-    cmd.args(["-c", "protocol.ext.allow=never", "ls-remote", "--symref", repository]);
+    cmd.args([
+        "-c",
+        "protocol.ext.allow=never",
+        "ls-remote",
+        "--symref",
+        repository,
+    ]);
     let trimmed = branch.trim();
     if trimmed.is_empty() {
         cmd.arg("HEAD");
@@ -531,7 +542,10 @@ fn run_ls_remote_commit_blocking(
                 .env("GIT_CONFIG_KEY_0", "credential.helper")
                 .env("GIT_CONFIG_VALUE_0", "")
                 .env("GIT_CONFIG_KEY_1", format!("http.{origin}.extraHeader"))
-                .env("GIT_CONFIG_VALUE_1", format!("Authorization: Basic {encoded}"));
+                .env(
+                    "GIT_CONFIG_VALUE_1",
+                    format!("Authorization: Basic {encoded}"),
+                );
         }
     }
 
@@ -732,13 +746,10 @@ ref: refs/heads/develop\tHEAD\n\
         assert_eq!(resolved_feat, expected_feat);
 
         // 直接传入完整 40 位 SHA（大小写不敏感）直接透传归一化
-        let resolved_direct = resolve_project_branch_commit(
-            &proj,
-            None,
-            &expected_master.to_ascii_uppercase(),
-        )
-        .await
-        .unwrap();
+        let resolved_direct =
+            resolve_project_branch_commit(&proj, None, &expected_master.to_ascii_uppercase())
+                .await
+                .unwrap();
         assert_eq!(resolved_direct, expected_master);
     }
 

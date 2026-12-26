@@ -316,15 +316,15 @@ export const KnowledgeMarkdown = memo(function KnowledgeMarkdown({
         </td>
       ),
       pre: ({ children, id }) => (
-        <pre id={id} className="my-2 overflow-x-auto rounded-md bg-muted/70 p-3 text-xs">
+        <pre
+          id={id}
+          className="my-3 overflow-x-auto rounded-lg border border-border/70 bg-muted/55 px-3.5 py-3 font-mono text-[12.5px] font-normal leading-[1.6]"
+        >
           {children}
         </pre>
       ),
       code: ({ children, className, id }) => (
-        <code
-          id={id}
-          className={className ? `${className} text-xs` : 'rounded bg-muted/80 px-1 py-0.5 text-xs'}
-        >
+        <code id={id} className={className}>
           {children}
         </code>
       ),

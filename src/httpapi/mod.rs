@@ -232,6 +232,9 @@ impl ApiError {
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, msg)
     }
+    pub fn service_unavailable(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, msg)
+    }
     pub fn bad_gateway(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_GATEWAY, msg)
     }
@@ -258,9 +261,11 @@ impl ApiError {
 
     pub fn from_service_error(err: ServiceError, not_found_msg: &str) -> Self {
         match err {
-            ServiceError::NotFound(m) => {
-                Self::not_found(if not_found_msg.is_empty() { m } else { not_found_msg.to_string() })
-            }
+            ServiceError::NotFound(m) => Self::not_found(if not_found_msg.is_empty() {
+                m
+            } else {
+                not_found_msg.to_string()
+            }),
             ServiceError::Conflict(m) => Self::conflict(m),
             ServiceError::Unauthorized => Self::unauthorized(err.to_string()),
             ServiceError::UserDisabled => Self::forbidden("该账号已被禁用，请联系管理员"),
@@ -401,8 +406,10 @@ impl Modify for SecurityAddon {
             .scheme(HttpAuthScheme::Bearer)
             .bearer_format("OpaqueRunToken")
             .build();
-        scheme.description =
-            Some("平台单次任务角色派发签发的 TESTX_RUN_TOKEN（Authorization: Bearer <token>）".to_string());
+        scheme.description = Some(
+            "平台单次任务角色派发签发的 TESTX_RUN_TOKEN（Authorization: Bearer <token>）"
+                .to_string(),
+        );
         components.add_security_scheme("runTokenAuth", SecurityScheme::Http(scheme));
     }
 }
@@ -456,6 +463,17 @@ pub async fn build_router(deps: Dependencies) -> Router {
         .map(Arc::new),
     };
 
+    let action_audits = match deps.action_audits.clone() {
+        Some(svc) => Some(svc),
+        None => match (&commands, &deps.bridge) {
+            (Some(bus), Some(bridge)) => Some(Arc::new(ActionAuditService::new(
+                bridge.store(),
+                Arc::clone(bus),
+            ))),
+            _ => None,
+        },
+    };
+
     let short_client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(30))
@@ -482,7 +500,7 @@ pub async fn build_router(deps: Dependencies) -> Router {
         alerts: deps.alerts.clone(),
         agent_releases: deps.agent_releases.clone(),
         commands,
-        action_audits: deps.action_audits.clone(),
+        action_audits,
         reports: deps.reports.clone(),
         ai_service_url: deps.ai_service_url.clone(),
         ai_internal_token: deps.ai_internal_token.clone(),
@@ -573,11 +591,11 @@ pub async fn build_router(deps: Dependencies) -> Router {
     // 暴露 /openapi.json、/openapi.yaml 与 /docs (Scalar UI)
     let openapi_arc = Arc::new(openapi.clone());
     let openapi_json = Arc::new(serde_json::to_value(&openapi).unwrap_or_else(|_| json!({})));
-    let openapi_yaml = Arc::new(
-        serde_yml::to_string(&openapi)
-            .unwrap_or_default()
-            .replacen("openapi: '3.1.0'", "openapi: 3.1.0", 1),
-    );
+    let openapi_yaml = Arc::new(serde_yml::to_string(&openapi).unwrap_or_default().replacen(
+        "openapi: '3.1.0'",
+        "openapi: 3.1.0",
+        1,
+    ));
 
     let json_clone = Arc::clone(&openapi_json);
     let yaml_clone = Arc::clone(&openapi_yaml);
@@ -641,7 +659,12 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 fn is_compressible_content_type(ct: &str) -> bool {
-    let lower = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let lower = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     lower.starts_with("application/json")
         || lower.starts_with("text/")
         || lower.starts_with("application/javascript")
@@ -720,7 +743,9 @@ async fn compression_and_etag_middleware(req: Request, next: Next) -> Response<B
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    if content_type.to_ascii_lowercase().starts_with("text/event-stream")
+    if content_type
+        .to_ascii_lowercase()
+        .starts_with("text/event-stream")
         || content_type
             .to_ascii_lowercase()
             .starts_with("application/x-ndjson")
@@ -745,10 +770,9 @@ async fn compression_and_etag_middleware(req: Request, next: Next) -> Response<B
             parts.headers.insert(header::ETAG, hv);
         }
         if !parts.headers.contains_key(header::CACHE_CONTROL) {
-            parts.headers.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-cache"),
-            );
+            parts
+                .headers
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         }
         if if_none_match_hit(req_inm.as_deref(), &etag) {
             parts.status = StatusCode::NOT_MODIFIED;
@@ -760,18 +784,17 @@ async fn compression_and_etag_middleware(req: Request, next: Next) -> Response<B
     }
 
     if wants_gzip && compressible && raw_bytes.len() >= 1024 {
-        let mut encoder = GzEncoder::new(Vec::with_capacity(raw_bytes.len() / 3), Compression::fast());
+        let mut encoder =
+            GzEncoder::new(Vec::with_capacity(raw_bytes.len() / 3), Compression::fast());
         if encoder.write_all(&raw_bytes).is_ok() {
             if let Ok(compressed) = encoder.finish() {
                 if compressed.len() < raw_bytes.len() {
-                    parts.headers.insert(
-                        header::CONTENT_ENCODING,
-                        HeaderValue::from_static("gzip"),
-                    );
-                    parts.headers.insert(
-                        header::CONTENT_LENGTH,
-                        HeaderValue::from(compressed.len()),
-                    );
+                    parts
+                        .headers
+                        .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                    parts
+                        .headers
+                        .insert(header::CONTENT_LENGTH, HeaderValue::from(compressed.len()));
                     append_vary_header(&mut parts.headers, "Accept-Encoding");
                     return Response::from_parts(parts, Body::from(compressed));
                 }
@@ -869,10 +892,8 @@ fn mount_web_spa(router: Router<AppState>, dist_dir: &str) -> Router<AppState> {
                             HeaderValue::from_static("public, max-age=31536000, immutable"),
                         );
                     } else {
-                        out.headers_mut().insert(
-                            header::CACHE_CONTROL,
-                            HeaderValue::from_static("no-cache"),
-                        );
+                        out.headers_mut()
+                            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
                     }
                     out
                 }
@@ -1186,7 +1207,10 @@ async fn serve_scalar_js(headers: HeaderMap) -> Response<Body> {
 }
 
 /// 将任意 Serialize 结构转为 CommandBus 所需的 `JsonMap`，并可附加键值对。
-pub(crate) fn struct_to_payload<T: Serialize>(v: &T, extras: &[(&str, Value)]) -> crate::command::JsonMap {
+pub(crate) fn struct_to_payload<T: Serialize>(
+    v: &T,
+    extras: &[(&str, Value)],
+) -> crate::command::JsonMap {
     let mut map = match serde_json::to_value(v) {
         Ok(Value::Object(m)) => m,
         _ => crate::command::JsonMap::new(),

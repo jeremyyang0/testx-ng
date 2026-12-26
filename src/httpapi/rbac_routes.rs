@@ -31,9 +31,8 @@ pub async fn auth_middleware(
     let is_public_agent_download = req.method() == Method::GET
         && p.starts_with("/api/v1/agent-releases/")
         && p.ends_with("/download");
-    let is_public_ai_share =
-        (req.method() == Method::GET || req.method() == Method::HEAD)
-            && p.starts_with("/api/v1/ai/public/shares/");
+    let is_public_ai_share = (req.method() == Method::GET || req.method() == Method::HEAD)
+        && p.starts_with("/api/v1/ai/public/shares/");
     if !p.starts_with("/api/v1/")
         || p == "/api/v1/auth/login"
         || p == "/api/v1/auth/me"
@@ -87,7 +86,14 @@ pub async fn auth_middleware(
                 let user = match rbac.get_active_user(&claims.user_id).await {
                     Ok(u) => u,
                     Err(ServiceError::UserDisabled) => {
-                        return ApiError::unauthorized("用户已被禁用，请联系管理员").into_response();
+                        return ApiError::unauthorized("用户已被禁用，请联系管理员")
+                            .into_response();
+                    }
+                    Err(ServiceError::Internal(m)) => {
+                        return ApiError::service_unavailable(format!(
+                            "认证服务暂时不可用，请稍后重试: {m}"
+                        ))
+                        .into_response();
                     }
                     Err(_) => {
                         return ApiError::unauthorized("用户不存在或登录态已失效").into_response();
@@ -427,13 +433,13 @@ async fn auth_login(
         .await
         .map_err(|e| match e {
             ServiceError::UserDisabled => ApiError::forbidden("该账号已被禁用，请联系管理员"),
+            ServiceError::Internal(m) => {
+                ApiError::service_unavailable(format!("认证服务暂时不可用: {m}"))
+            }
             _ => ApiError::unauthorized("用户名或密码错误"),
         })?;
     let (menus, permissions) = match (&state.rbac, &profile) {
-        (Some(rbac), Some(prof)) => rbac
-            .effective_user_access(prof)
-            .await
-            .unwrap_or_default(),
+        (Some(rbac), Some(prof)) => rbac.effective_user_access(prof).await.unwrap_or_default(),
         _ => (Vec::new(), Vec::new()),
     };
     Ok(Json(LoginResponse {
@@ -484,17 +490,25 @@ async fn auth_me(
             if let Ok(claims) = auth.verify(&token) {
                 if let Some(ref rbac) = state.rbac {
                     if !claims.user_id.is_empty() {
-                        if let Ok(u) = rbac.get_active_user(&claims.user_id).await {
-                            let (menus, perms) =
-                                rbac.effective_user_access(&u).await.unwrap_or_default();
-                            out.authenticated = true;
-                            out.username = u.username.clone();
-                            out.role = claims.role;
-                            out.is_superuser = u.is_superuser;
-                            out.user = Some(u);
-                            out.menus = menus;
-                            out.permissions = perms;
-                            return Ok(Json(out));
+                        match rbac.get_active_user(&claims.user_id).await {
+                            Ok(u) => {
+                                let (menus, perms) =
+                                    rbac.effective_user_access(&u).await.unwrap_or_default();
+                                out.authenticated = true;
+                                out.username = u.username.clone();
+                                out.role = claims.role;
+                                out.is_superuser = u.is_superuser;
+                                out.user = Some(u);
+                                out.menus = menus;
+                                out.permissions = perms;
+                                return Ok(Json(out));
+                            }
+                            Err(ServiceError::Internal(m)) => {
+                                return Err(ApiError::service_unavailable(format!(
+                                    "认证服务暂时不可用: {m}"
+                                )));
+                            }
+                            Err(_) => {}
                         }
                     } else {
                         out.authenticated = true;
@@ -558,19 +572,21 @@ async fn auth_me(
 async fn resolve_self_user(
     state: &AppState,
     cur_user: Option<domain::User>,
-) -> Option<domain::User> {
+) -> ApiResult<Option<domain::User>> {
     if cur_user.is_some() {
-        return cur_user;
+        return Ok(cur_user);
     }
     let auth_enabled = state.auth.as_ref().is_some_and(|a| a.enabled());
     if !auth_enabled {
         if let Some(ref rbac) = state.rbac {
-            if let Ok(users) = rbac.list_users().await {
-                return users.into_iter().next();
-            }
+            let users = rbac
+                .list_users()
+                .await
+                .map_err(|e| ApiError::service_unavailable(format!("查询用户失败: {e}")))?;
+            return Ok(users.into_iter().next());
         }
     }
-    None
+    Ok(None)
 }
 
 #[utoipa::path(
@@ -589,7 +605,7 @@ async fn auth_update_profile(
 ) -> ApiResult<Json<domain::User>> {
     let rbac = state.rbac()?;
     let u = resolve_self_user(&state, current_user_from_ext(cur))
-        .await
+        .await?
         .ok_or_else(|| ApiError::unauthorized("请先登录"))?;
     let updated = rbac
         .update_self_profile(&u.id, &body.display_name, &body.email)
@@ -614,7 +630,7 @@ async fn auth_change_password(
 ) -> ApiResult<Json<SimpleAck>> {
     let rbac = state.rbac()?;
     let u = resolve_self_user(&state, current_user_from_ext(cur))
-        .await
+        .await?
         .ok_or_else(|| ApiError::unauthorized("请先登录"))?;
     rbac.change_self_password(&u.id, &body.old_password, &body.new_password)
         .await
@@ -698,30 +714,57 @@ pub struct RBACUserListResponse {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateRBACUserRequest {
     pub username: String,
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub display_name: String,
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub email: String,
     pub password: String,
     #[serde(default)]
     pub is_active: Option<bool>,
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub is_superuser: bool,
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub role_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateRBACUserRequest {
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub display_name: String,
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub email: String,
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub is_active: bool,
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub is_superuser: bool,
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub role_ids: Vec<String>,
 }
 
@@ -739,22 +782,34 @@ pub struct RBACRoleListResponse {
 pub struct CreateRBACRoleRequest {
     pub code: String,
     pub name: String,
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub description: String,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateRBACRoleRequest {
     pub name: String,
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub description: String,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateRolePermissionsRequest {
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub menu_keys: Vec<String>,
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub api_keys: Vec<String>,
 }
 
@@ -887,9 +942,7 @@ async fn rbac_delete_user(
     Path(id): Path<String>,
     cur: Option<Extension<CurrentUser>>,
 ) -> ApiResult<StatusCode> {
-    let operator_id = current_user_from_ext(cur)
-        .map(|u| u.id)
-        .unwrap_or_default();
+    let operator_id = current_user_from_ext(cur).map(|u| u.id).unwrap_or_default();
     state
         .rbac()?
         .delete_user(&id, &operator_id)
@@ -968,7 +1021,11 @@ async fn rbac_delete_role(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    state.rbac()?.delete_role(&id).await.map_err(map_rbac_error)?;
+    state
+        .rbac()?
+        .delete_role(&id)
+        .await
+        .map_err(map_rbac_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1062,7 +1119,10 @@ pub fn rbac_openapi_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(rbac_reset_user_password))
         .routes(routes!(rbac_list_roles, rbac_create_role))
         .routes(routes!(rbac_update_role, rbac_delete_role))
-        .routes(routes!(rbac_get_role_permissions, rbac_set_role_permissions))
+        .routes(routes!(
+            rbac_get_role_permissions,
+            rbac_set_role_permissions
+        ))
         .routes(routes!(rbac_list_menus))
         .routes(routes!(rbac_list_apis))
         .routes(routes!(rbac_sync_apis))
@@ -1074,7 +1134,9 @@ fn map_rbac_error(err: ServiceError) -> ApiError {
         ServiceError::Conflict(_) => ApiError::conflict("用户名或角色标识/名称已存在"),
         ServiceError::InvalidInput(msg) => ApiError::bad_request(msg),
         ServiceError::Unauthorized => ApiError::unauthorized(err.to_string()),
-        ServiceError::Forbidden | ServiceError::UserDisabled => ApiError::forbidden(err.to_string()),
+        ServiceError::Forbidden | ServiceError::UserDisabled => {
+            ApiError::forbidden(err.to_string())
+        }
         other => ApiError::internal(other.to_string()),
     }
 }

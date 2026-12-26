@@ -49,7 +49,42 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0007_session_sharing.sql",
         include_str!("../../migrations/0007_session_sharing.sql"),
     ),
+    (
+        "0008_session_target_machine.sql",
+        include_str!("../../migrations/0008_session_target_machine.sql"),
+    ),
 ];
+
+pub fn migration_checksum(sql: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(sql.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// 会话元数据局部更新载荷（绝不触碰 `share_token` / `shared_at` / `message_count` / `last_seq`）。
+#[derive(Debug, Clone, Default)]
+pub struct SessionMetadataPatch {
+    pub title: Option<String>,
+    pub project_id: Option<Option<String>>,
+    pub model_id: Option<Option<String>>,
+    pub thinking_level: Option<String>,
+    pub permission_mode: Option<String>,
+    pub target_machine_code: Option<Option<String>>,
+    pub target_work_dir: Option<Option<String>>,
+    pub is_archived: Option<bool>,
+}
+
+/// 开始新一轮提问时的原子元数据更新载荷（仅在默认标题时自动命名，绝不覆盖并发修改的分享链接或归档状态）。
+#[derive(Debug, Clone)]
+pub struct SessionPromptStartUpdate {
+    pub auto_title: Option<String>,
+    pub model_id: Option<String>,
+    pub thinking_level: String,
+    pub permission_mode: String,
+    pub target_machine_code: Option<Option<String>>,
+    pub target_work_dir: Option<Option<String>>,
+}
 
 #[async_trait]
 pub trait AiStore: Send + Sync {
@@ -82,6 +117,27 @@ pub trait AiStore: Send + Sync {
     async fn get_session(&self, id: &str) -> StoreResult<AiSessionRecord>;
     async fn get_session_by_share_token(&self, token: &str) -> StoreResult<AiSessionRecord>;
     async fn upsert_session(&self, session: AiSessionRecord) -> StoreResult<AiSessionRecord>;
+    /// 局部更新会话元数据，不覆写并发修改的公开分享令牌或消息计数。
+    async fn patch_session(
+        &self,
+        id: &str,
+        patch: SessionMetadataPatch,
+    ) -> StoreResult<AiSessionRecord>;
+    /// 仅更新公开分享令牌与分享时间，不覆写标题、模型或归档状态。
+    async fn set_session_share(
+        &self,
+        id: &str,
+        share_token: Option<String>,
+        shared_at: Option<DateTime<Utc>>,
+    ) -> StoreResult<AiSessionRecord>;
+    /// 启动对话回合时的原子局部更新（条件自动标题 + 模型/思考/权限 + `message_count + 1`）。
+    async fn apply_prompt_session_update(
+        &self,
+        id: &str,
+        update: SessionPromptStartUpdate,
+    ) -> StoreResult<AiSessionRecord>;
+    /// 仅原子递增消息计数；若会话已在运行期间被删除则安全返回 `Ok(false)`，绝不复活已删会话或回写旧分享令牌。
+    async fn increment_session_message_count(&self, id: &str, delta: i32) -> StoreResult<bool>;
     async fn delete_session(&self, id: &str) -> StoreResult<()>;
     async fn append_session_mutations(
         &self,
@@ -109,8 +165,7 @@ pub trait AiStore: Send + Sync {
     // --- MCP Servers ---
     async fn list_global_mcp_servers(&self) -> StoreResult<Vec<McpServerRecord>>;
     async fn get_global_mcp_server(&self, id: &str) -> StoreResult<McpServerRecord>;
-    async fn upsert_global_mcp_server(&self, srv: McpServerRecord)
-        -> StoreResult<McpServerRecord>;
+    async fn upsert_global_mcp_server(&self, srv: McpServerRecord) -> StoreResult<McpServerRecord>;
     async fn delete_global_mcp_server(&self, id: &str) -> StoreResult<()>;
 
     async fn list_user_mcp_servers(&self, user_id: &str) -> StoreResult<Vec<McpServerRecord>>;

@@ -3,12 +3,17 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value};
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
-use sqlx::{Executor, PgPool, Row};
-use std::collections::BTreeMap;
+use sqlx::{Connection, Executor, PgPool, Row};
+use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
 use crate::domain::*;
-use crate::store::{AiStore, StoreError, StoreResult, MIGRATIONS};
+use crate::store::{
+    migration_checksum, AiStore, SessionMetadataPatch, SessionPromptStartUpdate, StoreError,
+    StoreResult, MIGRATIONS,
+};
+
+const AI_MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x5445_5354_585f_4149_u64 as i64;
 
 pub struct PostgresAiStore {
     pool: PgPool,
@@ -42,13 +47,96 @@ impl PostgresAiStore {
     }
 
     pub async fn run_migrations(&self) -> anyhow::Result<()> {
-        for (name, sql) in MIGRATIONS {
-            self.pool
-                .execute(*sql)
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!("获取 AI PostgreSQL 迁移连接失败: {e}"))?;
+
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(AI_MIGRATION_ADVISORY_LOCK_KEY)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| anyhow::anyhow!("获取 AI PostgreSQL 迁移锁失败: {e}"))?;
+
+        let result: anyhow::Result<()> = async {
+            sqlx::query("CREATE SCHEMA IF NOT EXISTS ai")
+                .execute(&mut *conn)
                 .await
-                .map_err(|e| anyhow::anyhow!("AI 数据库迁移 {name} 执行失败: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("初始化 ai schema 失败: {e}"))?;
+            sqlx::query(
+                r#"
+                CREATE TABLE IF NOT EXISTS ai.schema_migrations (
+                    version VARCHAR(128) PRIMARY KEY,
+                    checksum VARCHAR(64) NOT NULL DEFAULT '',
+                    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                "#,
+            )
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| anyhow::anyhow!("初始化 ai.schema_migrations 表失败: {e}"))?;
+
+            let rows = sqlx::query("SELECT version, checksum FROM ai.schema_migrations")
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| anyhow::anyhow!("读取 ai.schema_migrations 记录失败: {e}"))?;
+            let mut applied: HashMap<String, String> = HashMap::with_capacity(rows.len());
+            for row in rows {
+                let version: String = row.try_get("version")?;
+                let checksum: String = row.try_get("checksum")?;
+                applied.insert(version, checksum);
+            }
+
+            for (name, sql) in MIGRATIONS {
+                let checksum = migration_checksum(sql);
+                if let Some(existing_checksum) = applied.get(*name) {
+                    if !existing_checksum.is_empty() && existing_checksum != &checksum {
+                        tracing::warn!(
+                            migration = *name,
+                            recorded_checksum = %existing_checksum,
+                            current_checksum = %checksum,
+                            "AI 数据库迁移文件校验和与已应用记录不一致，已跳过重复执行"
+                        );
+                    }
+                    continue;
+                }
+
+                let mut tx = conn
+                    .begin()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("开启 AI 迁移事务 {name} 失败: {e}"))?;
+                (&mut *tx)
+                    .execute(*sql)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("AI 数据库迁移 {name} 执行失败: {e}"))?;
+                sqlx::query(
+                    r#"
+                    INSERT INTO ai.schema_migrations (version, checksum)
+                    VALUES ($1, $2)
+                    ON CONFLICT (version) DO NOTHING
+                    "#,
+                )
+                .bind(*name)
+                .bind(&checksum)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| anyhow::anyhow!("记录 AI 数据库迁移 {name} 版本失败: {e}"))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("提交 AI 迁移事务 {name} 失败: {e}"))?;
+                tracing::info!(migration = *name, "已应用 AI 数据库迁移");
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+
+        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(AI_MIGRATION_ADVISORY_LOCK_KEY)
+            .execute(&mut *conn)
+            .await;
+
+        result
     }
 }
 
@@ -65,8 +153,7 @@ fn map_pg_err(err: sqlx::Error) -> StoreError {
 fn scan_model(row: &PgRow) -> StoreResult<AiModelRecord> {
     let ep_json: Json<Vec<ModelEndpointConfig>> = row.try_get("endpoints").map_err(map_pg_err)?;
     let compat_json: Json<Map<String, Value>> = row.try_get("compat").map_err(map_pg_err)?;
-    let ov_json: Json<Map<String, Value>> =
-        row.try_get("request_overrides").map_err(map_pg_err)?;
+    let ov_json: Json<Map<String, Value>> = row.try_get("request_overrides").map_err(map_pg_err)?;
     let ct: String = row.try_get("api_key_ciphertext").map_err(map_pg_err)?;
     let nonce: String = row.try_get("api_key_nonce").map_err(map_pg_err)?;
     let supports_reasoning: bool = row.try_get("supports_reasoning").map_err(map_pg_err)?;
@@ -129,6 +216,14 @@ fn scan_session(row: &PgRow) -> StoreResult<AiSessionRecord> {
         model_id: row.try_get("model_id").map_err(map_pg_err)?,
         thinking_level: row.try_get("thinking_level").map_err(map_pg_err)?,
         permission_mode: normalize_permission_mode(&raw_pm),
+        target_machine_code: row
+            .try_get::<Option<String>, _>("target_machine_code")
+            .unwrap_or(None)
+            .filter(|s| !s.trim().is_empty()),
+        target_work_dir: row
+            .try_get::<Option<String>, _>("target_work_dir")
+            .unwrap_or(None)
+            .filter(|s| !s.trim().is_empty()),
         parent_session_id: row.try_get("parent_session_id").map_err(map_pg_err)?,
         is_archived: row.try_get("is_archived").map_err(map_pg_err)?,
         share_token: row
@@ -197,12 +292,10 @@ fn scan_mcp(row: &PgRow, scope: &str) -> StoreResult<McpServerRecord> {
 #[async_trait]
 impl AiStore for PostgresAiStore {
     async fn list_models(&self) -> StoreResult<Vec<AiModelRecord>> {
-        let rows = sqlx::query(
-            "SELECT * FROM ai.models ORDER BY is_default DESC, name ASC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_pg_err)?;
+        let rows = sqlx::query("SELECT * FROM ai.models ORDER BY is_default DESC, name ASC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
         rows.iter().map(scan_model).collect()
     }
 
@@ -216,13 +309,12 @@ impl AiStore for PostgresAiStore {
     }
 
     async fn get_model_by_name(&self, name: &str) -> StoreResult<AiModelRecord> {
-        let row = sqlx::query(
-            "SELECT * FROM ai.models WHERE id = $1 OR LOWER(name) = LOWER($1) LIMIT 1",
-        )
-        .bind(name.trim())
-        .fetch_one(&self.pool)
-        .await
-        .map_err(map_pg_err)?;
+        let row =
+            sqlx::query("SELECT * FROM ai.models WHERE id = $1 OR LOWER(name) = LOWER($1) LIMIT 1")
+                .bind(name.trim())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_pg_err)?;
         scan_model(&row)
     }
 
@@ -232,12 +324,14 @@ impl AiStore for PostgresAiStore {
         }
         let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
         if model.is_default {
-            sqlx::query("UPDATE ai.models SET is_default = FALSE WHERE model_type = $1 AND id <> $2")
-                .bind(&model.model_type)
-                .bind(&model.id)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_pg_err)?;
+            sqlx::query(
+                "UPDATE ai.models SET is_default = FALSE WHERE model_type = $1 AND id <> $2",
+            )
+            .bind(&model.model_type)
+            .bind(&model.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
         }
         let row = sqlx::query(
             r#"
@@ -542,19 +636,38 @@ impl AiStore for PostgresAiStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let target_machine_code = session
+            .target_machine_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let target_work_dir = if target_machine_code.is_some() {
+            session
+                .target_work_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
         let row = sqlx::query(
             r#"
             INSERT INTO ai.sessions (
                 id, user_id, username, project_id, title, model_id, thinking_level,
-                permission_mode, parent_session_id, is_archived, share_token, shared_at,
+                permission_mode, target_machine_code, target_work_dir,
+                parent_session_id, is_archived, share_token, shared_at,
                 last_seq, message_count, updated_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW())
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,NOW())
             ON CONFLICT (id) DO UPDATE SET
                 project_id = EXCLUDED.project_id,
                 title = EXCLUDED.title,
                 model_id = EXCLUDED.model_id,
                 thinking_level = EXCLUDED.thinking_level,
                 permission_mode = EXCLUDED.permission_mode,
+                target_machine_code = EXCLUDED.target_machine_code,
+                target_work_dir = EXCLUDED.target_work_dir,
                 is_archived = EXCLUDED.is_archived,
                 share_token = EXCLUDED.share_token,
                 shared_at = EXCLUDED.shared_at,
@@ -572,6 +685,8 @@ impl AiStore for PostgresAiStore {
         .bind(&session.model_id)
         .bind(&session.thinking_level)
         .bind(&perm_mode)
+        .bind(&target_machine_code)
+        .bind(&target_work_dir)
         .bind(&session.parent_session_id)
         .bind(session.is_archived)
         .bind(&share_token)
@@ -582,6 +697,212 @@ impl AiStore for PostgresAiStore {
         .await
         .map_err(map_pg_err)?;
         scan_session(&row)
+    }
+
+    async fn patch_session(
+        &self,
+        id: &str,
+        patch: SessionMetadataPatch,
+    ) -> StoreResult<AiSessionRecord> {
+        let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
+        let cur_row = sqlx::query("SELECT * FROM ai.sessions WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        let mut cur = scan_session(&cur_row)?;
+        if let Some(t) = patch.title {
+            if !t.trim().is_empty() {
+                cur.title = t.trim().to_string();
+            }
+        }
+        if let Some(pid) = patch.project_id {
+            cur.project_id = pid;
+        }
+        if let Some(mid) = patch.model_id {
+            cur.model_id = mid;
+        }
+        if let Some(tl) = patch.thinking_level {
+            if !tl.trim().is_empty() {
+                cur.thinking_level = tl;
+            }
+        }
+        if let Some(pm) = patch.permission_mode {
+            if !pm.trim().is_empty() {
+                cur.permission_mode = normalize_permission_mode(&pm);
+            }
+        }
+        if let Some(tmc) = patch.target_machine_code {
+            let next_code = tmc
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if next_code != cur.target_machine_code {
+                cur.target_work_dir = None;
+            }
+            cur.target_machine_code = next_code;
+        }
+        if let Some(twd) = patch.target_work_dir {
+            cur.target_work_dir = if cur.target_machine_code.is_some() {
+                twd.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+        }
+        if cur.target_machine_code.is_none() {
+            cur.target_work_dir = None;
+        }
+        if let Some(ar) = patch.is_archived {
+            cur.is_archived = ar;
+        }
+        let row = sqlx::query(
+            r#"
+            UPDATE ai.sessions
+            SET title = $2,
+                project_id = $3,
+                model_id = $4,
+                thinking_level = $5,
+                permission_mode = $6,
+                target_machine_code = $7,
+                target_work_dir = $8,
+                is_archived = $9,
+                updated_at = NOW()
+            WHERE id = $1
+            RETURNING *
+            "#,
+        )
+        .bind(id)
+        .bind(&cur.title)
+        .bind(&cur.project_id)
+        .bind(&cur.model_id)
+        .bind(&cur.thinking_level)
+        .bind(&cur.permission_mode)
+        .bind(&cur.target_machine_code)
+        .bind(&cur.target_work_dir)
+        .bind(cur.is_archived)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        scan_session(&row)
+    }
+
+    async fn set_session_share(
+        &self,
+        id: &str,
+        share_token: Option<String>,
+        shared_at: Option<DateTime<Utc>>,
+    ) -> StoreResult<AiSessionRecord> {
+        let clean_tok = share_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let row = sqlx::query(
+            r#"
+            UPDATE ai.sessions
+            SET share_token = $2,
+                shared_at = $3,
+                updated_at = NOW()
+            WHERE id = $1
+            RETURNING *
+            "#,
+        )
+        .bind(id)
+        .bind(&clean_tok)
+        .bind(shared_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        scan_session(&row)
+    }
+
+    async fn apply_prompt_session_update(
+        &self,
+        id: &str,
+        update: SessionPromptStartUpdate,
+    ) -> StoreResult<AiSessionRecord> {
+        let perm_mode = normalize_permission_mode(&update.permission_mode);
+        let auto_title = update
+            .auto_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let set_target_machine = update.target_machine_code.is_some();
+        let target_machine_val = update
+            .target_machine_code
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let set_target_work_dir = update.target_work_dir.is_some();
+        let target_work_dir_val = update
+            .target_work_dir
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let row = sqlx::query(
+            r#"
+            UPDATE ai.sessions
+            SET title = CASE
+                    WHEN ($2::text IS NOT NULL) AND (TRIM(title) = '' OR title = '新对话') THEN $2
+                    ELSE title
+                END,
+                model_id = $3,
+                thinking_level = $4,
+                permission_mode = $5,
+                target_machine_code = CASE
+                    WHEN $6 AND message_count = 0 THEN $7
+                    ELSE target_machine_code
+                END,
+                target_work_dir = CASE
+                    WHEN $6 AND message_count = 0 AND $7::text IS NULL THEN NULL
+                    WHEN $8 AND message_count = 0 THEN CASE
+                        WHEN COALESCE(CASE WHEN $6 THEN $7 ELSE target_machine_code END, '') = '' THEN NULL
+                        ELSE $9
+                    END
+                    ELSE target_work_dir
+                END,
+                message_count = message_count + 1,
+                updated_at = NOW()
+            WHERE id = $1
+            RETURNING *
+            "#,
+        )
+        .bind(id)
+        .bind(&auto_title)
+        .bind(&update.model_id)
+        .bind(&update.thinking_level)
+        .bind(&perm_mode)
+        .bind(set_target_machine)
+        .bind(&target_machine_val)
+        .bind(set_target_work_dir)
+        .bind(&target_work_dir_val)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        scan_session(&row)
+    }
+
+    async fn increment_session_message_count(&self, id: &str, delta: i32) -> StoreResult<bool> {
+        let res = sqlx::query(
+            r#"
+            UPDATE ai.sessions
+            SET message_count = GREATEST(0, message_count + $2),
+                updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(delta)
+        .execute(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn delete_session(&self, id: &str) -> StoreResult<()> {
@@ -632,14 +953,12 @@ impl AiStore for PostgresAiStore {
             .await
             .map_err(map_pg_err)?;
         }
-        sqlx::query(
-            "UPDATE ai.sessions SET last_seq = $2, updated_at = NOW() WHERE id = $1",
-        )
-        .bind(session_id)
-        .bind(seq)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_pg_err)?;
+        sqlx::query("UPDATE ai.sessions SET last_seq = $2, updated_at = NOW() WHERE id = $1")
+            .bind(session_id)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
         tx.commit().await.map_err(map_pg_err)?;
         Ok(seq)
     }
@@ -667,12 +986,16 @@ impl AiStore for PostgresAiStore {
         mutations: &[Value],
     ) -> StoreResult<i64> {
         let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
-        // 按 session 行级加锁，串行化同一会话的快照覆盖，杜绝并发工具落库冲突
-        sqlx::query("SELECT id FROM ai.sessions WHERE id = $1 FOR UPDATE")
-            .bind(session_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_pg_err)?;
+        // 按 session 行级加锁并确认会话未被删除，串行化同一会话的快照持久化
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT last_seq FROM ai.sessions WHERE id = $1 FOR UPDATE")
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+        let Some(prev_last_seq) = exists else {
+            return Err(StoreError::NotFound);
+        };
         sqlx::query("DELETE FROM ai.session_mutations WHERE session_id = $1")
             .bind(session_id)
             .execute(&mut *tx)
@@ -691,24 +1014,22 @@ impl AiStore for PostgresAiStore {
             .await
             .map_err(map_pg_err)?;
         }
-        sqlx::query(
-            "UPDATE ai.sessions SET last_seq = $2, updated_at = NOW() WHERE id = $1",
-        )
-        .bind(session_id)
-        .bind(seq)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_pg_err)?;
+        let next_last_seq = (prev_last_seq + 1).max(seq);
+        sqlx::query("UPDATE ai.sessions SET last_seq = $2, updated_at = NOW() WHERE id = $1")
+            .bind(session_id)
+            .bind(next_last_seq)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
         tx.commit().await.map_err(map_pg_err)?;
-        Ok(seq)
+        Ok(next_last_seq)
     }
 
     async fn list_global_skills(&self) -> StoreResult<Vec<SkillRecord>> {
-        let rows =
-            sqlx::query("SELECT * FROM ai.skills ORDER BY is_builtin DESC, slug ASC")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(map_pg_err)?;
+        let rows = sqlx::query("SELECT * FROM ai.skills ORDER BY is_builtin DESC, slug ASC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
         rows.iter().map(|r| scan_skill(r, "global")).collect()
     }
 

@@ -109,7 +109,10 @@ impl PostgresStore {
         scan_user(&row)
     }
 
-    pub(crate) async fn pg_get_user_by_username(&self, username: &str) -> StoreResult<domain::User> {
+    pub(crate) async fn pg_get_user_by_username(
+        &self,
+        username: &str,
+    ) -> StoreResult<domain::User> {
         let row = sqlx::query(
             r#"
             SELECT id, username, display_name, email, password_hash, is_active, is_superuser, last_login_at, created_at, updated_at
@@ -323,12 +326,11 @@ impl PostgresStore {
     }
 
     pub(crate) async fn pg_load_casbin_rules(&self) -> StoreResult<Vec<domain::CasbinRule>> {
-        let rows = sqlx::query(
-            "SELECT ptype, v0, v1, v2, v3, v4, v5 FROM casbin_rule ORDER BY id ASC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_pg_err)?;
+        let rows =
+            sqlx::query("SELECT ptype, v0, v1, v2, v3, v4, v5 FROM casbin_rule ORDER BY id ASC")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_pg_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             out.push(domain::CasbinRule {

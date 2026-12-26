@@ -77,10 +77,11 @@ impl ThinkingContentParser {
 
         if self.state == ParserState::Prefix {
             let trimmed = self.pending.trim_start();
-            if OPEN_TAG.starts_with(trimmed) && trimmed.len() < OPEN_TAG.len() {
-                if self.pending.len() <= 1024 {
-                    return Vec::new();
-                }
+            if OPEN_TAG.starts_with(trimmed)
+                && trimmed.len() < OPEN_TAG.len()
+                && self.pending.len() <= 1024
+            {
+                return Vec::new();
             }
             if let Some(rest) = trimmed.strip_prefix(OPEN_TAG) {
                 self.pending = rest.to_string();
@@ -130,8 +131,8 @@ impl ThinkingContentParser {
 
     pub fn finish(&mut self) -> Vec<(ContentKind, String)> {
         let rest = std::mem::take(&mut self.pending);
-        let is_thinking =
-            self.state == ParserState::Thinking || (self.state == ParserState::Prefix && self.prefilled);
+        let is_thinking = self.state == ParserState::Thinking
+            || (self.state == ParserState::Prefix && self.prefilled);
         self.state = ParserState::Text;
         if is_thinking {
             self.emit_thinking(rest)
@@ -166,7 +167,9 @@ pub fn normalize_sse_chat_chunk(chunk_json: &mut Value, parser: &mut ThinkingCon
     // 统一 delta.thinking -> delta.reasoning_content
     if let Some(thinking_val) = delta.remove("thinking") {
         if let Some(s) = thinking_val.as_str() {
-            if !s.is_empty() && (!s.trim().is_empty() || (parser.has_thinking() && !parser.has_emitted_text())) {
+            if !s.is_empty()
+                && (!s.trim().is_empty() || (parser.has_thinking() && !parser.has_emitted_text()))
+            {
                 parser.use_structured_reasoning();
                 append_delta_field(delta, "reasoning_content", s);
             }
@@ -204,7 +207,11 @@ pub fn normalize_sse_chat_chunk(chunk_json: &mut Value, parser: &mut ThinkingCon
     let mut extracted_text = String::new();
     let mut had_content = false;
 
-    if let Some(content_str) = delta.get("content").and_then(Value::as_str).map(str::to_string) {
+    if let Some(content_str) = delta
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
         had_content = true;
         for (kind, seg) in parser.feed(&content_str) {
             match kind {
@@ -368,7 +375,10 @@ mod tests {
             }]
         });
         normalize_sse_chat_chunk(&mut chunk, &mut p);
-        assert_eq!(chunk["choices"][0]["delta"]["reasoning_content"], json!("先看报错"));
+        assert_eq!(
+            chunk["choices"][0]["delta"]["reasoning_content"],
+            json!("先看报错")
+        );
         assert!(chunk["choices"][0]["delta"].get("thinking").is_none());
     }
 
@@ -387,10 +397,15 @@ mod tests {
             &mut p,
         );
         assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0]["choices"][0]["delta"]["reasoning_content"], json!("最后一步"));
+        assert_eq!(
+            frames[0]["choices"][0]["delta"]["reasoning_content"],
+            json!("最后一步")
+        );
         assert!(frames[0]["choices"][0]["delta"].get("content").is_none());
         assert_eq!(frames[1]["choices"][0]["delta"]["content"], json!("复"));
-        assert!(frames[1]["choices"][0]["delta"].get("reasoning_content").is_none());
+        assert!(frames[1]["choices"][0]["delta"]
+            .get("reasoning_content")
+            .is_none());
 
         // Upstream structured chunk containing both fields is also split cleanly
         let mut p2 = ThinkingContentParser::new(false);
@@ -407,7 +422,10 @@ mod tests {
             &mut p2,
         );
         assert_eq!(frames2.len(), 2);
-        assert_eq!(frames2[0]["choices"][0]["delta"]["reasoning_content"], json!("尾段"));
+        assert_eq!(
+            frames2[0]["choices"][0]["delta"]["reasoning_content"],
+            json!("尾段")
+        );
         assert!(frames2[0]["choices"][0]["finish_reason"].is_null());
         assert!(frames2[0].get("usage").is_none());
         assert_eq!(frames2[1]["choices"][0]["delta"]["content"], json!("根"));
@@ -428,6 +446,8 @@ mod tests {
             json!({ "choices": [{ "index": 0, "delta": { "reasoning_content": "\n" }, "finish_reason": null }] }),
             &mut p,
         );
-        assert!(f2[0]["choices"][0]["delta"].get("reasoning_content").is_none());
+        assert!(f2[0]["choices"][0]["delta"]
+            .get("reasoning_content")
+            .is_none());
     }
 }

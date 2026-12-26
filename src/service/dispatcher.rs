@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use futures_util::stream::{self, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -17,7 +18,32 @@ use crate::service::{
     resolve_execution_commands_with_extra, AllureServerOutcome, CredentialService, NotifierService,
     ResolvedCommands, TokenService,
 };
-use crate::store::Store;
+use crate::store::{MachineExecutionPatch, Store};
+
+const DISPATCH_BACKOFF_BASE_SECS: u64 = 5;
+const DISPATCH_BACKOFF_MAX_SECS: u64 = 300;
+const DISPATCH_MAX_CONCURRENT_HTTP: usize = 16;
+
+/// 单台机器派发不可达指数退避状态（避免不可达测试机每 500ms 产生海量失败分配记录并阻塞全局调度锁）。
+#[derive(Debug, Clone)]
+struct MachineDispatchBackoff {
+    failures: u32,
+    next_retry_at: Instant,
+    _last_error: String,
+}
+
+/// 在全局调度锁内已完成数据库租约预留、待锁外并发发送 HTTP 派发指令的任务项。
+struct ReservedDispatch {
+    task: domain::Task,
+    alloc: domain::Allocation,
+    agent_url: String,
+    machine_code: String,
+    role: String,
+    dispatch_mode: String,
+    has_collect: bool,
+    assign_collector: bool,
+    bridge_req: Value,
+}
 
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
@@ -44,7 +70,9 @@ impl ClockJumpGuard {
         wall_now: DateTime<Utc>,
         grace_duration: Duration,
     ) -> (bool, Option<i64>) {
-        let mono_delta_ms = mono_now.saturating_duration_since(self.last_mono).as_millis() as i64;
+        let mono_delta_ms = mono_now
+            .saturating_duration_since(self.last_mono)
+            .as_millis() as i64;
         let wall_delta_ms = (wall_now - self.last_wall).num_milliseconds();
         self.last_mono = mono_now;
         self.last_wall = wall_now;
@@ -85,6 +113,7 @@ pub struct Dispatcher {
     reconcile_mu: Mutex<()>,
     collector_allocs: Arc<RwLock<HashMap<String, String>>>,
     server_aggregating: Arc<RwLock<HashSet<String>>>,
+    dispatch_backoff: RwLock<HashMap<String, MachineDispatchBackoff>>,
     clock_guard: RwLock<ClockJumpGuard>,
 }
 
@@ -103,7 +132,8 @@ impl Dispatcher {
         };
         let http_client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -120,8 +150,56 @@ impl Dispatcher {
             reconcile_mu: Mutex::new(()),
             collector_allocs: Arc::new(RwLock::new(HashMap::new())),
             server_aggregating: Arc::new(RwLock::new(HashSet::new())),
+            dispatch_backoff: RwLock::new(HashMap::new()),
             clock_guard: RwLock::new(ClockJumpGuard::new()),
         }
+    }
+
+    /// 清除指定测试机的派发不可达退避状态（例如 Agent 重新注册更新 IP/端口或派发成功后调用）。
+    pub fn clear_machine_backoff(&self, machine_code: &str) {
+        self.dispatch_backoff.write().unwrap().remove(machine_code);
+    }
+
+    /// 检查机器当前是否处于派发不可达退避冷却窗口内。
+    pub fn is_machine_backed_off(&self, machine_code: &str) -> bool {
+        let now = Instant::now();
+        self.dispatch_backoff
+            .read()
+            .unwrap()
+            .get(machine_code)
+            .is_some_and(|b| now < b.next_retry_at)
+    }
+
+    fn snapshot_backed_off_machines(&self) -> HashSet<String> {
+        let now = Instant::now();
+        self.dispatch_backoff
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|&(_code, b)| now < b.next_retry_at)
+            .map(|(code, _b)| code.clone())
+            .collect()
+    }
+
+    fn record_dispatch_failure(&self, machine_code: &str, err: &str) -> (u32, Duration) {
+        let mut map = self.dispatch_backoff.write().unwrap();
+        let failures = map
+            .get(machine_code)
+            .map(|b| b.failures.saturating_add(1))
+            .unwrap_or(1);
+        let shift = failures.saturating_sub(1).min(6);
+        let delay_secs = (DISPATCH_BACKOFF_BASE_SECS.saturating_mul(1u64 << shift))
+            .min(DISPATCH_BACKOFF_MAX_SECS);
+        let delay = Duration::from_secs(delay_secs);
+        map.insert(
+            machine_code.to_string(),
+            MachineDispatchBackoff {
+                failures,
+                next_retry_at: Instant::now() + delay,
+                _last_error: err.to_string(),
+            },
+        );
+        (failures, delay)
     }
 
     pub fn set_hci_wake<F>(&self, f: F)
@@ -199,19 +277,25 @@ impl Dispatcher {
         }
     }
 
-    /// 执行一轮完整对账：失联机器回收 → 分布式完成态收敛 → 空闲机器派发。
+    /// 执行一轮完整对账：失联机器回收 → 分布式完成态收敛 → 锁内预留租约 → 锁外并发派发。
     pub async fn reconcile_once(&self) {
-        let _guard = self.reconcile_mu.lock().await;
-        let prefetched_machines = self.reap_stale_machines().await;
-        self.reconcile_distributed_completion().await;
-        self.dispatch_pending_tasks(prefetched_machines).await;
+        let reserved = {
+            let _guard = self.reconcile_mu.lock().await;
+            let prefetched_machines = self.reap_stale_machines().await;
+            self.reconcile_distributed_completion().await;
+            self.plan_and_reserve_dispatches(prefetched_machines).await
+        };
+        self.execute_reserved_dispatches(reserved).await;
     }
 
-    /// 事件唤醒轻量化对账：跳过心跳超时全池扫描，直接收敛活跃任务并派发。
+    /// 事件唤醒轻量化对账：跳过心跳超时全池扫描，锁内收敛并预留租约，锁外并发派发。
     async fn reconcile_dispatch_only(&self) {
-        let _guard = self.reconcile_mu.lock().await;
-        self.reconcile_distributed_completion().await;
-        self.dispatch_pending_tasks(None).await;
+        let reserved = {
+            let _guard = self.reconcile_mu.lock().await;
+            self.reconcile_distributed_completion().await;
+            self.plan_and_reserve_dispatches(None).await
+        };
+        self.execute_reserved_dispatches(reserved).await;
     }
 
     /// 向任务所有活跃租约的 PZAgent 并发发送取消命令。
@@ -272,11 +356,11 @@ impl Dispatcher {
     async fn reap_stale_machines(&self) -> Option<Vec<domain::Machine>> {
         let now = Utc::now();
         let mono_now = Instant::now();
-        let (in_clock_grace, jump_ms) = self
-            .clock_guard
-            .write()
-            .unwrap()
-            .check_and_update(mono_now, now, self.heartbeat_timeout);
+        let (in_clock_grace, jump_ms) = self.clock_guard.write().unwrap().check_and_update(
+            mono_now,
+            now,
+            self.heartbeat_timeout,
+        );
         if let Some(skew_ms) = jump_ms {
             warn!(
                 forward_skew_ms = skew_ms,
@@ -292,21 +376,43 @@ impl Dispatcher {
             return None;
         };
         let timeout_ms = self.heartbeat_timeout.as_millis() as i64;
+        let cutoff = now - chrono::Duration::milliseconds(timeout_ms);
         let mut stale_set = HashSet::new();
 
         for m in &mut machines {
             let elapsed_ms = (now - m.last_heartbeat_at).num_milliseconds();
             if m.agent_status == "online" && elapsed_ms > timeout_ms {
                 let code = m.machine_code.clone();
+                let updated = self
+                    .repo
+                    .update_machine_execution_state(
+                        &code,
+                        MachineExecutionPatch {
+                            agent_status: Some("offline".to_string()),
+                            execution_status: Some("unknown".to_string()),
+                            current_execution_id: Some(String::new()),
+                            current_task_id: Some(String::new()),
+                            hci_idle_since: Some(None),
+                            preserve_deleting: true,
+                            preserve_maintenance: true,
+                            preserve_ai_diag: true,
+                            require_heartbeat_before: Some(cutoff),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or(false);
+                if !updated {
+                    continue;
+                }
                 stale_set.insert(code.clone());
                 m.agent_status = "offline".to_string();
-                if m.execution_status != "deleting" {
+                if m.execution_status != "deleting" && m.execution_status != "maintenance" {
                     m.execution_status = "unknown".to_string();
                 }
                 m.current_execution_id.clear();
                 m.current_task_id.clear();
                 m.hci_idle_since = None;
-                let _ = self.repo.upsert_machine(m.clone()).await;
                 warn!(
                     machine_code = %code,
                     elapsed_ms,
@@ -377,18 +483,19 @@ impl Dispatcher {
                         );
                         task.completed_at = Some(now);
                         let tid = task.id.clone();
-                        let _ = self.repo.update_task(task.clone()).await;
-                        let _ = self
-                            .tokens
-                            .revoke_task(&tid, "aggregator_heartbeat_timeout")
-                            .await;
-                        self.collector_allocs.write().unwrap().remove(&tid);
-                        self.notify_terminal(task).await;
-                        warn!(
-                            task_id = %tid,
-                            machine_code = %machine_code,
-                            "Aggregator 心跳超时，报告合并失败但不影响任务完成状态"
-                        );
+                        if self.repo.update_task(task.clone()).await.is_ok() {
+                            let _ = self
+                                .tokens
+                                .revoke_task(&tid, "aggregator_heartbeat_timeout")
+                                .await;
+                            self.collector_allocs.write().unwrap().remove(&tid);
+                            self.notify_terminal(task).await;
+                            warn!(
+                                task_id = %tid,
+                                machine_code = %machine_code,
+                                "Aggregator 心跳超时，报告合并失败但不影响任务完成状态"
+                            );
+                        }
                     }
                 }
                 continue;
@@ -400,9 +507,10 @@ impl Dispatcher {
                     task.result = "error".to_string();
                     task.error_message = format!("执行机 {machine_code} Agent 心跳超时");
                     task.completed_at = Some(now);
-                    let _ = self.repo.update_task(task.clone()).await;
-                    let _ = self.tokens.revoke_task(&task.id, "heartbeat_timeout").await;
-                    self.notify_terminal(task).await;
+                    if self.repo.update_task(task.clone()).await.is_ok() {
+                        let _ = self.tokens.revoke_task(&task.id, "heartbeat_timeout").await;
+                        self.notify_terminal(task).await;
+                    }
                 }
             }
         }
@@ -433,10 +541,11 @@ impl Dispatcher {
                 task.summary = "用例收集为空（0 条待执行用例）".to_string();
                 task.completed_at = Some(now);
                 let tid = task.id.clone();
-                let _ = self.repo.update_task(task.clone()).await;
-                let _ = self.tokens.revoke_task(&tid, "queue_empty").await;
-                self.collector_allocs.write().unwrap().remove(&tid);
-                self.notify_terminal(task).await;
+                if self.repo.update_task(task.clone()).await.is_ok() {
+                    let _ = self.tokens.revoke_task(&tid, "queue_empty").await;
+                    self.collector_allocs.write().unwrap().remove(&tid);
+                    self.notify_terminal(task).await;
+                }
                 continue;
             }
 
@@ -509,13 +618,16 @@ impl Dispatcher {
                                     "共 {total} 条用例已执行完毕（通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}），正在向 Allure 报告服务器生成报告..."
                                 );
                                 let tid = task.id.clone();
-                                let _ = self.repo.update_task(task).await;
-                                info!(
-                                    task_id = %tid,
-                                    allure_server_url = %url,
-                                    "全部用例已终态，启动平台内置 Allure 报告服务器聚合推送"
-                                );
-                                self.spawn_allure_server_aggregation(tid, url, version);
+                                if self.repo.update_task(task).await.is_ok() {
+                                    info!(
+                                        task_id = %tid,
+                                        allure_server_url = %url,
+                                        "全部用例已终态，启动平台内置 Allure 报告服务器聚合推送"
+                                    );
+                                    self.spawn_allure_server_aggregation(tid, url, version);
+                                } else {
+                                    self.server_aggregating.write().unwrap().remove(&tid);
+                                }
                             }
                             continue;
                         }
@@ -535,11 +647,12 @@ impl Dispatcher {
                                 "共 {total} 条用例已执行完毕（通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}），正在聚合分片报告..."
                             );
                             let tid = task.id.clone();
-                            let _ = self.repo.update_task(task).await;
-                            info!(
-                                task_id = %tid,
-                                "全部用例已终态且配置了 aggregate 命令，转入后置聚合阶段"
-                            );
+                            if self.repo.update_task(task).await.is_ok() {
+                                info!(
+                                    task_id = %tid,
+                                    "全部用例已终态且配置了 aggregate 命令，转入后置聚合阶段"
+                                );
+                            }
                             continue;
                         }
                     }
@@ -575,37 +688,42 @@ impl Dispatcher {
             task.completed_at = Some(now);
             let tid = task.id.clone();
             let result_label = task.result.clone();
-            let _ = self.repo.update_task(task.clone()).await;
-            let _ = self.tokens.revoke_task(&tid, "task_completed").await;
-            self.collector_allocs.write().unwrap().remove(&tid);
-            self.notify_terminal(task).await;
-            info!(
-                task_id = %tid,
-                result = %result_label,
-                "平台原生 xrun 任务全部用例终态，已自动收敛"
-            );
+            if self.repo.update_task(task.clone()).await.is_ok() {
+                let _ = self.tokens.revoke_task(&tid, "task_completed").await;
+                self.collector_allocs.write().unwrap().remove(&tid);
+                self.notify_terminal(task).await;
+                info!(
+                    task_id = %tid,
+                    result = %result_label,
+                    "平台原生 xrun 任务全部用例终态，已自动收敛"
+                );
+            }
         }
     }
 
-    async fn dispatch_pending_tasks(&self, prefetched_machines: Option<Vec<domain::Machine>>) {
+    async fn plan_and_reserve_dispatches(
+        &self,
+        prefetched_machines: Option<Vec<domain::Machine>>,
+    ) -> Vec<ReservedDispatch> {
+        let mut reserved = Vec::new();
         let Ok(tasks) = self.repo.list_active_tasks().await else {
-            return;
+            return reserved;
         };
         if tasks.is_empty() {
-            return;
+            return reserved;
         }
         let machines = match prefetched_machines {
             Some(m) => m,
             None => match self.repo.list_machines().await {
                 Ok(m) => m,
-                Err(_) => return,
+                Err(_) => return reserved,
             },
         };
         if machines.is_empty() {
-            return;
+            return reserved;
         }
         let Ok(active_allocs) = self.repo.list_active_allocations().await else {
-            return;
+            return reserved;
         };
 
         let mut busy_machines: HashSet<String> = HashSet::with_capacity(active_allocs.len());
@@ -614,6 +732,10 @@ impl Dispatcher {
             busy_machines.insert(a.machine_code.clone());
             *active_count_by_task.entry(a.task_id.clone()).or_insert(0) += 1;
         }
+        // 跳过处于派发不可达指数退避冷却期的机器，避免每 500ms 重复尝试并制造海量无效分配记录
+        let backed_off = self.snapshot_backed_off_machines();
+        busy_machines.extend(backed_off.iter().cloned());
+
         // 正在执行「模板机预命令」或克隆中的源模板机暂不参与常规任务派发，避免刚拉起即被抢占
         if let Ok(active_clones) = self.repo.list_active_hci_clone_operations().await {
             let preparing_sources: HashSet<(&str, &str)> = active_clones
@@ -711,6 +833,7 @@ impl Dispatcher {
                         allocated_at: Utc::now(),
                         ..Default::default()
                     };
+                    // 数据库层原子校验任务未终态并独占机器活跃租约，防止已取消任务被重新拉起
                     if self.repo.create_allocation(alloc.clone()).await.is_err() {
                         continue;
                     }
@@ -721,6 +844,7 @@ impl Dispatcher {
                         .await
                     else {
                         alloc.status = "cancelled".to_string();
+                        alloc.released_at = Some(Utc::now());
                         let _ = self.repo.update_allocation(alloc).await;
                         continue;
                     };
@@ -737,40 +861,19 @@ impl Dispatcher {
                         &self.open_api_base_url,
                         &raw_token,
                     );
-                    if let Err(err) = self.post_execution_to_agent(&agent_url, &bridge_req).await {
-                        warn!(
-                            task_id = %task.id,
-                            machine = %m.machine_code,
-                            error = %err,
-                            "派发 aggregator 到 PZAgent 失败，待重试"
-                        );
-                        alloc.status = "cancelled".to_string();
-                        alloc.failure_reason = err;
-                        let _ = self.repo.update_allocation(alloc).await;
-                        let _ = self
-                            .tokens
-                            .revoke_allocation(&alloc_id, "dispatch_failed")
-                            .await;
-                        continue;
-                    }
                     busy_machines.insert(m.machine_code.clone());
                     *active_count_by_task.entry(task.id.clone()).or_insert(0) += 1;
-                    let mut updated_m = self
-                        .repo
-                        .get_machine(&m.machine_code)
-                        .await
-                        .unwrap_or_else(|_| m.clone());
-                    updated_m.execution_status = "preparing".to_string();
-                    updated_m.current_execution_id = alloc_id.clone();
-                    updated_m.current_task_id = task.id.clone();
-                    updated_m.hci_idle_since = None;
-                    let _ = self.repo.upsert_machine(updated_m).await;
-                    info!(
-                        task_id = %task.id,
-                        allocation_id = %alloc_id,
-                        machine = %m.machine_code,
-                        "已向 PZAgent 派发后置聚合阶段 (aggregator)"
-                    );
+                    reserved.push(ReservedDispatch {
+                        task: task.clone(),
+                        alloc,
+                        agent_url,
+                        machine_code: m.machine_code.clone(),
+                        role: "aggregator".to_string(),
+                        dispatch_mode: "oneshot".to_string(),
+                        has_collect: false,
+                        assign_collector: false,
+                        bridge_req,
+                    });
                     break;
                 }
                 // 所有可用候选执行机都无法解析 aggregate 命令时，不卡死在 aggregating，直接按用例结果收敛
@@ -794,10 +897,11 @@ impl Dispatcher {
                         "共 {total} 条用例：通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}；报告合并失败（不影响任务结果）：{last_resolve_err}"
                     );
                     let tid = task.id.clone();
-                    let _ = self.repo.update_task(task.clone()).await;
-                    let _ = self.tokens.revoke_task(&tid, "task_completed").await;
-                    self.collector_allocs.write().unwrap().remove(&tid);
-                    self.notify_terminal(task).await;
+                    if self.repo.update_task(task.clone()).await.is_ok() {
+                        let _ = self.tokens.revoke_task(&tid, "task_completed").await;
+                        self.collector_allocs.write().unwrap().remove(&tid);
+                        self.notify_terminal(task).await;
+                    }
                 }
                 continue;
             }
@@ -826,7 +930,9 @@ impl Dispatcher {
                 .list_allocations_by_task(&task.id)
                 .await
                 .unwrap_or_default();
-            let mut has_ever_allocated = !all_task_allocs.is_empty();
+            let mut has_ever_allocated = all_task_allocs
+                .iter()
+                .any(|a| !(a.status == "cancelled" && a.joined_at.is_none()));
 
             // 记录当前任务已失败的 worker 机器（禁止同任务无限重派同一坏机），以及仍在活跃的租约/收集者
             let mut failed_worker_machines: HashSet<String> = HashSet::new();
@@ -925,7 +1031,13 @@ impl Dispatcher {
                     allocated_at: Utc::now(),
                     ..Default::default()
                 };
+                // 原子校验任务未终态并占用活跃机器租约：若任务刚被取消则直接中止该任务后续派发
                 if self.repo.create_allocation(alloc.clone()).await.is_err() {
+                    if let Ok(fresh) = self.repo.get_task(&task.id).await {
+                        if domain::is_terminal_task_status(&fresh.status) {
+                            break;
+                        }
+                    }
                     continue;
                 }
 
@@ -936,6 +1048,7 @@ impl Dispatcher {
                     .await
                 else {
                     alloc.status = "cancelled".to_string();
+                    alloc.released_at = Some(Utc::now());
                     let _ = self.repo.update_allocation(alloc).await;
                     continue;
                 };
@@ -961,23 +1074,6 @@ impl Dispatcher {
                     &raw_token,
                 );
 
-                if let Err(err) = self.post_execution_to_agent(&agent_url, &bridge_req).await {
-                    warn!(
-                        task_id = %task.id,
-                        machine = %m.machine_code,
-                        error = %err,
-                        "派发执行到 PZAgent 失败，回收租约待重试"
-                    );
-                    alloc.status = "cancelled".to_string();
-                    alloc.failure_reason = err;
-                    let _ = self.repo.update_allocation(alloc).await;
-                    let _ = self
-                        .tokens
-                        .revoke_allocation(&alloc_id, "dispatch_failed")
-                        .await;
-                    continue;
-                }
-
                 busy_machines.insert(m.machine_code.clone());
                 active_task_machines.insert(m.machine_code.clone());
                 *active_count_by_task.entry(task.id.clone()).or_insert(0) += 1;
@@ -989,31 +1085,17 @@ impl Dispatcher {
                         .insert(task.id.clone(), alloc_id.clone());
                     has_active_collector = true;
                 }
-
-                let mut updated_m = self
-                    .repo
-                    .get_machine(&m.machine_code)
-                    .await
-                    .unwrap_or_else(|_| m.clone());
-                updated_m.execution_status = "preparing".to_string();
-                updated_m.current_execution_id = alloc_id.clone();
-                updated_m.current_task_id = task.id.clone();
-                updated_m.hci_idle_since = None;
-                let _ = self.repo.upsert_machine(updated_m).await;
-
-                if task.status == "queued" {
-                    task.status = "preparing".to_string();
-                    let _ = self.repo.update_task(task.clone()).await;
-                }
-                info!(
-                    task_id = %task.id,
-                    allocation_id = %alloc_id,
-                    machine = %m.machine_code,
-                    role = role,
-                    dispatch_mode = dispatch_mode,
-                    has_collect = !collect_cmd.is_empty(),
-                    "已向 PZAgent 派发执行指令"
-                );
+                reserved.push(ReservedDispatch {
+                    task: task.clone(),
+                    alloc,
+                    agent_url,
+                    machine_code: m.machine_code.clone(),
+                    role: role.to_string(),
+                    dispatch_mode: dispatch_mode.to_string(),
+                    has_collect: !collect_cmd.is_empty(),
+                    assign_collector,
+                    bridge_req,
+                });
             }
 
             // 失败熔断：若已有 worker 失败且不再存在任何未失败的潜在可用候选机，
@@ -1055,19 +1137,20 @@ impl Dispatcher {
                     task.error_message = reason.clone();
                     task.completed_at = Some(now);
                     let tid = task.id.clone();
-                    let _ = self.repo.update_task(task.clone()).await;
-                    let _ = self.tokens.revoke_task(&tid, "all_workers_failed").await;
-                    self.collector_allocs.write().unwrap().remove(&tid);
-                    if collector_deadlocked && active_cnt > 0 {
-                        self.cancel_task_agents(&tid, &reason).await;
+                    if self.repo.update_task(task.clone()).await.is_ok() {
+                        let _ = self.tokens.revoke_task(&tid, "all_workers_failed").await;
+                        self.collector_allocs.write().unwrap().remove(&tid);
+                        if collector_deadlocked && active_cnt > 0 {
+                            self.cancel_task_agents(&tid, &reason).await;
+                        }
+                        self.notify_terminal(task).await;
+                        warn!(
+                            task_id = %tid,
+                            failed_machines = failed_worker_machines.len(),
+                            reason = %reason,
+                            "所有候选执行机均已失败，已熔断收敛任务为 error"
+                        );
                     }
-                    self.notify_terminal(task).await;
-                    warn!(
-                        task_id = %tid,
-                        failed_machines = failed_worker_machines.len(),
-                        reason = %reason,
-                        "所有候选执行机均已失败，已熔断收敛任务为 error"
-                    );
                     continue;
                 }
             }
@@ -1075,6 +1158,159 @@ impl Dispatcher {
             if *active_count_by_task.get(&task.id).unwrap_or(&0) < desired {
                 self.notify_hci();
             }
+        }
+        reserved
+    }
+
+    /// 锁外并发向 PZAgent 下发已预留的派发指令，杜绝单台不可达机器串行阻塞全局调度锁。
+    async fn execute_reserved_dispatches(&self, reserved: Vec<ReservedDispatch>) {
+        if reserved.is_empty() {
+            return;
+        }
+        stream::iter(reserved)
+            .for_each_concurrent(DISPATCH_MAX_CONCURRENT_HTTP, |item| async move {
+                self.execute_single_reserved_dispatch(item).await;
+            })
+            .await;
+    }
+
+    async fn execute_single_reserved_dispatch(&self, mut item: ReservedDispatch) {
+        // 下发 HTTP 前二次校验任务是否刚被取消，避免对已取消任务发起真实执行
+        if let Ok(fresh) = self.repo.get_task(&item.task.id).await {
+            if domain::is_terminal_task_status(&fresh.status) {
+                self.abort_reserved_dispatch(item, "派发前任务已进入终态", false)
+                    .await;
+                return;
+            }
+        }
+
+        if let Err(err) = self
+            .post_execution_to_agent(&item.agent_url, &item.bridge_req)
+            .await
+        {
+            let (failures, delay) = self.record_dispatch_failure(&item.machine_code, &err);
+            warn!(
+                task_id = %item.task.id,
+                machine = %item.machine_code,
+                role = %item.role,
+                consecutive_failures = failures,
+                backoff_secs = delay.as_secs(),
+                error = %err,
+                "派发执行到 PZAgent 失败，已回收租约并进入指数退避冷却"
+            );
+            self.abort_reserved_dispatch(item, &err, false).await;
+            return;
+        }
+
+        self.clear_machine_backoff(&item.machine_code);
+
+        // 下发成功后再次核对任务终态：若在 HTTP 往返窗口内用户取消了任务，立即通知 PZAgent 强杀并回收租约，绝不回退任务终态
+        let fresh_task = match self.repo.get_task(&item.task.id).await {
+            Ok(t) => t,
+            Err(_) => {
+                self.abort_reserved_dispatch(item, "派发期间任务已被删除", true)
+                    .await;
+                return;
+            }
+        };
+        if domain::is_terminal_task_status(&fresh_task.status) {
+            warn!(
+                task_id = %item.task.id,
+                allocation_id = %item.alloc.id,
+                machine = %item.machine_code,
+                status = %fresh_task.status,
+                "派发 HTTP 往返期间任务已进入终态，立即取消远端执行并回收租约"
+            );
+            self.abort_reserved_dispatch(item, "派发期间任务已终止", true)
+                .await;
+            return;
+        }
+
+        let _ = self
+            .repo
+            .update_machine_execution_state(
+                &item.machine_code,
+                MachineExecutionPatch {
+                    execution_status: Some("preparing".to_string()),
+                    current_execution_id: Some(item.alloc.id.clone()),
+                    current_task_id: Some(item.task.id.clone()),
+                    hci_idle_since: Some(None),
+                    preserve_deleting: true,
+                    preserve_maintenance: true,
+                    preserve_ai_diag: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        if item.role != "aggregator" && fresh_task.status == "queued" {
+            let mut next_task = fresh_task;
+            next_task.status = "preparing".to_string();
+            if self.repo.update_task(next_task).await.is_err() {
+                if let Ok(rechecked) = self.repo.get_task(&item.task.id).await {
+                    if domain::is_terminal_task_status(&rechecked.status) {
+                        self.abort_reserved_dispatch(item, "派发后任务已进入终态", true)
+                            .await;
+                        return;
+                    }
+                }
+            }
+        }
+
+        info!(
+            task_id = %item.task.id,
+            allocation_id = %item.alloc.id,
+            machine = %item.machine_code,
+            role = %item.role,
+            dispatch_mode = %item.dispatch_mode,
+            has_collect = item.has_collect,
+            "已向 PZAgent 派发执行指令"
+        );
+        let _ = &mut item;
+    }
+
+    async fn abort_reserved_dispatch(
+        &self,
+        mut item: ReservedDispatch,
+        reason: &str,
+        cancel_remote_agent: bool,
+    ) {
+        if item.assign_collector {
+            let mut map = self.collector_allocs.write().unwrap();
+            if map
+                .get(&item.task.id)
+                .is_some_and(|id| id == &item.alloc.id)
+            {
+                map.remove(&item.task.id);
+            }
+        }
+        let alloc_id = item.alloc.id.clone();
+        let task_id = item.task.id.clone();
+        item.alloc.status = "cancelled".to_string();
+        item.alloc.failure_reason = reason.to_string();
+        item.alloc.released_at = Some(Utc::now());
+        let _ = self.repo.update_allocation(item.alloc).await;
+        let _ = self
+            .tokens
+            .revoke_allocation(&alloc_id, "dispatch_aborted")
+            .await;
+        let _ = self
+            .repo
+            .release_allocation_batches(&task_id, &alloc_id)
+            .await;
+
+        if cancel_remote_agent && !item.agent_url.trim().is_empty() {
+            let url = format!(
+                "{}/api/v1/agent/executions/{}/cancel",
+                item.agent_url.trim_end_matches('/'),
+                alloc_id
+            );
+            let _ = self
+                .http_client
+                .post(&url)
+                .json(&json!({ "reason": reason }))
+                .send()
+                .await;
         }
     }
 
@@ -1110,7 +1346,12 @@ impl Dispatcher {
         )
     }
 
-    fn spawn_allure_server_aggregation(&self, task_id: String, server_url: String, version: String) {
+    fn spawn_allure_server_aggregation(
+        &self,
+        task_id: String,
+        server_url: String,
+        version: String,
+    ) {
         let repo = Arc::clone(&self.repo);
         let tokens = Arc::clone(&self.tokens);
         let notifier = self.notifier.read().unwrap().clone();
@@ -1213,23 +1454,29 @@ impl Dispatcher {
                         error = %err,
                         "Allure 报告服务器聚合失败（不影响任务状态与结果）"
                     );
-                    task.summary = format!(
-                        "{base_summary}；报告合并失败（不影响任务结果）：{err}"
-                    );
+                    task.summary = format!("{base_summary}；报告合并失败（不影响任务结果）：{err}");
                 }
             }
 
-            let _ = repo.update_task(task.clone()).await;
-            let _ = tokens.revoke_task(&task_id, "task_completed").await;
-            collector_allocs.write().unwrap().remove(&task_id);
-            if let Some(n) = notifier {
-                n.notify_task_terminal(task).await;
+            if repo.update_task(task.clone()).await.is_ok() {
+                let _ = tokens.revoke_task(&task_id, "task_completed").await;
+                collector_allocs.write().unwrap().remove(&task_id);
+                if let Some(n) = notifier {
+                    n.notify_task_terminal(task).await;
+                }
             }
         });
     }
 
-    async fn post_execution_to_agent(&self, agent_url: &str, payload: &Value) -> Result<(), String> {
-        let url = format!("{}/api/v1/agent/executions", agent_url.trim_end_matches('/'));
+    async fn post_execution_to_agent(
+        &self,
+        agent_url: &str,
+        payload: &Value,
+    ) -> Result<(), String> {
+        let url = format!(
+            "{}/api/v1/agent/executions",
+            agent_url.trim_end_matches('/')
+        );
         let resp = self
             .http_client
             .post(&url)
@@ -1312,8 +1559,12 @@ pub fn build_bridge_execution_payload(
     let mut teardown_env = clone_clean_string_map(&cmds.teardown_env);
 
     if stage != "aggregate" {
-        let rendered_setup =
-            render_command_template(&task.setup_script, &task.params, &task.retry_targets, &task.branch);
+        let rendered_setup = render_command_template(
+            &task.setup_script,
+            &task.params,
+            &task.retry_targets,
+            &task.branch,
+        );
         if !rendered_setup.is_empty() {
             setup_cmd = rendered_setup;
         }
@@ -1334,8 +1585,12 @@ pub fn build_bridge_execution_payload(
         if !sh.is_empty() {
             teardown_shell = sh.to_string();
         }
-        let rendered_setup_env =
-            render_env_map(&task.setup_env, &task.params, &task.retry_targets, &task.branch);
+        let rendered_setup_env = render_env_map(
+            &task.setup_env,
+            &task.params,
+            &task.retry_targets,
+            &task.branch,
+        );
         if !rendered_setup_env.is_empty() {
             setup_env = merge_string_maps(&setup_env, &rendered_setup_env);
         }
@@ -1445,7 +1700,11 @@ fn is_machine_eligible(
     {
         return false;
     }
-    if !proj.machine_codes.iter().any(|code| code == &m.machine_code) {
+    if !proj
+        .machine_codes
+        .iter()
+        .any(|code| code == &m.machine_code)
+    {
         return false;
     }
     if !task.target_os_types.is_empty()
@@ -1479,7 +1738,11 @@ fn is_machine_potential_candidate(
     if !pref.is_empty() && desired == 1 && !m.machine_code.eq_ignore_ascii_case(pref) {
         return false;
     }
-    if !proj.machine_codes.iter().any(|code| code == &m.machine_code) {
+    if !proj
+        .machine_codes
+        .iter()
+        .any(|code| code == &m.machine_code)
+    {
         return false;
     }
     if !task.target_os_types.is_empty()

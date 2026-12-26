@@ -6,9 +6,7 @@ use std::sync::Arc;
 use tower::ServiceExt;
 
 use testx::httpapi::{build_router, Dependencies};
-use testx::service::{
-    AgentReleaseService, AuthService, BridgeService, RBACService, TokenService,
-};
+use testx::service::{AgentReleaseService, AuthService, BridgeService, RBACService, TokenService};
 use testx::store::memory::MemoryStore;
 
 async fn read_json(resp: axum::response::Response) -> Value {
@@ -16,6 +14,7 @@ async fn read_json(resp: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_multipart_upload(
     boundary: &str,
     version: &str,

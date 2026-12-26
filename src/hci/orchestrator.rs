@@ -18,7 +18,7 @@ use crate::hci::{
     Provider, ReconcileClonePlanItem, ReconcileReclaimPlanItem, VMInfo,
 };
 use crate::serde_helpers::deserialize_null_default;
-use crate::store::{Store, StoreError};
+use crate::store::{MachineHciStatePatch, Store, StoreError};
 
 /// 解耦编排器与告警服务，便于单元测试注入与替换。
 #[async_trait]
@@ -274,55 +274,35 @@ impl Orchestrator {
         }
     }
 
-    /// 写回超融合侧变更前重读最新机器快照，保留 Agent 实时心跳与执行态字段，防止慢速 HCI 接口回写覆盖最新心跳。
+    /// 写回超融合侧变更采用行锁局部更新，绝不覆写 Agent 实时心跳、用户备注、控制台租期或 AI 排障租约。
     async fn upsert_machine_preserving_agent(
         &self,
-        mut target: domain::Machine,
+        target: domain::Machine,
         force_offline: bool,
     ) -> Result<domain::Machine> {
-        if let Ok(fresh) = self.repo.get_machine(&target.machine_code).await {
-            if fresh.last_heartbeat_at > target.last_heartbeat_at {
-                target.last_heartbeat_at = fresh.last_heartbeat_at;
-            }
-            if fresh.agent_sync_version > target.agent_sync_version {
-                target.agent_sync_version = fresh.agent_sync_version;
-            }
-            if !fresh.agent_instance_id.is_empty() {
-                target.agent_instance_id = fresh.agent_instance_id;
-            }
-            if !fresh.agent_version.is_empty() {
-                target.agent_version = fresh.agent_version;
-            }
-            if !fresh.advertise_host.is_empty() {
-                target.advertise_host = fresh.advertise_host;
-            }
-            if fresh.api_port > 0 {
-                target.api_port = fresh.api_port;
-            }
-            if !fresh.mac_addresses.is_empty() {
-                target.mac_address = fresh.mac_address;
-                target.mac_addresses = fresh.mac_addresses;
-            }
-            target.screen_available = fresh.screen_available;
-            target.screen_reason = fresh.screen_reason;
-            target.resources = fresh.resources;
-            target.resource_history = fresh.resource_history;
-            target.hci_clone_purpose = fresh.hci_clone_purpose;
-            target.hci_auto_destroy_at = fresh.hci_auto_destroy_at;
-            target.ai_diag_session_id = fresh.ai_diag_session_id;
-            target.ai_diag_acquired_at = fresh.ai_diag_acquired_at;
-            target.ai_diag_released_at = fresh.ai_diag_released_at;
-            target.ai_diag_idle_ttl_minutes = fresh.ai_diag_idle_ttl_minutes;
-            if !force_offline {
-                target.agent_status = fresh.agent_status;
-                target.execution_status = fresh.execution_status;
-                target.current_execution_id = fresh.current_execution_id;
-                target.current_task_id = fresh.current_task_id;
-            } else if fresh.execution_status == "deleting" {
-                target.execution_status = "deleting".into();
-            }
-        }
-        Ok(self.repo.upsert_machine(target).await?)
+        let power_policy = target.effective_hci_power_policy().to_string();
+        let patch = MachineHciStatePatch {
+            hci_cluster_id: Some(target.hci_cluster_id),
+            hci_vm_id: Some(target.hci_vm_id),
+            hci_vm_name: Some(target.hci_vm_name),
+            hci_power_policy: Some(power_policy),
+            hci_power_state: Some(target.hci_power_state),
+            hci_vcpu: Some(target.hci_vcpu),
+            hci_memory_mb: Some(target.hci_memory_mb),
+            hci_power_updated_at: Some(target.hci_power_updated_at),
+            hci_last_boot_at: Some(target.hci_last_boot_at),
+            hci_idle_since: Some(target.hci_idle_since),
+            hci_stopped_since: Some(target.hci_stopped_since),
+            hci_boot_failures: Some(target.hci_boot_failures),
+            hci_backoff_until: Some(target.hci_backoff_until),
+            hci_last_error: Some(target.hci_last_error),
+            force_offline,
+            ..Default::default()
+        };
+        Ok(self
+            .repo
+            .update_machine_hci_state(&target.machine_code, patch)
+            .await?)
     }
 
     pub async fn sync_cluster(
@@ -408,10 +388,8 @@ impl Orchestrator {
             .list_active_allocations()
             .await
             .unwrap_or_default();
-        let busy_codes: HashSet<String> = active_allocs
-            .into_iter()
-            .map(|a| a.machine_code)
-            .collect();
+        let busy_codes: HashSet<String> =
+            active_allocs.into_iter().map(|a| a.machine_code).collect();
         let active_power_ops = self
             .repo
             .list_active_hci_power_operations()
@@ -477,7 +455,8 @@ impl Orchestrator {
                             // 取消残留活跃电源操作
                             if let Some(mut act_op) = active_op_by_code.remove(&m.machine_code) {
                                 act_op.status = "cancelled".into();
-                                act_op.error_message = "超融合侧虚拟机已删除，自动取消电源操作".into();
+                                act_op.error_message =
+                                    "超融合侧虚拟机已删除，自动取消电源操作".into();
                                 act_op.completed_at = Some(now);
                                 let _ = self.repo.update_hci_power_operation(act_op).await;
                             }
@@ -858,7 +837,10 @@ impl Orchestrator {
                 Ok(prov) => prov.get_capacity().await.ok(),
                 Err(_) => None,
             };
-            (live.or_else(|| cluster.last_capacity_snapshot.clone()), HashSet::new())
+            (
+                live.or_else(|| cluster.last_capacity_snapshot.clone()),
+                HashSet::new(),
+            )
         };
         preview.capacity = cap_snap.clone();
 
@@ -964,7 +946,8 @@ impl Orchestrator {
         let mut phys_free_vcpu = 100_000;
         let mut phys_free_mem_mb = 100_000_000;
         if let Some(ref snap) = cap_snap {
-            phys_free_vcpu = (snap.available_vcpu - cluster.min_free_vcpu_reserve - booting_vcpu).max(0);
+            phys_free_vcpu =
+                (snap.available_vcpu - cluster.min_free_vcpu_reserve - booting_vcpu).max(0);
             phys_free_mem_mb =
                 (snap.available_memory_mb - cluster.min_free_memory_mb_reserve - booting_mem_mb)
                     .max(0);
@@ -990,9 +973,9 @@ impl Orchestrator {
         preview.booting_count = booting_count;
 
         if !cluster.auto_schedule_enabled {
-            preview.blocked_reasons.push(
-                "集群未开启自动弹性开关机编排（auto_schedule_enabled=false）".into(),
-            );
+            preview
+                .blocked_reasons
+                .push("集群未开启自动弹性开关机编排（auto_schedule_enabled=false）".into());
             return Ok(preview);
         }
 
@@ -1107,7 +1090,7 @@ impl Orchestrator {
                     {
                         continue;
                     }
-                    if m.hci_backoff_until.map_or(false, |u| u > now) {
+                    if m.hci_backoff_until.is_some_and(|u| u > now) {
                         continue;
                     }
                     let healed_tpl = if !heal_from_template {
@@ -1395,13 +1378,20 @@ impl Orchestrator {
         if pid.is_empty() {
             return Ok(false);
         }
-        let proj_map = self.repo.list_machine_project_map().await.unwrap_or_default();
-        let mut merged = proj_map.get(machine_code).cloned().unwrap_or_default();
-        if merged.iter().any(|p| p == pid) {
+        let proj_map = self
+            .repo
+            .list_machine_project_map()
+            .await
+            .unwrap_or_default();
+        if proj_map
+            .get(machine_code)
+            .is_some_and(|list| list.iter().any(|p| p == pid))
+        {
             return Ok(false);
         }
-        merged.push(pid.to_string());
-        self.repo.set_machine_projects(machine_code, &merged).await?;
+        self.repo
+            .add_machine_projects(machine_code, &[pid.to_string()])
+            .await?;
         Ok(true)
     }
 
@@ -1689,7 +1679,10 @@ impl Orchestrator {
         };
 
         let call_res = match action {
-            "power_on" => prov.power_on(&m.hci_vm_id, &op.id).await.map_err(|e| anyhow!("{e}")),
+            "power_on" => prov
+                .power_on(&m.hci_vm_id, &op.id)
+                .await
+                .map_err(|e| anyhow!("{e}")),
             "power_off" => prov
                 .shutdown(&m.hci_vm_id, &op.id, &op.reason)
                 .await
@@ -1790,9 +1783,7 @@ impl Orchestrator {
         m.hci_power_updated_at = Some(done_at);
         let force_offline = matches!(action, "power_off" | "force_power_off")
             && m.hci_power_state == domain::HCI_POWER_STOPPED;
-        let _ = self
-            .upsert_machine_preserving_agent(m, force_offline)
-            .await;
+        let _ = self.upsert_machine_preserving_agent(m, force_offline).await;
         let _ = self.repo.update_hci_power_operation(op.clone()).await;
         Ok(op)
     }
@@ -1846,7 +1837,7 @@ fn is_auto_shutdown_protected(
     if m.agent_status == "online" && m.execution_status != "idle" {
         return true;
     }
-    if m.hci_console_active_until.map_or(false, |u| u > now) {
+    if m.hci_console_active_until.is_some_and(|u| u > now) {
         return true;
     }
     if cluster.min_boot_hold_minutes > 0 {
@@ -1916,13 +1907,12 @@ fn find_authorized_template<'a>(
         return None;
     }
     if !task.target_os_types.is_empty() {
-        let effective_os = if !m.os_type.trim().is_empty()
-            && !m.os_type.trim().eq_ignore_ascii_case("unknown")
-        {
-            m.os_type.trim()
-        } else {
-            tpl.os_type.trim()
-        };
+        let effective_os =
+            if !m.os_type.trim().is_empty() && !m.os_type.trim().eq_ignore_ascii_case("unknown") {
+                m.os_type.trim()
+            } else {
+                tpl.os_type.trim()
+            };
         if !task
             .target_os_types
             .iter()
@@ -1940,7 +1930,9 @@ fn matches_task_machine_scope(
     task: &domain::Task,
 ) -> bool {
     let pref = task.preferred_machine_code.trim();
-    if !pref.is_empty() && task.parallelism.max(1) == 1 && !m.machine_code.eq_ignore_ascii_case(pref)
+    if !pref.is_empty()
+        && task.parallelism.max(1) == 1
+        && !m.machine_code.eq_ignore_ascii_case(pref)
     {
         return false;
     }

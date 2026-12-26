@@ -4,7 +4,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use utoipa::ToSchema;
 
-use crate::command::{or_str, parse_bool_string, value_to_string, JsonMap, SummaryItem, TargetInfo};
+use crate::command::{
+    or_str, parse_bool_string, value_to_string, JsonMap, SummaryItem, TargetInfo,
+};
 use crate::serde_helpers::is_false;
 
 pub const WIDGET_INPUT: &str = "input";
@@ -782,9 +784,7 @@ fn prepare_form_values(
         }
 
         let is_empty_with_def = prune_invalid
-            && val
-                .as_ref()
-                .is_some_and(|v| value_to_string(v).is_empty())
+            && val.as_ref().is_some_and(|v| value_to_string(v).is_empty())
             && it
                 .default
                 .as_ref()

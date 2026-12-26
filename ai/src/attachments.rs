@@ -263,7 +263,10 @@ impl AttachmentService {
             }
             let mut item = Map::new();
             item.insert("line".into(), json!(idx + 1));
-            item.insert("text".into(), json!(clip_str(line_str, GREP_MAX_MATCH_LINE_CHARS)));
+            item.insert(
+                "text".into(),
+                json!(clip_str(line_str, GREP_MAX_MATCH_LINE_CHARS)),
+            );
             if ctx_n > 0 {
                 let lo = idx.saturating_sub(ctx_n);
                 let before: Vec<Value> = (lo..idx)
@@ -313,14 +316,21 @@ impl AttachmentService {
         opts: &JsonQueryOptions,
     ) -> Result<Value, String> {
         let text = self.load_text(rec).await?;
-        let root: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("该附件不是合法 JSON（{e}），请改用 grep_attachment 按文本检索"))?;
+        let root: Value = serde_json::from_str(&text).map_err(|e| {
+            format!("该附件不是合法 JSON（{e}），请改用 grep_attachment 按文本检索")
+        })?;
 
         let raw_path = opts.path.as_deref().unwrap_or("").trim();
         let has_query_ops = !opts.filters.is_empty()
-            || opts.group_by.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || opts
+                .group_by
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
             || !opts.fields.is_empty()
-            || opts.sort_by.as_deref().is_some_and(|s| !s.trim().is_empty());
+            || opts
+                .sort_by
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
 
         let (resolved_path, target) = if raw_path.is_empty() || raw_path == "." || raw_path == "$" {
             if has_query_ops && root.is_object() {
@@ -347,7 +357,10 @@ impl AttachmentService {
                         continue;
                     }
                     if let Some(v) = get_dotted_value(&Value::Object(obj.clone()), key) {
-                        proj.insert(key.to_string(), clip_json_strings(v, JSON_ITEM_STRING_CLIP_CHARS));
+                        proj.insert(
+                            key.to_string(),
+                            clip_json_strings(v, JSON_ITEM_STRING_CLIP_CHARS),
+                        );
                     }
                 }
                 return Ok(json!({
@@ -428,7 +441,11 @@ impl AttachmentService {
                 let va = get_dotted_value(a, sort_field);
                 let vb = get_dotted_value(b, sort_field);
                 let ord = compare_opt_json_values(va, vb);
-                if opts.sort_desc { ord.reverse() } else { ord }
+                if opts.sort_desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
             });
         }
 
@@ -533,10 +550,7 @@ impl AttachmentService {
                     text
                 }
             }
-            Ok(resp) => format!(
-                "[外部文档解析器返回 HTTP {}]",
-                resp.status().as_u16()
-            ),
+            Ok(resp) => format!("[外部文档解析器返回 HTTP {}]", resp.status().as_u16()),
             Err(e) => format!("[调用外部文档解析器失败: {e}]"),
         }
     }
@@ -847,10 +861,13 @@ fn step_json_segment<'a>(cur: &'a Value, seg: &str, full_path: &str) -> Result<&
             let idx: usize = seg
                 .parse()
                 .map_err(|_| format!("路径 `{full_path}` 期望数组索引但得到 `{seg}`"))?;
-            arr.get(idx)
-                .ok_or_else(|| format!("路径 `{full_path}` 数组索引 `{idx}` 超出长度 {}", arr.len()))
+            arr.get(idx).ok_or_else(|| {
+                format!("路径 `{full_path}` 数组索引 `{idx}` 超出长度 {}", arr.len())
+            })
         }
-        _ => Err(format!("路径 `{full_path}` 在 `{seg}` 处无法继续下钻（非对象/数组）")),
+        _ => Err(format!(
+            "路径 `{full_path}` 在 `{seg}` 处无法继续下钻（非对象/数组）"
+        )),
     }
 }
 
@@ -987,8 +1004,12 @@ impl CompiledJsonFilter {
             }
             CompiledOp::Eq { target, ci } => field_val.is_some_and(|v| json_eq(v, target, *ci)),
             CompiledOp::Neq { target, ci } => !field_val.is_some_and(|v| json_eq(v, target, *ci)),
-            CompiledOp::Contains { needle, ci } => field_val.is_some_and(|v| json_contains(v, needle, *ci)),
-            CompiledOp::NotContains { needle, ci } => !field_val.is_some_and(|v| json_contains(v, needle, *ci)),
+            CompiledOp::Contains { needle, ci } => {
+                field_val.is_some_and(|v| json_contains(v, needle, *ci))
+            }
+            CompiledOp::NotContains { needle, ci } => {
+                !field_val.is_some_and(|v| json_contains(v, needle, *ci))
+            }
             CompiledOp::Regex(re) => field_val.is_some_and(|v| {
                 let s = json_scalar_label(v);
                 re.is_match(&s)
@@ -1169,7 +1190,11 @@ mod tests {
 
     #[test]
     fn glob_matches_filenames_and_nested_paths() {
-        assert!(glob_matches("tool_*.json", "tool_execution_cases.json", true));
+        assert!(glob_matches(
+            "tool_*.json",
+            "tool_execution_cases.json",
+            true
+        ));
         assert!(glob_matches("*.{log,txt}", "pytest.LOG", true));
         assert!(!glob_matches("*.log", "report.json", true));
         assert!(glob_matches("**/*.log", "a/b/run.log", true));
@@ -1187,7 +1212,13 @@ mod tests {
         let log_text = "line1 info ok\nline2 [ERROR] TimeoutError on m-001\nline3 stack detail\nline4 [WARN] retry\nline5 [ERROR] ConnectionRefused on m-002\n";
         let (gbk_bytes, _, _) = encoding_rs::GB18030.encode(log_text);
         let log_rec = svc
-            .save_upload("u1", "s1", "agent_run.log", "text/plain", gbk_bytes.as_ref())
+            .save_upload(
+                "u1",
+                "s1",
+                "agent_run.log",
+                "text/plain",
+                gbk_bytes.as_ref(),
+            )
             .await
             .unwrap();
 
@@ -1246,7 +1277,13 @@ mod tests {
         });
         let json_bytes = serde_json::to_vec_pretty(&payload).unwrap();
         let json_rec = svc
-            .save_upload("u1", "s1", "tool_cases.json", "application/json", &json_bytes)
+            .save_upload(
+                "u1",
+                "s1",
+                "tool_cases.json",
+                "application/json",
+                &json_bytes,
+            )
             .await
             .unwrap();
 
@@ -1309,7 +1346,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(grp["groups"][0], json!({ "value": "Timeout", "count": 2 }));
-        assert_eq!(grp["groups"][1], json!({ "value": "Assertion", "count": 1 }));
+        assert_eq!(
+            grp["groups"][1],
+            json!({ "value": "Assertion", "count": 1 })
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

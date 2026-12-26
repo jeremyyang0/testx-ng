@@ -599,9 +599,9 @@ async fn stream_task_logs(
         if let Ok(t) = bridge.get_task(&task_id).await {
             if domain::is_terminal_task_status(&t.status) {
                 let _ = tx
-                    .send(Ok(Event::default()
-                        .event("done")
-                        .data(json!({ "status": t.status, "last_id": last_id }).to_string())))
+                    .send(Ok(Event::default().event("done").data(
+                        json!({ "status": t.status, "last_id": last_id }).to_string(),
+                    )))
                     .await;
                 return;
             }
@@ -694,13 +694,18 @@ async fn stream_task_logs(
         }
     });
 
-    let sse = Sse::new(ReceiverStream::new(rx))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"));
+    let sse = Sse::new(ReceiverStream::new(rx)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    );
     let mut resp = sse.into_response();
     resp.headers_mut()
         .insert("x-accel-buffering", header::HeaderValue::from_static("no"));
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache"));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
     resp
 }
 

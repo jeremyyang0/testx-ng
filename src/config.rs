@@ -99,7 +99,10 @@ impl Config {
         if web_dist.is_empty() {
             let candidate = Path::new("web").join("dist").join("index.html");
             if candidate.is_file() {
-                web_dist = PathBuf::from("web").join("dist").to_string_lossy().into_owned();
+                web_dist = PathBuf::from("web")
+                    .join("dist")
+                    .to_string_lossy()
+                    .into_owned();
             }
         }
 
@@ -170,7 +173,9 @@ impl Config {
             .filter(|v| *v >= 2)
             .unwrap_or(10);
 
-        let ai_service_url = env_trimmed("TESTX_AI_URL").trim_end_matches('/').to_string();
+        let ai_service_url = env_trimmed("TESTX_AI_URL")
+            .trim_end_matches('/')
+            .to_string();
         let mut ai_internal_token = env_trimmed("TESTX_AI_INTERNAL_TOKEN");
         if ai_internal_token.is_empty() {
             use sha2::{Digest, Sha256};

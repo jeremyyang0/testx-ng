@@ -213,12 +213,13 @@ impl KnowledgeService {
             return;
         }
         match self.store.list_all_searchable_chunks().await {
-            Ok(chunks) if !chunks.is_empty() => {
-                match self.bm25.rebuild_all(&chunks) {
-                    Ok(n) => tracing::info!(indexed = n, "已从 PostgreSQL 自愈重建知识库 Tantivy BM25 索引"),
-                    Err(e) => tracing::warn!(error = %e, "自愈重建 Tantivy BM25 索引失败"),
-                }
-            }
+            Ok(chunks) if !chunks.is_empty() => match self.bm25.rebuild_all(&chunks) {
+                Ok(n) => tracing::info!(
+                    indexed = n,
+                    "已从 PostgreSQL 自愈重建知识库 Tantivy BM25 索引"
+                ),
+                Err(e) => tracing::warn!(error = %e, "自愈重建 Tantivy BM25 索引失败"),
+            },
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "查询可索引分块以自愈 Tantivy 失败"),
         }
@@ -235,7 +236,11 @@ impl KnowledgeService {
     }
 
     pub async fn save_settings(&self, input: UpdateSettingsInput) -> KbResult<KbPlatformSettings> {
-        let existing = self.store.get_settings().await.map_err(KbError::from_store)?;
+        let existing = self
+            .store
+            .get_settings()
+            .await
+            .map_err(KbError::from_store)?;
         let (ct, nonce) = if input.clear_ocr_parser_token {
             (String::new(), String::new())
         } else if let Some(tok) = input
@@ -262,7 +267,11 @@ impl KnowledgeService {
             summary_model_id: input.summary_model_id.trim().to_string(),
             chat_model_id: input.chat_model_id.trim().to_string(),
             default_config: def_cfg,
-            ocr_parser_url: input.ocr_parser_url.trim().trim_end_matches('/').to_string(),
+            ocr_parser_url: input
+                .ocr_parser_url
+                .trim()
+                .trim_end_matches('/')
+                .to_string(),
             has_ocr_parser_token: !ct.is_empty(),
             ocr_parser_token_ciphertext: ct,
             ocr_parser_token_nonce: nonce,
@@ -280,7 +289,11 @@ impl KnowledgeService {
         url_override: Option<&str>,
         token_override: Option<&str>,
     ) -> KbResult<(u16, String)> {
-        let settings = self.store.get_settings().await.map_err(KbError::from_store)?;
+        let settings = self
+            .store
+            .get_settings()
+            .await
+            .map_err(KbError::from_store)?;
         let url = url_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -392,7 +405,11 @@ impl KnowledgeService {
         kb_id: &str,
         min_role: KbRole,
     ) -> KbResult<(KbBaseRecord, KbRole)> {
-        let base = self.store.get_base(kb_id).await.map_err(KbError::from_store)?;
+        let base = self
+            .store
+            .get_base(kb_id)
+            .await
+            .map_err(KbError::from_store)?;
         let role = self
             .effective_kb_role(id, &base)
             .await?
@@ -406,7 +423,11 @@ impl KnowledgeService {
     // ---------------- Spaces CRUD ----------------
 
     pub async fn list_spaces(&self, id: &RequestIdentity) -> KbResult<Vec<KbSpaceView>> {
-        let all_spaces = self.store.list_spaces().await.map_err(KbError::from_store)?;
+        let all_spaces = self
+            .store
+            .list_spaces()
+            .await
+            .map_err(KbError::from_store)?;
         let all_bases = self.store.list_bases().await.map_err(KbError::from_store)?;
         let doc_counts = self
             .store
@@ -436,8 +457,10 @@ impl KnowledgeService {
 
         let mut out = Vec::new();
         for space in all_spaces {
-            let space_bases: Vec<&KbBaseRecord> =
-                all_bases.iter().filter(|b| b.space_id == space.id).collect();
+            let space_bases: Vec<&KbBaseRecord> = all_bases
+                .iter()
+                .filter(|b| b.space_id == space.id)
+                .collect();
             let eff_role = if id.is_superuser {
                 Some(KbRole::Admin)
             } else {
@@ -454,15 +477,15 @@ impl KnowledgeService {
             let Some(role) = eff_role else {
                 continue;
             };
-            let visible_bases: Vec<&KbBaseRecord> = if id.is_superuser || s_roles.contains_key(&space.id)
-            {
-                space_bases
-            } else {
-                space_bases
-                    .into_iter()
-                    .filter(|b| b_roles.contains_key(&b.id))
-                    .collect()
-            };
+            let visible_bases: Vec<&KbBaseRecord> =
+                if id.is_superuser || s_roles.contains_key(&space.id) {
+                    space_bases
+                } else {
+                    space_bases
+                        .into_iter()
+                        .filter(|b| b_roles.contains_key(&b.id))
+                        .collect()
+                };
             let doc_cnt: i64 = visible_bases
                 .iter()
                 .map(|b| doc_counts.get(&b.id).map(|(d, _)| *d).unwrap_or(0))
@@ -485,7 +508,9 @@ impl KnowledgeService {
     ) -> KbResult<KbSpaceView> {
         let name = input.name.trim();
         if name.is_empty() || name.chars().count() > 150 {
-            return Err(KbError::BadRequest("知识空间名称不能为空且不超过 150 字".to_string()));
+            return Err(KbError::BadRequest(
+                "知识空间名称不能为空且不超过 150 字".to_string(),
+            ));
         }
         let now = Utc::now();
         let rec = KbSpaceRecord {
@@ -537,7 +562,9 @@ impl KnowledgeService {
         if let Some(name) = input.name {
             let trimmed = name.trim();
             if trimmed.is_empty() || trimmed.chars().count() > 150 {
-                return Err(KbError::BadRequest("知识空间名称不能为空且不超过 150 字".to_string()));
+                return Err(KbError::BadRequest(
+                    "知识空间名称不能为空且不超过 150 字".to_string(),
+                ));
             }
             space.name = trimmed.to_string();
         }
@@ -581,7 +608,8 @@ impl KnowledgeService {
         id: &RequestIdentity,
         space_id: &str,
     ) -> KbResult<Vec<KbMemberRecord>> {
-        self.require_space_role(id, space_id, KbRole::Viewer).await?;
+        self.require_space_role(id, space_id, KbRole::Viewer)
+            .await?;
         self.store
             .list_space_members(space_id)
             .await
@@ -609,11 +637,13 @@ impl KnowledgeService {
         id: &RequestIdentity,
         space_id: Option<&str>,
     ) -> KbResult<Vec<KbBaseView>> {
-        let spaces = self.store.list_spaces().await.map_err(KbError::from_store)?;
-        let space_names: HashMap<String, String> = spaces
-            .into_iter()
-            .map(|s| (s.id, s.name))
-            .collect();
+        let spaces = self
+            .store
+            .list_spaces()
+            .await
+            .map_err(KbError::from_store)?;
+        let space_names: HashMap<String, String> =
+            spaces.into_iter().map(|s| (s.id, s.name)).collect();
         let all_bases = if let Some(sid) = space_id.map(str::trim).filter(|s| !s.is_empty()) {
             self.store
                 .list_bases_by_space(sid)
@@ -662,10 +692,7 @@ impl KnowledgeService {
             };
             let (doc_count, chunk_count) = doc_counts.get(&base.id).copied().unwrap_or((0, 0));
             let member_count = member_counts.get(&base.id).copied().unwrap_or(0);
-            let space_name = space_names
-                .get(&base.space_id)
-                .cloned()
-                .unwrap_or_default();
+            let space_name = space_names.get(&base.space_id).cloned().unwrap_or_default();
             out.push(KbBaseView {
                 base,
                 space_name,
@@ -749,9 +776,15 @@ impl KnowledgeService {
             .await?;
         let name = input.name.trim();
         if name.is_empty() || name.chars().count() > 150 {
-            return Err(KbError::BadRequest("知识库名称不能为空且不超过 150 字".to_string()));
+            return Err(KbError::BadRequest(
+                "知识库名称不能为空且不超过 150 字".to_string(),
+            ));
         }
-        let settings = self.store.get_settings().await.map_err(KbError::from_store)?;
+        let settings = self
+            .store
+            .get_settings()
+            .await
+            .map_err(KbError::from_store)?;
         let mut cfg = input
             .config
             .unwrap_or_else(|| KbBaseConfig::from_platform_default(&settings.default_config));
@@ -812,7 +845,9 @@ impl KnowledgeService {
         if let Some(name) = input.name {
             let t = name.trim();
             if t.is_empty() || t.chars().count() > 150 {
-                return Err(KbError::BadRequest("知识库名称不能为空且不超过 150 字".to_string()));
+                return Err(KbError::BadRequest(
+                    "知识库名称不能为空且不超过 150 字".to_string(),
+                ));
             }
             base.name = t.to_string();
         }
@@ -1035,7 +1070,13 @@ impl KnowledgeService {
         id: &RequestIdentity,
         doc_id: &str,
         include_markdown: bool,
-    ) -> KbResult<(KbDocumentRecord, usize, Vec<KbDocumentAsset>, KbBaseRecord, KbRole)> {
+    ) -> KbResult<(
+        KbDocumentRecord,
+        usize,
+        Vec<KbDocumentAsset>,
+        KbBaseRecord,
+        KbRole,
+    )> {
         let (doc, md_len) = if include_markdown {
             let d = self
                 .store
@@ -1062,6 +1103,7 @@ impl KnowledgeService {
     }
 
     /// 上传文档至知识库（支持文件夹相对路径、SHA-256 去重与异步解析入库）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn upload_document(
         self: &Arc<Self>,
         id: &RequestIdentity,
@@ -1081,10 +1123,8 @@ impl KnowledgeService {
         }
 
         let file_name = sanitize_file_name(raw_file_name);
-        let relative_path = sanitize_relative_path(
-            raw_relative_path.unwrap_or(&file_name),
-            &file_name,
-        );
+        let relative_path =
+            sanitize_relative_path(raw_relative_path.unwrap_or(&file_name), &file_name);
         let file_ext = Path::new(&file_name)
             .extension()
             .and_then(|e| e.to_str())
@@ -1396,7 +1436,7 @@ impl KnowledgeService {
                     .embed_texts(&base.embedding_model_id, &texts, attr)
                     .await?;
                 detected_dim = dim as i32;
-                for (slot, vec) in searchable_indices.into_iter().zip(vectors.into_iter()) {
+                for (slot, vec) in searchable_indices.into_iter().zip(vectors) {
                     chunks[slot].embedding_dim = vec.len() as i32;
                     chunks[slot].embedding = Some(vec);
                 }
@@ -1529,7 +1569,9 @@ impl KnowledgeService {
             .map_err(KbError::from_store)?;
         self.require_kb_role(id, &doc.kb_id, KbRole::Admin).await?;
         if doc.storage_path.is_empty() || !Path::new(&doc.storage_path).exists() {
-            return Err(KbError::BadRequest("原始文件已不存在，无法重新解析，请重新上传".to_string()));
+            return Err(KbError::BadRequest(
+                "原始文件已不存在，无法重新解析，请重新上传".to_string(),
+            ));
         }
         self.cancel_job(doc_id);
         self.store
@@ -1566,7 +1608,9 @@ impl KnowledgeService {
         doc_ids: &[String],
         target_kb_id: &str,
     ) -> KbResult<(usize, bool)> {
-        let (target_base, _) = self.require_kb_role(id, target_kb_id, KbRole::Admin).await?;
+        let (target_base, _) = self
+            .require_kb_role(id, target_kb_id, KbRole::Admin)
+            .await?;
         let mut valid_ids: Vec<String> = Vec::new();
         let mut needs_reindex = false;
         for doc_id in doc_ids {
@@ -1699,7 +1743,11 @@ impl KnowledgeService {
                     .map(|(b, _)| b)
                     .unwrap_or(text.len());
                 let lead_str = &text[..lead_byte];
-                if let Some(pos) = lead_str.rfind("\n\n").map(|p| p + 2).or_else(|| lead_str.rfind('\n').map(|p| p + 1)) {
+                if let Some(pos) = lead_str
+                    .rfind("\n\n")
+                    .map(|p| p + 2)
+                    .or_else(|| lead_str.rfind('\n').map(|p| p + 1))
+                {
                     let drop_chars = text[..pos].chars().count();
                     actual_offset += drop_chars;
                     text = text[pos..].to_string();
@@ -1841,7 +1889,8 @@ impl KnowledgeService {
             .get_document_meta(doc_id)
             .await
             .map_err(KbError::from_store)?;
-        self.require_kb_role(id, &doc_meta.kb_id, KbRole::Viewer).await?;
+        self.require_kb_role(id, &doc_meta.kb_id, KbRole::Viewer)
+            .await?;
 
         // 1. 若提供了 chunk_index，优先直接从分块表 O(1) 获取 char_start（无需扫描数 MB 正文）
         if let Some(cidx) = chunk_index.filter(|&n| n > 0) {
@@ -2054,7 +2103,11 @@ impl KnowledgeService {
             };
             let (vecs, dim, _) = self
                 .gateway
-                .embed_texts(&base.embedding_model_id, &[new_search_text.clone()], attr)
+                .embed_texts(
+                    &base.embedding_model_id,
+                    std::slice::from_ref(&new_search_text),
+                    attr,
+                )
                 .await
                 .map_err(|e| KbError::Internal(format!("重算分块向量失败: {e}")))?;
             if let Some(v) = vecs.into_iter().next() {
@@ -2165,7 +2218,11 @@ impl KnowledgeService {
             return Err(KbError::BadRequest("检索词不能为空".to_string()));
         }
 
-        let settings = self.store.get_settings().await.map_err(KbError::from_store)?;
+        let settings = self
+            .store
+            .get_settings()
+            .await
+            .map_err(KbError::from_store)?;
         let visible_bases = self.list_bases(id, None).await?;
         if visible_bases.is_empty() {
             return Ok(KbSearchResponse {
@@ -2298,7 +2355,9 @@ impl KnowledgeService {
             }
 
             if by_emb_model.is_empty() {
-                degraded_reason = "目标知识库尚未绑定嵌入模型或未生成向量，已自动降级为关键词（BM25）检索".to_string();
+                degraded_reason =
+                    "目标知识库尚未绑定嵌入模型或未生成向量，已自动降级为关键词（BM25）检索"
+                        .to_string();
             } else {
                 let mut all_vec_hits: Vec<(KbChunkRecord, f64)> = Vec::new();
                 for (emb_model, group_kbs) in by_emb_model {
@@ -2334,13 +2393,13 @@ impl KnowledgeService {
                         }
                         Err(e) => {
                             tracing::warn!(model = %emb_model, error = %e, "查询向量化失败，降级 BM25");
-                            degraded_reason = format!("语义向量化失败（{e}），已自动降级为 BM25 检索");
+                            degraded_reason =
+                                format!("语义向量化失败（{e}），已自动降级为 BM25 检索");
                         }
                     }
                 }
-                all_vec_hits.sort_by(|a, b| {
-                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                });
+                all_vec_hits
+                    .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
                 for (rank, (chunk, score)) in all_vec_hits.into_iter().enumerate() {
                     semantic_ranks.insert(chunk.id.clone(), (rank + 1, score));
                     chunk_cache.insert(chunk.id.clone(), chunk);
@@ -2599,7 +2658,11 @@ fn normalize_members(inputs: Vec<KbMemberInput>) -> Vec<KbMemberRecord> {
             });
     }
     let mut list: Vec<KbMemberRecord> = dedup.into_values().collect();
-    list.sort_by(|a, b| b.role.cmp(&a.role).then_with(|| a.username.cmp(&b.username)));
+    list.sort_by(|a, b| {
+        b.role
+            .cmp(&a.role)
+            .then_with(|| a.username.cmp(&b.username))
+    });
     list
 }
 
@@ -2656,7 +2719,7 @@ fn find_markdown_anchor_offset(markdown: &str, anchor: &str) -> Option<usize> {
         }
         if !in_fence && trimmed.starts_with('#') {
             let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-            if hashes >= 1 && hashes <= 6 {
+            if (1..=6).contains(&hashes) {
                 let rest = &trimmed[hashes..];
                 if rest.starts_with(' ') || rest.starts_with('\t') {
                     let title = rest.trim().trim_end_matches('#').trim();

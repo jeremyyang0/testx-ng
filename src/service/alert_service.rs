@@ -69,11 +69,7 @@ impl AlertService {
         Ok(self.repo.count_open_system_alerts().await?)
     }
 
-    pub async fn resolve(
-        &self,
-        id: &str,
-        resolved_by: &str,
-    ) -> ServiceResult<domain::SystemAlert> {
+    pub async fn resolve(&self, id: &str, resolved_by: &str) -> ServiceResult<domain::SystemAlert> {
         Ok(self
             .repo
             .resolve_system_alert(id.trim(), resolved_by.trim())

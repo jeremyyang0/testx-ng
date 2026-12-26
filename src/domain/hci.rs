@@ -428,4 +428,6 @@ pub struct HCICloneOperation {
     pub claimed_machine_name: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub force_delete: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub batch_key: String,
 }

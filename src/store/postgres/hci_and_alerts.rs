@@ -41,7 +41,8 @@ const HCI_CLONE_OP_SELECT_COLUMNS: &str = r#"
 	target_vcpu, target_memory_mb, target_project_ids, target_power_policy,
 	new_vm_id, new_mac_addresses, claimed_machine_code, provider_task_id,
 	requested_by_user_id, reason, error_message, started_at, completed_at,
-	auto_destroy_at, idle_ttl_minutes, requested_by_session_id, created_at, updated_at
+	auto_destroy_at, idle_ttl_minutes, requested_by_session_id, force_delete, batch_key,
+	created_at, updated_at
 "#;
 
 fn scan_hci_cluster(row: &PgRow) -> StoreResult<domain::HCICluster> {
@@ -65,7 +66,9 @@ fn scan_hci_cluster(row: &PgRow) -> StoreResult<domain::HCICluster> {
         auth_secret_ciphertext: ct,
         auth_secret_nonce: row.try_get("auth_secret_nonce").map_err(map_pg_err)?,
         auth_header_name: row.try_get("auth_header_name").map_err(map_pg_err)?,
-        extra_headers_ciphertext: row.try_get("extra_headers_ciphertext").map_err(map_pg_err)?,
+        extra_headers_ciphertext: row
+            .try_get("extra_headers_ciphertext")
+            .map_err(map_pg_err)?,
         extra_headers_nonce: row.try_get("extra_headers_nonce").map_err(map_pg_err)?,
         extra_header_keys: decode_json(row.try_get("extra_header_keys").map_err(map_pg_err)?),
         provider_options: decode_json(row.try_get("provider_options").map_err(map_pg_err)?),
@@ -194,6 +197,14 @@ fn scan_hci_clone_op(row: &PgRow) -> StoreResult<domain::HCICloneOperation> {
             .try_get::<Option<String>, _>("requested_by_session_id")
             .map_err(map_pg_err)?
             .unwrap_or_default(),
+        force_delete: row
+            .try_get::<Option<bool>, _>("force_delete")
+            .map_err(map_pg_err)?
+            .unwrap_or(false),
+        batch_key: row
+            .try_get::<Option<String>, _>("batch_key")
+            .map_err(map_pg_err)?
+            .unwrap_or_default(),
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
         updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
         ..Default::default()
@@ -218,83 +229,51 @@ fn scan_system_alert(row: &PgRow) -> StoreResult<domain::SystemAlert> {
 }
 
 impl PostgresStore {
-    pub(crate) async fn merge_project_machines_into_projects(&self, projects: &mut [domain::Project]) {
-        if projects.is_empty() {
-            return;
-        }
-        let pids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
-        let Ok(rows) = sqlx::query(
-            "SELECT project_id, machine_code FROM project_machines WHERE project_id = ANY($1) ORDER BY machine_code ASC",
-        )
-        .bind(&pids)
-        .fetch_all(&self.pool)
-        .await
-        else {
-            return;
-        };
-        let mut by_proj: HashMap<String, Vec<String>> = HashMap::new();
-        for r in &rows {
-            if let (Ok(pid), Ok(code)) = (
-                r.try_get::<String, _>("project_id"),
-                r.try_get::<String, _>("machine_code"),
-            ) {
-                let c = code.trim();
-                if !c.is_empty() {
-                    by_proj.entry(pid).or_default().push(c.to_string());
-                }
-            }
-        }
-        for proj in projects {
-            if let Some(extra) = by_proj.remove(&proj.id) {
-                let mut seen: HashSet<String> = proj
-                    .machine_codes
-                    .iter()
-                    .map(|c| c.trim().to_string())
-                    .filter(|c| !c.is_empty())
-                    .collect();
-                for code in extra {
-                    if seen.insert(code.clone()) {
-                        proj.machine_codes.push(code);
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) async fn sync_project_machines_from_project(
-        &self,
-        project_id: &str,
-        machine_codes: &[String],
-    ) {
-        let Ok(mut tx) = self.pool.begin().await else {
-            return;
-        };
-        let _ = sqlx::query("DELETE FROM project_machines WHERE project_id = $1")
-            .bind(project_id)
-            .execute(&mut *tx)
-            .await;
-        for raw in machine_codes {
-            let code = raw.trim();
-            if code.is_empty() {
-                continue;
-            }
-            let _ = sqlx::query(
-                r#"
-                INSERT INTO project_machines (project_id, machine_code)
-                SELECT $1, m.machine_code FROM machines m WHERE m.machine_code = $2
-                ON CONFLICT (project_id, machine_code) DO NOTHING
-                "#,
-            )
-            .bind(project_id)
-            .bind(code)
-            .execute(&mut *tx)
-            .await;
-        }
-        let _ = tx.commit().await;
-    }
-
     pub(crate) async fn pg_delete_machine(&self, machine_code: &str) -> StoreResult<()> {
         let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
+        // 与 pg_update_project_fields 保持完全一致的锁序：先按 id 升序锁受影响 projects，再删 machines（级联删 project_machines）
+        let mut affected_pids: Vec<String> = sqlx::query_scalar(
+            r#"
+            SELECT id FROM projects
+            WHERE machine_codes @> to_jsonb(ARRAY[$1]::text[])
+               OR id IN (SELECT project_id FROM project_machines WHERE machine_code = $1)
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(machine_code)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        affected_pids.sort();
+        affected_pids.dedup();
+
+        if !affected_pids.is_empty() {
+            let rows = sqlx::query(
+                "SELECT id, machine_codes FROM projects WHERE id = ANY($1) ORDER BY id ASC FOR UPDATE",
+            )
+            .bind(&affected_pids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+            for r in &rows {
+                let pid: String = r.try_get("id").map_err(map_pg_err)?;
+                let codes: Vec<String> =
+                    decode_json(r.try_get("machine_codes").map_err(map_pg_err)?);
+                if codes.iter().any(|c| c == machine_code) {
+                    let filtered: Vec<String> =
+                        codes.into_iter().filter(|c| c != machine_code).collect();
+                    sqlx::query(
+                        "UPDATE projects SET machine_codes = $2, updated_at = NOW() WHERE id = $1",
+                    )
+                    .bind(&pid)
+                    .bind(Json(to_json_value(&filtered)))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+                }
+            }
+        }
+
         let res = sqlx::query("DELETE FROM machines WHERE machine_code = $1")
             .bind(machine_code)
             .execute(&mut *tx)
@@ -302,29 +281,6 @@ impl PostgresStore {
             .map_err(map_pg_err)?;
         if res.rows_affected() == 0 {
             return Err(StoreError::NotFound);
-        }
-
-        if let Ok(rows) = sqlx::query("SELECT id, machine_codes FROM projects ORDER BY id FOR UPDATE")
-            .fetch_all(&mut *tx)
-            .await
-        {
-            for r in &rows {
-                let Ok(pid) = r.try_get::<String, _>("id") else {
-                    continue;
-                };
-                let codes: Vec<String> = decode_json(r.try_get("machine_codes").ok().flatten());
-                if codes.iter().any(|c| c == machine_code) {
-                    let filtered: Vec<String> =
-                        codes.into_iter().filter(|c| c != machine_code).collect();
-                    let _ = sqlx::query(
-                        "UPDATE projects SET machine_codes = $2, updated_at = NOW() WHERE id = $1",
-                    )
-                    .bind(&pid)
-                    .bind(Json(to_json_value(&filtered)))
-                    .execute(&mut *tx)
-                    .await;
-                }
-            }
         }
         tx.commit().await.map_err(map_pg_err)?;
         Ok(())
@@ -335,7 +291,6 @@ impl PostgresStore {
         machine_code: &str,
         project_ids: &[String],
     ) -> StoreResult<()> {
-        self.get_machine(machine_code).await?;
         let want: HashSet<String> = project_ids
             .iter()
             .map(|s| s.trim().to_string())
@@ -343,48 +298,203 @@ impl PostgresStore {
             .collect();
 
         let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
+        let exists: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM machines WHERE machine_code = $1 FOR KEY SHARE")
+                .bind(machine_code)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound);
+        }
+
+        // 先收集当前已关联项目 + 目标项目，按 id 升序锁 projects 行（与 pg_update_project_fields 同锁序，零死锁、零锁全表）
+        let mut affected: Vec<String> = sqlx::query_scalar(
+            r#"
+            SELECT id FROM projects
+            WHERE machine_codes @> to_jsonb(ARRAY[$1]::text[])
+               OR id IN (SELECT project_id FROM project_machines WHERE machine_code = $1)
+            "#,
+        )
+        .bind(machine_code)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        affected.extend(want.iter().cloned());
+        affected.sort();
+        affected.dedup();
+
+        let mut valid_want: Vec<String> = Vec::new();
+        if !affected.is_empty() {
+            let rows = sqlx::query(
+                "SELECT id, machine_codes FROM projects WHERE id = ANY($1) ORDER BY id ASC FOR UPDATE",
+            )
+            .bind(&affected)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+            for r in &rows {
+                let pid: String = r.try_get("id").map_err(map_pg_err)?;
+                let codes: Vec<String> =
+                    decode_json(r.try_get("machine_codes").map_err(map_pg_err)?);
+                let has = codes.iter().any(|c| c == machine_code);
+                let want_this = want.contains(&pid);
+                if want_this {
+                    valid_want.push(pid.clone());
+                }
+                if want_this && !has {
+                    let mut next = codes;
+                    next.push(machine_code.to_string());
+                    sqlx::query(
+                        "UPDATE projects SET machine_codes = $2, updated_at = NOW() WHERE id = $1",
+                    )
+                    .bind(&pid)
+                    .bind(Json(to_json_value(&next)))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+                } else if !want_this && has {
+                    let next: Vec<String> =
+                        codes.into_iter().filter(|c| c != machine_code).collect();
+                    sqlx::query(
+                        "UPDATE projects SET machine_codes = $2, updated_at = NOW() WHERE id = $1",
+                    )
+                    .bind(&pid)
+                    .bind(Json(to_json_value(&next)))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+                }
+            }
+        }
+
         sqlx::query("DELETE FROM project_machines WHERE machine_code = $1")
             .bind(machine_code)
             .execute(&mut *tx)
             .await
             .map_err(map_pg_err)?;
-        for pid in &want {
-            let _ = sqlx::query(
+        for pid in &valid_want {
+            sqlx::query(
                 r#"
                 INSERT INTO project_machines (project_id, machine_code)
-                SELECT p.id, $2 FROM projects p WHERE p.id = $1
+                VALUES ($1, $2)
                 ON CONFLICT (project_id, machine_code) DO NOTHING
                 "#,
             )
             .bind(pid)
             .bind(machine_code)
             .execute(&mut *tx)
-            .await;
-        }
-
-        let rows = sqlx::query("SELECT id, machine_codes FROM projects ORDER BY id FOR UPDATE")
-            .fetch_all(&mut *tx)
             .await
             .map_err(map_pg_err)?;
+        }
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    pub(crate) async fn pg_add_machine_projects(
+        &self,
+        machine_code: &str,
+        project_ids: &[String],
+    ) -> StoreResult<()> {
+        let mut target_pids: Vec<String> = project_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        target_pids.sort();
+        target_pids.dedup();
+        if target_pids.is_empty() {
+            return Ok(());
+        }
+
+        let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
+        let exists: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM machines WHERE machine_code = $1 FOR KEY SHARE")
+                .bind(machine_code)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound);
+        }
+
+        let rows = sqlx::query(
+            "SELECT id, machine_codes FROM projects WHERE id = ANY($1) ORDER BY id ASC FOR UPDATE",
+        )
+        .bind(&target_pids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
         for r in &rows {
-            let Ok(pid) = r.try_get::<String, _>("id") else {
-                continue;
-            };
-            let codes: Vec<String> = decode_json(r.try_get("machine_codes").ok().flatten());
-            let has = codes.iter().any(|c| c == machine_code);
-            let want_this = want.contains(&pid);
-            if want_this && !has {
-                let mut next = codes;
-                next.push(machine_code.to_string());
+            let pid: String = r.try_get("id").map_err(map_pg_err)?;
+            let mut codes: Vec<String> =
+                decode_json(r.try_get("machine_codes").map_err(map_pg_err)?);
+            if !codes.iter().any(|c| c == machine_code) {
+                codes.push(machine_code.to_string());
                 sqlx::query(
                     "UPDATE projects SET machine_codes = $2, updated_at = NOW() WHERE id = $1",
                 )
                 .bind(&pid)
-                .bind(Json(to_json_value(&next)))
+                .bind(Json(to_json_value(&codes)))
                 .execute(&mut *tx)
                 .await
                 .map_err(map_pg_err)?;
-            } else if !want_this && has {
+            }
+            sqlx::query(
+                r#"
+                INSERT INTO project_machines (project_id, machine_code)
+                VALUES ($1, $2)
+                ON CONFLICT (project_id, machine_code) DO NOTHING
+                "#,
+            )
+            .bind(&pid)
+            .bind(machine_code)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        }
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    pub(crate) async fn pg_remove_machine_projects(
+        &self,
+        machine_code: &str,
+        project_ids: &[String],
+    ) -> StoreResult<()> {
+        let mut target_pids: Vec<String> = project_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        target_pids.sort();
+        target_pids.dedup();
+        if target_pids.is_empty() {
+            return Ok(());
+        }
+
+        let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
+        let exists: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM machines WHERE machine_code = $1 FOR KEY SHARE")
+                .bind(machine_code)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound);
+        }
+
+        let rows = sqlx::query(
+            "SELECT id, machine_codes FROM projects WHERE id = ANY($1) ORDER BY id ASC FOR UPDATE",
+        )
+        .bind(&target_pids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        for r in &rows {
+            let pid: String = r.try_get("id").map_err(map_pg_err)?;
+            let codes: Vec<String> = decode_json(r.try_get("machine_codes").map_err(map_pg_err)?);
+            if codes.iter().any(|c| c == machine_code) {
                 let next: Vec<String> = codes.into_iter().filter(|c| c != machine_code).collect();
                 sqlx::query(
                     "UPDATE projects SET machine_codes = $2, updated_at = NOW() WHERE id = $1",
@@ -396,6 +506,14 @@ impl PostgresStore {
                 .map_err(map_pg_err)?;
             }
         }
+        sqlx::query(
+            "DELETE FROM project_machines WHERE machine_code = $1 AND project_id = ANY($2)",
+        )
+        .bind(machine_code)
+        .bind(&target_pids)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
         tx.commit().await.map_err(map_pg_err)?;
         Ok(())
     }
@@ -403,40 +521,33 @@ impl PostgresStore {
     pub(crate) async fn pg_list_machine_project_map(
         &self,
     ) -> StoreResult<HashMap<String, Vec<String>>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT p.id, p.machine_codes, COALESCE(pm.codes, ARRAY[]::text[]) AS pm_codes
+            FROM projects p
+            LEFT JOIN (
+                SELECT project_id, ARRAY_AGG(machine_code ORDER BY machine_code) AS codes
+                FROM project_machines
+                GROUP BY project_id
+            ) pm ON pm.project_id = p.id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+
         let mut sets: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut add = |code: &str, pid: &str| {
-            let c = code.trim();
-            let p = pid.trim();
-            if !c.is_empty() && !p.is_empty() {
-                sets.entry(c.to_string()).or_default().insert(p.to_string());
-            }
-        };
-
-        if let Ok(rows) = sqlx::query("SELECT project_id, machine_code FROM project_machines")
-            .fetch_all(&self.pool)
-            .await
-        {
-            for r in &rows {
-                if let (Ok(pid), Ok(code)) = (
-                    r.try_get::<String, _>("project_id"),
-                    r.try_get::<String, _>("machine_code"),
-                ) {
-                    add(&code, &pid);
+        for r in &rows {
+            let pid: String = r.try_get("id").map_err(map_pg_err)?;
+            let mut codes: Vec<String> =
+                decode_json(r.try_get("machine_codes").map_err(map_pg_err)?);
+            let pm_codes: Vec<String> = r.try_get("pm_codes").unwrap_or_default();
+            crate::store::postgres::merge_snapshot_codes(&mut codes, pm_codes);
+            for raw in codes {
+                let c = raw.trim();
+                if !c.is_empty() && !pid.trim().is_empty() {
+                    sets.entry(c.to_string()).or_default().insert(pid.clone());
                 }
-            }
-        }
-
-        let prows = sqlx::query("SELECT id, machine_codes FROM projects")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_pg_err)?;
-        for r in &prows {
-            let Ok(pid) = r.try_get::<String, _>("id") else {
-                continue;
-            };
-            let codes: Vec<String> = decode_json(r.try_get("machine_codes").ok().flatten());
-            for c in codes {
-                add(&c, &pid);
             }
         }
 
@@ -524,14 +635,12 @@ impl PostgresStore {
         user_id: &str,
         machine_code: &str,
     ) -> StoreResult<()> {
-        sqlx::query(
-            "DELETE FROM user_machine_favorites WHERE user_id = $1 AND machine_code = $2",
-        )
-        .bind(user_id)
-        .bind(machine_code)
-        .execute(&self.pool)
-        .await
-        .map_err(map_pg_err)?;
+        sqlx::query("DELETE FROM user_machine_favorites WHERE user_id = $1 AND machine_code = $2")
+            .bind(user_id)
+            .bind(machine_code)
+            .execute(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
         Ok(())
     }
 
@@ -686,9 +795,7 @@ impl PostgresStore {
         last_synced_at: Option<chrono::DateTime<chrono::Utc>>,
         last_error: String,
     ) -> StoreResult<()> {
-        let cap = capacity_snapshot
-            .as_ref()
-            .map(|s| Json(to_json_value(s)));
+        let cap = capacity_snapshot.as_ref().map(|s| Json(to_json_value(s)));
         let res = sqlx::query(
             r#"
             UPDATE hci_clusters SET
@@ -1048,14 +1155,14 @@ impl PostgresStore {
                 target_vcpu, target_memory_mb, target_project_ids, target_power_policy,
                 new_vm_id, new_mac_addresses, claimed_machine_code, provider_task_id,
                 requested_by_user_id, reason, error_message, started_at, completed_at,
-                auto_destroy_at, idle_ttl_minutes, requested_by_session_id
+                auto_destroy_at, idle_ttl_minutes, requested_by_session_id, force_delete, batch_key
             ) VALUES (
                 $1,$2,$3,$4,$5,$6,$7,
                 $8,$9,$10,$11,
                 $12,$13,$14,$15,
                 $16,$17,$18,$19,
                 $20,$21,$22,$23,$24,
-                $25,$26,$27
+                $25,$26,$27,$28,$29
             )
             RETURNING created_at, updated_at
             "#,
@@ -1087,6 +1194,8 @@ impl PostgresStore {
         .bind(op.auto_destroy_at)
         .bind(op.idle_ttl_minutes)
         .bind(&op.requested_by_session_id)
+        .bind(op.force_delete)
+        .bind(&op.batch_key)
         .fetch_one(&self.pool)
         .await
         .map_err(map_pg_err)?;
@@ -1102,15 +1211,17 @@ impl PostgresStore {
         let res = sqlx::query(
             r#"
             UPDATE hci_clone_operations SET
-                status = $2, target_vcpu = $3, target_memory_mb = $4,
-                new_vm_id = $5, new_mac_addresses = $6, claimed_machine_code = $7,
-                provider_task_id = $8, reason = $9, error_message = $10,
-                started_at = $11, completed_at = $12, auto_destroy_at = $13, updated_at = NOW()
+                status = $2, target_vm_name = $3, target_vcpu = $4, target_memory_mb = $5,
+                new_vm_id = $6, new_mac_addresses = $7, claimed_machine_code = $8,
+                provider_task_id = $9, reason = $10, error_message = $11,
+                started_at = $12, completed_at = $13, auto_destroy_at = $14,
+                force_delete = $15, batch_key = $16, updated_at = NOW()
             WHERE id = $1
             "#,
         )
         .bind(&op.id)
         .bind(&op.status)
+        .bind(&op.target_vm_name)
         .bind(op.target_vcpu)
         .bind(op.target_memory_mb)
         .bind(&op.new_vm_id)
@@ -1122,6 +1233,8 @@ impl PostgresStore {
         .bind(op.started_at)
         .bind(op.completed_at)
         .bind(op.auto_destroy_at)
+        .bind(op.force_delete)
+        .bind(&op.batch_key)
         .execute(&self.pool)
         .await
         .map_err(map_pg_err)?;
@@ -1150,7 +1263,11 @@ impl PostgresStore {
         cluster_id: &str,
         limit: usize,
     ) -> StoreResult<Vec<domain::HCICloneOperation>> {
-        let limit = if limit == 0 || limit > 500 { 100 } else { limit };
+        let limit = if limit == 0 || limit > 500 {
+            100
+        } else {
+            limit
+        };
         let rows = if !cluster_id.trim().is_empty() {
             let sql = format!(
                 "SELECT {HCI_CLONE_OP_SELECT_COLUMNS} FROM hci_clone_operations WHERE cluster_id = $1 ORDER BY created_at DESC LIMIT $2"

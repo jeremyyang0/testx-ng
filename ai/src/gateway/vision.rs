@@ -78,12 +78,7 @@ pub fn compress_image_bytes(raw: &[u8], orig_mime: &str) -> Result<CompressedIma
     }
 
     // 体积超限或源图为大尺寸 JPEG：逐档缩放 + JPEG 压缩（process_image 内置 RGBA 白底合成与 EXIF 方向校正）
-    let attempts = [
-        (MAX_VISION_SIDE, 82u8),
-        (1600, 76),
-        (1280, 68),
-        (960, 60),
-    ];
+    let attempts = [(MAX_VISION_SIDE, 82u8), (1600, 76), (1280, 68), (960, 60)];
     for (side, quality) in attempts {
         if let Ok(encoded) = process_image(
             raw,
@@ -155,7 +150,10 @@ pub fn sanitize_chat_messages_vision(body: &mut Value, supports_images: bool) {
     };
 
     for (rank, (mi, pi)) in locations.into_iter().enumerate() {
-        let Some(parts) = messages[mi].get_mut("content").and_then(Value::as_array_mut) else {
+        let Some(parts) = messages[mi]
+            .get_mut("content")
+            .and_then(Value::as_array_mut)
+        else {
             continue;
         };
         if rank < keep_from {
@@ -179,7 +177,10 @@ pub fn sanitize_chat_messages_vision(body: &mut Value, supports_images: bool) {
             if let Ok(raw) = STANDARD.decode(b64) {
                 if let Ok(comp) = compress_image_bytes(&raw, mime) {
                     let new_uri = format!("data:{};base64,{}", comp.mime_type, comp.data_b64);
-                    if let Some(obj) = parts[pi].get_mut("image_url").and_then(Value::as_object_mut) {
+                    if let Some(obj) = parts[pi]
+                        .get_mut("image_url")
+                        .and_then(Value::as_object_mut)
+                    {
                         obj.insert("url".to_string(), json!(new_uri));
                     }
                 }
@@ -203,7 +204,7 @@ mod tests {
     fn make_noisy_rgba_png(w: u32, h: u32) -> Vec<u8> {
         // 用简单 PNG 生成器构造大于 768KiB 且尺寸超过 2000px 的测试图（经 process_image 编码）
         // 这里构造 2400x1300 的最小 BMP 再交给 process_image 编码为 PNG，保证测试零额外依赖
-        let row_stride = ((w * 3 + 3) / 4) * 4;
+        let row_stride = (w * 3).div_ceil(4) * 4;
         let pixel_bytes = (row_stride * h) as usize;
         let file_size = 54 + pixel_bytes;
         let mut bmp = Vec::with_capacity(file_size);
@@ -227,9 +228,7 @@ mod tests {
                 bmp.push(((seed >> 8) & 0xff) as u8);
                 bmp.push(((seed >> 16) & 0xff) as u8);
             }
-            for _ in (w * 3)..row_stride {
-                bmp.push(0);
-            }
+            bmp.resize(bmp.len() + (row_stride - w * 3) as usize, 0);
         }
         process_image(
             &bmp,
@@ -249,7 +248,11 @@ mod tests {
         assert!(big_png.len() > MAX_VISION_BYTES);
 
         let comp = compress_image_bytes(&big_png, "image/png").expect("compress big png");
-        assert!(comp.byte_len <= MAX_VISION_BYTES, "compressed len={} exceeds limit", comp.byte_len);
+        assert!(
+            comp.byte_len <= MAX_VISION_BYTES,
+            "compressed len={} exceeds limit",
+            comp.byte_len
+        );
         assert_eq!(comp.mime_type, "image/jpeg");
 
         let decoded = STANDARD.decode(&comp.data_b64).expect("decode b64");

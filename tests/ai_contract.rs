@@ -69,7 +69,8 @@ async fn registered_command_ids() -> BTreeSet<String> {
 }
 
 fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("读取 {} 失败: {e}", dir.display())) {
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("读取 {} 失败: {e}", dir.display()))
+    {
         let path = entry.unwrap().path();
         if path.is_dir() {
             rust_sources(&path, out);
@@ -215,8 +216,15 @@ async fn command_ids_referenced_by_ai_are_registered() {
     }
 
     // 防止源码搬迁或提取逻辑失效后，测试因为什么都没扫到而一直通过
-    for expected in ["execution.get", "machine.exec", "machine.diagnostic_acquire"] {
-        assert!(seen.contains(expected), "未在 ai/src 中扫描到 {expected}: {seen:?}");
+    for expected in [
+        "execution.get",
+        "machine.exec",
+        "machine.diagnostic_acquire",
+    ] {
+        assert!(
+            seen.contains(expected),
+            "未在 ai/src 中扫描到 {expected}: {seen:?}"
+        );
     }
     assert!(
         missing.is_empty(),
@@ -236,7 +244,11 @@ fn ai_and_web_versions_match_platform() {
         .expect("ai/Cargo.toml 缺少 [package] version");
     let web: Value = serde_json::from_str(&read("web/package.json")).unwrap();
 
-    assert_eq!(ai_version, env!("CARGO_PKG_VERSION"), "ai/Cargo.toml 版本需与 testx 一致");
+    assert_eq!(
+        ai_version,
+        env!("CARGO_PKG_VERSION"),
+        "ai/Cargo.toml 版本需与 testx 一致"
+    );
     assert_eq!(
         web["version"],
         env!("CARGO_PKG_VERSION"),
@@ -260,7 +272,11 @@ fn command_refs_are_extracted_only_from_string_literals() {
         .into();
     let refs: Vec<(usize, String)> = string_literals(src)
         .into_iter()
-        .flat_map(|(line, text)| command_refs(&text, &domains).into_iter().map(move |r| (line, r)))
+        .flat_map(|(line, text)| {
+            command_refs(&text, &domains)
+                .into_iter()
+                .map(move |r| (line, r))
+        })
         .collect();
     let expected = [
         (6, "machine.exec"),

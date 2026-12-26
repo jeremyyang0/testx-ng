@@ -21,7 +21,9 @@ use tracing::warn;
 use url::Url;
 
 use crate::domain;
-use crate::hci::{build_http_client, build_insecure_ws_rustls_config, first_non_empty, ConsoleSession};
+use crate::hci::{
+    build_http_client, build_insecure_ws_rustls_config, first_non_empty, ConsoleSession,
+};
 use crate::store::Store;
 
 pub const CONSOLE_PROXY_PREFIX: &str = "/api/v1/machines/console-proxy";
@@ -247,7 +249,10 @@ impl ConsoleProxyManager {
         }
         let now = Utc::now();
         let upstream_origin = format!("http://{}:{}", host, machine.api_port);
-        let direct_url = format!("ws://{}:{}{}", host, machine.api_port, AGENT_CONSOLE_WS_PATH);
+        let direct_url = format!(
+            "ws://{}:{}{}",
+            host, machine.api_port, AGENT_CONSOLE_WS_PATH
+        );
         let mut upstream_headers = BTreeMap::new();
         if !console_token.trim().is_empty() {
             upstream_headers.insert(
@@ -333,8 +338,11 @@ impl ConsoleProxyManager {
         let now = Utc::now();
         let upstream_origin = format!("http://{}:{}", host, machine.api_port);
 
-        let mut target_url = Url::parse(&format!("ws://{}:{}{}", host, machine.api_port, AGENT_TERMINAL_WS_PATH))
-            .map_err(|e| anyhow!("构造目标机终端 WebSocket 地址失败: {e}"))?;
+        let mut target_url = Url::parse(&format!(
+            "ws://{}:{}{}",
+            host, machine.api_port, AGENT_TERMINAL_WS_PATH
+        ))
+        .map_err(|e| anyhow!("构造目标机终端 WebSocket 地址失败: {e}"))?;
         {
             let mut qp = target_url.query_pairs_mut();
             if let Some(sid) = attach_session_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -462,20 +470,23 @@ impl ConsoleProxyManager {
             return;
         }
         let secs = ttl.as_secs().max(30) as i64;
-        if let Ok(mut mach) = self.repo.get_machine(machine_code).await {
-            mach.hci_console_active_until = Some(Utc::now() + ChronoDuration::seconds(secs));
-            let _ = self.repo.upsert_machine(mach).await;
-        }
+        let _ = self
+            .repo
+            .update_machine_console_activity(
+                machine_code,
+                Some(Utc::now() + ChronoDuration::seconds(secs)),
+            )
+            .await;
     }
 
     pub async fn release_machine_activity(&self, machine_code: &str) {
         if machine_code.trim().is_empty() {
             return;
         }
-        if let Ok(mut mach) = self.repo.get_machine(machine_code).await {
-            mach.hci_console_active_until = None;
-            let _ = self.repo.upsert_machine(mach).await;
-        }
+        let _ = self
+            .repo
+            .update_machine_console_activity(machine_code, None)
+            .await;
     }
 
     /// 处理同源控制台 HTTP 反向代理（含 Mock 控制台渲染与 HTML 路径/WS 重写）。
@@ -500,7 +511,10 @@ impl ConsoleProxyManager {
         if sess.is_mock {
             return html_response(StatusCode::OK, &render_mock_console_html(&sess));
         }
-        if sess.channel == "agent" || sess.console_type == "agent_rfb" || sess.console_type == "agent_terminal" {
+        if sess.channel == "agent"
+            || sess.console_type == "agent_rfb"
+            || sess.console_type == "agent_terminal"
+        {
             return html_response(
                 StatusCode::BAD_REQUEST,
                 "<h3>当前会话为 PZAgent 内置 WebSocket 通道，请通过 WebSocket 协议连接。</h3>",
@@ -529,7 +543,10 @@ impl ConsoleProxyManager {
         if let Some(accept) = req_headers.get("accept").and_then(|v| v.to_str().ok()) {
             up_req = up_req.header("Accept", accept);
         }
-        if let Some(ct) = req_headers.get("content-type").and_then(|v| v.to_str().ok()) {
+        if let Some(ct) = req_headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+        {
             up_req = up_req.header("Content-Type", ct);
         }
         let ua = req_headers
@@ -621,7 +638,8 @@ impl ConsoleProxyManager {
                                 p.push('?');
                                 p.push_str(q);
                             }
-                            builder = builder.header("Location", format!("{}{p}", sess.proxy_prefix()));
+                            builder =
+                                builder.header("Location", format!("{}{p}", sess.proxy_prefix()));
                             continue;
                         }
                     } else if loc_str.starts_with('/') {
@@ -659,7 +677,9 @@ impl ConsoleProxyManager {
             return builder
                 .header("Content-Type", "text/html; charset=utf-8")
                 .body(Body::from(rewritten))
-                .unwrap_or_else(|_| html_response(StatusCode::INTERNAL_SERVER_ERROR, "proxy error"));
+                .unwrap_or_else(|_| {
+                    html_response(StatusCode::INTERNAL_SERVER_ERROR, "proxy error")
+                });
         }
 
         builder
@@ -740,9 +760,7 @@ impl ConsoleProxyManager {
         }
         if !subprotocols.is_empty() {
             if let Ok(hv) = HeaderValue::from_str(&subprotocols.join(", ")) {
-                up_req
-                    .headers_mut()
-                    .insert("Sec-WebSocket-Protocol", hv);
+                up_req.headers_mut().insert("Sec-WebSocket-Protocol", hv);
             }
         }
 
@@ -904,12 +922,9 @@ pub fn extract_rfb_fbur_size(buf: &[u8]) -> Option<(u16, u16)> {
                 if off + 8 > buf.len() {
                     return None;
                 }
-                let len = u32::from_be_bytes([
-                    buf[off + 4],
-                    buf[off + 5],
-                    buf[off + 6],
-                    buf[off + 7],
-                ]) as usize;
+                let len =
+                    u32::from_be_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]])
+                        as usize;
                 let total = 8usize.checked_add(len)?;
                 if off + total > buf.len() {
                     return None;
@@ -928,11 +943,15 @@ pub fn extract_rfb_fbur_size(buf: &[u8]) -> Option<(u16, u16)> {
 
 async fn send_rfb_wake_sequence(up_send_tx: &mpsc::Sender<TungMsg>, w: u16, h: u16) {
     let _ = up_send_tx
-        .send(TungMsg::Binary(build_rfb_key_event(true, RFB_KEYSYM_SHIFT_L).into()))
+        .send(TungMsg::Binary(
+            build_rfb_key_event(true, RFB_KEYSYM_SHIFT_L).into(),
+        ))
         .await;
     tokio::time::sleep(Duration::from_millis(60)).await;
     let _ = up_send_tx
-        .send(TungMsg::Binary(build_rfb_key_event(false, RFB_KEYSYM_SHIFT_L).into()))
+        .send(TungMsg::Binary(
+            build_rfb_key_event(false, RFB_KEYSYM_SHIFT_L).into(),
+        ))
         .await;
     tokio::time::sleep(Duration::from_millis(250)).await;
     let _ = up_send_tx
@@ -998,7 +1017,9 @@ impl RfbClientReadOnlyFilter {
                     if self.buf.len() < 12 {
                         break;
                     }
-                    if !self.buf.starts_with(b"RFB ") || self.buf[7] != b'.' || self.buf[11] != b'\n'
+                    if !self.buf.starts_with(b"RFB ")
+                        || self.buf[7] != b'.'
+                        || self.buf[11] != b'\n'
                     {
                         self.stage = RfbFilterStage::Passthrough;
                         out.forward_bytes.append(&mut self.buf);
@@ -1100,7 +1121,7 @@ impl RfbClientReadOnlyFilter {
                         }
                     }
 
-                    let drop_for_ro = read_only && matches!(msg_type, 4 | 5 | 6);
+                    let drop_for_ro = read_only && matches!(msg_type, 4..=6);
                     if drop_for_ro {
                         self.buf.drain(..total);
                     } else {
@@ -1118,6 +1139,13 @@ impl RfbClientReadOnlyFilter {
     }
 }
 
+impl Default for RfbClientReadOnlyFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn relay_websockets<S>(
     manager: Arc<ConsoleProxyManager>,
     session_id: String,
@@ -1166,7 +1194,11 @@ async fn relay_websockets<S>(
             keepalive_mgr
                 .touch_machine_activity(&keepalive_code, Duration::from_secs(120))
                 .await;
-            if keepalive_tx.send(TungMsg::Ping(Vec::new().into())).await.is_err() {
+            if keepalive_tx
+                .send(TungMsg::Ping(Vec::new().into()))
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -1222,7 +1254,9 @@ async fn relay_websockets<S>(
                             .map(|s| s.read_only)
                             .unwrap_or(false);
                         let filtered = ro_filter.process(&b, is_ro);
-                        let fbur_dims = filtered.last_fbur_size.or_else(|| extract_rfb_fbur_size(&b));
+                        let fbur_dims = filtered
+                            .last_fbur_size
+                            .or_else(|| extract_rfb_fbur_size(&b));
                         if let Some((w, h)) = fbur_dims {
                             let mut st = c2u_state.write().unwrap();
                             st.fb_size = Some((w, h));
@@ -1403,7 +1437,11 @@ fn build_read_only_guard_script(session_id: &str, read_only: bool) -> String {
 fn build_ws_fetch_shim(proxy_prefix: &str, upstream_origin: &str, read_only: bool) -> String {
     let pj = serde_json::to_string(proxy_prefix).unwrap_or_else(|_| "\"\"".into());
     let uj = serde_json::to_string(upstream_origin).unwrap_or_else(|_| "\"\"".into());
-    let session_id = proxy_prefix.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let session_id = proxy_prefix
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
     format!(
         r#"<script>(function(){{var P={pj},U={uj};function rw(raw,isWs){{try{{var s=String(raw||'');if(!s||s.indexOf(P)===0||s.indexOf('data:')===0||s.indexOf('blob:')===0)return s;var u=new URL(s,window.location.href);var p=u.pathname||'';if(p.indexOf(P)===0)return s;var up=U?new URL(U):null;if(u.host===window.location.host||(up&&u.host===up.host)){{var scheme=isWs?(window.location.protocol==='https:'?'wss:':'ws:'):window.location.protocol;return scheme+'//'+window.location.host+P+(p.charAt(0)==='/'?p:'/'+p)+(u.search||'');}}}}catch(e){{}}return raw;}}var OrigWS=window.WebSocket;if(OrigWS){{window.WebSocket=function(u,p){{var t=rw(u,true);return p!==undefined?new OrigWS(t,p):new OrigWS(t);}};window.WebSocket.prototype=OrigWS.prototype;window.WebSocket.CONNECTING=OrigWS.CONNECTING;window.WebSocket.OPEN=OrigWS.OPEN;window.WebSocket.CLOSING=OrigWS.CLOSING;window.WebSocket.CLOSED=OrigWS.CLOSED;}}var origFetch=window.fetch;if(origFetch){{window.fetch=function(inpt,init){{if(typeof inpt==='string')return origFetch.call(this,rw(inpt,false),init);return origFetch.call(this,inpt,init);}};}}if(window.XMLHttpRequest&&window.XMLHttpRequest.prototype){{var origOpen=window.XMLHttpRequest.prototype.open;window.XMLHttpRequest.prototype.open=function(m,u){{var args=Array.prototype.slice.call(arguments);if(typeof u==='string')args[1]=rw(u,false);return origOpen.apply(this,args);}};}}}})();</script>{}"#,
         build_read_only_guard_script(session_id, read_only)
@@ -1450,7 +1488,12 @@ pub fn rewrite_html_for_proxy(
         build_ws_fetch_shim(escaped_prefix, upstream_origin, read_only)
     );
     if let Some(m) = head_tag_re().find(&rewritten) {
-        format!("{}{}{}", &rewritten[..m.end()], inject, &rewritten[m.end()..])
+        format!(
+            "{}{}{}",
+            &rewritten[..m.end()],
+            inject,
+            &rewritten[m.end()..]
+        )
     } else {
         format!("{inject}{rewritten}")
     }
@@ -1541,7 +1584,9 @@ mod tests {
         assert!(sess.entry_path_query.contains("cols=140"));
         assert!(sess.entry_path_query.contains("rows=40"));
         assert_eq!(
-            sess.upstream_headers.get(AGENT_CONSOLE_TOKEN_HEADER).map(String::as_str),
+            sess.upstream_headers
+                .get(AGENT_CONSOLE_TOKEN_HEADER)
+                .map(String::as_str),
             Some("secret-token-123")
         );
 

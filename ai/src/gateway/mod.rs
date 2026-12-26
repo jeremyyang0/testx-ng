@@ -121,7 +121,10 @@ impl ModelGateway {
     }
 
     /// 供 `rpi-ai` 构造指向本地 Model Gateway `/v1` 的模型元数据。
-    pub async fn resolve_chat_model(&self, model_id_or_name: Option<&str>) -> Result<AiModelRecord, String> {
+    pub async fn resolve_chat_model(
+        &self,
+        model_id_or_name: Option<&str>,
+    ) -> Result<AiModelRecord, String> {
         if let Some(id) = model_id_or_name.map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(m) = self.store.get_model(id).await {
                 if m.is_enabled {
@@ -141,7 +144,10 @@ impl ModelGateway {
         {
             return Ok(m.clone());
         }
-        if let Some(m) = all.into_iter().find(|m| m.is_enabled && m.model_type == "chat") {
+        if let Some(m) = all
+            .into_iter()
+            .find(|m| m.is_enabled && m.model_type == "chat")
+        {
             return Ok(m);
         }
         Err("尚未配置可用的对话模型，请前往「系统设置 → AI 配置」添加模型".to_string())
@@ -231,14 +237,12 @@ impl ModelGateway {
                 let latency_ms = started.elapsed().as_millis() as u64;
                 let text = resp.text().await.unwrap_or_default();
                 if (200..300).contains(&code) {
-                    let preview = serde_json::from_str::<Value>(&text)
-                        .ok()
-                        .and_then(|v| {
-                            v["choices"][0]["message"]["content"]
-                                .as_str()
-                                .or_else(|| v["output_text"].as_str())
-                                .map(|s| s.chars().take(120).collect::<String>())
-                        });
+                    let preview = serde_json::from_str::<Value>(&text).ok().and_then(|v| {
+                        v["choices"][0]["message"]["content"]
+                            .as_str()
+                            .or_else(|| v["output_text"].as_str())
+                            .map(|s| s.chars().take(120).collect::<String>())
+                    });
                     ProbeDraftResponse {
                         ok: true,
                         latency_ms,
@@ -296,10 +300,7 @@ impl ModelGateway {
         // 并发控制（max_concurrency > 0 时生效）
         let _permit = if model.max_concurrency > 0 {
             let sem = self.get_semaphore(&model.id, model.max_concurrency as usize);
-            match sem.acquire_owned().await {
-                Ok(p) => Some(p),
-                Err(_) => None,
-            }
+            sem.acquire_owned().await.ok()
         } else {
             None
         };
@@ -335,7 +336,11 @@ impl ModelGateway {
                 if model.supports_reasoning && !req_thinking.is_empty() {
                     match eff_compat.thinking_format.as_str() {
                         "zai" => {
-                            let mode = if req_thinking == "off" { "disabled" } else { "enabled" };
+                            let mode = if req_thinking == "off" {
+                                "disabled"
+                            } else {
+                                "enabled"
+                            };
                             obj.entry("thinking")
                                 .or_insert_with(|| json!({ "type": mode }));
                         }
@@ -344,9 +349,9 @@ impl ModelGateway {
                                 .or_insert_with(|| json!(req_thinking != "off"));
                         }
                         "qwen-chat-template" => {
-                            obj.entry("chat_template_kwargs").or_insert_with(|| {
-                                json!({ "enable_thinking": req_thinking != "off" })
-                            });
+                            obj.entry("chat_template_kwargs").or_insert_with(
+                                || json!({ "enable_thinking": req_thinking != "off" }),
+                            );
                         }
                         "openrouter" => {
                             obj.remove("reasoning_effort");
@@ -443,7 +448,10 @@ impl ModelGateway {
                         &last_err,
                     );
                     return Response::builder()
-                        .status(StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_REQUEST))
+                        .status(
+                            StatusCode::from_u16(status.as_u16())
+                                .unwrap_or(StatusCode::BAD_REQUEST),
+                        )
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(err_txt))
                         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
@@ -469,13 +477,16 @@ impl ModelGateway {
             );
             return (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": { "message": format!("所有上游端点均不可用: {last_err}") } })),
+                Json(
+                    json!({ "error": { "message": format!("所有上游端点均不可用: {last_err}") } }),
+                ),
             )
                 .into_response();
         };
 
         if !is_stream {
-            let status = StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::OK);
+            let status =
+                StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::OK);
             let raw_bytes = upstream_resp.bytes().await.unwrap_or_default();
             let (inp, out, cached) = extract_usage_tokens(&raw_bytes);
             self.record_usage_bg(
@@ -639,7 +650,9 @@ impl ModelGateway {
         max_tokens: u32,
         attr: UsageAttribution,
     ) -> Result<String, String> {
-        let model = self.lookup_model(model_id_or_name, "chat_completions").await?;
+        let model = self
+            .lookup_model(model_id_or_name, "chat_completions")
+            .await?;
         let mut messages: Vec<Value> = Vec::new();
         if !system_prompt.trim().is_empty() {
             messages.push(json!({ "role": "system", "content": system_prompt.trim() }));
@@ -648,7 +661,10 @@ impl ModelGateway {
             messages.push(json!({ "role": "user", "content": user_text }));
         } else {
             if !model.supports_images {
-                return Err(format!("所选模型 `{}` 未启用视觉能力 (supports_images=false)", model.name));
+                return Err(format!(
+                    "所选模型 `{}` 未启用视觉能力 (supports_images=false)",
+                    model.name
+                ));
             }
             let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
             parts.push(json!({ "type": "text", "text": user_text }));
@@ -831,7 +847,9 @@ impl ModelGateway {
         {
             return Ok(m);
         }
-        Err(format!("未找到已启用的 `{want_type}` 类型模型 `{requested}`"))
+        Err(format!(
+            "未找到已启用的 `{want_type}` 类型模型 `{requested}`"
+        ))
     }
 
     fn ordered_endpoints(&self, model: &AiModelRecord) -> Vec<ResolvedEndpoint> {

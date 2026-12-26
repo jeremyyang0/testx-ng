@@ -39,7 +39,10 @@ async fn test_ops_and_security_full_suite() {
         Arc::clone(&repo),
         "aes-master-secret",
     ));
-    let notifier = Arc::new(NotifierService::new(Arc::clone(&repo), "http://testx.local"));
+    let notifier = Arc::new(NotifierService::new(
+        Arc::clone(&repo),
+        "http://testx.local",
+    ));
     let report_dir = tempdir().unwrap();
     let shard_dir = tempdir().unwrap();
     let reports: Arc<dyn ReportStorage> = Arc::new(LocalReportStorage::new(
@@ -233,17 +236,29 @@ async fn test_ops_and_security_full_suite() {
         .await
         .unwrap();
     let (raw_tok, _) = tokens
-        .issue(&task.id, "alloc-1", "m-1", "standalone", Duration::from_secs(3600))
+        .issue(
+            &task.id,
+            "alloc-1",
+            "m-1",
+            "standalone",
+            Duration::from_secs(3600),
+        )
         .await
         .unwrap();
 
     let zip_bytes = common::build_test_zip(&[
-        ("index.html", "<html><body><h1>Hosted Allure Report</h1></body></html>"),
+        (
+            "index.html",
+            "<html><body><h1>Hosted Allure Report</h1></body></html>",
+        ),
         ("../escape.txt", "must-be-ignored"),
     ]);
     let up_resp = ts
         .client
-        .post(format!("{}/api/v1/open/runs/{}/report", ts.base_url, task.id))
+        .post(format!(
+            "{}/api/v1/open/runs/{}/report",
+            ts.base_url, task.id
+        ))
         .header("Authorization", format!("Bearer {raw_tok}"))
         .body(zip_bytes)
         .send()
@@ -377,7 +392,10 @@ async fn test_rbac_casbin_full_workflow() {
         Arc::clone(&repo),
         "aes-master-secret",
     ));
-    let notifier = Arc::new(NotifierService::new(Arc::clone(&repo), "http://testx.local"));
+    let notifier = Arc::new(NotifierService::new(
+        Arc::clone(&repo),
+        "http://testx.local",
+    ));
     let open_runs = Arc::new(OpenRunService::new(Arc::clone(&repo), Arc::clone(&tokens)));
     let bridge = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
     let templates = Arc::new(TemplateService::new(Arc::clone(&repo), Arc::clone(&bridge)));
@@ -475,17 +493,11 @@ async fn test_rbac_casbin_full_workflow() {
         .await
         .unwrap();
     let roles = roles_body["items"].as_array().unwrap();
-    let viewer_role_id = roles
-        .iter()
-        .find(|r| r["code"] == json!("viewer"))
-        .unwrap()["id"]
+    let viewer_role_id = roles.iter().find(|r| r["code"] == json!("viewer")).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();
-    let admin_role_id = roles
-        .iter()
-        .find(|r| r["code"] == json!("admin"))
-        .unwrap()["id"]
+    let admin_role_id = roles.iter().find(|r| r["code"] == json!("admin")).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();

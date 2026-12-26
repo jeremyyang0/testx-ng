@@ -34,7 +34,7 @@ use crate::gateway::{ModelGateway, ProbeDraftRequest, UsageAttribution};
 use crate::knowledge::KnowledgeService;
 use crate::mcp_client::{decode_headers, validate_mcp_url, RemoteMcpClient};
 use crate::skills::{parse_skill_zip, sanitize_slug};
-use crate::store::{AiStore, StoreError};
+use crate::store::{AiStore, SessionMetadataPatch, StoreError};
 use crate::testx_client::TestXCoreClient;
 use crate::workspace::{PromptRequest, WorkspaceOrchestrator};
 
@@ -68,6 +68,34 @@ fn map_store_err(e: StoreError) -> (StatusCode, Json<Value>) {
     }
 }
 
+/// 区分存储/数据库/IO 内部故障与客户端业务校验错误，避免数据库异常被误映射为 HTTP 400。
+fn map_workspace_err(msg: String) -> (StatusCode, Json<Value>) {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("sqlx")
+        || lower.contains("postgres")
+        || lower.contains("database")
+        || lower.contains("storage error")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("pool timed out")
+        || msg.contains("数据库")
+        || msg.contains("保存附件")
+        || msg.contains("落库")
+        || msg.contains("持久化")
+        || msg.contains("加载会话历史失败")
+        || msg.contains("创建分叉会话失败")
+        || msg.contains("写入分叉历史失败")
+        || msg.contains("压缩上下文失败")
+        || msg.contains("更新会话状态失败")
+    {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, msg);
+    }
+    if msg.contains("正在运行") || msg.contains("仍在运行") || msg.contains("冲突") {
+        return err_resp(StatusCode::CONFLICT, msg);
+    }
+    err_resp(StatusCode::BAD_REQUEST, msg)
+}
+
 pub fn build_router(state: AppState) -> Router {
     let gateway_routes = Router::new()
         .route("/v1/chat/completions", post(v1_chat_completions))
@@ -76,24 +104,51 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/rerank", post(v1_rerank));
 
     let admin_routes = Router::new()
-        .route("/api/v1/ai/admin/models/providers", get(admin_model_providers))
+        .route(
+            "/api/v1/ai/admin/models/providers",
+            get(admin_model_providers),
+        )
         .route("/api/v1/ai/admin/models/resolve", post(admin_model_resolve))
-        .route("/api/v1/ai/admin/models/probe-draft", post(admin_model_probe_draft))
-        .route("/api/v1/ai/admin/models", get(admin_list_models).post(admin_create_model))
+        .route(
+            "/api/v1/ai/admin/models/probe-draft",
+            post(admin_model_probe_draft),
+        )
+        .route(
+            "/api/v1/ai/admin/models",
+            get(admin_list_models).post(admin_create_model),
+        )
         .route(
             "/api/v1/ai/admin/models/{id}",
             put(admin_update_model).delete(admin_delete_model),
         )
-        .route("/api/v1/ai/admin/agent", get(admin_get_agent).put(admin_save_agent))
-        .route("/api/v1/ai/admin/skills", get(admin_list_skills).post(admin_upsert_skill))
-        .route("/api/v1/ai/admin/skills/upload", post(admin_upload_skill_zip))
+        .route(
+            "/api/v1/ai/admin/agent",
+            get(admin_get_agent).put(admin_save_agent),
+        )
+        .route(
+            "/api/v1/ai/admin/skills",
+            get(admin_list_skills).post(admin_upsert_skill),
+        )
+        .route(
+            "/api/v1/ai/admin/skills/upload",
+            post(admin_upload_skill_zip),
+        )
         .route(
             "/api/v1/ai/admin/skills/{id}",
             put(admin_update_skill).delete(admin_delete_skill),
         )
-        .route("/api/v1/ai/admin/mcp", get(admin_list_mcp).post(admin_upsert_mcp))
-        .route("/api/v1/ai/admin/mcp/probe-draft", post(admin_probe_mcp_draft))
-        .route("/api/v1/ai/admin/mcp/{id}/probe", post(admin_probe_mcp_saved))
+        .route(
+            "/api/v1/ai/admin/mcp",
+            get(admin_list_mcp).post(admin_upsert_mcp),
+        )
+        .route(
+            "/api/v1/ai/admin/mcp/probe-draft",
+            post(admin_probe_mcp_draft),
+        )
+        .route(
+            "/api/v1/ai/admin/mcp/{id}/probe",
+            post(admin_probe_mcp_saved),
+        )
         .route(
             "/api/v1/ai/admin/mcp/{id}",
             put(admin_update_mcp).delete(admin_delete_mcp),
@@ -102,7 +157,10 @@ pub fn build_router(state: AppState) -> Router {
 
     let workspace_routes = Router::new()
         .route("/api/v1/ai/workspace/bootstrap", get(ws_bootstrap))
-        .route("/api/v1/ai/workspace/prefs", get(ws_get_prefs).put(ws_save_prefs))
+        .route(
+            "/api/v1/ai/workspace/prefs",
+            get(ws_get_prefs).put(ws_save_prefs),
+        )
         .route(
             "/api/v1/ai/workspace/projects",
             get(ws_list_projects).post(ws_create_project),
@@ -117,21 +175,50 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/ai/workspace/sessions/{id}",
-            get(ws_get_session).patch(ws_patch_session).delete(ws_delete_session),
+            get(ws_get_session)
+                .patch(ws_patch_session)
+                .delete(ws_delete_session),
         )
-        .route("/api/v1/ai/workspace/sessions/{id}/events", get(ws_session_events))
-        .route("/api/v1/ai/workspace/sessions/{id}/prompt", post(ws_session_prompt))
-        .route("/api/v1/ai/workspace/sessions/{id}/steer", post(ws_session_steer))
-        .route("/api/v1/ai/workspace/sessions/{id}/abort", post(ws_session_abort))
+        .route(
+            "/api/v1/ai/workspace/sessions/{id}/events",
+            get(ws_session_events),
+        )
+        .route(
+            "/api/v1/ai/workspace/sessions/{id}/prompt",
+            post(ws_session_prompt),
+        )
+        .route(
+            "/api/v1/ai/workspace/sessions/{id}/steer",
+            post(ws_session_steer),
+        )
+        .route(
+            "/api/v1/ai/workspace/sessions/{id}/abort",
+            post(ws_session_abort),
+        )
         .route(
             "/api/v1/ai/workspace/sessions/{id}/ui-response",
             post(ws_session_ui_response),
         )
-        .route("/api/v1/ai/workspace/sessions/{id}/rewind", post(ws_session_rewind))
-        .route("/api/v1/ai/workspace/sessions/{id}/fork", post(ws_session_fork))
-        .route("/api/v1/ai/workspace/sessions/{id}/clone", post(ws_session_clone))
-        .route("/api/v1/ai/workspace/sessions/{id}/compact", post(ws_session_compact))
-        .route("/api/v1/ai/workspace/sessions/{id}/export", get(ws_session_export))
+        .route(
+            "/api/v1/ai/workspace/sessions/{id}/rewind",
+            post(ws_session_rewind),
+        )
+        .route(
+            "/api/v1/ai/workspace/sessions/{id}/fork",
+            post(ws_session_fork),
+        )
+        .route(
+            "/api/v1/ai/workspace/sessions/{id}/clone",
+            post(ws_session_clone),
+        )
+        .route(
+            "/api/v1/ai/workspace/sessions/{id}/compact",
+            post(ws_session_compact),
+        )
+        .route(
+            "/api/v1/ai/workspace/sessions/{id}/export",
+            get(ws_session_export),
+        )
         .route(
             "/api/v1/ai/workspace/sessions/{id}/share",
             post(ws_session_share_create).delete(ws_session_share_revoke),
@@ -160,14 +247,26 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/ai/workspace/sessions/{id}/actions/{audit_id}/retry-failed",
             post(ws_action_retry_failed),
         )
-        .route("/api/v1/ai/workspace/skills", get(ws_list_skills).post(ws_upsert_user_skill))
-        .route("/api/v1/ai/workspace/skills/upload", post(ws_upload_user_skill_zip))
+        .route(
+            "/api/v1/ai/workspace/skills",
+            get(ws_list_skills).post(ws_upsert_user_skill),
+        )
+        .route(
+            "/api/v1/ai/workspace/skills/upload",
+            post(ws_upload_user_skill_zip),
+        )
         .route(
             "/api/v1/ai/workspace/skills/{id}",
             put(ws_update_user_skill).delete(ws_delete_user_skill),
         )
-        .route("/api/v1/ai/workspace/mcp", get(ws_list_mcp).post(ws_upsert_user_mcp))
-        .route("/api/v1/ai/workspace/mcp/probe-draft", post(ws_probe_user_mcp_draft))
+        .route(
+            "/api/v1/ai/workspace/mcp",
+            get(ws_list_mcp).post(ws_upsert_user_mcp),
+        )
+        .route(
+            "/api/v1/ai/workspace/mcp/probe-draft",
+            post(ws_probe_user_mcp_draft),
+        )
         .route(
             "/api/v1/ai/workspace/mcp/{id}",
             put(ws_update_user_mcp).delete(ws_delete_user_mcp),
@@ -272,7 +371,11 @@ async fn internal_auth_middleware(
     let is_superuser = read_hdr(req.headers(), "x-testx-is-superuser").eq_ignore_ascii_case("true");
     let delegated_auth = {
         let d = read_hdr(req.headers(), "x-testx-delegated-auth");
-        if d.is_empty() { None } else { Some(d) }
+        if d.is_empty() {
+            None
+        } else {
+            Some(d)
+        }
     };
 
     if path.starts_with("/api/v1/ai/admin") && !is_superuser {
@@ -482,11 +585,19 @@ async fn save_model_inner(
     req: UpsertModelRequest,
 ) -> ApiResult<AiModelRecord> {
     if req.name.trim().is_empty() || req.model_id.trim().is_empty() {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "模型名称与模型标识不能为空"));
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "模型名称与模型标识不能为空",
+        ));
     }
     let (api_key_ct, api_key_nonce) = if req.clear_api_key {
         (String::new(), String::new())
-    } else if let Some(plain) = req.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    } else if let Some(plain) = req
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         encrypt_secret(&state.secret_key, plain)
             .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     } else if let Some(ref ex) = existing {
@@ -497,7 +608,12 @@ async fn save_model_inner(
 
     let mut endpoints = Vec::with_capacity(req.endpoints.len());
     for (idx, mut ep) in req.endpoints.into_iter().enumerate() {
-        if let Some(plain) = ep.api_key.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if let Some(plain) = ep
+            .api_key
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
             let (ct, nonce) = encrypt_secret(&state.secret_key, &plain)
                 .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             ep.api_key_ciphertext = ct;
@@ -600,7 +716,11 @@ async fn admin_delete_model(
 }
 
 async fn admin_get_agent(State(state): State<AppState>) -> ApiResult<Json<WorkspaceAgentConfig>> {
-    let cfg = state.store.get_agent_config().await.map_err(map_store_err)?;
+    let cfg = state
+        .store
+        .get_agent_config()
+        .await
+        .map_err(map_store_err)?;
     Ok(Json(cfg))
 }
 
@@ -634,7 +754,11 @@ struct UpsertSkillRequest {
 }
 
 async fn admin_list_skills(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let items = state.store.list_global_skills().await.map_err(map_store_err)?;
+    let items = state
+        .store
+        .list_global_skills()
+        .await
+        .map_err(map_store_err)?;
     Ok(Json(json!({ "items": items })))
 }
 
@@ -676,7 +800,11 @@ async fn admin_update_skill(
     Path(id): Path<String>,
     Json(req): Json<UpsertSkillRequest>,
 ) -> ApiResult<Json<SkillRecord>> {
-    let mut existing = state.store.get_global_skill(&id).await.map_err(map_store_err)?;
+    let mut existing = state
+        .store
+        .get_global_skill(&id)
+        .await
+        .map_err(map_store_err)?;
     existing.name = req.name.trim().to_string();
     existing.description = req.description.trim().to_string();
     existing.content = req.content;
@@ -696,9 +824,16 @@ async fn admin_delete_skill(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let existing = state.store.get_global_skill(&id).await.map_err(map_store_err)?;
+    let existing = state
+        .store
+        .get_global_skill(&id)
+        .await
+        .map_err(map_store_err)?;
     if existing.is_builtin {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "内置核心技能不支持删除，可切换停用"));
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "内置核心技能不支持删除，可切换停用",
+        ));
     }
     state
         .store
@@ -708,8 +843,10 @@ async fn admin_delete_skill(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn read_first_multipart_bytes(mut mp: Multipart) -> Result<(String, String, Vec<u8>), String> {
-    while let Some(field) = mp.next_field().await.map_err(|e| e.to_string())? {
+async fn read_first_multipart_bytes(
+    mut mp: Multipart,
+) -> Result<(String, String, Vec<u8>), String> {
+    if let Some(field) = mp.next_field().await.map_err(|e| e.to_string())? {
         let filename = field
             .file_name()
             .map(str::to_string)
@@ -912,10 +1049,20 @@ async fn admin_probe_mcp_saved(
         .get_global_mcp_server(&id)
         .await
         .map_err(map_store_err)?;
-    let headers = decode_headers(&state.secret_key, &srv.headers_ciphertext, &srv.headers_nonce);
+    let headers = decode_headers(
+        &state.secret_key,
+        &srv.headers_ciphertext,
+        &srv.headers_nonce,
+    );
     let res = state
         .mcp_client
-        .probe_server(&srv.id, &srv.name, &srv.url, &headers, srv.timeout_secs.clamp(5, 60) as u64)
+        .probe_server(
+            &srv.id,
+            &srv.name,
+            &srv.url,
+            &headers,
+            srv.timeout_secs.clamp(5, 60) as u64,
+        )
         .await;
     Ok(Json(json!(res)))
 }
@@ -956,42 +1103,50 @@ async fn ws_bootstrap(
         .store
         .list_models()
         .await
-        .unwrap_or_default()
+        .map_err(map_store_err)?
         .into_iter()
         .filter(|m| m.is_enabled && m.model_type == "chat")
         .collect();
-    let agent = state.store.get_agent_config().await.unwrap_or_default();
+    let agent = state
+        .store
+        .get_agent_config()
+        .await
+        .map_err(map_store_err)?;
     let projects = state
         .store
         .list_projects(&ident.user_id)
         .await
-        .unwrap_or_default();
+        .map_err(map_store_err)?;
     let sessions = state
         .store
         .list_sessions(&ident.user_id, false)
         .await
-        .unwrap_or_default();
+        .map_err(map_store_err)?;
     let prefs = state
         .store
         .get_user_prefs(&ident.user_id)
         .await
-        .unwrap_or_default();
-    let global_skills = state.store.list_global_skills().await.unwrap_or_default();
+        .map_err(map_store_err)?;
+    let global_skills = state
+        .store
+        .list_global_skills()
+        .await
+        .map_err(map_store_err)?;
     let user_skills = state
         .store
         .list_user_skills(&ident.user_id)
         .await
-        .unwrap_or_default();
+        .map_err(map_store_err)?;
     let global_mcp = state
         .store
         .list_global_mcp_servers()
         .await
-        .unwrap_or_default();
+        .map_err(map_store_err)?;
     let user_mcp = state
         .store
         .list_user_mcp_servers(&ident.user_id)
         .await
-        .unwrap_or_default();
+        .map_err(map_store_err)?;
 
     Ok(Json(json!({
         "agent": {
@@ -1120,7 +1275,11 @@ async fn ws_delete_project(
     if existing.user_id != ident.user_id && !ident.is_superuser {
         return Err(err_resp(StatusCode::FORBIDDEN, "无权删除他人的工作台项目"));
     }
-    state.store.delete_project(&id).await.map_err(map_store_err)?;
+    state
+        .store
+        .delete_project(&id)
+        .await
+        .map_err(map_store_err)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1167,6 +1326,48 @@ struct CreateSessionRequest {
     thinking_level: Option<String>,
     #[serde(default)]
     permission_mode: Option<String>,
+    #[serde(default)]
+    target_machine_code: Option<String>,
+    #[serde(default)]
+    target_work_dir: Option<String>,
+}
+
+async fn validate_online_target_machine(
+    core_client: &TestXCoreClient,
+    auth: Option<&str>,
+    machine_code: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let machine = core_client
+        .get_machine(auth, machine_code)
+        .await
+        .map_err(|(code, msg)| {
+            if code == 404 {
+                err_resp(
+                    StatusCode::BAD_REQUEST,
+                    format!("测试机 `{machine_code}` 不存在"),
+                )
+            } else {
+                err_resp(
+                    StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+                    format!("校验测试机状态失败: {msg}"),
+                )
+            }
+        })?;
+    let agent_status = machine
+        .get("agent_status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let exec_status = machine
+        .get("execution_status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if agent_status != "online" || exec_status == "deleting" {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("仅允许选择当前在线的测试机（`{machine_code}` 当前离线或不可用）"),
+        ));
+    }
+    Ok(())
 }
 
 async fn ws_create_session(
@@ -1174,6 +1375,29 @@ async fn ws_create_session(
     Extension(ident): Extension<RequestIdentity>,
     Json(req): Json<CreateSessionRequest>,
 ) -> ApiResult<Json<AiSessionRecord>> {
+    let target_machine_code = req
+        .target_machine_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let target_work_dir = req
+        .target_work_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if target_machine_code.is_none() && target_work_dir.is_some() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "平台模式下不能指定机器工作目录，请先选择在线测试机",
+        ));
+    }
+    if let Some(ref code) = target_machine_code {
+        validate_online_target_machine(&state.core_client, ident.delegated_auth.as_deref(), code)
+            .await?;
+    }
+
     let agent = state.store.get_agent_config().await.unwrap_or_default();
     let chosen_model_id = req.model_id.or(agent.default_model_id);
     let default_thinking = match chosen_model_id.as_deref() {
@@ -1208,6 +1432,8 @@ async fn ws_create_session(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(default_thinking),
             permission_mode: perm_mode,
+            target_machine_code,
+            target_work_dir,
             parent_session_id: None,
             is_archived: false,
             share_token: None,
@@ -1249,6 +1475,10 @@ struct PatchSessionRequest {
     #[serde(default)]
     permission_mode: Option<String>,
     #[serde(default)]
+    target_machine_code: Option<String>,
+    #[serde(default)]
+    target_work_dir: Option<String>,
+    #[serde(default)]
     is_archived: Option<bool>,
 }
 
@@ -1258,34 +1488,55 @@ async fn ws_patch_session(
     Path(id): Path<String>,
     Json(req): Json<PatchSessionRequest>,
 ) -> ApiResult<Json<AiSessionRecord>> {
-    let mut sess = load_owned_session(&state, &id, &ident).await?;
-    if let Some(t) = req.title {
-        if !t.trim().is_empty() {
-            sess.title = t.trim().to_string();
+    let sess = load_owned_session(&state, &id, &ident).await?;
+    let next_target_machine = req
+        .target_machine_code
+        .map(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()));
+    let next_target_work_dir = req
+        .target_work_dir
+        .map(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()));
+
+    if (next_target_machine.is_some() || next_target_work_dir.is_some()) && sess.message_count > 0 {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "已有对话记录的会话不支持更改目标测试机或工作目录，请新建会话",
+        ));
+    }
+
+    let effective_machine = match &next_target_machine {
+        Some(opt) => opt.as_deref(),
+        None => sess.target_machine_code.as_deref(),
+    };
+    if let Some(Some(ref dir)) = next_target_work_dir {
+        if effective_machine.is_none() && !dir.is_empty() {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "平台模式下不能指定机器工作目录，请先选择在线测试机",
+            ));
         }
     }
-    if let Some(pid) = req.project_id {
-        sess.project_id = if pid.trim().is_empty() { None } else { Some(pid) };
+    if let Some(Some(ref code)) = next_target_machine {
+        validate_online_target_machine(&state.core_client, ident.delegated_auth.as_deref(), code)
+            .await?;
     }
-    if let Some(mid) = req.model_id {
-        sess.model_id = if mid.trim().is_empty() { None } else { Some(mid) };
-    }
-    if let Some(tl) = req.thinking_level {
-        if !tl.trim().is_empty() {
-            sess.thinking_level = tl;
-        }
-    }
-    if let Some(pm) = req.permission_mode {
-        if !pm.trim().is_empty() {
-            sess.permission_mode = normalize_permission_mode(&pm);
-        }
-    }
-    if let Some(ar) = req.is_archived {
-        sess.is_archived = ar;
-    }
+
+    let patch = SessionMetadataPatch {
+        title: req.title.filter(|t| !t.trim().is_empty()),
+        project_id: req
+            .project_id
+            .map(|pid| (!pid.trim().is_empty()).then_some(pid)),
+        model_id: req
+            .model_id
+            .map(|mid| (!mid.trim().is_empty()).then_some(mid)),
+        thinking_level: req.thinking_level.filter(|tl| !tl.trim().is_empty()),
+        permission_mode: req.permission_mode.filter(|pm| !pm.trim().is_empty()),
+        target_machine_code: next_target_machine,
+        target_work_dir: next_target_work_dir,
+        is_archived: req.is_archived,
+    };
     let saved = state
         .store
-        .upsert_session(sess)
+        .patch_session(&id, patch)
         .await
         .map_err(map_store_err)?;
     Ok(Json(saved))
@@ -1299,7 +1550,11 @@ async fn ws_delete_session(
     let _ = load_owned_session(&state, &id, &ident).await?;
     let _ = state.orchestrator.abort(&id).await;
     state.orchestrator.remove_hub(&id);
-    state.store.delete_session(&id).await.map_err(map_store_err)?;
+    state
+        .store
+        .delete_session(&id)
+        .await
+        .map_err(map_store_err)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1324,7 +1579,16 @@ async fn ws_session_events(
         .unwrap_or(0);
     let after = q.after_seq.max(last_id);
     let hub = state.orchestrator.hub_for(&id);
-    let (replay, rx) = hub.subscribe(after);
+    let (resync_required, replay, rx) = hub.subscribe(after);
+    let initial_state = hub.state_snapshot(resync_required).await;
+
+    let initial_stream = stream::once(async move {
+        Ok::<Event, Infallible>(
+            Event::default()
+                .event("session_state")
+                .data(initial_state.to_string()),
+        )
+    });
 
     let replay_stream = stream::iter(replay.into_iter().map(|ev| {
         Ok::<Event, Infallible>(
@@ -1335,18 +1599,38 @@ async fn ws_session_events(
         )
     }));
 
-    let live_stream = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(ev) => Some(Ok::<Event, Infallible>(
-            Event::default()
-                .id(ev.seq.to_string())
-                .event(ev.event)
-                .data(ev.data.to_string()),
-        )),
-        Err(_) => None,
+    let hub_live = Arc::clone(&hub);
+    let live_stream = BroadcastStream::new(rx).then(move |item| {
+        let hub_live = Arc::clone(&hub_live);
+        async move {
+            match item {
+                Ok(ev) => {
+                    let mut sse_ev = Event::default().event(ev.event).data(ev.data.to_string());
+                    if ev.seq > 0 {
+                        sse_ev = sse_ev.id(ev.seq.to_string());
+                    }
+                    Ok::<Event, Infallible>(sse_ev)
+                }
+                // 广播队列发生 Lagged 丢帧时不再静默吞掉，立即下发 session_state(resync_required=true) 触发前端对账
+                Err(_) => {
+                    let snap = hub_live.state_snapshot(true).await;
+                    Ok::<Event, Infallible>(
+                        Event::default()
+                            .event("session_state")
+                            .data(snap.to_string()),
+                    )
+                }
+            }
+        }
     });
 
-    Ok(Sse::new(replay_stream.chain(live_stream))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+    Ok(
+        Sse::new(initial_stream.chain(replay_stream).chain(live_stream)).keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        ),
+    )
 }
 
 async fn ws_session_prompt(
@@ -1360,7 +1644,7 @@ async fn ws_session_prompt(
         .orchestrator
         .start_prompt(sess, ident, req)
         .await
-        .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))?;
+        .map_err(map_workspace_err)?;
     Ok(Json(res))
 }
 
@@ -1436,7 +1720,7 @@ async fn ws_session_rewind(
         .orchestrator
         .rewind_session(&sess, req.entry_id.as_deref())
         .await
-        .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))?;
+        .map_err(map_workspace_err)?;
     Ok(Json(res))
 }
 
@@ -1459,7 +1743,7 @@ async fn ws_session_fork(
         .orchestrator
         .fork_session(&sess, req.entry_id, req.title)
         .await
-        .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))?;
+        .map_err(map_workspace_err)?;
     Ok(Json(forked))
 }
 
@@ -1473,7 +1757,7 @@ async fn ws_session_clone(
         .orchestrator
         .fork_session(&sess, None, Some(format!("{} (副本)", sess.title)))
         .await
-        .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))?;
+        .map_err(map_workspace_err)?;
     Ok(Json(cloned))
 }
 
@@ -1498,7 +1782,7 @@ async fn ws_session_compact(
         .orchestrator
         .compact_session(&sess, &ident, instructions.as_deref())
         .await
-        .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))?;
+        .map_err(map_workspace_err)?;
     Ok(Json(res))
 }
 
@@ -1548,26 +1832,20 @@ async fn ws_session_share_create(
             existing.to_string()
         } else {
             let tok = Uuid::new_v4().simple().to_string();
-            sess.share_token = Some(tok.clone());
-            sess.shared_at = Some(Utc::now());
-            let saved = state
+            sess = state
                 .store
-                .upsert_session(sess)
+                .set_session_share(&id, Some(tok.clone()), Some(Utc::now()))
                 .await
                 .map_err(map_store_err)?;
-            sess = saved;
             tok
         }
     } else {
         let tok = Uuid::new_v4().simple().to_string();
-        sess.share_token = Some(tok.clone());
-        sess.shared_at = Some(Utc::now());
-        let saved = state
+        sess = state
             .store
-            .upsert_session(sess)
+            .set_session_share(&id, Some(tok.clone()), Some(Utc::now()))
             .await
             .map_err(map_store_err)?;
-        sess = saved;
         tok
     };
     Ok(Json(json!({
@@ -1584,12 +1862,10 @@ async fn ws_session_share_revoke(
     Extension(ident): Extension<RequestIdentity>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let mut sess = load_owned_session(&state, &id, &ident).await?;
-    sess.share_token = None;
-    sess.shared_at = None;
+    let _ = load_owned_session(&state, &id, &ident).await?;
     let _ = state
         .store
-        .upsert_session(sess)
+        .set_session_share(&id, None, None)
         .await
         .map_err(map_store_err)?;
     Ok(Json(json!({ "ok": true })))
@@ -1604,7 +1880,10 @@ async fn load_shared_session(state: &AppState, token: &str) -> ApiResult<AiSessi
         .store
         .get_session_by_share_token(tok)
         .await
-        .map_err(|_| err_resp(StatusCode::NOT_FOUND, "分享链接不存在或已失效"))
+        .map_err(|e| match e {
+            StoreError::NotFound => err_resp(StatusCode::NOT_FOUND, "分享链接不存在或已失效"),
+            other => map_store_err(other),
+        })
 }
 
 async fn public_share_get(
@@ -1633,7 +1912,14 @@ async fn public_share_export(
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8");
-    let fname = format!("{}.md", if sess.title.trim().is_empty() { "session" } else { sess.title.trim() });
+    let fname = format!(
+        "{}.md",
+        if sess.title.trim().is_empty() {
+            "session"
+        } else {
+            sess.title.trim()
+        }
+    );
     if let Some(cd) = build_content_disposition("attachment", &fname) {
         builder = builder.header(header::CONTENT_DISPOSITION, cd);
     }
@@ -1650,8 +1936,7 @@ async fn public_share_entry_image(
         .read_entry_image(&sess, &entry_id, index)
         .await
         .map_err(|m| err_resp(StatusCode::NOT_FOUND, m))?;
-    let ct = HeaderValue::from_str(&mime)
-        .unwrap_or_else(|_| HeaderValue::from_static("image/png"));
+    let ct = HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("image/png"));
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, ct)
@@ -1666,9 +1951,16 @@ async fn public_share_attachment_content(
     Query(q): Query<AttachmentContentQuery>,
 ) -> ApiResult<Response<Body>> {
     let sess = load_shared_session(&state, &token).await?;
-    let rec = state.store.get_attachment(&id).await.map_err(map_store_err)?;
+    let rec = state
+        .store
+        .get_attachment(&id)
+        .await
+        .map_err(map_store_err)?;
     if rec.session_id != sess.id {
-        return Err(err_resp(StatusCode::NOT_FOUND, "附件不存在或不属于该分享会话"));
+        return Err(err_resp(
+            StatusCode::NOT_FOUND,
+            "附件不存在或不属于该分享会话",
+        ));
     }
     serve_attachment_response(
         &state,
@@ -1743,7 +2035,11 @@ fn format_action_confirm_summary(title: &str, msg: &str, res: &Value) -> String 
                     .unwrap_or("");
                 let item_title = item["title"].as_str().unwrap_or("");
                 let reason = item["message"].as_str().unwrap_or("执行失败");
-                lines.push(format!("- {label} {item_title}：{reason}").trim().to_string());
+                lines.push(
+                    format!("- {label} {item_title}：{reason}")
+                        .trim()
+                        .to_string(),
+                );
             }
             if failed.len() > 15 {
                 lines.push(format!(
@@ -1857,7 +2153,11 @@ async fn ws_list_skills(
     State(state): State<AppState>,
     Extension(ident): Extension<RequestIdentity>,
 ) -> ApiResult<Json<Value>> {
-    let global = state.store.list_global_skills().await.map_err(map_store_err)?;
+    let global = state
+        .store
+        .list_global_skills()
+        .await
+        .map_err(map_store_err)?;
     let user = state
         .store
         .list_user_skills(&ident.user_id)
@@ -1907,7 +2207,11 @@ async fn ws_update_user_skill(
     Path(id): Path<String>,
     Json(req): Json<UpsertSkillRequest>,
 ) -> ApiResult<Json<SkillRecord>> {
-    let mut existing = state.store.get_user_skill(&id).await.map_err(map_store_err)?;
+    let mut existing = state
+        .store
+        .get_user_skill(&id)
+        .await
+        .map_err(map_store_err)?;
     if existing.user_id.as_deref() != Some(ident.user_id.as_str()) && !ident.is_superuser {
         return Err(err_resp(StatusCode::FORBIDDEN, "无权编辑他人的个人技能"));
     }
@@ -1931,7 +2235,11 @@ async fn ws_delete_user_skill(
     Extension(ident): Extension<RequestIdentity>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let existing = state.store.get_user_skill(&id).await.map_err(map_store_err)?;
+    let existing = state
+        .store
+        .get_user_skill(&id)
+        .await
+        .map_err(map_store_err)?;
     if existing.user_id.as_deref() != Some(ident.user_id.as_str()) && !ident.is_superuser {
         return Err(err_resp(StatusCode::FORBIDDEN, "无权删除他人的个人技能"));
     }
@@ -2136,7 +2444,7 @@ async fn ws_upload_attachment(
         .attachments
         .save_upload(&ident.user_id, &q.session_id, &filename, &mime, &bytes)
         .await
-        .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))?;
+        .map_err(map_workspace_err)?;
     Ok(Json(rec))
 }
 
@@ -2151,8 +2459,7 @@ async fn ws_session_entry_image(
         .read_entry_image(&sess, &entry_id, index)
         .await
         .map_err(|m| err_resp(StatusCode::NOT_FOUND, m))?;
-    let ct = HeaderValue::from_str(&mime)
-        .unwrap_or_else(|_| HeaderValue::from_static("image/png"));
+    let ct = HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("image/png"));
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, ct)
@@ -2238,7 +2545,11 @@ async fn ws_attachment_content(
     Path(id): Path<String>,
     Query(q): Query<AttachmentContentQuery>,
 ) -> ApiResult<Response<Body>> {
-    let rec = state.store.get_attachment(&id).await.map_err(map_store_err)?;
+    let rec = state
+        .store
+        .get_attachment(&id)
+        .await
+        .map_err(map_store_err)?;
     if rec.user_id != ident.user_id && !ident.is_superuser {
         return Err(err_resp(StatusCode::FORBIDDEN, "无权访问他人附件"));
     }
@@ -2256,7 +2567,11 @@ async fn ws_delete_attachment(
     Extension(ident): Extension<RequestIdentity>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let rec = state.store.get_attachment(&id).await.map_err(map_store_err)?;
+    let rec = state
+        .store
+        .get_attachment(&id)
+        .await
+        .map_err(map_store_err)?;
     if rec.user_id != ident.user_id && !ident.is_superuser {
         return Err(err_resp(StatusCode::FORBIDDEN, "无权删除他人附件"));
     }
@@ -2266,4 +2581,19 @@ async fn ws_delete_attachment(
         .await
         .map_err(|m| err_resp(StatusCode::INTERNAL_SERVER_ERROR, m))?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_errors_preserve_500_for_db_and_400_for_validation() {
+        let (st_db, _) = map_workspace_err("加载会话历史失败: pool timed out".to_string());
+        assert_eq!(st_db, StatusCode::INTERNAL_SERVER_ERROR);
+        let (st_conflict, _) = map_workspace_err("会话正在运行中，无法回退".to_string());
+        assert_eq!(st_conflict, StatusCode::CONFLICT);
+        let (st_bad, _) = map_workspace_err("消息内容不能为空".to_string());
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+    }
 }

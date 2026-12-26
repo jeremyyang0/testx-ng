@@ -47,7 +47,10 @@ impl FrameworkService {
             .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
         let mut fw = self.repo.get_framework(framework_name).await?;
         if fw.params.iter().any(|existing| existing.key == param.key) {
-            return Err(ServiceError::Conflict(format!("参数键已存在: {}", param.key)));
+            return Err(ServiceError::Conflict(format!(
+                "参数键已存在: {}",
+                param.key
+            )));
         }
         fw.params.push(param);
         fw.params = normalize_framework_params(&fw.params);
@@ -122,7 +125,11 @@ pub fn normalize_framework_params(params: &[domain::ParamSpec]) -> Vec<domain::P
             p
         })
         .collect();
-    out.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.key.cmp(&b.key)));
+    out.sort_by(|a, b| {
+        a.sort_order
+            .cmp(&b.sort_order)
+            .then_with(|| a.key.cmp(&b.key))
+    });
     out
 }
 
@@ -136,13 +143,19 @@ fn normalize_aggregate_config(cfg: &mut domain::ReportAggregationConfig) {
     } else {
         cfg.mode.clear();
     }
-    cfg.allure_server_url = cfg.allure_server_url.trim().trim_end_matches('/').to_string();
+    cfg.allure_server_url = cfg
+        .allure_server_url
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
     cfg.allure_server_version = cfg.allure_server_version.trim().to_string();
 }
 
 fn validate_framework(fw: &domain::Framework) -> ServiceResult<()> {
     if fw.name.trim().is_empty() {
-        return Err(ServiceError::InvalidInput("框架标识 name 不能为空".to_string()));
+        return Err(ServiceError::InvalidInput(
+            "框架标识 name 不能为空".to_string(),
+        ));
     }
     if fw.display_name.trim().is_empty() {
         return Err(ServiceError::InvalidInput(
@@ -178,8 +191,7 @@ fn validate_framework(fw: &domain::Framework) -> ServiceResult<()> {
             agg_cfg.mode
         )));
     }
-    if !agg_cfg.allure_server_url.trim().is_empty()
-        && !is_safe_http_url(&agg_cfg.allure_server_url)
+    if !agg_cfg.allure_server_url.trim().is_empty() && !is_safe_http_url(&agg_cfg.allure_server_url)
     {
         return Err(ServiceError::InvalidInput(
             "Allure 报告服务器地址必须以 http:// 或 https:// 开头".to_string(),
@@ -284,7 +296,7 @@ pub fn resolve_execution_commands_with_extra(
         base_shell = "auto";
     }
 
-    let (raw_run, run_shell) = primary_set.resolve_with_shell(target_os_type, &base_shell);
+    let (raw_run, run_shell) = primary_set.resolve_with_shell(target_os_type, base_shell);
     if raw_run.is_empty() {
         return Err(ServiceError::InvalidInput(format!(
             "框架 {} 未配置阶段 {} 在系统 {} 下的命令",
@@ -292,13 +304,13 @@ pub fn resolve_execution_commands_with_extra(
         )));
     }
 
-    let (raw_setup, setup_shell) = spec.setup.resolve_with_shell(target_os_type, &base_shell);
+    let (raw_setup, setup_shell) = spec.setup.resolve_with_shell(target_os_type, base_shell);
     let (raw_teardown, teardown_shell) =
-        spec.teardown.resolve_with_shell(target_os_type, &base_shell);
+        spec.teardown.resolve_with_shell(target_os_type, base_shell);
     let (raw_collect, collect_shell) = spec
         .commands
         .collect
-        .resolve_with_shell(target_os_type, &base_shell);
+        .resolve_with_shell(target_os_type, base_shell);
 
     let collect_cli_args = build_stage_cli_args(&fw.params, params, "collect", target_os_type, "");
     let run_cli_args =
@@ -336,20 +348,20 @@ pub fn resolve_execution_commands_with_extra(
     };
     let shard_artifact_kind =
         if matches!(stage, "aggregate" | "collect") || !fw.capabilities.shard_artifacts {
-        String::new()
-    } else if !spec.shard_artifact_kind.trim().is_empty() {
-        spec.shard_artifact_kind.trim().to_string()
-    } else if matches!(
-        spec.effective_aggregate_mode(),
-        domain::EffectiveAggregateMode::AllureServer { .. }
-    ) || matches!(
-        fw.name.trim().to_ascii_lowercase().as_str(),
-        "markrunner" | "pytest"
-    ) {
-        "allure_results".to_string()
-    } else {
-        String::new()
-    };
+            String::new()
+        } else if !spec.shard_artifact_kind.trim().is_empty() {
+            spec.shard_artifact_kind.trim().to_string()
+        } else if matches!(
+            spec.effective_aggregate_mode(),
+            domain::EffectiveAggregateMode::AllureServer { .. }
+        ) || matches!(
+            fw.name.trim().to_ascii_lowercase().as_str(),
+            "markrunner" | "pytest"
+        ) {
+            "allure_results".to_string()
+        } else {
+            String::new()
+        };
 
     Ok(ResolvedCommands {
         shell: base_shell.to_string(),
@@ -426,14 +438,22 @@ pub fn build_stage_cli_args(
             "multi_select" => {
                 for item in to_string_vec(raw_val) {
                     if !item.is_empty() {
-                        parts.push(format!("{} {}", p.key, quote_shell_arg(&item, target_os_type)));
+                        parts.push(format!(
+                            "{} {}",
+                            p.key,
+                            quote_shell_arg(&item, target_os_type)
+                        ));
                     }
                 }
             }
             _ => {
                 if let Value::Array(_) = raw_val {
                     for item in to_string_vec(raw_val) {
-                        parts.push(format!("{} {}", p.key, quote_shell_arg(&item, target_os_type)));
+                        parts.push(format!(
+                            "{} {}",
+                            p.key,
+                            quote_shell_arg(&item, target_os_type)
+                        ));
                     }
                     continue;
                 }
@@ -510,7 +530,11 @@ fn quote_shell_arg(val: &str, target_os_type: &str) -> String {
     if !needs_quote {
         return val.to_string();
     }
-    if target_os_type.trim().to_ascii_lowercase().starts_with("win") {
+    if target_os_type
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("win")
+    {
         let escaped = val.replace('"', "\\\"");
         format!("\"{escaped}\"")
     } else {

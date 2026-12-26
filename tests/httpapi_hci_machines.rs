@@ -230,7 +230,10 @@ async fn test_hci_clusters_machines_console_alerts_and_rbac() {
         .await;
     assert_eq!(resp.status().as_u16(), 200);
     let refreshed_proj = bridge.get_project(&proj.id).await.unwrap();
-    assert_eq!(refreshed_proj.machine_codes, vec!["m-http-win1".to_string()]);
+    assert_eq!(
+        refreshed_proj.machine_codes,
+        vec!["m-http-win1".to_string()]
+    );
 
     let resp = ts
         .req(

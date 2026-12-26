@@ -146,6 +146,20 @@ impl CommandContext {
             "system".to_string()
         }
     }
+
+    pub fn effective_user_id(&self) -> &str {
+        if let Some(ref u) = self.user {
+            let id = u.id.trim();
+            if !id.is_empty() {
+                return id;
+            }
+        }
+        if self.source == SOURCE_WEB || !self.auth_enabled {
+            "default-admin"
+        } else {
+            ""
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -223,11 +237,7 @@ pub struct CommandResult {
 pub trait Command: Send + Sync {
     fn meta(&self) -> Meta;
 
-    async fn fields(
-        &self,
-        _cctx: &CommandContext,
-        _values: &JsonMap,
-    ) -> CmdResult<Vec<FormField>> {
+    async fn fields(&self, _cctx: &CommandContext, _values: &JsonMap) -> CmdResult<Vec<FormField>> {
         Ok(Vec::new())
     }
 
@@ -251,11 +261,8 @@ pub trait Command: Send + Sync {
         Ok(BTreeMap::new())
     }
 
-    async fn from_form(
-        &self,
-        _cctx: &CommandContext,
-        values: JsonMap,
-    ) -> CmdResult<JsonMap> {
+    #[allow(clippy::wrong_self_convention)]
+    async fn from_form(&self, _cctx: &CommandContext, values: JsonMap) -> CmdResult<JsonMap> {
         Ok(values)
     }
 
@@ -263,11 +270,7 @@ pub trait Command: Send + Sync {
         Ok(())
     }
 
-    async fn execute(
-        &self,
-        cctx: &CommandContext,
-        payload: &JsonMap,
-    ) -> CmdResult<CommandResult>;
+    async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -357,7 +360,10 @@ impl Bus {
         Self::new(deps.rbac, cmds)
     }
 
-    pub fn new(rbac: Option<Arc<RBACService>>, cmds: Vec<Arc<dyn Command>>) -> anyhow::Result<Self> {
+    pub fn new(
+        rbac: Option<Arc<RBACService>>,
+        cmds: Vec<Arc<dyn Command>>,
+    ) -> anyhow::Result<Self> {
         let mut order = Vec::with_capacity(cmds.len());
         let mut by_id = HashMap::with_capacity(cmds.len());
         for cmd in cmds {
@@ -438,10 +444,12 @@ impl Bus {
             return Ok(None);
         };
         if let Some(ref u) = cctx.user {
-            let active = rbac
-                .get_active_user(&u.id)
-                .await
-                .map_err(|_| CommandError::new(401, "用户不存在、已禁用或登录态已失效"))?;
+            let active = rbac.get_active_user(&u.id).await.map_err(|e| match e {
+                ServiceError::Internal(m) => {
+                    CommandError::new(503, format!("认证服务暂时不可用: {m}"))
+                }
+                _ => CommandError::new(401, "用户不存在、已禁用或登录态已失效"),
+            })?;
             return Ok(Some(active));
         }
         Ok(None)
@@ -465,9 +473,9 @@ impl Bus {
         command_id: &str,
         cctx: &CommandContext,
     ) -> CmdResult<Arc<dyn Command>> {
-        let cmd = self
-            .get(command_id)
-            .ok_or_else(|| CommandError::new(404, format!("暂不支持该命令: {}", command_id.trim())))?;
+        let cmd = self.get(command_id).ok_or_else(|| {
+            CommandError::new(404, format!("暂不支持该命令: {}", command_id.trim()))
+        })?;
         if cctx.source != SOURCE_WEB {
             let active_user = self.resolve_active_user(cctx).await?;
             let _ = self.check_allowed(cmd.as_ref(), cctx, &active_user).await?;
@@ -537,9 +545,7 @@ impl Bus {
         } else {
             ""
         };
-        let (cmd, fields, expanded) = self
-            .resolve_form(command_id, values, cctx, prefix)
-            .await?;
+        let (cmd, fields, expanded) = self.resolve_form(command_id, values, cctx, prefix).await?;
         if precheck {
             cmd.precheck(cctx, &expanded).await?;
         }
@@ -729,7 +735,9 @@ fn score_catalog_keyword(m: &Meta, kw_lower: &str) -> usize {
 
     // 拆分为英文词块与中文二元组，支持“查看机器截图”“编辑机器文件”等自然语言检索
     let mut tokens: Vec<String> = Vec::new();
-    for part in kw_lower.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、' | ';' | '/')) {
+    for part in
+        kw_lower.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、' | ';' | '/'))
+    {
         let p = part.trim();
         if p.is_empty() {
             continue;
@@ -777,6 +785,7 @@ pub(crate) fn map_service_error(
         ServiceError::Unauthorized | ServiceError::UserDisabled => {
             CommandError::new(401, err.to_string())
         }
+        ServiceError::Internal(m) => CommandError::new(500, m),
         other => CommandError::new(400, other.to_string()),
     }
 }
@@ -856,7 +865,11 @@ pub(crate) fn str_slice_val(m: &JsonMap, key: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn require_fields(payload: &JsonMap, msg: &str, pairs: &[(&str, &str)]) -> CmdResult<()> {
+pub(crate) fn require_fields(
+    payload: &JsonMap,
+    msg: &str,
+    pairs: &[(&str, &str)],
+) -> CmdResult<()> {
     let mut fe = BTreeMap::new();
     for (k, err_msg) in pairs {
         if str_val(payload, k).is_empty() {
@@ -889,5 +902,20 @@ pub(crate) fn clamp_int(v: i32, min_v: i32, max_v: i32, fb: i32) -> i32 {
         max_v
     } else {
         v
+    }
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn map_service_error_preserves_internal_500_not_400() {
+        let err = map_service_error(ServiceError::Internal("postgres down".into()), "", "");
+        assert_eq!(err.status_code, 500);
+        let invalid = map_service_error(ServiceError::InvalidInput("bad field".into()), "", "");
+        assert_eq!(invalid.status_code, 400);
+        let nf = map_service_error(ServiceError::NotFound("missing".into()), "不存在", "");
+        assert_eq!(nf.status_code, 404);
     }
 }

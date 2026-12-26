@@ -63,8 +63,9 @@
 
 ## 3. Typography Rules（字体与排版层级）
 
-- **主无衬线字体**：`'Geist Variable', 'PingFang SC', 'Microsoft YaHei', sans-serif`（纯本地 `@fontsource-variable/geist` 离线打包，严禁外链 CDN）。
-- **等宽字体**：`ui-monospace, 'Geist Mono', 'JetBrains Mono', Consolas, monospace`，强制用于任务 ID、机器码、IP:Port、Cron、命令行脚本、日志流、Branch、Exit Code。
+- **主无衬线字体**：`'Google Sans Variable', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', system-ui, sans-serif`（纯本地 `@fontsource-variable/google-sans` SIL OFL 1.1 离线子集打包，严禁外链 CDN）。
+- **等宽字体**：`'Google Sans Code Variable', 'SF Mono', ui-monospace, 'Cascadia Mono', Consolas, 'PingFang SC', 'Microsoft YaHei UI', monospace`（纯本地 `@fontsource-variable/google-sans-code` SIL OFL 1.1 离线子集打包），强制用于任务 ID、机器码、IP:Port、Cron、命令行脚本、日志流、Branch、Exit Code 及智测行内代码胶囊。
+- **字重一致性**：亮色与暗色模式统一使用标准字重（`400 / 500 / 600 / 700`），避免拉丁可变字体与系统 CJK 字体因小数轴偏移产生粗细断层。
 - **数字对齐**：所有 KPI 指标、百分比、耗时、表格数字、甘特图刻度强制启用 `font-variant-numeric: tabular-nums`。
 
 | 层级 | 字号 | 字重 | 行高 | 字距 | 适用场景 |

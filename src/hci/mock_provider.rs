@@ -44,14 +44,78 @@ fn get_or_create_mock_state(key: &str) -> Arc<RwLock<MockClusterState>> {
     let mut vms = HashMap::new();
     let mut snapshots = HashMap::new();
     let presets = [
-        ("vm-win10-01", "win10-pool-01", domain::HCI_POWER_RUNNING, "10.10.1.11", "52:54:00:10:01:01", "Win10", "hci-host-01"),
-        ("vm-win10-02", "win10-pool-02", domain::HCI_POWER_RUNNING, "10.10.1.12", "52:54:00:10:01:02", "Win10", "hci-host-01"),
-        ("vm-win10-03", "win10-pool-03", domain::HCI_POWER_RUNNING, "10.10.1.13", "52:54:00:10:01:03", "Win10", "hci-host-02"),
-        ("vm-win10-04", "win10-pool-04", domain::HCI_POWER_RUNNING, "10.10.1.14", "52:54:00:10:01:04", "Win10", "hci-host-02"),
-        ("vm-kylin-01", "kylin-x86-pool-01", domain::HCI_POWER_STOPPED, "10.10.2.11", "52:54:00:20:02:01", "麒麟(x86)", "hci-host-01"),
-        ("vm-kylin-02", "kylin-x86-pool-02", domain::HCI_POWER_STOPPED, "10.10.2.12", "52:54:00:20:02:02", "麒麟(x86)", "hci-host-01"),
-        ("vm-kylin-03", "kylin-x86-pool-03", domain::HCI_POWER_STOPPED, "10.10.2.13", "52:54:00:20:02:03", "麒麟(x86)", "hci-host-02"),
-        ("vm-kylin-04", "kylin-x86-pool-04", domain::HCI_POWER_STOPPED, "10.10.2.14", "52:54:00:20:02:04", "麒麟(x86)", "hci-host-02"),
+        (
+            "vm-win10-01",
+            "win10-pool-01",
+            domain::HCI_POWER_RUNNING,
+            "10.10.1.11",
+            "52:54:00:10:01:01",
+            "Win10",
+            "hci-host-01",
+        ),
+        (
+            "vm-win10-02",
+            "win10-pool-02",
+            domain::HCI_POWER_RUNNING,
+            "10.10.1.12",
+            "52:54:00:10:01:02",
+            "Win10",
+            "hci-host-01",
+        ),
+        (
+            "vm-win10-03",
+            "win10-pool-03",
+            domain::HCI_POWER_RUNNING,
+            "10.10.1.13",
+            "52:54:00:10:01:03",
+            "Win10",
+            "hci-host-02",
+        ),
+        (
+            "vm-win10-04",
+            "win10-pool-04",
+            domain::HCI_POWER_RUNNING,
+            "10.10.1.14",
+            "52:54:00:10:01:04",
+            "Win10",
+            "hci-host-02",
+        ),
+        (
+            "vm-kylin-01",
+            "kylin-x86-pool-01",
+            domain::HCI_POWER_STOPPED,
+            "10.10.2.11",
+            "52:54:00:20:02:01",
+            "麒麟(x86)",
+            "hci-host-01",
+        ),
+        (
+            "vm-kylin-02",
+            "kylin-x86-pool-02",
+            domain::HCI_POWER_STOPPED,
+            "10.10.2.12",
+            "52:54:00:20:02:02",
+            "麒麟(x86)",
+            "hci-host-01",
+        ),
+        (
+            "vm-kylin-03",
+            "kylin-x86-pool-03",
+            domain::HCI_POWER_STOPPED,
+            "10.10.2.13",
+            "52:54:00:20:02:03",
+            "麒麟(x86)",
+            "hci-host-02",
+        ),
+        (
+            "vm-kylin-04",
+            "kylin-x86-pool-04",
+            domain::HCI_POWER_STOPPED,
+            "10.10.2.14",
+            "52:54:00:20:02:04",
+            "麒麟(x86)",
+            "hci-host-02",
+        ),
     ];
     for (id, name, state, ip, mac, os, host) in presets {
         vms.insert(
@@ -127,7 +191,10 @@ pub fn set_mock_vm(base_url: &str, vm: VMInfo) {
 
 pub fn set_mock_vm_snapshots(base_url: &str, vm_id: &str, snaps: Vec<VMSnapshotInfo>) {
     let st = get_or_create_mock_state(base_url);
-    st.write().unwrap().snapshots.insert(vm_id.to_string(), snaps);
+    st.write()
+        .unwrap()
+        .snapshots
+        .insert(vm_id.to_string(), snaps);
 }
 
 pub fn delete_mock_vm(base_url: &str, vm_id: &str) {
@@ -164,7 +231,10 @@ pub fn clear_mock_operation_timeline(base_url: &str) {
 
 fn value_as_i32(v: Option<&Value>) -> Option<i32> {
     match v? {
-        Value::Number(n) => n.as_i64().map(|x| x as i32).or_else(|| n.as_f64().map(|f| f as i32)),
+        Value::Number(n) => n
+            .as_i64()
+            .map(|x| x as i32)
+            .or_else(|| n.as_f64().map(|f| f as i32)),
         Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }
@@ -192,7 +262,8 @@ impl MockProvider {
                     st.total_vcpu = v;
                 }
             }
-            if let Some(v) = value_as_i32(cfg.cluster.provider_options.get("mock_total_memory_mb")) {
+            if let Some(v) = value_as_i32(cfg.cluster.provider_options.get("mock_total_memory_mb"))
+            {
                 if v > 0 {
                     st.total_memory_mb = v;
                 }
@@ -476,7 +547,12 @@ impl Provider for MockProvider {
             let new_vm_id = format!("vm-clone-{seq:03}");
             let seed = format!("{}:{}:{}", self.key, new_vm_id, req.request_id);
             let digest = hex::encode(Md5::digest(seed.as_bytes()));
-            let new_mac = format!("fe:fc:fe:{}:{}:{}", &digest[0..2], &digest[2..4], &digest[4..6]);
+            let new_mac = format!(
+                "fe:fc:fe:{}:{}:{}",
+                &digest[0..2],
+                &digest[2..4],
+                &digest[4..6]
+            );
             let mut tags = src.tags.clone();
             tags.insert("cloned_from".into(), req.source_vm_id.clone());
             tags.insert("clone_type".into(), req.clone_type.clone());
@@ -522,16 +598,14 @@ impl Provider for MockProvider {
         })
     }
 
-    async fn resize_vm(
-        &self,
-        vm_id: &str,
-        req: ResizeVMRequest,
-    ) -> ProviderResult<ResizeVMResult> {
+    async fn resize_vm(&self, vm_id: &str, req: ResizeVMRequest) -> ProviderResult<ResizeVMResult> {
         let mut st = self.state.write().unwrap();
         let vm = st.vms.get_mut(vm_id).ok_or_else(|| {
             ProviderError::with_status(ErrorKind::NotFound, 404, format!("Mock VM 不存在: {vm_id}"))
         })?;
-        if vm.power_state != domain::HCI_POWER_STOPPED && (req.vcpu.is_some() || req.memory_mb.is_some()) {
+        if vm.power_state != domain::HCI_POWER_STOPPED
+            && (req.vcpu.is_some() || req.memory_mb.is_some())
+        {
             return Err(ProviderError::with_status(
                 ErrorKind::Permanent,
                 409,

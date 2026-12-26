@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::command::{
-    bool_val, f_area, f_choice, f_num, f_switch, f_text, int_val, opt,
+    bool_val, f_area, f_choice, f_num, f_switch, f_text, int_val, opt, require_fields,
     str_slice_val, str_val, CmdResult, Command, CommandContext, CommandError, CommandResult, Deps,
     FormField, JsonMap, Meta, OptionItem, Permission, SummaryItem, TargetInfo, MODE_WRITE,
     WIDGET_SELECT,
@@ -191,13 +191,41 @@ impl Command for SpaceCreateCmd {
 
     async fn fields(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<Vec<FormField>> {
         Ok(vec![
-            f_text("name", "空间名称", "基础信息", true, values.get("name").cloned(), 150, ""),
-            f_area("description", "空间描述", "基础信息", false, values.get("description").cloned(), 1000, ""),
+            f_text(
+                "name",
+                "空间名称",
+                "基础信息",
+                true,
+                values.get("name").cloned(),
+                150,
+                "",
+            ),
+            f_area(
+                "description",
+                "空间描述",
+                "基础信息",
+                false,
+                values.get("description").cloned(),
+                1000,
+                "",
+            ),
         ])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
         Ok(check_required(values, &[("name", "空间名称")]))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            payload,
+            "知识空间参数校验未通过",
+            &[("name", "请填写空间名称")],
+        )
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
@@ -251,14 +279,51 @@ impl Command for SpaceUpdateCmd {
     async fn fields(&self, cctx: &CommandContext, values: &JsonMap) -> CmdResult<Vec<FormField>> {
         let opts = self.proxy.space_options(cctx).await;
         Ok(vec![
-            f_choice("space_id", "目标空间", WIDGET_SELECT, "目标", true, values.get("space_id").cloned(), opts, ""),
-            f_text("name", "新名称", "基础信息", false, values.get("name").cloned(), 150, "留空则保留原名称"),
-            f_area("description", "新描述", "基础信息", false, values.get("description").cloned(), 1000, ""),
+            f_choice(
+                "space_id",
+                "目标空间",
+                WIDGET_SELECT,
+                "目标",
+                true,
+                values.get("space_id").cloned(),
+                opts,
+                "",
+            ),
+            f_text(
+                "name",
+                "新名称",
+                "基础信息",
+                false,
+                values.get("name").cloned(),
+                150,
+                "留空则保留原名称",
+            ),
+            f_area(
+                "description",
+                "新描述",
+                "基础信息",
+                false,
+                values.get("description").cloned(),
+                1000,
+                "",
+            ),
         ])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
         Ok(check_required(values, &[("space_id", "目标空间")]))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            payload,
+            "缺少目标空间 ID",
+            &[("space_id", "请填写目标空间")],
+        )
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
@@ -327,8 +392,20 @@ impl Command for SpaceDeleteCmd {
         )])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
         Ok(check_required(values, &[("space_id", "目标空间")]))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            payload,
+            "缺少目标空间 ID",
+            &[("space_id", "请填写目标空间")],
+        )
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
@@ -377,13 +454,42 @@ impl Command for SpaceMembersUpdateCmd {
     async fn fields(&self, cctx: &CommandContext, values: &JsonMap) -> CmdResult<Vec<FormField>> {
         let opts = self.proxy.space_options(cctx).await;
         Ok(vec![
-            f_choice("space_id", "目标空间", WIDGET_SELECT, "目标", true, values.get("space_id").cloned(), opts, ""),
-            f_area("members", "成员列表 JSON", "权限", true, values.get("members").cloned(), 4000, "格式：[{\"user_id\":\"...\",\"username\":\"...\",\"role\":\"admin|viewer\"}]"),
+            f_choice(
+                "space_id",
+                "目标空间",
+                WIDGET_SELECT,
+                "目标",
+                true,
+                values.get("space_id").cloned(),
+                opts,
+                "",
+            ),
+            f_area(
+                "members",
+                "成员列表 JSON",
+                "权限",
+                true,
+                values.get("members").cloned(),
+                4000,
+                "格式：[{\"user_id\":\"...\",\"username\":\"...\",\"role\":\"admin|viewer\"}]",
+            ),
         ])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
         Ok(check_required(values, &[("space_id", "目标空间")]))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            payload,
+            "缺少目标空间 ID",
+            &[("space_id", "请填写目标空间")],
+        )
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
@@ -434,15 +540,63 @@ impl Command for BaseCreateCmd {
     async fn fields(&self, cctx: &CommandContext, values: &JsonMap) -> CmdResult<Vec<FormField>> {
         let opts = self.proxy.space_options(cctx).await;
         Ok(vec![
-            f_choice("space_id", "所属空间", WIDGET_SELECT, "基础信息", true, values.get("space_id").cloned(), opts, ""),
-            f_text("name", "知识库名称", "基础信息", true, values.get("name").cloned(), 150, ""),
-            f_area("description", "知识库描述", "基础信息", false, values.get("description").cloned(), 1000, ""),
-            f_text("embedding_model_id", "嵌入模型 ID", "模型绑定", false, values.get("embedding_model_id").cloned(), 64, "留空则自动沿用平台默认嵌入模型"),
+            f_choice(
+                "space_id",
+                "所属空间",
+                WIDGET_SELECT,
+                "基础信息",
+                true,
+                values.get("space_id").cloned(),
+                opts,
+                "",
+            ),
+            f_text(
+                "name",
+                "知识库名称",
+                "基础信息",
+                true,
+                values.get("name").cloned(),
+                150,
+                "",
+            ),
+            f_area(
+                "description",
+                "知识库描述",
+                "基础信息",
+                false,
+                values.get("description").cloned(),
+                1000,
+                "",
+            ),
+            f_text(
+                "embedding_model_id",
+                "嵌入模型 ID",
+                "模型绑定",
+                false,
+                values.get("embedding_model_id").cloned(),
+                64,
+                "留空则自动沿用平台默认嵌入模型",
+            ),
         ])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
-        Ok(check_required(values, &[("space_id", "所属空间"), ("name", "知识库名称")]))
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
+        Ok(check_required(
+            values,
+            &[("space_id", "所属空间"), ("name", "知识库名称")],
+        ))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            payload,
+            "知识库参数校验未通过",
+            &[("space_id", "请填写所属空间"), ("name", "请填写知识库名称")],
+        )
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
@@ -494,17 +648,82 @@ impl Command for BaseUpdateCmd {
     async fn fields(&self, cctx: &CommandContext, values: &JsonMap) -> CmdResult<Vec<FormField>> {
         let opts = self.proxy.base_options(cctx).await;
         Ok(vec![
-            f_choice("kb_id", "目标知识库", WIDGET_SELECT, "目标", true, values.get("kb_id").cloned(), opts, ""),
-            f_text("name", "新名称", "基础信息", false, values.get("name").cloned(), 150, "留空则不修改"),
-            f_area("description", "新描述", "基础信息", false, values.get("description").cloned(), 1000, ""),
-            f_num("chunk_size", "子分块大小（字符）", "切分参数", false, values.get("chunk_size").cloned(), true, Some(120.0), Some(4000.0), ""),
-            f_switch("vlm_enabled", "启用 VLM 图片理解", "增强能力", values.get("vlm_enabled").and_then(Value::as_bool).unwrap_or(false), ""),
-            f_switch("summary_enabled", "启用文档自动摘要", "增强能力", values.get("summary_enabled").and_then(Value::as_bool).unwrap_or(false), ""),
+            f_choice(
+                "kb_id",
+                "目标知识库",
+                WIDGET_SELECT,
+                "目标",
+                true,
+                values.get("kb_id").cloned(),
+                opts,
+                "",
+            ),
+            f_text(
+                "name",
+                "新名称",
+                "基础信息",
+                false,
+                values.get("name").cloned(),
+                150,
+                "留空则不修改",
+            ),
+            f_area(
+                "description",
+                "新描述",
+                "基础信息",
+                false,
+                values.get("description").cloned(),
+                1000,
+                "",
+            ),
+            f_num(
+                "chunk_size",
+                "子分块大小（字符）",
+                "切分参数",
+                false,
+                values.get("chunk_size").cloned(),
+                true,
+                Some(120.0),
+                Some(4000.0),
+                "",
+            ),
+            f_switch(
+                "vlm_enabled",
+                "启用 VLM 图片理解",
+                "增强能力",
+                values
+                    .get("vlm_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                "",
+            ),
+            f_switch(
+                "summary_enabled",
+                "启用文档自动摘要",
+                "增强能力",
+                values
+                    .get("summary_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                "",
+            ),
         ])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
         Ok(check_required(values, &[("kb_id", "目标知识库")]))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            payload,
+            "缺少目标知识库 ID",
+            &[("kb_id", "请填写目标知识库")],
+        )
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
@@ -523,18 +742,32 @@ impl Command for BaseUpdateCmd {
         {
             let cur = self
                 .proxy
-                .call(cctx, Method::GET, &format!("/api/v1/knowledge/bases/{kid}"), None)
+                .call(
+                    cctx,
+                    Method::GET,
+                    &format!("/api/v1/knowledge/bases/{kid}"),
+                    None,
+                )
                 .await?;
             let mut cfg = cur["item"]["config"].clone();
             if let Some(obj) = cfg.as_object_mut() {
                 if payload.contains_key("chunk_size") {
-                    obj.insert("chunk_size".into(), json!(int_val(payload, "chunk_size", 800)));
+                    obj.insert(
+                        "chunk_size".into(),
+                        json!(int_val(payload, "chunk_size", 800)),
+                    );
                 }
                 if payload.contains_key("vlm_enabled") {
-                    obj.insert("vlm_enabled".into(), json!(bool_val(payload, "vlm_enabled", false)));
+                    obj.insert(
+                        "vlm_enabled".into(),
+                        json!(bool_val(payload, "vlm_enabled", false)),
+                    );
                 }
                 if payload.contains_key("summary_enabled") {
-                    obj.insert("summary_enabled".into(), json!(bool_val(payload, "summary_enabled", false)));
+                    obj.insert(
+                        "summary_enabled".into(),
+                        json!(bool_val(payload, "summary_enabled", false)),
+                    );
                 }
             }
             body.insert("config".into(), cfg);
@@ -569,7 +802,8 @@ impl Command for BaseRebuildCmd {
             domain: "knowledge".into(),
             domain_label: "知识库".into(),
             label: "重建知识库索引".into(),
-            summary: "重新解析并重算知识库下所有文档的向量与 BM25 索引（可同时切换嵌入模型）".into(),
+            summary: "重新解析并重算知识库下所有文档的向量与 BM25 索引（可同时切换嵌入模型）"
+                .into(),
             keywords: vec!["重建索引".into(), "知识库重建".into()],
             mode: MODE_WRITE.into(),
             danger: false,
@@ -584,13 +818,42 @@ impl Command for BaseRebuildCmd {
     async fn fields(&self, cctx: &CommandContext, values: &JsonMap) -> CmdResult<Vec<FormField>> {
         let opts = self.proxy.base_options(cctx).await;
         Ok(vec![
-            f_choice("kb_id", "目标知识库", WIDGET_SELECT, "目标", true, values.get("kb_id").cloned(), opts, ""),
-            f_text("embedding_model_id", "新嵌入模型 ID（可选）", "模型绑定", false, values.get("embedding_model_id").cloned(), 64, "留空则沿用当前绑定模型"),
+            f_choice(
+                "kb_id",
+                "目标知识库",
+                WIDGET_SELECT,
+                "目标",
+                true,
+                values.get("kb_id").cloned(),
+                opts,
+                "",
+            ),
+            f_text(
+                "embedding_model_id",
+                "新嵌入模型 ID（可选）",
+                "模型绑定",
+                false,
+                values.get("embedding_model_id").cloned(),
+                64,
+                "留空则沿用当前绑定模型",
+            ),
         ])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
         Ok(check_required(values, &[("kb_id", "目标知识库")]))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            payload,
+            "缺少目标知识库 ID",
+            &[("kb_id", "请填写目标知识库")],
+        )
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
@@ -612,10 +875,16 @@ impl Command for BaseRebuildCmd {
             .await?;
         Ok(CommandResult {
             data: Some(res.clone()),
-            message: res["message"].as_str().unwrap_or("已触发知识库索引重建").to_string(),
+            message: res["message"]
+                .as_str()
+                .unwrap_or("已触发知识库索引重建")
+                .to_string(),
             summary: JsonMap::from_iter([
                 ("kb_id".into(), json!(kid)),
-                ("scheduled_documents".into(), res["scheduled_documents"].clone()),
+                (
+                    "scheduled_documents".into(),
+                    res["scheduled_documents"].clone(),
+                ),
             ]),
         })
     }
@@ -650,13 +919,49 @@ impl Command for BaseMoveCmd {
         let kb_opts = self.proxy.base_options(cctx).await;
         let sp_opts = self.proxy.space_options(cctx).await;
         Ok(vec![
-            f_choice("kb_id", "源知识库", WIDGET_SELECT, "目标", true, values.get("kb_id").cloned(), kb_opts, ""),
-            f_choice("target_space_id", "目标知识空间", WIDGET_SELECT, "目标", true, values.get("target_space_id").cloned(), sp_opts, ""),
+            f_choice(
+                "kb_id",
+                "源知识库",
+                WIDGET_SELECT,
+                "目标",
+                true,
+                values.get("kb_id").cloned(),
+                kb_opts,
+                "",
+            ),
+            f_choice(
+                "target_space_id",
+                "目标知识空间",
+                WIDGET_SELECT,
+                "目标",
+                true,
+                values.get("target_space_id").cloned(),
+                sp_opts,
+                "",
+            ),
         ])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
-        Ok(check_required(values, &[("kb_id", "源知识库"), ("target_space_id", "目标知识空间")]))
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
+        Ok(check_required(
+            values,
+            &[("kb_id", "源知识库"), ("target_space_id", "目标知识空间")],
+        ))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            payload,
+            "移动知识库参数校验未通过",
+            &[
+                ("kb_id", "请填写源知识库"),
+                ("target_space_id", "请填写目标知识空间"),
+            ],
+        )
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
@@ -718,14 +1023,31 @@ impl Command for BaseDeleteCmd {
         )])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
         Ok(check_required(values, &[("kb_id", "目标知识库")]))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            payload,
+            "缺少目标知识库 ID",
+            &[("kb_id", "请填写目标知识库")],
+        )
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
         let kid = str_val(payload, "kb_id");
         self.proxy
-            .call(cctx, Method::DELETE, &format!("/api/v1/knowledge/bases/{kid}"), None)
+            .call(
+                cctx,
+                Method::DELETE,
+                &format!("/api/v1/knowledge/bases/{kid}"),
+                None,
+            )
             .await?;
         Ok(CommandResult {
             data: Some(json!({ "deleted": kid })),
@@ -763,13 +1085,42 @@ impl Command for BaseMembersUpdateCmd {
     async fn fields(&self, cctx: &CommandContext, values: &JsonMap) -> CmdResult<Vec<FormField>> {
         let kb_opts = self.proxy.base_options(cctx).await;
         Ok(vec![
-            f_choice("kb_id", "目标知识库", WIDGET_SELECT, "目标", true, values.get("kb_id").cloned(), kb_opts, ""),
-            f_area("members", "成员列表 JSON", "权限", true, values.get("members").cloned(), 4000, ""),
+            f_choice(
+                "kb_id",
+                "目标知识库",
+                WIDGET_SELECT,
+                "目标",
+                true,
+                values.get("kb_id").cloned(),
+                kb_opts,
+                "",
+            ),
+            f_area(
+                "members",
+                "成员列表 JSON",
+                "权限",
+                true,
+                values.get("members").cloned(),
+                4000,
+                "",
+            ),
         ])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
         Ok(check_required(values, &[("kb_id", "目标知识库")]))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            payload,
+            "缺少目标知识库 ID",
+            &[("kb_id", "请填写目标知识库")],
+        )
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
@@ -818,24 +1169,51 @@ impl Command for DocumentDeleteCmd {
     }
 
     async fn fields(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<Vec<FormField>> {
-        Ok(vec![f_text("doc_id", "文档 ID", "目标", true, values.get("doc_id").cloned(), 64, "")])
+        Ok(vec![f_text(
+            "doc_id",
+            "文档 ID",
+            "目标",
+            true,
+            values.get("doc_id").cloned(),
+            64,
+            "",
+        )])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
         Ok(check_required(values, &[("doc_id", "文档 ID")]))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(payload, "缺少文档 ID", &[("doc_id", "请填写文档 ID")])
     }
 
     async fn target_info(&self, cctx: &CommandContext, values: &JsonMap) -> CmdResult<TargetInfo> {
         let doc_id = str_val(values, "doc_id");
         if let Ok(v) = self
             .proxy
-            .call(cctx, Method::GET, &format!("/api/v1/knowledge/documents/{doc_id}"), None)
+            .call(
+                cctx,
+                Method::GET,
+                &format!("/api/v1/knowledge/documents/{doc_id}"),
+                None,
+            )
             .await
         {
             return Ok(TargetInfo {
                 items: vec![
-                    SummaryItem { label: "文档".into(), value: v["item"]["relative_path"].clone() },
-                    SummaryItem { label: "所属知识库".into(), value: v["kb_name"].clone() },
+                    SummaryItem {
+                        label: "文档".into(),
+                        value: v["item"]["relative_path"].clone(),
+                    },
+                    SummaryItem {
+                        label: "所属知识库".into(),
+                        value: v["kb_name"].clone(),
+                    },
                 ],
                 refs: JsonMap::new(),
                 notices: Vec::new(),
@@ -847,7 +1225,12 @@ impl Command for DocumentDeleteCmd {
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
         let doc_id = str_val(payload, "doc_id");
         self.proxy
-            .call(cctx, Method::DELETE, &format!("/api/v1/knowledge/documents/{doc_id}"), None)
+            .call(
+                cctx,
+                Method::DELETE,
+                &format!("/api/v1/knowledge/documents/{doc_id}"),
+                None,
+            )
             .await?;
         Ok(CommandResult {
             data: Some(json!({ "deleted": doc_id })),
@@ -883,11 +1266,27 @@ impl Command for DocumentReparseCmd {
     }
 
     async fn fields(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<Vec<FormField>> {
-        Ok(vec![f_text("doc_id", "文档 ID", "目标", true, values.get("doc_id").cloned(), 64, "")])
+        Ok(vec![f_text(
+            "doc_id",
+            "文档 ID",
+            "目标",
+            true,
+            values.get("doc_id").cloned(),
+            64,
+            "",
+        )])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
         Ok(check_required(values, &[("doc_id", "文档 ID")]))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(payload, "缺少文档 ID", &[("doc_id", "请填写文档 ID")])
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
@@ -935,7 +1334,26 @@ impl Command for DocumentStopCmd {
     }
 
     async fn fields(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<Vec<FormField>> {
-        Ok(vec![f_text("doc_ids", "文档 ID 列表", "目标", true, values.get("doc_ids").cloned(), 2000, "逗号分隔或数组")])
+        Ok(vec![f_text(
+            "doc_ids",
+            "文档 ID 列表",
+            "目标",
+            true,
+            values.get("doc_ids").cloned(),
+            2000,
+            "逗号分隔或数组",
+        )])
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        if str_slice_val(payload, "doc_ids").is_empty() {
+            return Err(CommandError::field_error(
+                422,
+                "停止文档解析参数校验未通过",
+                BTreeMap::from([("doc_ids".to_string(), "请提供至少一个 doc_id".to_string())]),
+            ));
+        }
+        Ok(())
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
@@ -988,13 +1406,50 @@ impl Command for DocumentMoveCmd {
     async fn fields(&self, cctx: &CommandContext, values: &JsonMap) -> CmdResult<Vec<FormField>> {
         let kb_opts = self.proxy.base_options(cctx).await;
         Ok(vec![
-            f_text("doc_ids", "文档 ID 列表", "目标", true, values.get("doc_ids").cloned(), 2000, "逗号分隔或数组"),
-            f_choice("target_kb_id", "目标知识库", WIDGET_SELECT, "目标", true, values.get("target_kb_id").cloned(), kb_opts, ""),
+            f_text(
+                "doc_ids",
+                "文档 ID 列表",
+                "目标",
+                true,
+                values.get("doc_ids").cloned(),
+                2000,
+                "逗号分隔或数组",
+            ),
+            f_choice(
+                "target_kb_id",
+                "目标知识库",
+                WIDGET_SELECT,
+                "目标",
+                true,
+                values.get("target_kb_id").cloned(),
+                kb_opts,
+                "",
+            ),
         ])
     }
 
-    async fn check(&self, _cctx: &CommandContext, values: &JsonMap) -> CmdResult<BTreeMap<String, String>> {
+    async fn check(
+        &self,
+        _cctx: &CommandContext,
+        values: &JsonMap,
+    ) -> CmdResult<BTreeMap<String, String>> {
         Ok(check_required(values, &[("target_kb_id", "目标知识库")]))
+    }
+
+    async fn validate(&self, _cctx: &CommandContext, payload: &JsonMap) -> CmdResult<()> {
+        require_fields(
+            payload,
+            "移动文档参数校验未通过",
+            &[("target_kb_id", "请填写目标知识库")],
+        )?;
+        if str_slice_val(payload, "doc_ids").is_empty() {
+            return Err(CommandError::field_error(
+                422,
+                "移动文档参数校验未通过",
+                BTreeMap::from([("doc_ids".to_string(), "请提供至少一个 doc_id".to_string())]),
+            ));
+        }
+        Ok(())
     }
 
     async fn execute(&self, cctx: &CommandContext, payload: &JsonMap) -> CmdResult<CommandResult> {
@@ -1026,19 +1481,45 @@ impl Command for DocumentMoveCmd {
 pub fn knowledge_commands(deps: &Deps) -> Vec<Arc<dyn Command>> {
     let proxy = KbProxy::from_deps(deps);
     vec![
-        Arc::new(SpaceCreateCmd { proxy: proxy.clone() }),
-        Arc::new(SpaceUpdateCmd { proxy: proxy.clone() }),
-        Arc::new(SpaceDeleteCmd { proxy: proxy.clone() }),
-        Arc::new(SpaceMembersUpdateCmd { proxy: proxy.clone() }),
-        Arc::new(BaseCreateCmd { proxy: proxy.clone() }),
-        Arc::new(BaseUpdateCmd { proxy: proxy.clone() }),
-        Arc::new(BaseRebuildCmd { proxy: proxy.clone() }),
-        Arc::new(BaseMoveCmd { proxy: proxy.clone() }),
-        Arc::new(BaseDeleteCmd { proxy: proxy.clone() }),
-        Arc::new(BaseMembersUpdateCmd { proxy: proxy.clone() }),
-        Arc::new(DocumentDeleteCmd { proxy: proxy.clone() }),
-        Arc::new(DocumentReparseCmd { proxy: proxy.clone() }),
-        Arc::new(DocumentStopCmd { proxy: proxy.clone() }),
+        Arc::new(SpaceCreateCmd {
+            proxy: proxy.clone(),
+        }),
+        Arc::new(SpaceUpdateCmd {
+            proxy: proxy.clone(),
+        }),
+        Arc::new(SpaceDeleteCmd {
+            proxy: proxy.clone(),
+        }),
+        Arc::new(SpaceMembersUpdateCmd {
+            proxy: proxy.clone(),
+        }),
+        Arc::new(BaseCreateCmd {
+            proxy: proxy.clone(),
+        }),
+        Arc::new(BaseUpdateCmd {
+            proxy: proxy.clone(),
+        }),
+        Arc::new(BaseRebuildCmd {
+            proxy: proxy.clone(),
+        }),
+        Arc::new(BaseMoveCmd {
+            proxy: proxy.clone(),
+        }),
+        Arc::new(BaseDeleteCmd {
+            proxy: proxy.clone(),
+        }),
+        Arc::new(BaseMembersUpdateCmd {
+            proxy: proxy.clone(),
+        }),
+        Arc::new(DocumentDeleteCmd {
+            proxy: proxy.clone(),
+        }),
+        Arc::new(DocumentReparseCmd {
+            proxy: proxy.clone(),
+        }),
+        Arc::new(DocumentStopCmd {
+            proxy: proxy.clone(),
+        }),
         Arc::new(DocumentMoveCmd { proxy }),
     ]
 }

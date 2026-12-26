@@ -115,7 +115,128 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0018_task_git_commit.sql",
         include_str!("../../migrations/0018_task_git_commit.sql"),
     ),
+    (
+        "0019_hci_clone_durability.sql",
+        include_str!("../../migrations/0019_hci_clone_durability.sql"),
+    ),
 ];
+
+pub fn migration_checksum(sql: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(sql.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// 机器用户态元数据局部更新载荷（不触碰心跳、执行态、HCI 状态或 AI 租约）。
+#[derive(Debug, Clone, Default)]
+pub struct MachineMetadataPatch {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub hci_name_locked: Option<bool>,
+    pub hci_power_policy: Option<String>,
+}
+
+/// 机器执行/在线状态局部更新载荷（不触碰 AI 租约、用户元数据、HCI 绑定或资源历史）。
+#[derive(Debug, Clone, Default)]
+pub struct MachineExecutionPatch {
+    pub agent_status: Option<String>,
+    pub execution_status: Option<String>,
+    pub current_execution_id: Option<String>,
+    pub current_task_id: Option<String>,
+    /// `None` 表示不修改；`Some(None)` 表示清空；`Some(Some(ts))` 表示设置（当 `only_if_idle_since_empty` 为 true 时仅在原值为空时写入）。
+    pub hci_idle_since: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    pub only_if_idle_since_empty: bool,
+    pub preserve_deleting: bool,
+    pub preserve_maintenance: bool,
+    pub preserve_ai_diag: bool,
+    /// 仅当数据库当前 `last_heartbeat_at <= cutoff` 时才更新（防止失联扫表覆盖刚到达的新心跳）。
+    pub require_heartbeat_before: Option<chrono::DateTime<chrono::Utc>>,
+    /// 为 true 时若机器正被活跃 AI 会话占用（`TRIM(ai_diag_session_id) <> ''`），拒绝写入并返回 `Ok(false)`。
+    pub reject_if_ai_leased: bool,
+}
+
+/// 原子占用 AI 排障测试机租约载荷。
+#[derive(Debug, Clone)]
+pub struct MachineAiLeaseAcquire {
+    pub session_id: String,
+    pub idle_ttl_minutes: i32,
+    pub acquired_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// 原子回滚 AI 排障测试机租约载荷。
+#[derive(Debug, Clone)]
+pub struct MachineAiLeaseRollback {
+    pub expected_session_id: String,
+    pub prev_execution_status: String,
+    pub prev_session_id: String,
+    pub prev_acquired_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub prev_released_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub prev_auto_destroy_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// 原子占用 AI 排障测试机租约结果。
+#[derive(Debug, Clone)]
+pub enum AiLeaseAcquireResult {
+    Acquired(Box<domain::Machine>),
+    Deleting,
+    OccupiedBy(String),
+}
+
+/// 原子释放 AI 排障测试机租约结果。
+#[derive(Debug, Clone)]
+pub enum AiLeaseReleaseResult {
+    Released {
+        machine: Box<domain::Machine>,
+        notify_pool: bool,
+    },
+    Deleting,
+    OccupiedBy(String),
+}
+
+/// 原子释放 AI 排障测试机租约载荷。
+#[derive(Debug, Clone)]
+pub struct MachineAiLeaseRelease {
+    pub session_id: String,
+    pub released_at: chrono::DateTime<chrono::Utc>,
+    pub idle_ttl_override: Option<i32>,
+    pub min_ttl: i32,
+    pub max_ttl: i32,
+    pub default_ttl: i32,
+}
+
+/// 机器 HCI 侧字段局部更新载荷（不触碰心跳遥测、资源历史或无关元数据）。
+#[derive(Debug, Clone, Default)]
+pub struct MachineHciStatePatch {
+    pub hci_cluster_id: Option<String>,
+    pub hci_vm_id: Option<String>,
+    pub hci_vm_name: Option<String>,
+    pub hci_power_policy: Option<String>,
+    pub hci_power_state: Option<String>,
+    pub hci_vcpu: Option<i32>,
+    pub hci_memory_mb: Option<i32>,
+    pub hci_power_updated_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    pub hci_last_boot_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    pub hci_idle_since: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    pub hci_stopped_since: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    pub hci_boot_failures: Option<i32>,
+    pub hci_backoff_until: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    pub hci_last_error: Option<String>,
+    pub hci_template_id: Option<String>,
+    pub hci_is_cloned: Option<bool>,
+    pub name: Option<String>,
+    pub os_type: Option<String>,
+    pub hci_name_locked: Option<bool>,
+    pub hci_clone_purpose: Option<String>,
+    pub hci_auto_destroy_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    pub ai_diag_session_id: Option<String>,
+    pub ai_diag_acquired_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    pub ai_diag_released_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    pub ai_diag_idle_ttl_minutes: Option<i32>,
+    pub execution_status: Option<String>,
+    /// 当 HCI 确认 VM 已关机时强制置为 offline，同时保留 `deleting` / `maintenance`。
+    pub force_offline: bool,
+}
 
 /// 平台核心领域仓储抽象（PostgreSQL 与 Memory 双实现）。
 #[async_trait]
@@ -130,16 +251,82 @@ pub trait Store: Send + Sync + 'static {
     // Projects
     async fn create_project(&self, proj: domain::Project) -> StoreResult<domain::Project>;
     async fn update_project(&self, proj: domain::Project) -> StoreResult<domain::Project>;
+    /// 更新项目字段；当 `sync_machine_codes == false` 时仅更新项目元数据，绝不覆写并发修改的机器绑定。
+    async fn update_project_fields(
+        &self,
+        proj: domain::Project,
+        sync_machine_codes: bool,
+    ) -> StoreResult<domain::Project>;
     async fn delete_project(&self, id: &str) -> StoreResult<()>;
     async fn get_project(&self, id: &str) -> StoreResult<domain::Project>;
     async fn list_projects(&self) -> StoreResult<Vec<domain::Project>>;
 
     // Machines & Allocations
     async fn upsert_machine(&self, m: domain::Machine) -> StoreResult<domain::Machine>;
+    /// Agent 注册/心跳专用局部 upsert：绝不覆写 AI 排障租约、HCI 绑定/电源策略、控制台锁或用户备注。
+    async fn upsert_machine_agent_heartbeat(
+        &self,
+        m: domain::Machine,
+        is_register: bool,
+    ) -> StoreResult<domain::Machine>;
+    /// 局部更新机器用户态元数据（名称、备注、锁定标志、电源策略）。
+    async fn update_machine_metadata(
+        &self,
+        machine_code: &str,
+        patch: MachineMetadataPatch,
+    ) -> StoreResult<domain::Machine>;
+    /// 局部更新机器执行/在线态，支持保留 `deleting`/`maintenance`/AI 租约与心跳时间戳守卫。
+    async fn update_machine_execution_state(
+        &self,
+        machine_code: &str,
+        patch: MachineExecutionPatch,
+    ) -> StoreResult<bool>;
+    /// 原子占用 AI 排障租约（清除销毁倒计时并置入维护态）。
+    async fn acquire_ai_diagnostic_lease(
+        &self,
+        machine_code: &str,
+        lease: MachineAiLeaseAcquire,
+    ) -> StoreResult<AiLeaseAcquireResult>;
+    /// 原子回滚 AI 排障预占用。
+    async fn rollback_ai_diagnostic_lease(
+        &self,
+        machine_code: &str,
+        rollback: MachineAiLeaseRollback,
+    ) -> StoreResult<()>;
+    /// 原子释放 AI 排障租约，返回释放状态与是否需要唤醒常规调度池。
+    async fn release_ai_diagnostic_lease(
+        &self,
+        machine_code: &str,
+        release: MachineAiLeaseRelease,
+    ) -> StoreResult<AiLeaseReleaseResult>;
+    /// 单列更新控制台防自动关机租期。
+    async fn update_machine_console_activity(
+        &self,
+        machine_code: &str,
+        active_until: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> StoreResult<()>;
+    /// 局部更新机器 HCI 字段（不覆写 Agent 实时心跳与遥测）。
+    async fn update_machine_hci_state(
+        &self,
+        machine_code: &str,
+        patch: MachineHciStatePatch,
+    ) -> StoreResult<domain::Machine>;
     async fn get_machine(&self, machine_code: &str) -> StoreResult<domain::Machine>;
     async fn list_machines(&self) -> StoreResult<Vec<domain::Machine>>;
     async fn delete_machine(&self, machine_code: &str) -> StoreResult<()>;
     async fn set_machine_projects(
+        &self,
+        machine_code: &str,
+        project_ids: &[String],
+    ) -> StoreResult<()>;
+    /// 原子追加机器与项目的关联（与 `update_project_fields` 同锁序，不丢并发修改）。
+    async fn add_machine_projects(
+        &self,
+        machine_code: &str,
+        project_ids: &[String],
+    ) -> StoreResult<()>;
+    /// 原子移除机器与指定项目的关联。
+    async fn remove_machine_projects(
         &self,
         machine_code: &str,
         project_ids: &[String],
@@ -189,7 +376,8 @@ pub trait Store: Send + Sync + 'static {
         cluster_id: &str,
         limit: usize,
     ) -> StoreResult<Vec<domain::HCIPowerOperation>>;
-    async fn list_active_hci_power_operations(&self) -> StoreResult<Vec<domain::HCIPowerOperation>>;
+    async fn list_active_hci_power_operations(&self)
+        -> StoreResult<Vec<domain::HCIPowerOperation>>;
 
     // HCI Dynamic Clone Templates & Operations
     async fn create_hci_vm_template(
@@ -201,7 +389,10 @@ pub trait Store: Send + Sync + 'static {
         tpl: domain::HCIVmTemplate,
     ) -> StoreResult<domain::HCIVmTemplate>;
     async fn get_hci_vm_template(&self, id: &str) -> StoreResult<domain::HCIVmTemplate>;
-    async fn list_hci_vm_templates(&self, cluster_id: &str) -> StoreResult<Vec<domain::HCIVmTemplate>>;
+    async fn list_hci_vm_templates(
+        &self,
+        cluster_id: &str,
+    ) -> StoreResult<Vec<domain::HCIVmTemplate>>;
     async fn delete_hci_vm_template(&self, id: &str) -> StoreResult<()>;
 
     async fn create_hci_clone_operation(
@@ -219,7 +410,8 @@ pub trait Store: Send + Sync + 'static {
         &self,
         task_id: &str,
     ) -> StoreResult<Vec<domain::HCICloneOperation>>;
-    async fn list_active_hci_clone_operations(&self) -> StoreResult<Vec<domain::HCICloneOperation>>;
+    async fn list_active_hci_clone_operations(&self)
+        -> StoreResult<Vec<domain::HCICloneOperation>>;
 
     // System Alerts
     async fn upsert_system_alert(
@@ -246,10 +438,12 @@ pub trait Store: Send + Sync + 'static {
     async fn count_open_system_alerts(&self) -> StoreResult<usize>;
 
     // Allocations
-    async fn create_allocation(&self, alloc: domain::Allocation) -> StoreResult<domain::Allocation>;
+    async fn create_allocation(&self, alloc: domain::Allocation)
+        -> StoreResult<domain::Allocation>;
     async fn get_allocation(&self, id: &str) -> StoreResult<domain::Allocation>;
     async fn update_allocation(&self, alloc: domain::Allocation) -> StoreResult<()>;
-    async fn list_allocations_by_task(&self, task_id: &str) -> StoreResult<Vec<domain::Allocation>>;
+    async fn list_allocations_by_task(&self, task_id: &str)
+        -> StoreResult<Vec<domain::Allocation>>;
     async fn list_allocations_by_tasks(
         &self,
         task_ids: &[String],
@@ -260,6 +454,21 @@ pub trait Store: Send + Sync + 'static {
     async fn create_task(&self, task: domain::Task) -> StoreResult<domain::Task>;
     async fn get_task(&self, id: &str) -> StoreResult<domain::Task>;
     async fn update_task(&self, task: domain::Task) -> StoreResult<()>;
+    /// 局部更新任务报告链接（不触碰任务状态与完成时间，避免报告上传与任务取消竞态回退终态）。
+    async fn update_task_result_url(&self, task_id: &str, result_url: &str) -> StoreResult<()>;
+    /// 局部更新任务用例统计进度，并在非终态时单调推进至 `running`（绝不覆写已进入终态的任务）。
+    async fn update_task_case_progress(
+        &self,
+        task_id: &str,
+        summary: &domain::TaskCaseSummary,
+        promote_to_running: bool,
+    ) -> StoreResult<()>;
+    /// 局部更新自定义协调器信息（仅在任务未终态时生效）。
+    async fn update_task_coordinator_info(
+        &self,
+        task_id: &str,
+        info: &domain::CoordinatorInfo,
+    ) -> StoreResult<()>;
     async fn update_task_template_pre_clone(
         &self,
         task_id: &str,
@@ -395,14 +604,10 @@ pub trait Store: Send + Sync + 'static {
     async fn delete_webhook(&self, id: &str) -> StoreResult<()>;
 
     // Task Templates & Cron
-    async fn create_template(
-        &self,
-        tpl: domain::TaskTemplate,
-    ) -> StoreResult<domain::TaskTemplate>;
-    async fn update_template(
-        &self,
-        tpl: domain::TaskTemplate,
-    ) -> StoreResult<domain::TaskTemplate>;
+    async fn create_template(&self, tpl: domain::TaskTemplate)
+        -> StoreResult<domain::TaskTemplate>;
+    async fn update_template(&self, tpl: domain::TaskTemplate)
+        -> StoreResult<domain::TaskTemplate>;
     async fn get_template(&self, id: &str) -> StoreResult<domain::TaskTemplate>;
     async fn list_templates(&self) -> StoreResult<Vec<domain::TaskTemplate>>;
     async fn delete_template(&self, id: &str) -> StoreResult<()>;

@@ -19,7 +19,9 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn spawn(router: Router) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 127.0.0.1:0");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 127.0.0.1:0");
         let addr = listener.local_addr().expect("local_addr");
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;

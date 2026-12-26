@@ -7,7 +7,7 @@ use axum::routing::any;
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
@@ -25,7 +25,7 @@ use crate::httpapi::{
 use crate::serde_helpers::deserialize_null_default;
 use crate::service::{
     ClusterVMItem, CreateConsoleResult, HCIClusterUpsertInput, HCIVmTemplateUpsertInput,
-    MachineHCIBindingInput, ServiceError,
+    ServiceError,
 };
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -319,7 +319,7 @@ pub struct HCIOpsResponse {
     pub items: Vec<domain::HCIPowerOperation>,
 }
 
-#[derive(Debug, Default, Deserialize, ToSchema)]
+#[derive(Debug, Default, Deserialize, Serialize, ToSchema)]
 pub struct MachineHCIBindingRequest {
     #[serde(default)]
     pub cluster_id: String,
@@ -335,7 +335,7 @@ pub struct MachineHCIBindingRequest {
     pub memory_mb: i32,
 }
 
-#[derive(Debug, Default, Deserialize, ToSchema)]
+#[derive(Debug, Default, Deserialize, Serialize, ToSchema)]
 pub struct MachinePowerActionRequest {
     #[serde(default)]
     pub force: bool,
@@ -444,7 +444,7 @@ async fn create_hci_cluster(
         .await
         .map_err(|e| match e {
             ServiceError::Conflict(_) => ApiError::conflict("集群名称已存在"),
-            other => ApiError::bad_request(other.to_string()),
+            other => ApiError::from_service_error(other, ""),
         })?;
     Ok(Json(c))
 }
@@ -492,7 +492,7 @@ async fn update_hci_cluster(
         .map_err(|e| match e {
             ServiceError::NotFound(_) => ApiError::not_found("超融合集群不存在"),
             ServiceError::Conflict(_) => ApiError::conflict("集群名称已被占用"),
-            other => ApiError::bad_request(other.to_string()),
+            other => ApiError::from_service_error(other, "超融合集群不存在"),
         })?;
     Ok(Json(c))
 }
@@ -810,7 +810,7 @@ async fn create_hci_vm_template(
         .map_err(|e| match e {
             ServiceError::NotFound(_) => ApiError::not_found("超融合集群不存在"),
             ServiceError::Conflict(_) => ApiError::conflict("同集群下模板名称已存在"),
-            other => ApiError::bad_request(other.to_string()),
+            other => ApiError::from_service_error(other, "超融合集群不存在"),
         })?;
     Ok(Json(tpl))
 }
@@ -840,7 +840,7 @@ async fn update_hci_vm_template(
         .map_err(|e| match e {
             ServiceError::NotFound(_) => ApiError::not_found("克隆模板不存在"),
             ServiceError::Conflict(_) => ApiError::conflict("同集群下模板名称已存在"),
-            other => ApiError::bad_request(other.to_string()),
+            other => ApiError::from_service_error(other, "克隆模板不存在"),
         })?;
     Ok(Json(tpl))
 }
@@ -1007,28 +1007,18 @@ async fn update_machine_hci_binding(
     Path(machine_code): Path<String>,
     ApiJson(body): ApiJson<MachineHCIBindingRequest>,
 ) -> ApiResult<Json<domain::Machine>> {
-    let mut saved = state
-        .hci()?
-        .update_machine_hci_binding(
-            &machine_code,
-            MachineHCIBindingInput {
-                cluster_id: body.cluster_id,
-                vm_id: body.vm_id,
-                vm_name: body.vm_name,
-                power_policy: body.power_policy,
-                vcpu: body.vcpu,
-                memory_mb: body.memory_mb,
-            },
+    let res = state
+        .commands()?
+        .run(
+            "machine.hci_binding",
+            &crate::httpapi::struct_to_payload(&body, &[("machine_code", json!(machine_code))]),
+            &crate::httpapi::commands::web_command_context(&state, cur),
         )
         .await
-        .map_err(|e| ApiError::from_service_error(e, "机器不存在"))?;
-    if let Some(ref bridge) = state.bridge {
-        let uid = current_user_id(&current_user_from_ext(cur));
-        if let Ok(enriched) = bridge.enrich_machine(&uid, saved.clone()).await {
-            saved = enriched;
-        }
-    }
-    Ok(Json(saved))
+        .map_err(ApiError::from_command_error)?;
+    let machine: domain::Machine = serde_json::from_value(res.data.unwrap_or_default())
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(machine))
 }
 
 #[utoipa::path(
@@ -1047,12 +1037,17 @@ async fn power_on_machine(
     Path(machine_code): Path<String>,
     OptJson(body): OptJson<MachinePowerActionRequest>,
 ) -> ApiResult<Json<domain::HCIPowerOperation>> {
-    let uid = current_user_id(&current_user_from_ext(cur));
-    let op = state
-        .hci()?
-        .power_on_machine(&machine_code, &body.reason, &uid)
+    let res = state
+        .commands()?
+        .run(
+            "machine.power_on",
+            &crate::httpapi::struct_to_payload(&body, &[("machine_code", json!(machine_code))]),
+            &crate::httpapi::commands::web_command_context(&state, cur),
+        )
         .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .map_err(ApiError::from_command_error)?;
+    let op: domain::HCIPowerOperation = serde_json::from_value(res.data.unwrap_or_default())
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(op))
 }
 
@@ -1072,12 +1067,17 @@ async fn power_off_machine(
     Path(machine_code): Path<String>,
     OptJson(body): OptJson<MachinePowerActionRequest>,
 ) -> ApiResult<Json<domain::HCIPowerOperation>> {
-    let uid = current_user_id(&current_user_from_ext(cur));
-    let op = state
-        .hci()?
-        .power_off_machine(&machine_code, body.force, &body.reason, &uid)
+    let res = state
+        .commands()?
+        .run(
+            "machine.power_off",
+            &crate::httpapi::struct_to_payload(&body, &[("machine_code", json!(machine_code))]),
+            &crate::httpapi::commands::web_command_context(&state, cur),
+        )
         .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .map_err(ApiError::from_command_error)?;
+    let op: domain::HCIPowerOperation = serde_json::from_value(res.data.unwrap_or_default())
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(op))
 }
 
@@ -1097,12 +1097,17 @@ async fn reboot_machine(
     Path(machine_code): Path<String>,
     OptJson(body): OptJson<MachinePowerActionRequest>,
 ) -> ApiResult<Json<domain::HCIPowerOperation>> {
-    let uid = current_user_id(&current_user_from_ext(cur));
-    let op = state
-        .hci()?
-        .reboot_machine(&machine_code, body.force, &body.reason, &uid)
+    let res = state
+        .commands()?
+        .run(
+            "machine.reboot",
+            &crate::httpapi::struct_to_payload(&body, &[("machine_code", json!(machine_code))]),
+            &crate::httpapi::commands::web_command_context(&state, cur),
+        )
         .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .map_err(ApiError::from_command_error)?;
+    let op: domain::HCIPowerOperation = serde_json::from_value(res.data.unwrap_or_default())
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(op))
 }
 

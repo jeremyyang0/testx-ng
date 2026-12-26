@@ -18,7 +18,7 @@ use crate::hci::{
 };
 use crate::serde_helpers::is_false;
 use crate::service::{AlertService, ServiceError, ServiceResult};
-use crate::store::Store;
+use crate::store::{MachineHciStatePatch, Store, StoreError};
 
 /// HCIService 负责超融合集群配置加密管理、连通性测试、VM 绑定、动态克隆、规格改配、电源控制与远程控制台会话编排。
 pub struct HCIService {
@@ -26,6 +26,21 @@ pub struct HCIService {
     cipher: Arc<Cipher>,
     orchestrator: Arc<Orchestrator>,
     console_proxy: Arc<ConsoleProxyManager>,
+}
+
+/// 将底层 Orchestrator / CloneService / ConsoleProxy 返回的 `anyhow::Error` 区分映射为 `ServiceError`：
+/// 若错误链包含 `StoreError::Other`（数据库故障），保留为 500 `Internal` 而非误报 400 `InvalidInput`。
+fn map_hci_anyhow_error(err: anyhow::Error) -> ServiceError {
+    for cause in err.chain() {
+        if let Some(se) = cause.downcast_ref::<StoreError>() {
+            return match se {
+                StoreError::NotFound => ServiceError::NotFound(err.to_string()),
+                StoreError::Conflict => ServiceError::Conflict(err.to_string()),
+                StoreError::Other(_) => ServiceError::Internal(err.to_string()),
+            };
+        }
+    }
+    ServiceError::InvalidInput(err.to_string())
 }
 
 /// 超融合集群创建/更新入参（更新时密钥留空默认保留原值）。
@@ -189,7 +204,8 @@ impl HCIService {
     }
 
     fn decrypt_cluster_config(&self, cluster: &domain::HCICluster) -> ServiceResult<ClusterConfig> {
-        decrypt_with_cipher(&self.cipher, cluster).map_err(|e| ServiceError::Internal(e.to_string()))
+        decrypt_with_cipher(&self.cipher, cluster)
+            .map_err(|e| ServiceError::Internal(e.to_string()))
     }
 
     fn encrypt_extra_headers(
@@ -384,7 +400,9 @@ impl HCIService {
         c.max_running_vms = positive_opt(input.max_running_vms);
         if let Some(v) = input.min_free_vcpu_reserve {
             if v < 0 {
-                return Err(ServiceError::InvalidInput("安全预留 vCPU 不能小于 0".into()));
+                return Err(ServiceError::InvalidInput(
+                    "安全预留 vCPU 不能小于 0".into(),
+                ));
             }
             c.min_free_vcpu_reserve = v;
         }
@@ -404,37 +422,49 @@ impl HCIService {
         }
         if let Some(v) = input.max_concurrent_booting {
             if v < 1 {
-                return Err(ServiceError::InvalidInput("最大并发开机数不能小于 1".into()));
+                return Err(ServiceError::InvalidInput(
+                    "最大并发开机数不能小于 1".into(),
+                ));
             }
             c.max_concurrent_booting = v;
         }
         if let Some(v) = input.idle_shutdown_minutes {
             if v < 0 {
-                return Err(ServiceError::InvalidInput("空闲回收分钟数不能小于 0".into()));
+                return Err(ServiceError::InvalidInput(
+                    "空闲回收分钟数不能小于 0".into(),
+                ));
             }
             c.idle_shutdown_minutes = v;
         }
         if let Some(v) = input.min_boot_hold_minutes {
             if v < 0 {
-                return Err(ServiceError::InvalidInput("最短开机驻留分钟数不能小于 0".into()));
+                return Err(ServiceError::InvalidInput(
+                    "最短开机驻留分钟数不能小于 0".into(),
+                ));
             }
             c.min_boot_hold_minutes = v;
         }
         if let Some(v) = input.boot_timeout_seconds {
             if v < 30 {
-                return Err(ServiceError::InvalidInput("开机就绪超时不能小于 30 秒".into()));
+                return Err(ServiceError::InvalidInput(
+                    "开机就绪超时不能小于 30 秒".into(),
+                ));
             }
             c.boot_timeout_seconds = v;
         }
         if let Some(v) = input.graceful_shutdown_timeout_seconds {
             if v < 15 {
-                return Err(ServiceError::InvalidInput("优雅关机超时不能小于 15 秒".into()));
+                return Err(ServiceError::InvalidInput(
+                    "优雅关机超时不能小于 15 秒".into(),
+                ));
             }
             c.graceful_shutdown_timeout_seconds = v;
         }
         if let Some(v) = input.warm_standby_count {
             if v < 0 {
-                return Err(ServiceError::InvalidInput("温备常驻开机数不能小于 0".into()));
+                return Err(ServiceError::InvalidInput(
+                    "温备常驻开机数不能小于 0".into(),
+                ));
             }
             c.warm_standby_count = v;
         }
@@ -487,16 +517,24 @@ impl HCIService {
                 "该集群仍绑定 {bound_count} 台测试机，请先解绑或勾选强制删除"
             )));
         }
-        for mut m in machines {
+        for m in machines {
             if m.hci_cluster_id == id {
-                m.hci_cluster_id.clear();
-                m.hci_vm_id.clear();
-                m.hci_vm_name.clear();
-                m.hci_template_id.clear();
-                m.hci_is_cloned = false;
-                m.hci_power_policy = domain::HCI_POLICY_UNMANAGED.to_string();
-                m.hci_power_state = domain::HCI_POWER_UNKNOWN.to_string();
-                let _ = self.repo.upsert_machine(m).await;
+                let _ = self
+                    .repo
+                    .update_machine_hci_state(
+                        &m.machine_code,
+                        MachineHciStatePatch {
+                            hci_cluster_id: Some(String::new()),
+                            hci_vm_id: Some(String::new()),
+                            hci_vm_name: Some(String::new()),
+                            hci_template_id: Some(String::new()),
+                            hci_is_cloned: Some(false),
+                            hci_power_policy: Some(domain::HCI_POLICY_UNMANAGED.to_string()),
+                            hci_power_state: Some(domain::HCI_POWER_UNKNOWN.to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
             }
         }
         reset_sangfor_scp_caches();
@@ -614,21 +652,21 @@ impl HCIService {
         self.orchestrator
             .sync_cluster(id, auto_bind, default_policy)
             .await
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+            .map_err(map_hci_anyhow_error)
     }
 
     pub async fn preview_reconcile(&self, id: &str) -> ServiceResult<ReconcilePreviewResult> {
         self.orchestrator
             .reconcile_cluster(id, true)
             .await
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+            .map_err(map_hci_anyhow_error)
     }
 
     pub async fn reconcile_cluster(&self, id: &str) -> ServiceResult<ReconcilePreviewResult> {
         self.orchestrator
             .reconcile_cluster(id, false)
             .await
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+            .map_err(map_hci_anyhow_error)
     }
 
     pub async fn get_power_operation(&self, id: &str) -> ServiceResult<domain::HCIPowerOperation> {
@@ -640,7 +678,10 @@ impl HCIService {
         cluster_id: &str,
         limit: usize,
     ) -> ServiceResult<Vec<domain::HCIPowerOperation>> {
-        Ok(self.repo.list_hci_power_operations(cluster_id, limit).await?)
+        Ok(self
+            .repo
+            .list_hci_power_operations(cluster_id, limit)
+            .await?)
     }
 
     // --- 动态克隆模板、快照、改配与回收 ---
@@ -654,7 +695,7 @@ impl HCIService {
         self.clone_service()
             .compute_cluster_clone_limits(&cluster, None, refresh)
             .await
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+            .map_err(map_hci_anyhow_error)
     }
 
     pub async fn list_vm_snapshots(
@@ -717,12 +758,16 @@ impl HCIService {
             tpl.os_type = input.os_type.trim().to_string();
         }
         if tpl.os_type.is_empty() {
-            return Err(ServiceError::InvalidInput("目标系统标识（os_type）不能为空".to_string()));
+            return Err(ServiceError::InvalidInput(
+                "目标系统标识（os_type）不能为空".to_string(),
+            ));
         }
         let ct = input.clone_type.trim().to_ascii_lowercase();
         if !ct.is_empty() {
             if !domain::valid_hci_clone_type(&ct) {
-                return Err(ServiceError::InvalidInput(format!("不支持的克隆方式: {ct}")));
+                return Err(ServiceError::InvalidInput(format!(
+                    "不支持的克隆方式: {ct}"
+                )));
             }
             tpl.clone_type = ct;
         }
@@ -749,7 +794,9 @@ impl HCIService {
         if !pol.is_empty() {
             if !matches!(
                 pol.as_str(),
-                domain::HCI_POLICY_ELASTIC | domain::HCI_POLICY_ALWAYS_ON | domain::HCI_POLICY_MANUAL
+                domain::HCI_POLICY_ELASTIC
+                    | domain::HCI_POLICY_ALWAYS_ON
+                    | domain::HCI_POLICY_MANUAL
             ) {
                 return Err(ServiceError::InvalidInput(
                     "默认电源策略仅支持 elastic、always_on 或 manual".to_string(),
@@ -799,7 +846,9 @@ impl HCIService {
         let rm = input.reclaim_mode.trim().to_ascii_lowercase();
         if !rm.is_empty() {
             if !domain::valid_hci_reclaim_mode(&rm) {
-                return Err(ServiceError::InvalidInput(format!("不支持的回收策略: {rm}")));
+                return Err(ServiceError::InvalidInput(format!(
+                    "不支持的回收策略: {rm}"
+                )));
             }
             tpl.reclaim_mode = rm;
         }
@@ -900,7 +949,11 @@ impl HCIService {
         let Ok(machines) = self.repo.list_machines().await else {
             return;
         };
-        let proj_map = self.repo.list_machine_project_map().await.unwrap_or_default();
+        let proj_map = self
+            .repo
+            .list_machine_project_map()
+            .await
+            .unwrap_or_default();
         let mut updated_any = false;
         for m in machines {
             if !m.hci_is_cloned
@@ -910,17 +963,20 @@ impl HCIService {
             {
                 continue;
             }
-            let mut merged = proj_map.get(&m.machine_code).cloned().unwrap_or_default();
-            let before_len = merged.len();
-            for pid in &checked_projects {
-                if !merged.iter().any(|existing| existing == pid) {
-                    merged.push(pid.clone());
-                }
-            }
-            if merged.len() == before_len {
+            let existing = proj_map.get(&m.machine_code);
+            let missing: Vec<String> = checked_projects
+                .iter()
+                .filter(|pid| !existing.is_some_and(|list| list.iter().any(|cur| cur == *pid)))
+                .cloned()
+                .collect();
+            if missing.is_empty() {
                 continue;
             }
-            match self.repo.set_machine_projects(&m.machine_code, &merged).await {
+            match self
+                .repo
+                .add_machine_projects(&m.machine_code, &missing)
+                .await
+            {
                 Ok(()) => {
                     updated_any = true;
                 }
@@ -967,7 +1023,7 @@ impl HCIService {
         self.clone_service()
             .request_manual_clone_from_template(cluster_id, template_id, input)
             .await
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+            .map_err(map_hci_anyhow_error)
     }
 
     pub async fn request_ai_diagnostic_clone(
@@ -978,7 +1034,7 @@ impl HCIService {
         self.clone_service()
             .request_ai_diagnostic_clone(template_id, input)
             .await
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+            .map_err(map_hci_anyhow_error)
     }
 
     pub async fn get_clone_operation(&self, id: &str) -> ServiceResult<domain::HCICloneOperation> {
@@ -990,7 +1046,10 @@ impl HCIService {
         cluster_id: &str,
         limit: usize,
     ) -> ServiceResult<Vec<domain::HCICloneOperation>> {
-        Ok(self.repo.list_hci_clone_operations(cluster_id, limit).await?)
+        Ok(self
+            .repo
+            .list_hci_clone_operations(cluster_id, limit)
+            .await?)
     }
 
     pub async fn resize_machine_spec(
@@ -1004,7 +1063,7 @@ impl HCIService {
         self.clone_service()
             .request_machine_resize(machine_code, vcpu, memory_mb, reason, user_id)
             .await
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+            .map_err(map_hci_anyhow_error)
     }
 
     pub async fn destroy_cloned_machine(
@@ -1017,7 +1076,7 @@ impl HCIService {
         self.clone_service()
             .request_destroy_cloned_machine(machine_code, force_delete, reason, user_id, "manual")
             .await
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+            .map_err(map_hci_anyhow_error)
     }
 
     pub async fn update_machine_hci_binding(
@@ -1025,26 +1084,39 @@ impl HCIService {
         machine_code: &str,
         input: MachineHCIBindingInput,
     ) -> ServiceResult<domain::Machine> {
-        let mut m = self.repo.get_machine(machine_code).await?;
+        let m = self.repo.get_machine(machine_code).await?;
         let cluster_id = input.cluster_id.trim();
         let vm_id = input.vm_id.trim();
         if cluster_id.is_empty() || vm_id.is_empty() {
-            m.hci_cluster_id.clear();
-            m.hci_vm_id.clear();
-            m.hci_vm_name.clear();
-            m.hci_power_policy = domain::HCI_POLICY_UNMANAGED.to_string();
-            m.hci_power_state = domain::HCI_POWER_UNKNOWN.to_string();
-            m.hci_last_error.clear();
-            m.hci_boot_failures = 0;
-            m.hci_backoff_until = None;
-            return Ok(self.repo.upsert_machine(m).await?);
+            return Ok(self
+                .repo
+                .update_machine_hci_state(
+                    machine_code,
+                    MachineHciStatePatch {
+                        hci_cluster_id: Some(String::new()),
+                        hci_vm_id: Some(String::new()),
+                        hci_vm_name: Some(String::new()),
+                        hci_power_policy: Some(domain::HCI_POLICY_UNMANAGED.to_string()),
+                        hci_power_state: Some(domain::HCI_POWER_UNKNOWN.to_string()),
+                        hci_last_error: Some(String::new()),
+                        hci_boot_failures: Some(0),
+                        hci_backoff_until: Some(None),
+                        ..Default::default()
+                    },
+                )
+                .await?);
         }
 
         let cluster = self
             .repo
             .get_hci_cluster(cluster_id)
             .await
-            .map_err(|_| ServiceError::InvalidInput("所选超融合集群不存在".to_string()))?;
+            .map_err(|e| match e {
+                StoreError::NotFound => {
+                    ServiceError::InvalidInput("所选超融合集群不存在".to_string())
+                }
+                other => ServiceError::from(other),
+            })?;
 
         if let Ok(all) = self.repo.list_machines().await {
             for other in all {
@@ -1071,38 +1143,57 @@ impl HCIService {
             )));
         }
 
-        m.hci_cluster_id = cluster.id.clone();
-        m.hci_vm_id = vm_id.to_string();
-        m.hci_vm_name = input.vm_name.trim().to_string();
-        m.hci_power_policy = policy;
-        if input.vcpu > 0 {
-            m.hci_vcpu = input.vcpu;
-        }
-        if input.memory_mb > 0 {
-            m.hci_memory_mb = input.memory_mb;
-        }
+        let mut vm_name = input.vm_name.trim().to_string();
+        let mut vcpu = if input.vcpu > 0 {
+            Some(input.vcpu)
+        } else {
+            None
+        };
+        let mut memory_mb = if input.memory_mb > 0 {
+            Some(input.memory_mb)
+        } else {
+            None
+        };
+        let mut power_state = m.hci_power_state.clone();
+        let mut power_updated_at = None;
 
         if let Ok(cfg) = self.decrypt_cluster_config(&cluster) {
             if let Ok(prov) = build_provider(cfg) {
                 if let Ok(vm) = prov.get_vm(vm_id).await {
-                    m.hci_vm_name = vm.name;
+                    vm_name = vm.name;
                     if vm.vcpu > 0 {
-                        m.hci_vcpu = vm.vcpu;
+                        vcpu = Some(vm.vcpu);
                     }
                     if vm.memory_mb > 0 {
-                        m.hci_memory_mb = vm.memory_mb;
+                        memory_mb = Some(vm.memory_mb);
                     }
-                    m.hci_power_state = vm.power_state;
-                    m.hci_power_updated_at = Some(Utc::now());
+                    power_state = vm.power_state;
+                    power_updated_at = Some(Some(Utc::now()));
                 }
             }
         }
-        if (m.hci_power_state.is_empty() || m.hci_power_state == domain::HCI_POWER_UNKNOWN)
+        if (power_state.is_empty() || power_state == domain::HCI_POWER_UNKNOWN)
             && m.agent_status == "online"
         {
-            m.hci_power_state = domain::HCI_POWER_RUNNING.to_string();
+            power_state = domain::HCI_POWER_RUNNING.to_string();
         }
-        let mut saved = self.repo.upsert_machine(m).await?;
+        let mut saved = self
+            .repo
+            .update_machine_hci_state(
+                machine_code,
+                MachineHciStatePatch {
+                    hci_cluster_id: Some(cluster.id.clone()),
+                    hci_vm_id: Some(vm_id.to_string()),
+                    hci_vm_name: Some(vm_name),
+                    hci_power_policy: Some(policy),
+                    hci_power_state: Some(power_state),
+                    hci_vcpu: vcpu,
+                    hci_memory_mb: memory_mb,
+                    hci_power_updated_at: power_updated_at,
+                    ..Default::default()
+                },
+            )
+            .await?;
         saved.hci_cluster_name = cluster.name;
         Ok(saved)
     }
@@ -1121,7 +1212,7 @@ impl HCIService {
         self.orchestrator
             .dispatch_manual_power(machine_code, "power_on", reason, user_id)
             .await
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+            .map_err(map_hci_anyhow_error)
     }
 
     pub async fn power_off_machine(
@@ -1131,7 +1222,11 @@ impl HCIService {
         reason: &str,
         user_id: &str,
     ) -> ServiceResult<domain::HCIPowerOperation> {
-        let action = if force { "force_power_off" } else { "power_off" };
+        let action = if force {
+            "force_power_off"
+        } else {
+            "power_off"
+        };
         let reason = if reason.trim().is_empty() {
             if force {
                 "管理员手动强制断电"
@@ -1144,7 +1239,7 @@ impl HCIService {
         self.orchestrator
             .dispatch_manual_power(machine_code, action, reason, user_id)
             .await
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+            .map_err(map_hci_anyhow_error)
     }
 
     pub async fn reboot_machine(
@@ -1167,7 +1262,7 @@ impl HCIService {
         self.orchestrator
             .dispatch_manual_power(machine_code, action, reason, user_id)
             .await
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))
+            .map_err(map_hci_anyhow_error)
     }
 
     pub async fn open_machine_console(
@@ -1179,12 +1274,11 @@ impl HCIService {
         preferred_channel: Option<&str>,
         agent_console: Option<crate::service::AgentConsoleMeta>,
     ) -> ServiceResult<CreateConsoleResult> {
-        let mut m = self.repo.get_machine(machine_code).await?;
+        let m = self.repo.get_machine(machine_code).await?;
 
         let hci_available = m.is_hci_managed();
-        let agent_online = m.agent_status == "online"
-            && !m.advertise_host.trim().is_empty()
-            && m.api_port > 0;
+        let agent_online =
+            m.agent_status == "online" && !m.advertise_host.trim().is_empty() && m.api_port > 0;
         let agent_rfb_ok = agent_online
             && agent_console
                 .as_ref()
@@ -1270,7 +1364,7 @@ impl HCIService {
                 .console_proxy
                 .create_agent_session(&m, token, user_id, effective_ro)
                 .await
-                .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+                .map_err(map_hci_anyhow_error)?;
 
             let power_state = if m.hci_power_state.trim().is_empty() {
                 domain::HCI_POWER_RUNNING.to_string()
@@ -1301,7 +1395,12 @@ impl HCIService {
             .repo
             .get_hci_cluster(&m.hci_cluster_id)
             .await
-            .map_err(|_| ServiceError::InvalidInput("关联的超融合集群不存在".to_string()))?;
+            .map_err(|e| match e {
+                StoreError::NotFound => {
+                    ServiceError::InvalidInput("关联的超融合集群不存在".to_string())
+                }
+                other => ServiceError::from(other),
+            })?;
 
         let cfg = self.decrypt_cluster_config(&cluster)?;
         let prov = build_provider(cfg)?;
@@ -1309,9 +1408,17 @@ impl HCIService {
         let mut power_state = m.hci_power_state.clone();
         if let Ok(vm) = prov.get_vm(&m.hci_vm_id).await {
             power_state = vm.power_state.clone();
-            m.hci_power_state = vm.power_state;
-            m.hci_power_updated_at = Some(Utc::now());
-            let _ = self.repo.upsert_machine(m.clone()).await;
+            let _ = self
+                .repo
+                .update_machine_hci_state(
+                    &m.machine_code,
+                    MachineHciStatePatch {
+                        hci_power_state: Some(vm.power_state),
+                        hci_power_updated_at: Some(Some(Utc::now())),
+                        ..Default::default()
+                    },
+                )
+                .await;
         }
 
         if power_state == domain::HCI_POWER_STOPPED || power_state == domain::HCI_POWER_STOPPING {
@@ -1364,7 +1471,7 @@ impl HCIService {
             .console_proxy
             .create_session(&m, &cluster, &cs, user_id, effective_ro)
             .await
-            .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
+            .map_err(map_hci_anyhow_error)?;
 
         Ok(CreateConsoleResult {
             status: "ready".to_string(),
@@ -1439,4 +1546,31 @@ fn default_cluster_template() -> domain::HCICluster {
 
 fn positive_opt(v: Option<i32>) -> Option<i32> {
     v.filter(|&n| n > 0)
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn hci_anyhow_error_preserves_store_internal_and_not_found() {
+        let db_err = anyhow::Error::new(StoreError::Other("connection reset".into()))
+            .context("读取超融合集群失败");
+        assert!(matches!(
+            map_hci_anyhow_error(db_err),
+            ServiceError::Internal(_)
+        ));
+
+        let nf_err = anyhow::Error::new(StoreError::NotFound).context("集群不存在");
+        assert!(matches!(
+            map_hci_anyhow_error(nf_err),
+            ServiceError::NotFound(_)
+        ));
+
+        let biz_err = anyhow::anyhow!("vCPU 超出上限");
+        assert!(matches!(
+            map_hci_anyhow_error(biz_err),
+            ServiceError::InvalidInput(_)
+        ));
+    }
 }

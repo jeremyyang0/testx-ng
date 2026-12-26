@@ -880,13 +880,15 @@ export function ContextMentionChips({
   )
 }
 
-/** 历史消息中用户气泡上的只读上下文引用胶囊（支持点击跳转平台详情页） */
+/** 历史消息中用户气泡上的只读上下文引用胶囊（测试机默认在右侧分栏预览，其余支持跳转平台详情页） */
 export function UserMessageContextTags({
   tags,
   onNavigate,
+  onOpenMachine,
 }: {
   tags?: UserContextTag[]
   onNavigate?: (route: string) => void
+  onOpenMachine?: (machineCode: string) => void
 }) {
   if (!tags?.length) return null
   return (
@@ -895,19 +897,37 @@ export function UserMessageContextTags({
         const def = CATEGORY_MAP.get(t.kind)
         const Icon = def?.icon ?? BookOpen
         const label = t.kind === 'knowledge' ? t.label : `${def?.shortPrefix ?? t.kind}：${t.label}`
+        const isClickableMachine = t.kind === 'machine' && Boolean(t.id && onOpenMachine)
+        const isClickableRoute = !isClickableMachine && Boolean(t.route && onNavigate)
         const cls = cn(
           'inline-flex max-w-56 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] text-foreground/80',
           def?.chipBg ?? 'border-border bg-muted/60',
-          t.route && onNavigate && 'cursor-pointer transition-colors hover:border-primary/40 hover:text-foreground',
+          (isClickableMachine || isClickableRoute) &&
+            'cursor-pointer transition-colors hover:border-primary/40 hover:text-foreground',
         )
-        if (t.route && onNavigate) {
+        if (isClickableMachine && t.id) {
+          return (
+            <button
+              key={`${t.kind}-${t.id || idx}`}
+              type="button"
+              data-testid="mention-machine-tag"
+              className={cls}
+              title={`${label} (编号: ${t.id}) — 点击在右侧分栏预览画面/终端`}
+              onClick={() => onOpenMachine?.(t.id!)}
+            >
+              <Icon className={cn('size-3 shrink-0', def?.accent ?? 'text-primary/80')} />
+              <span className="truncate">{label}</span>
+            </button>
+          )
+        }
+        if (isClickableRoute && t.route) {
           return (
             <button
               key={`${t.kind}-${t.id || idx}`}
               type="button"
               className={cls}
               title={t.id ? `${label} (ID: ${t.id}) — 点击前往` : label}
-              onClick={() => onNavigate(t.route!)}
+              onClick={() => onNavigate?.(t.route!)}
             >
               <Icon className={cn('size-3 shrink-0', def?.accent ?? 'text-primary/80')} />
               <span className="truncate">{label}</span>

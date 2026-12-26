@@ -93,11 +93,19 @@ pub fn normalize_agent_version(raw: &str) -> Result<String, String> {
         None => (trimmed, None),
     };
     let parts: Vec<&str> = core.split('.').collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit())) {
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    {
         return Err("版本号须符合 SemVer 格式，例如 1.0.0 或 1.0.1-rc.1".to_string());
     }
-    let maj: u64 = parts[0].parse().map_err(|_| "主版本号超出范围".to_string())?;
-    let min: u64 = parts[1].parse().map_err(|_| "次版本号超出范围".to_string())?;
+    let maj: u64 = parts[0]
+        .parse()
+        .map_err(|_| "主版本号超出范围".to_string())?;
+    let min: u64 = parts[1]
+        .parse()
+        .map_err(|_| "次版本号超出范围".to_string())?;
     let pat: u64 = parts[2].parse().map_err(|_| "修订号超出范围".to_string())?;
 
     if let Some(p) = pre {
@@ -140,7 +148,9 @@ pub fn normalize_release_os(raw: &str) -> Result<&'static str, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "windows" | "win" | "win32" | "win64" => Ok("windows"),
         "linux" => Ok("linux"),
-        other => Err(format!("不支持的操作系统「{other}」，当前仅支持 windows 与 linux")),
+        other => Err(format!(
+            "不支持的操作系统「{other}」，当前仅支持 windows 与 linux"
+        )),
     }
 }
 
@@ -148,8 +158,12 @@ pub fn normalize_release_os(raw: &str) -> Result<&'static str, String> {
 pub fn normalize_release_arch(raw: &str) -> Result<&'static str, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "amd64" | "x86_64" | "x64" => Ok("amd64"),
-        "arm64" | "aarch64" => Err("当前暂仅开放 amd64 架构，arm64 架构已预留将在后续版本开放".to_string()),
-        other => Err(format!("不支持的 CPU 架构「{other}」，当前仅支持 amd64（预留 arm64）")),
+        "arm64" | "aarch64" => {
+            Err("当前暂仅开放 amd64 架构，arm64 架构已预留将在后续版本开放".to_string())
+        }
+        other => Err(format!(
+            "不支持的 CPU 架构「{other}」，当前仅支持 amd64（预留 arm64）"
+        )),
     }
 }
 
@@ -195,12 +209,16 @@ pub fn verify_binary_magic(os: &str, data: &[u8]) -> Result<(), String> {
     match os {
         "windows" => {
             if data.len() < 2 || &data[..2] != b"MZ" {
-                return Err("文件内容不是合法的 Windows PE 可执行文件（缺少 MZ 文件头）".to_string());
+                return Err(
+                    "文件内容不是合法的 Windows PE 可执行文件（缺少 MZ 文件头）".to_string()
+                );
             }
         }
         "linux" => {
             if data.len() < 4 || &data[..4] != b"\x7fELF" {
-                return Err("文件内容不是合法的 Linux ELF 可执行文件（缺少 ELF 文件头）".to_string());
+                return Err(
+                    "文件内容不是合法的 Linux ELF 可执行文件（缺少 ELF 文件头）".to_string()
+                );
             }
         }
         _ => return Err(format!("不支持的操作系统: {os}")),
@@ -233,8 +251,14 @@ mod tests {
 
     #[test]
     fn normalizes_os_and_arch() {
-        assert_eq!(normalize_machine_os("Win7", "Windows 7 (7601)"), Some("windows"));
-        assert_eq!(normalize_machine_os("麒麟(x86)", "Kylin V10"), Some("linux"));
+        assert_eq!(
+            normalize_machine_os("Win7", "Windows 7 (7601)"),
+            Some("windows")
+        );
+        assert_eq!(
+            normalize_machine_os("麒麟(x86)", "Kylin V10"),
+            Some("linux")
+        );
         assert_eq!(normalize_machine_os("统信UOS(x86)", ""), Some("linux"));
         assert_eq!(normalize_machine_arch("x86_64"), Some("amd64"));
         assert_eq!(normalize_machine_arch("aarch64"), Some("arm64"));

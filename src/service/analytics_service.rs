@@ -28,7 +28,10 @@ impl AnalyticsService {
         self.overview_cache.write().unwrap().clear();
     }
 
-    pub async fn get_failure_analysis(&self, task_id: &str) -> ServiceResult<domain::FailureAnalysis> {
+    pub async fn get_failure_analysis(
+        &self,
+        task_id: &str,
+    ) -> ServiceResult<domain::FailureAnalysis> {
         let _ = self.repo.get_task(task_id).await?;
         match self.repo.get_failure_analysis(task_id).await {
             Ok(fa) => Ok(fa),
@@ -113,13 +116,15 @@ impl AnalyticsService {
                 Some(fa) => (fa.status.as_str(), Some(fa.clone())),
                 None => ("pending", None),
             };
-            if !status_filter.is_empty() && status_filter != "all" && effective_status != status_filter
+            if !status_filter.is_empty()
+                && status_filter != "all"
+                && effective_status != status_filter
             {
                 continue;
             }
             out.push(domain::FailureTriageItem { task, analysis });
         }
-        out.sort_by(|a, b| b.task.created_at.cmp(&a.task.created_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.task.created_at));
         Ok(out)
     }
 
@@ -210,10 +215,8 @@ impl AnalyticsService {
         let kind_filter = kind_raw.trim().to_ascii_lowercase();
 
         let projects = self.repo.list_projects().await.unwrap_or_default();
-        let project_name_map: HashMap<String, String> = projects
-            .into_iter()
-            .map(|p| (p.id, p.name))
-            .collect();
+        let project_name_map: HashMap<String, String> =
+            projects.into_iter().map(|p| (p.id, p.name)).collect();
 
         let machines = self.repo.list_machines().await.unwrap_or_default();
         let machine_name_map: HashMap<String, String> = machines
@@ -222,10 +225,8 @@ impl AnalyticsService {
             .collect();
 
         let templates = self.repo.list_templates().await.unwrap_or_default();
-        let template_map: HashMap<String, &domain::TaskTemplate> = templates
-            .iter()
-            .map(|t| (t.id.clone(), t))
-            .collect();
+        let template_map: HashMap<String, &domain::TaskTemplate> =
+            templates.iter().map(|t| (t.id.clone(), t)).collect();
 
         let tasks_page = self
             .repo
@@ -243,7 +244,9 @@ impl AnalyticsService {
             if !t.template_id.is_empty() {
                 if let (Some(s), Some(e)) = (t.started_at, t.completed_at) {
                     let secs = (e - s).num_seconds().max(30);
-                    let entry = tpl_duration_acc.entry(t.template_id.clone()).or_insert((0, 0));
+                    let entry = tpl_duration_acc
+                        .entry(t.template_id.clone())
+                        .or_insert((0, 0));
                     entry.0 += secs;
                     entry.1 += 1;
                 }
@@ -312,7 +315,12 @@ impl AnalyticsService {
             } else {
                 mcodes
                     .iter()
-                    .map(|c| machine_name_map.get(c).cloned().unwrap_or_else(|| c.clone()))
+                    .map(|c| {
+                        machine_name_map
+                            .get(c)
+                            .cloned()
+                            .unwrap_or_else(|| c.clone())
+                    })
                     .collect::<Vec<_>>()
                     .join("、")
             };
@@ -475,8 +483,10 @@ impl AnalyticsService {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        let mut counts = domain::WorkbenchTimelineCounts::default();
-        counts.total = all_items.len();
+        let mut counts = domain::WorkbenchTimelineCounts {
+            total: all_items.len(),
+            ..Default::default()
+        };
         for item in &all_items {
             match item.kind.as_str() {
                 "task" => counts.tasks += 1,

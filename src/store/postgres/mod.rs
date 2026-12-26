@@ -1,5 +1,6 @@
 mod agent_releases;
 mod hci_and_alerts;
+mod machines;
 mod ops;
 mod queries;
 mod rbac;
@@ -11,14 +12,20 @@ use serde::Serialize;
 use serde_json::Value;
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::types::Json;
-use sqlx::{PgPool, Row};
+use sqlx::{Connection, PgPool, Row};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 
 use crate::domain;
-use crate::store::{Store, StoreError, StoreResult, MIGRATIONS};
+use crate::store::{
+    migration_checksum, AiLeaseAcquireResult, AiLeaseReleaseResult, MachineAiLeaseAcquire,
+    MachineAiLeaseRelease, MachineAiLeaseRollback, MachineExecutionPatch, MachineHciStatePatch,
+    MachineMetadataPatch, Store, StoreError, StoreResult, MIGRATIONS,
+};
+
+const MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x5445_5354_585f_4d49_u64 as i64;
 
 /// 基于 `sqlx 0.8` 的 PostgreSQL 存储实现，支持真实 `FOR UPDATE SKIP LOCKED` 批次认领队列。
 #[derive(Clone)]
@@ -67,12 +74,93 @@ impl PostgresStore {
     }
 
     pub async fn migrate(&self) -> StoreResult<()> {
-        for (name, sql) in MIGRATIONS {
-            sqlx::raw_sql(sql).execute(&self.pool).await.map_err(|e| {
-                StoreError::Other(format!("执行 PostgreSQL 迁移 {name} 失败: {e}"))
-            })?;
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| StoreError::Other(format!("获取 PostgreSQL 迁移连接失败: {e}")))?;
+
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(MIGRATION_ADVISORY_LOCK_KEY)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| StoreError::Other(format!("获取 PostgreSQL 迁移锁失败: {e}")))?;
+
+        let result: StoreResult<()> = async {
+            sqlx::query(
+                r#"
+                CREATE TABLE IF NOT EXISTS public.schema_migrations (
+                    version VARCHAR(128) PRIMARY KEY,
+                    checksum VARCHAR(64) NOT NULL DEFAULT '',
+                    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                "#,
+            )
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| StoreError::Other(format!("初始化 schema_migrations 表失败: {e}")))?;
+
+            let rows = sqlx::query("SELECT version, checksum FROM public.schema_migrations")
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| StoreError::Other(format!("读取 schema_migrations 记录失败: {e}")))?;
+            let mut applied: HashMap<String, String> = HashMap::with_capacity(rows.len());
+            for row in rows {
+                let version: String = row.try_get("version").map_err(map_pg_err)?;
+                let checksum: String = row.try_get("checksum").map_err(map_pg_err)?;
+                applied.insert(version, checksum);
+            }
+
+            for (name, sql) in MIGRATIONS {
+                let checksum = migration_checksum(sql);
+                if let Some(existing_checksum) = applied.get(*name) {
+                    if !existing_checksum.is_empty() && existing_checksum != &checksum {
+                        tracing::warn!(
+                            migration = *name,
+                            recorded_checksum = %existing_checksum,
+                            current_checksum = %checksum,
+                            "PostgreSQL 迁移文件校验和与已应用记录不一致，已跳过重复执行"
+                        );
+                    }
+                    continue;
+                }
+
+                let mut tx = conn
+                    .begin()
+                    .await
+                    .map_err(|e| StoreError::Other(format!("开启迁移事务 {name} 失败: {e}")))?;
+                sqlx::raw_sql(sql).execute(&mut *tx).await.map_err(|e| {
+                    StoreError::Other(format!("执行 PostgreSQL 迁移 {name} 失败: {e}"))
+                })?;
+                sqlx::query(
+                    r#"
+                    INSERT INTO public.schema_migrations (version, checksum)
+                    VALUES ($1, $2)
+                    ON CONFLICT (version) DO NOTHING
+                    "#,
+                )
+                .bind(*name)
+                .bind(&checksum)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    StoreError::Other(format!("记录 PostgreSQL 迁移 {name} 版本失败: {e}"))
+                })?;
+                tx.commit()
+                    .await
+                    .map_err(|e| StoreError::Other(format!("提交迁移事务 {name} 失败: {e}")))?;
+                tracing::info!(migration = *name, "已应用 PostgreSQL 迁移");
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+
+        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(MIGRATION_ADVISORY_LOCK_KEY)
+            .execute(&mut *conn)
+            .await;
+
+        result
     }
 }
 
@@ -108,7 +196,19 @@ pub(crate) fn nullable_text(s: &str) -> Option<String> {
     }
 }
 
-const MACHINE_SELECT_COLUMNS: &str = r#"
+pub(crate) fn merge_snapshot_codes(target: &mut Vec<String>, extra: Vec<String>) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut clean = Vec::with_capacity(target.len() + extra.len());
+    for raw in target.drain(..).chain(extra) {
+        let c = raw.trim();
+        if !c.is_empty() && seen.insert(c.to_string()) {
+            clean.push(c.to_string());
+        }
+    }
+    *target = clean;
+}
+
+pub(crate) const MACHINE_SELECT_COLUMNS: &str = r#"
 	machine_code, name, description, hostname, os_type, os_raw, arch, advertise_host, api_port,
 	mac_address, mac_addresses,
 	protocol_version, agent_instance_id, agent_version, agent_sync_version,
@@ -166,7 +266,9 @@ fn scan_project_row(row: &PgRow) -> StoreResult<domain::Project> {
         project_types: decode_json(row.try_get("project_types").map_err(map_pg_err)?),
         framework_name: row.try_get("framework_name").map_err(map_pg_err)?,
         support_distributed: row.try_get("support_distributed").map_err(map_pg_err)?,
-        require_failure_handling: row.try_get("require_failure_handling").map_err(map_pg_err)?,
+        require_failure_handling: row
+            .try_get("require_failure_handling")
+            .map_err(map_pg_err)?,
         automation_coverage: row.try_get("automation_coverage").map_err(map_pg_err)?,
         execution_spec_override: decode_json(
             row.try_get("execution_spec_override").map_err(map_pg_err)?,
@@ -181,7 +283,7 @@ fn scan_project_row(row: &PgRow) -> StoreResult<domain::Project> {
     })
 }
 
-fn scan_machine_row(row: &PgRow) -> StoreResult<domain::Machine> {
+pub(crate) fn scan_machine_row(row: &PgRow) -> StoreResult<domain::Machine> {
     let mut m = domain::Machine {
         machine_code: row.try_get("machine_code").map_err(map_pg_err)?,
         name: row
@@ -536,6 +638,17 @@ impl Store for PostgresStore {
     // --- Projects ---
 
     async fn create_project(&self, mut proj: domain::Project) -> StoreResult<domain::Project> {
+        let mut clean_codes = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw in &proj.machine_codes {
+            let c = raw.trim();
+            if !c.is_empty() && seen.insert(c.to_string()) {
+                clean_codes.push(c.to_string());
+            }
+        }
+        proj.machine_codes = clean_codes;
+
+        let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
         let row = sqlx::query(
             r#"
             INSERT INTO projects (id, name, description, repository, project_types, framework_name, support_distributed, require_failure_handling, automation_coverage, execution_spec_override, machine_codes, git_credential_id)
@@ -555,18 +668,41 @@ impl Store for PostgresStore {
         .bind(Json(to_json_value(&proj.execution_spec_override)))
         .bind(Json(to_json_value(&proj.machine_codes)))
         .bind(&proj.git_credential_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_pg_err)?;
         proj.created_at = row.try_get("created_at").map_err(map_pg_err)?;
         proj.updated_at = row.try_get("updated_at").map_err(map_pg_err)?;
-        self.sync_project_machines_from_project(&proj.id, &proj.machine_codes)
-            .await;
+
+        for code in &proj.machine_codes {
+            sqlx::query(
+                r#"
+                INSERT INTO project_machines (project_id, machine_code)
+                SELECT $1, m.machine_code FROM machines m WHERE m.machine_code = $2
+                ON CONFLICT (project_id, machine_code) DO NOTHING
+                "#,
+            )
+            .bind(&proj.id)
+            .bind(code)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+        }
+        tx.commit().await.map_err(map_pg_err)?;
         Ok(proj)
     }
 
     async fn update_project(&self, proj: domain::Project) -> StoreResult<domain::Project> {
-        self.pg_update_project(proj).await
+        self.pg_update_project_fields(proj, true).await
+    }
+
+    async fn update_project_fields(
+        &self,
+        proj: domain::Project,
+        sync_machine_codes: bool,
+    ) -> StoreResult<domain::Project> {
+        self.pg_update_project_fields(proj, sync_machine_codes)
+            .await
     }
 
     async fn delete_project(&self, id: &str) -> StoreResult<()> {
@@ -576,8 +712,18 @@ impl Store for PostgresStore {
     async fn get_project(&self, id: &str) -> StoreResult<domain::Project> {
         let row = sqlx::query(
             r#"
-            SELECT id, name, description, repository, project_types, framework_name, support_distributed, require_failure_handling, automation_coverage, execution_spec_override, machine_codes, git_credential_id, created_at, updated_at
-            FROM projects WHERE id = $1
+            SELECT p.id, p.name, p.description, p.repository, p.project_types, p.framework_name,
+                   p.support_distributed, p.require_failure_handling, p.automation_coverage,
+                   p.execution_spec_override, p.machine_codes, p.git_credential_id,
+                   p.created_at, p.updated_at,
+                   COALESCE(pm.codes, ARRAY[]::text[]) AS pm_codes
+            FROM projects p
+            LEFT JOIN (
+                SELECT project_id, ARRAY_AGG(machine_code ORDER BY machine_code) AS codes
+                FROM project_machines
+                GROUP BY project_id
+            ) pm ON pm.project_id = p.id
+            WHERE p.id = $1
             "#,
         )
         .bind(id)
@@ -585,26 +731,38 @@ impl Store for PostgresStore {
         .await
         .map_err(map_pg_err)?;
         let mut proj = scan_project_row(&row)?;
-        self.merge_project_machines_into_projects(std::slice::from_mut(&mut proj))
-            .await;
+        let pm_codes: Vec<String> = row.try_get("pm_codes").unwrap_or_default();
+        merge_snapshot_codes(&mut proj.machine_codes, pm_codes);
         Ok(proj)
     }
 
     async fn list_projects(&self) -> StoreResult<Vec<domain::Project>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, name, description, repository, project_types, framework_name, support_distributed, require_failure_handling, automation_coverage, execution_spec_override, machine_codes, git_credential_id, created_at, updated_at
-            FROM projects ORDER BY name ASC
+            SELECT p.id, p.name, p.description, p.repository, p.project_types, p.framework_name,
+                   p.support_distributed, p.require_failure_handling, p.automation_coverage,
+                   p.execution_spec_override, p.machine_codes, p.git_credential_id,
+                   p.created_at, p.updated_at,
+                   COALESCE(pm.codes, ARRAY[]::text[]) AS pm_codes
+            FROM projects p
+            LEFT JOIN (
+                SELECT project_id, ARRAY_AGG(machine_code ORDER BY machine_code) AS codes
+                FROM project_machines
+                GROUP BY project_id
+            ) pm ON pm.project_id = p.id
+            ORDER BY p.name ASC
             "#,
         )
         .fetch_all(&self.pool)
         .await
         .map_err(map_pg_err)?;
-        let mut out: Vec<domain::Project> = rows
-            .iter()
-            .map(scan_project_row)
-            .collect::<StoreResult<Vec<_>>>()?;
-        self.merge_project_machines_into_projects(&mut out).await;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut proj = scan_project_row(row)?;
+            let pm_codes: Vec<String> = row.try_get("pm_codes").unwrap_or_default();
+            merge_snapshot_codes(&mut proj.machine_codes, pm_codes);
+            out.push(proj);
+        }
         Ok(out)
     }
 
@@ -753,6 +911,75 @@ impl Store for PostgresStore {
         Ok(m)
     }
 
+    async fn upsert_machine_agent_heartbeat(
+        &self,
+        m: domain::Machine,
+        is_register: bool,
+    ) -> StoreResult<domain::Machine> {
+        self.pg_upsert_machine_agent_heartbeat(m, is_register).await
+    }
+
+    async fn update_machine_metadata(
+        &self,
+        machine_code: &str,
+        patch: MachineMetadataPatch,
+    ) -> StoreResult<domain::Machine> {
+        self.pg_update_machine_metadata(machine_code, patch).await
+    }
+
+    async fn update_machine_execution_state(
+        &self,
+        machine_code: &str,
+        patch: MachineExecutionPatch,
+    ) -> StoreResult<bool> {
+        self.pg_update_machine_execution_state(machine_code, patch)
+            .await
+    }
+
+    async fn acquire_ai_diagnostic_lease(
+        &self,
+        machine_code: &str,
+        lease: MachineAiLeaseAcquire,
+    ) -> StoreResult<AiLeaseAcquireResult> {
+        self.pg_acquire_ai_diagnostic_lease(machine_code, lease)
+            .await
+    }
+
+    async fn rollback_ai_diagnostic_lease(
+        &self,
+        machine_code: &str,
+        rollback: MachineAiLeaseRollback,
+    ) -> StoreResult<()> {
+        self.pg_rollback_ai_diagnostic_lease(machine_code, rollback)
+            .await
+    }
+
+    async fn release_ai_diagnostic_lease(
+        &self,
+        machine_code: &str,
+        release: MachineAiLeaseRelease,
+    ) -> StoreResult<AiLeaseReleaseResult> {
+        self.pg_release_ai_diagnostic_lease(machine_code, release)
+            .await
+    }
+
+    async fn update_machine_console_activity(
+        &self,
+        machine_code: &str,
+        active_until: Option<DateTime<Utc>>,
+    ) -> StoreResult<()> {
+        self.pg_update_machine_console_activity(machine_code, active_until)
+            .await
+    }
+
+    async fn update_machine_hci_state(
+        &self,
+        machine_code: &str,
+        patch: MachineHciStatePatch,
+    ) -> StoreResult<domain::Machine> {
+        self.pg_update_machine_hci_state(machine_code, patch).await
+    }
+
     async fn get_machine(&self, machine_code: &str) -> StoreResult<domain::Machine> {
         let sql = format!("SELECT {MACHINE_SELECT_COLUMNS} FROM machines WHERE machine_code = $1");
         let row = sqlx::query(&sql)
@@ -764,7 +991,8 @@ impl Store for PostgresStore {
     }
 
     async fn list_machines(&self) -> StoreResult<Vec<domain::Machine>> {
-        let sql = format!("SELECT {MACHINE_SELECT_COLUMNS} FROM machines ORDER BY machine_code ASC");
+        let sql =
+            format!("SELECT {MACHINE_SELECT_COLUMNS} FROM machines ORDER BY machine_code ASC");
         let rows = sqlx::query(&sql)
             .fetch_all(&self.pool)
             .await
@@ -781,7 +1009,26 @@ impl Store for PostgresStore {
         machine_code: &str,
         project_ids: &[String],
     ) -> StoreResult<()> {
-        self.pg_set_machine_projects(machine_code, project_ids).await
+        self.pg_set_machine_projects(machine_code, project_ids)
+            .await
+    }
+
+    async fn add_machine_projects(
+        &self,
+        machine_code: &str,
+        project_ids: &[String],
+    ) -> StoreResult<()> {
+        self.pg_add_machine_projects(machine_code, project_ids)
+            .await
+    }
+
+    async fn remove_machine_projects(
+        &self,
+        machine_code: &str,
+        project_ids: &[String],
+    ) -> StoreResult<()> {
+        self.pg_remove_machine_projects(machine_code, project_ids)
+            .await
     }
 
     async fn list_machine_project_map(&self) -> StoreResult<HashMap<String, Vec<String>>> {
@@ -877,7 +1124,9 @@ impl Store for PostgresStore {
         self.pg_list_hci_power_operations(cluster_id, limit).await
     }
 
-    async fn list_active_hci_power_operations(&self) -> StoreResult<Vec<domain::HCIPowerOperation>> {
+    async fn list_active_hci_power_operations(
+        &self,
+    ) -> StoreResult<Vec<domain::HCIPowerOperation>> {
         self.pg_list_active_hci_power_operations().await
     }
 
@@ -994,6 +1243,43 @@ impl Store for PostgresStore {
         &self,
         alloc: domain::Allocation,
     ) -> StoreResult<domain::Allocation> {
+        let is_active = matches!(
+            alloc.status.as_str(),
+            "allocated" | "preparing" | "running" | "releasing"
+        );
+        if is_active {
+            let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
+            let task_status: String =
+                sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1 FOR SHARE")
+                    .bind(&alloc.task_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(map_pg_err)?;
+            if domain::is_terminal_task_status(&task_status) {
+                return Err(StoreError::Conflict);
+            }
+            sqlx::query(
+                r#"
+                INSERT INTO task_machine_allocations (id, task_id, machine_code, role, status, agent_url, batches_completed, failure_reason, allocated_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                "#,
+            )
+            .bind(&alloc.id)
+            .bind(&alloc.task_id)
+            .bind(&alloc.machine_code)
+            .bind(&alloc.role)
+            .bind(&alloc.status)
+            .bind(&alloc.agent_url)
+            .bind(alloc.batches_completed)
+            .bind(&alloc.failure_reason)
+            .bind(alloc.allocated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(alloc);
+        }
+
         sqlx::query(
             r#"
             INSERT INTO task_machine_allocations (id, task_id, machine_code, role, status, agent_url, batches_completed, failure_reason, allocated_at)
@@ -1052,7 +1338,10 @@ impl Store for PostgresStore {
         Ok(())
     }
 
-    async fn list_allocations_by_task(&self, task_id: &str) -> StoreResult<Vec<domain::Allocation>> {
+    async fn list_allocations_by_task(
+        &self,
+        task_id: &str,
+    ) -> StoreResult<Vec<domain::Allocation>> {
         let rows = sqlx::query(
             r#"
             SELECT id, task_id, machine_code, role, status, agent_url, batches_completed, failure_reason, allocated_at, joined_at, released_at
@@ -1169,15 +1458,47 @@ impl Store for PostgresStore {
     }
 
     async fn update_task(&self, task: domain::Task) -> StoreResult<()> {
+        let incoming_rank = domain::task_status_rank(&task.status);
+        if incoming_rank < 0 {
+            return Err(StoreError::Conflict);
+        }
         let res = sqlx::query(
             r#"
             UPDATE tasks
-            SET status = $2, queue_state = $3, result = $4, progress = $5, summary = $6,
-                error_message = $7, result_url = $8, framework_finalized = $9,
-                coordinator_info = $10, total_cases = $11, passed_cases = $12,
-                failed_cases = $13, error_cases = $14, skipped_cases = $15,
-                started_at = $16, completed_at = $17, updated_at = NOW()
+            SET status = $2,
+                queue_state = $3,
+                result = $4,
+                progress = $5,
+                summary = $6,
+                error_message = $7,
+                result_url = CASE WHEN TRIM($8) <> '' THEN $8 ELSE result_url END,
+                framework_finalized = (framework_finalized OR $9),
+                coordinator_info = $10,
+                total_cases = $11,
+                passed_cases = $12,
+                failed_cases = $13,
+                error_cases = $14,
+                skipped_cases = $15,
+                started_at = COALESCE(started_at, $16),
+                completed_at = COALESCE(completed_at, $17),
+                updated_at = NOW()
             WHERE id = $1
+              AND status NOT IN ('completed', 'failed', 'error', 'cancelled', 'timeout')
+              AND $18 >= (
+                  CASE LOWER(TRIM(status))
+                      WHEN 'queued' THEN 0
+                      WHEN 'preparing' THEN 1
+                      WHEN 'collecting' THEN 2
+                      WHEN 'running' THEN 3
+                      WHEN 'aggregating' THEN 4
+                      WHEN 'completed' THEN 5
+                      WHEN 'failed' THEN 5
+                      WHEN 'error' THEN 5
+                      WHEN 'cancelled' THEN 5
+                      WHEN 'timeout' THEN 5
+                      ELSE 0
+                  END
+              )
             "#,
         )
         .bind(&task.id)
@@ -1197,11 +1518,121 @@ impl Store for PostgresStore {
         .bind(task.skipped_cases)
         .bind(task.started_at)
         .bind(task.completed_at)
+        .bind(incoming_rank)
         .execute(&self.pool)
         .await
         .map_err(map_pg_err)?;
         if res.rows_affected() == 0 {
+            let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = $1")
+                .bind(&task.id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_pg_err)?;
+            return if exists.is_some() {
+                Err(StoreError::Conflict)
+            } else {
+                Err(StoreError::NotFound)
+            };
+        }
+        Ok(())
+    }
+
+    async fn update_task_result_url(&self, task_id: &str, result_url: &str) -> StoreResult<()> {
+        let res = sqlx::query("UPDATE tasks SET result_url = $2, updated_at = NOW() WHERE id = $1")
+            .bind(task_id)
+            .bind(result_url.trim())
+            .execute(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
+        if res.rows_affected() == 0 {
             return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn update_task_case_progress(
+        &self,
+        task_id: &str,
+        summary: &domain::TaskCaseSummary,
+        promote_to_running: bool,
+    ) -> StoreResult<()> {
+        let res = sqlx::query(
+            r#"
+            UPDATE tasks
+            SET total_cases = $2,
+                passed_cases = $3,
+                failed_cases = $4,
+                error_cases = $5,
+                skipped_cases = $6,
+                progress = $7,
+                status = CASE
+                    WHEN $8 AND status IN ('queued', 'preparing', 'collecting') THEN 'running'
+                    ELSE status
+                END,
+                started_at = CASE
+                    WHEN $8 AND status IN ('queued', 'preparing', 'collecting') THEN COALESCE(started_at, NOW())
+                    ELSE started_at
+                END,
+                updated_at = NOW()
+            WHERE id = $1
+              AND status NOT IN ('completed', 'failed', 'error', 'cancelled', 'timeout')
+            "#,
+        )
+        .bind(task_id)
+        .bind(summary.total)
+        .bind(summary.passed)
+        .bind(summary.failed)
+        .bind(summary.errored)
+        .bind(summary.skipped)
+        .bind(summary.progress())
+        .bind(promote_to_running)
+        .execute(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        if res.rows_affected() == 0 {
+            let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = $1")
+                .bind(task_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_pg_err)?;
+            return if exists.is_some() {
+                Err(StoreError::Conflict)
+            } else {
+                Err(StoreError::NotFound)
+            };
+        }
+        Ok(())
+    }
+
+    async fn update_task_coordinator_info(
+        &self,
+        task_id: &str,
+        info: &domain::CoordinatorInfo,
+    ) -> StoreResult<()> {
+        let res = sqlx::query(
+            r#"
+            UPDATE tasks
+            SET coordinator_info = $2, updated_at = NOW()
+            WHERE id = $1
+              AND status NOT IN ('completed', 'failed', 'error', 'cancelled', 'timeout')
+            "#,
+        )
+        .bind(task_id)
+        .bind(Json(to_json_value(info)))
+        .execute(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        if res.rows_affected() == 0 {
+            let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = $1")
+                .bind(task_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_pg_err)?;
+            return if exists.is_some() {
+                Err(StoreError::Conflict)
+            } else {
+                Err(StoreError::NotFound)
+            };
         }
         Ok(())
     }
@@ -1317,12 +1748,22 @@ impl Store for PostgresStore {
         is_final: bool,
     ) -> StoreResult<(usize, usize, String)> {
         let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
+        let task_status: String =
+            sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1 FOR UPDATE")
+                .bind(task_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_pg_err)?;
+        if domain::is_terminal_task_status(&task_status) {
+            return Err(StoreError::Conflict);
+        }
         let mut registered: usize = 0;
         for chunk in items.chunks(500) {
             let case_ids: Vec<&str> = chunk.iter().map(|i| i.case_id.as_str()).collect();
             let case_keys: Vec<&str> = chunk.iter().map(|i| i.case_key.as_str()).collect();
             let display_names: Vec<&str> = chunk.iter().map(|i| i.display_name.as_str()).collect();
-            let est_secs: Vec<Option<f64>> = chunk.iter().map(|i| i.estimated_duration_secs).collect();
+            let est_secs: Vec<Option<f64>> =
+                chunk.iter().map(|i| i.estimated_duration_secs).collect();
             let res = sqlx::query(
                 r#"
                 INSERT INTO task_cases (task_id, case_id, case_key, display_name, status, estimated_duration_secs)
@@ -1380,11 +1821,13 @@ impl Store for PostgresStore {
         lease_ttl: Duration,
     ) -> StoreResult<domain::BatchClaimResult> {
         let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
-        let row = sqlx::query("SELECT status, queue_state, parallelism FROM tasks WHERE id = $1")
-            .bind(task_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_pg_err)?;
+        let row = sqlx::query(
+            "SELECT status, queue_state, parallelism FROM tasks WHERE id = $1 FOR UPDATE",
+        )
+        .bind(task_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
         let status: String = row.try_get("status").map_err(map_pg_err)?;
         let queue_state: String = row.try_get("queue_state").map_err(map_pg_err)?;
         let parallelism: i32 = row.try_get("parallelism").map_err(map_pg_err)?;
@@ -1442,7 +1885,7 @@ impl Store for PostgresStore {
         let parallel = parallelism.max(1) as usize;
         let pending_usize = pending_count as usize;
         if parallel > 1 && pending_usize < limit * parallel {
-            let adaptive = (pending_usize + parallel - 1) / parallel;
+            let adaptive = pending_usize.div_ceil(parallel);
             if adaptive < limit {
                 limit = adaptive;
             }
@@ -1450,8 +1893,8 @@ impl Store for PostgresStore {
         limit = limit.max(1);
 
         let batch_id = Uuid::new_v4().to_string();
-        let expires_at =
-            Utc::now() + ChronoDuration::from_std(lease_ttl).unwrap_or(ChronoDuration::seconds(600));
+        let expires_at = Utc::now()
+            + ChronoDuration::from_std(lease_ttl).unwrap_or(ChronoDuration::seconds(600));
 
         let rows = sqlx::query(
             r#"
@@ -1604,7 +2047,8 @@ impl Store for PostgresStore {
         }
 
         let now = Utc::now();
-        let (triggered, reason, message) = domain::evaluate_batch_watchdog(now, &batch_cases, watchdog);
+        let (triggered, reason, message) =
+            domain::evaluate_batch_watchdog(now, &batch_cases, watchdog);
         if triggered {
             return Ok(domain::BatchHeartbeatResult {
                 batch_id: batch_id.to_string(),
@@ -2534,7 +2978,8 @@ impl Store for PostgresStore {
         os: &str,
         arch: &str,
     ) -> StoreResult<()> {
-        self.pg_delete_agent_release_artifact(version, os, arch).await
+        self.pg_delete_agent_release_artifact(version, os, arch)
+            .await
     }
 
     async fn increment_agent_release_download(&self, id: &str) -> StoreResult<()> {

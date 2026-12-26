@@ -133,7 +133,10 @@ async fn test_registry_security_and_uniqueness_invariants() {
             }),
         ],
     );
-    assert!(dup.is_err(), "expected Bus::new to reject duplicate command ID");
+    assert!(
+        dup.is_err(),
+        "expected Bus::new to reject duplicate command ID"
+    );
 }
 
 #[test]
@@ -146,7 +149,10 @@ fn test_form_engine_paths_validation_coercion_and_schema() {
         "params.env.tier": "staging"
     })));
     assert_eq!(get_path(&expanded, "params.-m"), Some(&json!("smoke")));
-    assert_eq!(get_path(&expanded, "params.env.tier"), Some(&json!("staging")));
+    assert_eq!(
+        get_path(&expanded, "params.env.tier"),
+        Some(&json!("staging"))
+    );
 
     let fields = vec![
         FormField {
@@ -223,7 +229,10 @@ fn test_form_engine_paths_validation_coercion_and_schema() {
     let filled = fill_defaults(&fields, &raw_submit);
     assert_eq!(get_path(&filled, "project_id"), Some(&json!("proj-uuid-1")));
     let errs = validate_form(&fields, &filled);
-    assert!(errs.is_empty(), "expected zero validation errors, got {errs:?}");
+    assert!(
+        errs.is_empty(),
+        "expected zero validation errors, got {errs:?}"
+    );
     let cleaned = clean_values(&fields, &filled);
     assert_eq!(get_path(&cleaned, "params.--retries"), Some(&json!(3)));
     assert_eq!(
@@ -326,7 +335,10 @@ async fn test_machine_exec_command_against_fake_pzagent() {
         )
         .await
         .expect("draft machine.exec");
-    assert!(field_errs.is_empty(), "expected valid draft, got {field_errs:?}");
+    assert!(
+        field_errs.is_empty(),
+        "expected valid draft, got {field_errs:?}"
+    );
     assert_eq!(spec.values.get("shell"), Some(&json!("cmd")));
 
     // SubmitForm 执行并验证输出截断与返回码

@@ -43,7 +43,8 @@ impl TestXCoreClient {
         let code = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         if (200..300).contains(&code) {
-            let val = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
+            let val =
+                serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
             Ok(val)
         } else {
             let detail = serde_json::from_str::<Value>(&text)
@@ -55,8 +56,30 @@ impl TestXCoreClient {
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| text.trim().chars().take(400).collect());
-            Err((code, if detail.is_empty() { format!("HTTP {code}") } else { detail }))
+            Err((
+                code,
+                if detail.is_empty() {
+                    format!("HTTP {code}")
+                } else {
+                    detail
+                },
+            ))
         }
+    }
+
+    pub async fn get_machine(
+        &self,
+        auth: Option<&str>,
+        machine_code: &str,
+    ) -> Result<Value, (u16, String)> {
+        let code = machine_code.trim();
+        let url = format!("{}/api/v1/machines/{}", self.base_url, code);
+        let resp = self
+            .apply_headers(self.http.get(&url), auth)
+            .send()
+            .await
+            .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;
+        Self::decode_response(resp).await
     }
 
     pub async fn search_commands(
@@ -190,7 +213,8 @@ impl TestXCoreClient {
         let code = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         if (200..300).contains(&code) {
-            let val = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
+            let val =
+                serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
             Ok(val)
         } else {
             let parsed = serde_json::from_str::<Value>(&text).ok();
@@ -216,7 +240,7 @@ impl TestXCoreClient {
                     if detail.is_empty() {
                         detail = parts.join("；");
                     } else {
-                        detail.push_str("（");
+                        detail.push('（');
                         detail.push_str(&parts.join("；"));
                         detail.push('）');
                     }
@@ -301,7 +325,8 @@ impl TestXCoreClient {
         let code = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         if (200..300).contains(&code) {
-            let val = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
+            let val =
+                serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
             Ok(val)
         } else {
             let parsed = serde_json::from_str::<Value>(&text).ok();

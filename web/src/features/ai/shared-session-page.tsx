@@ -7,9 +7,11 @@ import {
   Clock,
   Copy,
   Download,
+  Folder,
   Globe,
   Link2Off,
   LoaderCircle,
+  Monitor,
   ShieldCheck,
   User,
 } from 'lucide-react'
@@ -30,6 +32,11 @@ import {
   buildRenderedBlocks,
   type RenderedBlock,
 } from './components/chat-surface'
+import { workDirLabel } from './components/chat/composer-target-bar'
+import { SubagentGroupCard } from './components/chat/subagent-group'
+import { SubagentMessageCard } from './components/chat/subagent-message-card'
+import { WorkspaceRightSplitPane } from './components/chat/subagent-side-pane'
+import { useSplitPane } from './components/chat/use-split-pane'
 import { UserMessageContextTags } from './components/context-mention-picker'
 import { DataViewCard } from './components/data-view-card'
 import { GeneratedFileCard } from './components/generated-file-card'
@@ -41,7 +48,7 @@ import {
   SkillLoadedMarker,
   TurnStatus,
 } from './components/message-parts'
-import type { ActionCardPayload } from './types'
+import type { ActionCardPayload, SubagentRunRecord } from './types'
 
 const COLLAPSE_HOLD_MS = 320
 
@@ -103,6 +110,7 @@ export default function SharedAiSessionPage() {
   const holdFrame = useRef(0)
   const [copiedLink, setCopiedLink] = useState(false)
   const [previewImg, setPreviewImg] = useState<{ url: string; title: string } | null>(null)
+  const split = useSplitPane(shareToken || null)
 
   const shareQuery = useQuery({
     queryKey: ['ai-public-share', shareToken],
@@ -140,8 +148,23 @@ export default function SharedAiSessionPage() {
         audits: [],
         cards: data.cards || [],
       },
+      {
+        subagentRuns: data.subagent_runs,
+      },
     )
   }, [data])
+
+  const subagentRunsById = useMemo(() => {
+    const map: Record<string, SubagentRunRecord> = { ...(data?.subagent_runs || {}) }
+    for (const blk of blocks) {
+      if (blk.kind === 'subagent_group') {
+        for (const r of blk.runs) {
+          map[r.tool_call_id] = r
+        }
+      }
+    }
+    return map
+  }, [blocks, data?.subagent_runs])
 
   const handleCopyCurrentLink = async () => {
     try {
@@ -206,6 +229,27 @@ export default function SharedAiSessionPage() {
                 <Globe className="size-3" />
                 公开分享 · 只读
               </Badge>
+              {meta.target_machine_code && (
+                <Badge
+                  variant="outline"
+                  title={
+                    meta.target_work_dir
+                      ? `目标机器：${meta.target_machine_code}\n工作目录：${meta.target_work_dir}`
+                      : `目标机器：${meta.target_machine_code}`
+                  }
+                  className="hidden max-w-56 shrink-0 gap-1 rounded-full text-[10px] font-normal sm:inline-flex"
+                >
+                  <Monitor className="size-3 shrink-0 text-muted-foreground" />
+                  <span className="truncate font-mono">{meta.target_machine_code}</span>
+                  {meta.target_work_dir && (
+                    <>
+                      <span className="text-muted-foreground/50">/</span>
+                      <Folder className="size-3 shrink-0 text-muted-foreground" />
+                      <span className="truncate">{workDirLabel(meta.target_work_dir)}</span>
+                    </>
+                  )}
+                </Badge>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground">
               {meta.username && (
@@ -252,9 +296,16 @@ export default function SharedAiSessionPage() {
         </div>
       </header>
 
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6">
-        <ScrollHoldContext.Provider value={holdScroll}>
-          <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 pb-12">
+      <div
+        ref={split.splitContainerRef}
+        className={cn(
+          'relative flex min-h-0 flex-1 overflow-hidden',
+          split.draggingSplit && 'select-none',
+        )}
+      >
+        <div ref={scrollRef} className="ws-chat min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+          <ScrollHoldContext.Provider value={holdScroll}>
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 pb-12">
             {blocks.length === 0 ? (
               <Empty className="border-0 py-16">
                 <EmptyHeader>
@@ -322,7 +373,10 @@ export default function SharedAiSessionPage() {
                 return (
                   <div
                     key={block.id}
-                    className={cn((block.kind === 'activity' || block.kind === 'skill') && '-mt-3.5')}
+                    className={cn(
+                      (block.kind === 'activity' || block.kind === 'skill' || block.kind === 'subagent_group') &&
+                        '-mt-3.5',
+                    )}
                   >
                     <Message align={block.kind === 'user' ? 'end' : 'start'}>
                       <MessageContent>
@@ -332,8 +386,24 @@ export default function SharedAiSessionPage() {
                           <CompactionSummaryCard text={block.text} tokensBefore={block.tokensBefore} />
                         ) : block.kind === 'skill' ? (
                           <SkillLoadedMarker skill={block.skill} />
+                        ) : block.kind === 'subagent_group' ? (
+                          <SubagentGroupCard
+                            runs={block.runs}
+                            activeSubagentId={split.activeSubagentId}
+                            onSelect={split.openSubagent}
+                          />
+                        ) : block.kind === 'subagent_message' ? (
+                          <SubagentMessageCard
+                            payload={block.payload}
+                            onOpenSubagent={split.openSubagent}
+                          />
                         ) : block.kind === 'activity' ? (
-                          <ActivityGroup items={block.items} pending={false} />
+                          <ActivityGroup
+                            items={block.items}
+                            pending={false}
+                            startedAt={block.startedAt}
+                            durationMs={block.durationMs}
+                          />
                         ) : (
                           <>
                             {block.kind === 'user' && <UserMessageContextTags tags={block.contextTags} />}
@@ -365,7 +435,7 @@ export default function SharedAiSessionPage() {
                               variant={block.kind === 'user' ? 'muted' : 'ghost'}
                               className={cn(block.kind === 'user' && '*:data-[slot=bubble-content]:rounded-2xl')}
                             >
-                              <BubbleContent className="[overflow-wrap:anywhere]">
+                              <BubbleContent className="text-[14px] font-normal leading-[1.7] [overflow-wrap:anywhere]">
                                 {block.kind === 'assistant' ? (
                                   <MarkdownMessage content={block.text} />
                                 ) : (
@@ -384,8 +454,42 @@ export default function SharedAiSessionPage() {
                 )
               })
             )}
-          </div>
-        </ScrollHoldContext.Provider>
+            </div>
+          </ScrollHoldContext.Provider>
+        </div>
+
+        {split.hasRightPane && (
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整右侧子 Agent 对话宽度"
+              onPointerDown={split.startSplitResize}
+              className={cn(
+                'hidden w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-border/60 transition-colors hover:bg-primary/40 md:flex',
+                split.draggingSplit && 'bg-primary/60',
+              )}
+            >
+              <span className="h-8 w-0.5 rounded-full bg-muted-foreground/40" />
+            </div>
+            <div
+              className="h-full min-h-0 shrink-0 max-md:absolute max-md:inset-y-0 max-md:right-0 max-md:z-30 max-md:w-[min(92vw,42rem)] max-md:shadow-2xl"
+              style={{ width: `${split.sidePaneRatio}%` }}
+            >
+              <WorkspaceRightSplitPane
+                activePaneTab={split.activePaneTab}
+                openSubagentIds={split.openSubagentIds}
+                subagentRunsById={subagentRunsById}
+                kbViewerTarget={null}
+                onSelectSubagentTab={split.selectSubagentTab}
+                onCloseSubagentTab={split.closeSubagent}
+                onSelectKbTab={split.selectKbTab}
+                onCloseKbTab={split.closeKbTab}
+                onClosePane={split.closeRightPane}
+              />
+            </div>
+          </>
+        )}
       </div>
 
       <ImageLightboxDialog

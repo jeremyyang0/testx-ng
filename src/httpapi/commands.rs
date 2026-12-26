@@ -156,7 +156,11 @@ pub struct CommandActionResponse {
     pub cleaned: Option<JsonMap>,
 }
 
-fn action_resp(cmd_id: &str, res: CommandResult, cleaned: Option<JsonMap>) -> CommandActionResponse {
+fn action_resp(
+    cmd_id: &str,
+    res: CommandResult,
+    cleaned: Option<JsonMap>,
+) -> CommandActionResponse {
     CommandActionResponse {
         ok: true,
         command_id: cmd_id.to_string(),
@@ -309,10 +313,25 @@ async fn submit_command_form(
 ) -> ApiResult<Json<CommandActionResponse>> {
     let bus = state.commands()?;
     let cctx = api_command_context(&state, cur, &headers, SOURCE_API);
-    let (res, cleaned) = bus
-        .submit_form(&command_id, &body.values, &cctx)
+    let cmd = bus
+        .require(&command_id, &cctx)
         .await
         .map_err(ApiError::from_command_error)?;
+    let (res, cleaned) = if cmd.meta().mode == MODE_WRITE {
+        if let Some(svc) = state.action_audits.as_ref() {
+            svc.execute_audited_direct(&command_id, &body.values, &cctx, "submit")
+                .await
+                .map_err(ApiError::from_command_error)?
+        } else {
+            bus.submit_form(&command_id, &body.values, &cctx)
+                .await
+                .map_err(ApiError::from_command_error)?
+        }
+    } else {
+        bus.submit_form(&command_id, &body.values, &cctx)
+            .await
+            .map_err(ApiError::from_command_error)?
+    };
     Ok(Json(action_resp(&command_id, res, Some(cleaned))))
 }
 
@@ -320,7 +339,7 @@ async fn submit_command_form(
     post,
     path = "/api/v1/commands/{command_id}/execute",
     operation_id = "execute-command",
-    summary = "直接以规范入参执行只读或写命令（面向 MCP Tool / 自动化集成）",
+    summary = "执行只读或写命令（写命令强制经过动态表单校验并落库审计）",
     tag = "Commands",
     params(("command_id" = String, Path, description = "命令 ID")),
     request_body = CommandExecuteRequest,
@@ -335,6 +354,22 @@ async fn execute_command(
 ) -> ApiResult<Json<CommandActionResponse>> {
     let bus = state.commands()?;
     let cctx = api_command_context(&state, cur, &headers, SOURCE_API);
+    let cmd = bus
+        .require(&command_id, &cctx)
+        .await
+        .map_err(ApiError::from_command_error)?;
+    if cmd.meta().mode == MODE_WRITE {
+        let (res, cleaned) = if let Some(svc) = state.action_audits.as_ref() {
+            svc.execute_audited_direct(&command_id, &body.payload, &cctx, "execute")
+                .await
+                .map_err(ApiError::from_command_error)?
+        } else {
+            bus.submit_form(&command_id, &body.payload, &cctx)
+                .await
+                .map_err(ApiError::from_command_error)?
+        };
+        return Ok(Json(action_resp(&command_id, res, Some(cleaned))));
+    }
     let res = bus
         .run(&command_id, &body.payload, &cctx)
         .await

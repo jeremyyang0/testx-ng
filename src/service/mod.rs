@@ -48,8 +48,8 @@ pub use git_branches::{
     resolve_project_branch_commit, validate_repository_address, GitBranchQueryResult,
 };
 pub use hci_service::{
-    ClusterVMItem, CreateConsoleResult, HCIClusterUpsertInput, HCIService, HCIVmTemplateUpsertInput,
-    MachineHCIBindingInput,
+    ClusterVMItem, CreateConsoleResult, HCIClusterUpsertInput, HCIService,
+    HCIVmTemplateUpsertInput, MachineHCIBindingInput,
 };
 pub use notifier_service::NotifierService;
 pub use open_run_service::{

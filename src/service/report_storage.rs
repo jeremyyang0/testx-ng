@@ -60,7 +60,11 @@ pub struct LocalReportStorage {
 impl LocalReportStorage {
     pub fn new(root_dir: &str, shard_dir: &str, public_base_url: &str) -> Self {
         let root = if root_dir.trim().is_empty() {
-            PathBuf::from(".").join("data").join("reports").to_string_lossy().into_owned()
+            PathBuf::from(".")
+                .join("data")
+                .join("reports")
+                .to_string_lossy()
+                .into_owned()
         } else {
             root_dir.to_string()
         };
@@ -162,9 +166,12 @@ impl ReportStorage for LocalReportStorage {
                 continue;
             };
             if enclosed.is_absolute()
-                || enclosed
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+                || enclosed.components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
             {
                 continue;
             }
@@ -242,7 +249,9 @@ impl ReportStorage for LocalReportStorage {
         if ttl.is_zero() {
             return Ok(0);
         }
-        let cutoff = SystemTime::now().checked_sub(ttl).unwrap_or(SystemTime::UNIX_EPOCH);
+        let cutoff = SystemTime::now()
+            .checked_sub(ttl)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         let mut removed = 0;
         for base in [&self.root_dir, &self.shard_dir] {
             if base.trim().is_empty() {

@@ -10,8 +10,8 @@ use std::sync::{Mutex, OnceLock};
 use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, Occur, Query, TermQuery};
 use tantivy::schema::{
-    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value as TantivyValue, STORED,
-    STRING,
+    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value as TantivyValue,
+    STORED, STRING,
 };
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
@@ -309,11 +309,7 @@ impl TantivyBm25Index {
     }
 
     /// 原子替换单个文档的所有可检索分块。
-    pub fn replace_doc_chunks(
-        &self,
-        doc_id: &str,
-        chunks: &[KbChunkRecord],
-    ) -> Result<(), String> {
+    pub fn replace_doc_chunks(&self, doc_id: &str, chunks: &[KbChunkRecord]) -> Result<(), String> {
         let mut w = self
             .writer
             .lock()

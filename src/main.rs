@@ -60,7 +60,10 @@ async fn main() {
     let framework_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
     match framework_svc.ensure_default_frameworks().await {
         Ok(seeded) if seeded > 0 => {
-            info!(count = seeded, "已初始化默认测试框架（MarkRunner / Pytest）");
+            info!(
+                count = seeded,
+                "已初始化默认测试框架（MarkRunner / Pytest）"
+            );
         }
         Ok(_) => {}
         Err(err) => {
@@ -86,7 +89,10 @@ async fn main() {
     auth_svc.set_guest_read_enabled(cfg.guest_read_enabled);
 
     let cred_svc = Arc::new(CredentialService::new(Arc::clone(&repo), &cfg.secret_key));
-    let notifier_svc = Arc::new(NotifierService::new(Arc::clone(&repo), &cfg.public_base_url));
+    let notifier_svc = Arc::new(NotifierService::new(
+        Arc::clone(&repo),
+        &cfg.public_base_url,
+    ));
     let alert_svc = Arc::new(AlertService::new(Arc::clone(&repo)));
     let agent_release_svc = Arc::new(AgentReleaseService::new(
         Arc::clone(&repo),
@@ -112,7 +118,10 @@ async fn main() {
     open_run_svc.set_notifier(Arc::clone(&notifier_svc));
     open_run_svc.set_report_storage(Arc::clone(&report_storage) as Arc<dyn ReportStorage>);
 
-    let bridge_svc = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&token_svc)));
+    let bridge_svc = Arc::new(BridgeService::new(
+        Arc::clone(&repo),
+        Arc::clone(&token_svc),
+    ));
     bridge_svc.set_credentials(Arc::clone(&cred_svc));
     bridge_svc.set_notifier(Arc::clone(&notifier_svc));
 
@@ -175,7 +184,9 @@ async fn main() {
     let cancel = CancellationToken::new();
     tokio::spawn(Arc::clone(&dispatcher).run(cancel.clone()));
     tokio::spawn(Arc::clone(&template_svc).run_cron_loop(cancel.clone()));
-    tokio::spawn(Arc::clone(&report_storage).run_ttl_cleaner(cancel.clone(), cfg.artifact_ttl_days));
+    tokio::spawn(
+        Arc::clone(&report_storage).run_ttl_cleaner(cancel.clone(), cfg.artifact_ttl_days),
+    );
     if cfg.log_ttl_days > 0 {
         let log_repo = Arc::clone(&repo);
         let log_cancel = cancel.clone();
@@ -204,6 +215,10 @@ async fn main() {
         });
     }
     if cfg.hci_enabled {
+        // 启动前执行一次持久化断点恢复：续跑进程重启中断的克隆/删除/改配单，释放卡死源模板锁并清扫孤儿虚拟机
+        let clone_svc = hci_svc.clone_service();
+        let _ = clone_svc.recover_interrupted_operations().await;
+
         let orch = hci_svc.orchestrator();
         let orch_cancel = cancel.clone();
         tokio::spawn(async move {
@@ -230,7 +245,10 @@ async fn main() {
     }
 
     if !cfg.ai_service_url.is_empty() {
-        tokio::spawn(run_ai_version_watch(cfg.ai_service_url.clone(), cancel.clone()));
+        tokio::spawn(run_ai_version_watch(
+            cfg.ai_service_url.clone(),
+            cancel.clone(),
+        ));
     }
 
     let app = build_router(Dependencies {

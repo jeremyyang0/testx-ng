@@ -6,7 +6,11 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::domain;
-use crate::store::{Store, StoreError, StoreResult};
+use crate::store::{
+    AiLeaseAcquireResult, AiLeaseReleaseResult, MachineAiLeaseAcquire, MachineAiLeaseRelease,
+    MachineAiLeaseRollback, MachineExecutionPatch, MachineHciStatePatch, MachineMetadataPatch,
+    Store, StoreError, StoreResult,
+};
 
 #[derive(Clone)]
 struct StoredShard {
@@ -156,19 +160,38 @@ impl Store for MemoryStore {
         Ok(proj)
     }
 
-    async fn update_project(&self, mut proj: domain::Project) -> StoreResult<domain::Project> {
+    async fn update_project(&self, proj: domain::Project) -> StoreResult<domain::Project> {
+        self.update_project_fields(proj, true).await
+    }
+
+    async fn update_project_fields(
+        &self,
+        mut proj: domain::Project,
+        sync_machine_codes: bool,
+    ) -> StoreResult<domain::Project> {
         let mut st = self.state.write().unwrap();
-        let created_at = st
-            .projects
-            .get(&proj.id)
-            .ok_or(StoreError::NotFound)?
-            .created_at;
+        let existing = st.projects.get(&proj.id).ok_or(StoreError::NotFound)?;
+        let created_at = existing.created_at;
+        let existing_codes = existing.machine_codes.clone();
         if st
             .projects
             .iter()
             .any(|(id, p)| id != &proj.id && p.name.eq_ignore_ascii_case(&proj.name))
         {
             return Err(StoreError::Conflict);
+        }
+        if !sync_machine_codes {
+            proj.machine_codes = existing_codes;
+        } else {
+            let mut clean = Vec::new();
+            let mut seen = HashSet::new();
+            for raw in &proj.machine_codes {
+                let c = raw.trim();
+                if !c.is_empty() && seen.insert(c.to_string()) {
+                    clean.push(c.to_string());
+                }
+            }
+            proj.machine_codes = clean;
         }
         proj.created_at = created_at;
         proj.updated_at = Utc::now();
@@ -215,6 +238,416 @@ impl Store for MemoryStore {
         }
         st.machines.insert(m.machine_code.clone(), m.clone());
         Ok(m)
+    }
+
+    async fn upsert_machine_agent_heartbeat(
+        &self,
+        mut m: domain::Machine,
+        is_register: bool,
+    ) -> StoreResult<domain::Machine> {
+        let mut st = self.state.write().unwrap();
+        if let Some(prev) = st.machines.get(&m.machine_code) {
+            let mut next = prev.clone();
+            if !prev.hci_name_locked && prev.name.trim().is_empty() && !m.name.trim().is_empty() {
+                next.name = m.name.clone();
+            }
+            next.hostname = m.hostname.clone();
+            if is_register {
+                next.os_type = m.os_type.clone();
+                next.os_raw = m.os_raw.clone();
+                next.arch = m.arch.clone();
+                next.agent_version = m.agent_version.clone();
+            }
+            next.advertise_host = m.advertise_host.clone();
+            next.api_port = m.api_port;
+            if !m.mac_address.trim().is_empty() || !m.mac_addresses.is_empty() {
+                next.mac_address = m.mac_address.clone();
+                next.mac_addresses = m.mac_addresses.clone();
+            }
+            next.protocol_version = m.protocol_version;
+            let same_running_instance =
+                !prev.agent_instance_id.is_empty() && prev.agent_instance_id == m.agent_instance_id;
+            next.agent_instance_id = m.agent_instance_id.clone();
+            if m.agent_sync_version > next.agent_sync_version {
+                next.agent_sync_version = m.agent_sync_version;
+            }
+            next.agent_status = "online".to_string();
+            next.screen_available = m.screen_available;
+            next.screen_reason = m.screen_reason.clone();
+            next.resources = m.resources.clone();
+            next.resource_history = m.resource_history.clone();
+            if m.last_heartbeat_at > next.last_heartbeat_at {
+                next.last_heartbeat_at = m.last_heartbeat_at;
+            }
+            let incoming_exec = m.execution_status.trim();
+            if prev.execution_status == "deleting" {
+                next.execution_status = "deleting".to_string();
+                next.current_execution_id.clear();
+                next.current_task_id.clear();
+            } else if !prev.ai_diag_session_id.trim().is_empty() {
+                next.execution_status = "maintenance".to_string();
+                next.current_execution_id = m.current_execution_id.clone();
+                next.current_task_id = m.current_task_id.clone();
+            } else if is_register && same_running_instance && incoming_exec.is_empty() {
+                // 同一存活实例自愈重注册，保留执行状态
+            } else {
+                next.execution_status = if incoming_exec.is_empty() {
+                    "idle".to_string()
+                } else {
+                    incoming_exec.to_string()
+                };
+                next.current_execution_id = m.current_execution_id.clone();
+                next.current_task_id = m.current_task_id.clone();
+            }
+
+            if next.is_hci_managed() {
+                if is_register || next.hci_power_state != domain::HCI_POWER_STOPPING {
+                    next.hci_power_state = domain::HCI_POWER_RUNNING.to_string();
+                    next.hci_power_updated_at = Some(m.last_heartbeat_at);
+                    next.hci_stopped_since = None;
+                }
+                next.hci_boot_failures = 0;
+                next.hci_backoff_until = None;
+                if next.execution_status == "idle" {
+                    if next.hci_idle_since.is_none() {
+                        next.hci_idle_since = Some(m.last_heartbeat_at);
+                    }
+                } else {
+                    next.hci_idle_since = None;
+                }
+            }
+            next.updated_at = Utc::now();
+            st.machines.insert(next.machine_code.clone(), next.clone());
+            return Ok(next);
+        }
+
+        if m.execution_status.trim().is_empty() {
+            m.execution_status = "idle".to_string();
+        }
+        m.agent_status = "online".to_string();
+        m.updated_at = Utc::now();
+        m.hci_power_policy = m.effective_hci_power_policy().to_string();
+        if m.hci_power_state.trim().is_empty() {
+            m.hci_power_state = domain::HCI_POWER_UNKNOWN.to_string();
+        }
+        st.machines.insert(m.machine_code.clone(), m.clone());
+        Ok(m)
+    }
+
+    async fn update_machine_metadata(
+        &self,
+        machine_code: &str,
+        patch: MachineMetadataPatch,
+    ) -> StoreResult<domain::Machine> {
+        let mut st = self.state.write().unwrap();
+        let m = st
+            .machines
+            .get_mut(machine_code)
+            .ok_or(StoreError::NotFound)?;
+        if let Some(name) = patch.name {
+            m.name = name;
+        }
+        if let Some(desc) = patch.description {
+            m.description = desc;
+        }
+        if let Some(locked) = patch.hci_name_locked {
+            m.hci_name_locked = locked;
+        }
+        if let Some(policy) = patch.hci_power_policy {
+            m.hci_power_policy = policy;
+        }
+        m.updated_at = Utc::now();
+        Ok(m.clone())
+    }
+
+    async fn update_machine_execution_state(
+        &self,
+        machine_code: &str,
+        patch: MachineExecutionPatch,
+    ) -> StoreResult<bool> {
+        let mut st = self.state.write().unwrap();
+        let m = st
+            .machines
+            .get_mut(machine_code)
+            .ok_or(StoreError::NotFound)?;
+        if let Some(cutoff) = patch.require_heartbeat_before {
+            if m.last_heartbeat_at > cutoff {
+                return Ok(false);
+            }
+        }
+        if patch.reject_if_ai_leased && !m.ai_diag_session_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let is_deleting = m.execution_status == "deleting";
+        let is_maint = m.execution_status == "maintenance";
+        let has_ai = !m.ai_diag_session_id.trim().is_empty();
+        if let Some(a) = patch.agent_status {
+            m.agent_status = a;
+        }
+        if let Some(next_exec) = patch.execution_status {
+            let blocked_del = patch.preserve_deleting && is_deleting && next_exec != "deleting";
+            let blocked_maint = patch.preserve_maintenance && is_maint && next_exec != "deleting";
+            let blocked_ai = patch.preserve_ai_diag && has_ai && next_exec != "deleting";
+            if !blocked_del && !blocked_maint && !blocked_ai {
+                m.execution_status = next_exec;
+            }
+        }
+        if let Some(cid) = patch.current_execution_id {
+            m.current_execution_id = cid;
+        }
+        if let Some(tid) = patch.current_task_id {
+            m.current_task_id = tid;
+        }
+        if let Some(next_idle) = patch.hci_idle_since {
+            if m.execution_status == "deleting" || m.execution_status == "maintenance" {
+                m.hci_idle_since = None;
+            } else if patch.only_if_idle_since_empty {
+                if m.hci_idle_since.is_none() {
+                    m.hci_idle_since = next_idle;
+                }
+            } else {
+                m.hci_idle_since = next_idle;
+            }
+        }
+        m.updated_at = Utc::now();
+        Ok(true)
+    }
+
+    async fn acquire_ai_diagnostic_lease(
+        &self,
+        machine_code: &str,
+        lease: MachineAiLeaseAcquire,
+    ) -> StoreResult<AiLeaseAcquireResult> {
+        let mut st = self.state.write().unwrap();
+        let m = st
+            .machines
+            .get_mut(machine_code)
+            .ok_or(StoreError::NotFound)?;
+        if m.execution_status == "deleting" {
+            return Ok(AiLeaseAcquireResult::Deleting);
+        }
+        if !m.ai_diag_session_id.trim().is_empty() && m.ai_diag_session_id != lease.session_id {
+            return Ok(AiLeaseAcquireResult::OccupiedBy(
+                m.ai_diag_session_id.clone(),
+            ));
+        }
+        m.execution_status = "maintenance".to_string();
+        m.hci_idle_since = None;
+        m.ai_diag_session_id = lease.session_id;
+        m.ai_diag_acquired_at = Some(lease.acquired_at);
+        m.ai_diag_released_at = None;
+        m.ai_diag_idle_ttl_minutes = lease.idle_ttl_minutes;
+        m.hci_auto_destroy_at = None;
+        m.updated_at = Utc::now();
+        Ok(AiLeaseAcquireResult::Acquired(Box::new(m.clone())))
+    }
+
+    async fn rollback_ai_diagnostic_lease(
+        &self,
+        machine_code: &str,
+        rb: MachineAiLeaseRollback,
+    ) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        let m = st
+            .machines
+            .get_mut(machine_code)
+            .ok_or(StoreError::NotFound)?;
+        if !rb.expected_session_id.trim().is_empty()
+            && !m.ai_diag_session_id.trim().is_empty()
+            && m.ai_diag_session_id != rb.expected_session_id.trim()
+        {
+            return Ok(());
+        }
+        m.execution_status = if !rb.prev_execution_status.trim().is_empty() {
+            rb.prev_execution_status
+        } else if m.agent_status == "online" {
+            "idle".to_string()
+        } else {
+            "unknown".to_string()
+        };
+        m.ai_diag_session_id = rb.prev_session_id;
+        m.ai_diag_acquired_at = rb.prev_acquired_at;
+        m.ai_diag_released_at = rb.prev_released_at;
+        m.hci_auto_destroy_at = rb.prev_auto_destroy_at;
+        m.updated_at = Utc::now();
+        Ok(())
+    }
+
+    async fn release_ai_diagnostic_lease(
+        &self,
+        machine_code: &str,
+        rel: MachineAiLeaseRelease,
+    ) -> StoreResult<AiLeaseReleaseResult> {
+        let mut st = self.state.write().unwrap();
+        let m = st
+            .machines
+            .get_mut(machine_code)
+            .ok_or(StoreError::NotFound)?;
+        if m.execution_status == "deleting" {
+            return Ok(AiLeaseReleaseResult::Deleting);
+        }
+        let sid = rel.session_id.trim();
+        if !sid.is_empty() && !m.ai_diag_session_id.trim().is_empty() && m.ai_diag_session_id != sid
+        {
+            return Ok(AiLeaseReleaseResult::OccupiedBy(
+                m.ai_diag_session_id.clone(),
+            ));
+        }
+        m.ai_diag_session_id.clear();
+        m.ai_diag_acquired_at = None;
+        m.ai_diag_released_at = Some(rel.released_at);
+        let notify_pool = if m.hci_is_cloned {
+            let base_ttl = rel
+                .idle_ttl_override
+                .filter(|&v| v > 0)
+                .or_else(|| (m.ai_diag_idle_ttl_minutes > 0).then_some(m.ai_diag_idle_ttl_minutes))
+                .unwrap_or(rel.default_ttl)
+                .clamp(rel.min_ttl, rel.max_ttl);
+            m.ai_diag_idle_ttl_minutes = base_ttl;
+            m.execution_status = "maintenance".to_string();
+            m.hci_idle_since = None;
+            m.hci_auto_destroy_at =
+                Some(rel.released_at + ChronoDuration::minutes(base_ttl as i64));
+            false
+        } else {
+            m.hci_auto_destroy_at = None;
+            if m.agent_status == "online" {
+                m.execution_status = "idle".to_string();
+                if m.hci_idle_since.is_none() {
+                    m.hci_idle_since = Some(rel.released_at);
+                }
+                true
+            } else {
+                m.execution_status = "unknown".to_string();
+                false
+            }
+        };
+        m.updated_at = Utc::now();
+        Ok(AiLeaseReleaseResult::Released {
+            machine: Box::new(m.clone()),
+            notify_pool,
+        })
+    }
+
+    async fn update_machine_console_activity(
+        &self,
+        machine_code: &str,
+        active_until: Option<DateTime<Utc>>,
+    ) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        let m = st
+            .machines
+            .get_mut(machine_code)
+            .ok_or(StoreError::NotFound)?;
+        m.hci_console_active_until = active_until;
+        m.updated_at = Utc::now();
+        Ok(())
+    }
+
+    async fn update_machine_hci_state(
+        &self,
+        machine_code: &str,
+        patch: MachineHciStatePatch,
+    ) -> StoreResult<domain::Machine> {
+        let mut st = self.state.write().unwrap();
+        let m = st
+            .machines
+            .get_mut(machine_code)
+            .ok_or(StoreError::NotFound)?;
+        if let Some(v) = patch.hci_cluster_id {
+            m.hci_cluster_id = v;
+        }
+        if let Some(v) = patch.hci_vm_id {
+            m.hci_vm_id = v;
+        }
+        if let Some(v) = patch.hci_vm_name {
+            m.hci_vm_name = v;
+        }
+        if let Some(v) = patch.hci_power_policy {
+            m.hci_power_policy = v;
+        }
+        if let Some(v) = patch.hci_power_state {
+            m.hci_power_state = v;
+        }
+        if let Some(v) = patch.hci_vcpu {
+            m.hci_vcpu = v;
+        }
+        if let Some(v) = patch.hci_memory_mb {
+            m.hci_memory_mb = v;
+        }
+        if let Some(v) = patch.hci_power_updated_at {
+            m.hci_power_updated_at = v;
+        }
+        if let Some(v) = patch.hci_last_boot_at {
+            m.hci_last_boot_at = v;
+        }
+        if let Some(v) = patch.hci_idle_since {
+            m.hci_idle_since = v;
+        }
+        if let Some(v) = patch.hci_stopped_since {
+            m.hci_stopped_since = v;
+        }
+        if let Some(v) = patch.hci_boot_failures {
+            m.hci_boot_failures = v;
+        }
+        if let Some(v) = patch.hci_backoff_until {
+            m.hci_backoff_until = v;
+        }
+        if let Some(v) = patch.hci_last_error {
+            m.hci_last_error = v;
+        }
+        if let Some(v) = patch.hci_template_id {
+            m.hci_template_id = v;
+        }
+        if let Some(v) = patch.hci_is_cloned {
+            m.hci_is_cloned = v;
+        }
+        if let Some(v) = patch.name {
+            m.name = v;
+        }
+        if let Some(v) = patch.os_type {
+            m.os_type = v;
+        }
+        if let Some(v) = patch.hci_name_locked {
+            m.hci_name_locked = v;
+        }
+        if let Some(v) = patch.hci_clone_purpose {
+            m.hci_clone_purpose = v;
+        }
+        if let Some(v) = patch.hci_auto_destroy_at {
+            m.hci_auto_destroy_at = v;
+        }
+        if let Some(v) = patch.ai_diag_session_id {
+            m.ai_diag_session_id = v;
+        }
+        if let Some(v) = patch.ai_diag_acquired_at {
+            m.ai_diag_acquired_at = v;
+        }
+        if let Some(v) = patch.ai_diag_released_at {
+            m.ai_diag_released_at = v;
+        }
+        if let Some(v) = patch.ai_diag_idle_ttl_minutes {
+            m.ai_diag_idle_ttl_minutes = v;
+        }
+        if let Some(v) = patch.execution_status {
+            if m.execution_status != "deleting" || v == "deleting" {
+                m.execution_status = v;
+            }
+        }
+        if patch.force_offline {
+            m.agent_status = "offline".to_string();
+            if m.execution_status != "deleting" && m.execution_status != "maintenance" {
+                m.execution_status = "unknown".to_string();
+            }
+            m.current_execution_id.clear();
+            m.current_task_id.clear();
+        }
+        m.hci_power_policy = m.effective_hci_power_policy().to_string();
+        if m.hci_power_state.trim().is_empty() {
+            m.hci_power_state = domain::HCI_POWER_UNKNOWN.to_string();
+        }
+        m.updated_at = Utc::now();
+        Ok(m.clone())
     }
 
     async fn get_machine(&self, machine_code: &str) -> StoreResult<domain::Machine> {
@@ -280,6 +713,57 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    async fn add_machine_projects(
+        &self,
+        machine_code: &str,
+        project_ids: &[String],
+    ) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        if !st.machines.contains_key(machine_code) {
+            return Err(StoreError::NotFound);
+        }
+        let now = Utc::now();
+        for raw in project_ids {
+            let pid = raw.trim();
+            if pid.is_empty() {
+                continue;
+            }
+            if let Some(proj) = st.projects.get_mut(pid) {
+                if !proj.machine_codes.iter().any(|c| c == machine_code) {
+                    proj.machine_codes.push(machine_code.to_string());
+                    proj.updated_at = now;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove_machine_projects(
+        &self,
+        machine_code: &str,
+        project_ids: &[String],
+    ) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        if !st.machines.contains_key(machine_code) {
+            return Err(StoreError::NotFound);
+        }
+        let now = Utc::now();
+        for raw in project_ids {
+            let pid = raw.trim();
+            if pid.is_empty() {
+                continue;
+            }
+            if let Some(proj) = st.projects.get_mut(pid) {
+                let before = proj.machine_codes.len();
+                proj.machine_codes.retain(|c| c != machine_code);
+                if proj.machine_codes.len() != before {
+                    proj.updated_at = now;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn list_machine_project_map(&self) -> StoreResult<HashMap<String, Vec<String>>> {
         let st = self.state.read().unwrap();
         let mut out: HashMap<String, Vec<String>> = HashMap::new();
@@ -316,7 +800,7 @@ impl Store for MemoryStore {
             .into_iter()
             .filter_map(|tid| st.tasks.get(tid).cloned())
             .collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         out.truncate(limit);
         Ok(out)
     }
@@ -421,10 +905,7 @@ impl Store for MemoryStore {
 
     async fn get_hci_cluster(&self, id: &str) -> StoreResult<domain::HCICluster> {
         let st = self.state.read().unwrap();
-        st.hci_clusters
-            .get(id)
-            .cloned()
-            .ok_or(StoreError::NotFound)
+        st.hci_clusters.get(id).cloned().ok_or(StoreError::NotFound)
     }
 
     async fn list_hci_clusters(&self) -> StoreResult<Vec<domain::HCICluster>> {
@@ -515,12 +996,14 @@ impl Store for MemoryStore {
             .filter(|op| cluster_id.is_empty() || op.cluster_id == cluster_id)
             .cloned()
             .collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         out.truncate(limit);
         Ok(out)
     }
 
-    async fn list_active_hci_power_operations(&self) -> StoreResult<Vec<domain::HCIPowerOperation>> {
+    async fn list_active_hci_power_operations(
+        &self,
+    ) -> StoreResult<Vec<domain::HCIPowerOperation>> {
         let st = self.state.read().unwrap();
         let mut out: Vec<_> = st
             .hci_power_ops
@@ -528,7 +1011,7 @@ impl Store for MemoryStore {
             .filter(|op| domain::is_active_hci_operation_status(&op.status))
             .cloned()
             .collect();
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        out.sort_by_key(|a| a.created_at);
         Ok(out)
     }
 
@@ -539,9 +1022,11 @@ impl Store for MemoryStore {
         mut tpl: domain::HCIVmTemplate,
     ) -> StoreResult<domain::HCIVmTemplate> {
         let mut st = self.state.write().unwrap();
-        if st.hci_vm_templates.values().any(|t| {
-            t.cluster_id == tpl.cluster_id && t.name.eq_ignore_ascii_case(&tpl.name)
-        }) {
+        if st
+            .hci_vm_templates
+            .values()
+            .any(|t| t.cluster_id == tpl.cluster_id && t.name.eq_ignore_ascii_case(&tpl.name))
+        {
             return Err(StoreError::Conflict);
         }
         let now = Utc::now();
@@ -661,14 +1146,18 @@ impl Store for MemoryStore {
         limit: usize,
     ) -> StoreResult<Vec<domain::HCICloneOperation>> {
         let st = self.state.read().unwrap();
-        let limit = if limit == 0 || limit > 500 { 100 } else { limit };
+        let limit = if limit == 0 || limit > 500 {
+            100
+        } else {
+            limit
+        };
         let mut out: Vec<_> = st
             .hci_clone_ops
             .values()
             .filter(|op| cluster_id.is_empty() || op.cluster_id == cluster_id)
             .cloned()
             .collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         out.truncate(limit);
         Ok(out)
     }
@@ -688,7 +1177,7 @@ impl Store for MemoryStore {
             .filter(|op| op.trigger_task_id == tid)
             .cloned()
             .collect();
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        out.sort_by_key(|a| a.created_at);
         Ok(out)
     }
 
@@ -702,7 +1191,7 @@ impl Store for MemoryStore {
             .filter(|op| domain::is_active_hci_clone_status(&op.status))
             .cloned()
             .collect();
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        out.sort_by_key(|a| a.created_at);
         Ok(out)
     }
 
@@ -756,7 +1245,7 @@ impl Store for MemoryStore {
             .filter(|a| source.is_empty() || a.source == source)
             .cloned()
             .collect();
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         out.truncate(limit);
         Ok(out)
     }
@@ -817,6 +1306,26 @@ impl Store for MemoryStore {
         alloc: domain::Allocation,
     ) -> StoreResult<domain::Allocation> {
         let mut st = self.state.write().unwrap();
+        let is_active = matches!(
+            alloc.status.as_str(),
+            "allocated" | "preparing" | "running" | "releasing"
+        );
+        if is_active {
+            if let Some(task) = st.tasks.get(&alloc.task_id) {
+                if domain::is_terminal_task_status(&task.status) {
+                    return Err(StoreError::Conflict);
+                }
+            }
+            if st.allocations.values().any(|a| {
+                a.machine_code == alloc.machine_code
+                    && matches!(
+                        a.status.as_str(),
+                        "allocated" | "preparing" | "running" | "releasing"
+                    )
+            }) {
+                return Err(StoreError::Conflict);
+            }
+        }
         st.allocations.insert(alloc.id.clone(), alloc.clone());
         Ok(alloc)
     }
@@ -835,7 +1344,10 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    async fn list_allocations_by_task(&self, task_id: &str) -> StoreResult<Vec<domain::Allocation>> {
+    async fn list_allocations_by_task(
+        &self,
+        task_id: &str,
+    ) -> StoreResult<Vec<domain::Allocation>> {
         let st = self.state.read().unwrap();
         let mut out: Vec<_> = st
             .allocations
@@ -843,7 +1355,7 @@ impl Store for MemoryStore {
             .filter(|a| a.task_id == task_id)
             .cloned()
             .collect();
-        out.sort_by(|a, b| a.allocated_at.cmp(&b.allocated_at));
+        out.sort_by_key(|a| a.allocated_at);
         Ok(out)
     }
 
@@ -862,7 +1374,7 @@ impl Store for MemoryStore {
             .filter(|a| id_set.contains(a.task_id.as_str()))
             .cloned()
             .collect();
-        out.sort_by(|a, b| a.allocated_at.cmp(&b.allocated_at));
+        out.sort_by_key(|a| a.allocated_at);
         Ok(out)
     }
 
@@ -902,7 +1414,10 @@ impl Store for MemoryStore {
         let Some(existing) = st.tasks.get(&task.id) else {
             return Err(StoreError::NotFound);
         };
-        // 保留原子更新的模板机预执行状态与已锁定的 git_commit，防止并发 update_task 用旧副本回写覆盖
+        if !domain::can_transition_task_status(&existing.status, &task.status) {
+            return Err(StoreError::Conflict);
+        }
+        // 保留原子更新的模板机预执行状态、已锁定的 git_commit、已上传的报告链接与单调时间戳
         task.template_pre_clone_status = existing.template_pre_clone_status.clone();
         task.template_pre_clone_done = existing.template_pre_clone_done;
         task.template_pre_clone_executed_at = existing.template_pre_clone_executed_at;
@@ -910,8 +1425,66 @@ impl Store for MemoryStore {
         if !existing.git_commit.is_empty() {
             task.git_commit = existing.git_commit.clone();
         }
+        if task.result_url.trim().is_empty() && !existing.result_url.is_empty() {
+            task.result_url = existing.result_url.clone();
+        }
+        task.framework_finalized = existing.framework_finalized || task.framework_finalized;
+        task.started_at = existing.started_at.or(task.started_at);
+        task.completed_at = existing.completed_at.or(task.completed_at);
         task.updated_at = Utc::now();
         st.tasks.insert(task.id.clone(), task);
+        Ok(())
+    }
+
+    async fn update_task_result_url(&self, task_id: &str, result_url: &str) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        let task = st.tasks.get_mut(task_id).ok_or(StoreError::NotFound)?;
+        task.result_url = result_url.trim().to_string();
+        task.updated_at = Utc::now();
+        Ok(())
+    }
+
+    async fn update_task_case_progress(
+        &self,
+        task_id: &str,
+        summary: &domain::TaskCaseSummary,
+        promote_to_running: bool,
+    ) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        let task = st.tasks.get_mut(task_id).ok_or(StoreError::NotFound)?;
+        if domain::is_terminal_task_status(&task.status) {
+            return Err(StoreError::Conflict);
+        }
+        task.total_cases = summary.total;
+        task.passed_cases = summary.passed;
+        task.failed_cases = summary.failed;
+        task.error_cases = summary.errored;
+        task.skipped_cases = summary.skipped;
+        task.progress = summary.progress();
+        if promote_to_running
+            && matches!(task.status.as_str(), "queued" | "preparing" | "collecting")
+        {
+            task.status = "running".to_string();
+            if task.started_at.is_none() {
+                task.started_at = Some(Utc::now());
+            }
+        }
+        task.updated_at = Utc::now();
+        Ok(())
+    }
+
+    async fn update_task_coordinator_info(
+        &self,
+        task_id: &str,
+        info: &domain::CoordinatorInfo,
+    ) -> StoreResult<()> {
+        let mut st = self.state.write().unwrap();
+        let task = st.tasks.get_mut(task_id).ok_or(StoreError::NotFound)?;
+        if domain::is_terminal_task_status(&task.status) {
+            return Err(StoreError::Conflict);
+        }
+        task.coordinator_info = info.clone();
+        task.updated_at = Utc::now();
         Ok(())
     }
 
@@ -972,7 +1545,7 @@ impl Store for MemoryStore {
     async fn list_tasks(&self) -> StoreResult<Vec<domain::Task>> {
         let st = self.state.read().unwrap();
         let mut out: Vec<_> = st.tasks.values().cloned().collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         Ok(out)
     }
 
@@ -984,7 +1557,7 @@ impl Store for MemoryStore {
             .filter(|t| !domain::is_terminal_task_status(&t.status))
             .cloned()
             .collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         Ok(out)
     }
 
@@ -1057,7 +1630,7 @@ impl Store for MemoryStore {
             .cloned()
             .collect();
 
-        filtered.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        filtered.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         let total = filtered.len();
         let start = (page - 1).saturating_mul(page_size);
         let mut items: Vec<domain::Task> = if start >= total {
@@ -1107,7 +1680,7 @@ impl Store for MemoryStore {
             .filter(|t| t.template_id == template_id)
             .cloned()
             .collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         Ok(out)
     }
 
@@ -1118,8 +1691,11 @@ impl Store for MemoryStore {
         is_final: bool,
     ) -> StoreResult<(usize, usize, String)> {
         let mut st = self.state.write().unwrap();
-        if !st.tasks.contains_key(task_id) {
+        let Some(existing_task) = st.tasks.get(task_id) else {
             return Err(StoreError::NotFound);
+        };
+        if domain::is_terminal_task_status(&existing_task.status) {
+            return Err(StoreError::Conflict);
         }
         let now = Utc::now();
         let mut registered = 0;
@@ -1195,7 +1771,7 @@ impl Store for MemoryStore {
             for cid in &order {
                 if let Some(c) = bucket.get_mut(cid) {
                     if !c.lease_batch_id.is_empty()
-                        && c.lease_expires_at.map_or(false, |exp| now > exp)
+                        && c.lease_expires_at.is_some_and(|exp| now > exp)
                         && domain::case_status_rank(&c.status) < 2
                     {
                         c.status = "pending".to_string();
@@ -1228,7 +1804,7 @@ impl Store for MemoryStore {
         };
         let parallel = parallelism.max(1) as usize;
         if parallel > 1 && pending_ids.len() < limit * parallel {
-            let adaptive = (pending_ids.len() + parallel - 1) / parallel;
+            let adaptive = pending_ids.len().div_ceil(parallel);
             if adaptive < limit {
                 limit = adaptive;
             }
@@ -1329,7 +1905,8 @@ impl Store for MemoryStore {
             });
         }
 
-        let (triggered, reason, message) = domain::evaluate_batch_watchdog(now, &batch_cases, watchdog);
+        let (triggered, reason, message) =
+            domain::evaluate_batch_watchdog(now, &batch_cases, watchdog);
         if triggered {
             return Ok(domain::BatchHeartbeatResult {
                 batch_id: batch_id.to_string(),
@@ -1666,8 +2243,8 @@ impl Store for MemoryStore {
                 return false;
             }
             if !kw.is_empty() {
-                let hay = format!("{} {} {}", c.case_key, c.display_name, c.case_id)
-                    .to_ascii_lowercase();
+                let hay =
+                    format!("{} {} {}", c.case_key, c.display_name, c.case_id).to_ascii_lowercase();
                 if !hay.contains(&kw) {
                     return false;
                 }
@@ -1727,7 +2304,7 @@ impl Store for MemoryStore {
                     .collect()
             })
             .unwrap_or_default();
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        out.sort_by_key(|a| a.created_at);
         Ok(out)
     }
 
@@ -1999,7 +2576,7 @@ impl Store for MemoryStore {
     async fn list_webhooks(&self) -> StoreResult<Vec<domain::NotificationWebhook>> {
         let st = self.state.read().unwrap();
         let mut out: Vec<_> = st.webhooks.values().cloned().collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         Ok(out)
     }
 
@@ -2104,7 +2681,7 @@ impl Store for MemoryStore {
     async fn list_failure_analyses(&self) -> StoreResult<Vec<domain::FailureAnalysis>> {
         let st = self.state.read().unwrap();
         let mut out: Vec<_> = st.failure_analyses.values().cloned().collect();
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         Ok(out)
     }
 
@@ -2186,7 +2763,9 @@ impl Store for MemoryStore {
                     if let Some(day_pt) = trend_map.get_mut(&date_key) {
                         day_pt.passed += 1;
                     }
-                } else if task.status == "error" || task.status == "timeout" || task.result == "error"
+                } else if task.status == "error"
+                    || task.status == "timeout"
+                    || task.result == "error"
                 {
                     overview.failed_tasks += 1;
                     if let Some(day_pt) = trend_map.get_mut(&date_key) {
@@ -2217,7 +2796,7 @@ impl Store for MemoryStore {
                 round1(overview.passed_tasks as f64 * 100.0 / overview.completed_tasks as f64);
         }
 
-        window_tasks.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        window_tasks.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         window_tasks.truncate(120);
 
         struct CaseAgg {
@@ -2288,7 +2867,7 @@ impl Store for MemoryStore {
                 item
             })
             .collect();
-        fw_list.sort_by(|a, b| b.total_tasks.cmp(&a.total_tasks));
+        fw_list.sort_by_key(|a| std::cmp::Reverse(a.total_tasks));
         overview.framework_breakdown = fw_list;
 
         let mut flaky: Vec<domain::FlakyCaseStat> = case_stats
@@ -2403,9 +2982,11 @@ impl Store for MemoryStore {
         let mut st = self.state.write().unwrap();
         let code = role.code.trim().to_ascii_lowercase();
         let name = role.name.trim().to_string();
-        if st.rbac_roles.values().any(|r| {
-            r.code.eq_ignore_ascii_case(&code) || r.name.eq_ignore_ascii_case(&name)
-        }) {
+        if st
+            .rbac_roles
+            .values()
+            .any(|r| r.code.eq_ignore_ascii_case(&code) || r.name.eq_ignore_ascii_case(&name))
+        {
             return Err(StoreError::Conflict);
         }
         let now = Utc::now();
@@ -2547,8 +3128,9 @@ impl Store for MemoryStore {
         field_values: &[String],
     ) -> StoreResult<()> {
         let mut st = self.state.write().unwrap();
-        st.casbin_rules
-            .retain(|existing| !casbin_rule_matches_filter(existing, ptype, field_index, field_values));
+        st.casbin_rules.retain(|existing| {
+            !casbin_rule_matches_filter(existing, ptype, field_index, field_values)
+        });
         Ok(())
     }
 
@@ -2812,7 +3394,7 @@ impl Store for MemoryStore {
             })
             .cloned()
             .collect();
-        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         items.truncate(lim);
         Ok(items)
     }

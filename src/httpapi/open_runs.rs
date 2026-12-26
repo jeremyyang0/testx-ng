@@ -238,6 +238,9 @@ async fn verify_run_token(
             ServiceError::TokenRevoked => {
                 ApiError::conflict("run_token 已被吊销，请停止上报并退出")
             }
+            ServiceError::Internal(m) => {
+                ApiError::service_unavailable(format!("令牌校验服务暂时不可用: {m}"))
+            }
             _ => ApiError::unauthorized("run_token 无效或已过期"),
         })
 }
@@ -249,6 +252,7 @@ fn map_open_run_error(err: ServiceError) -> ApiError {
             ApiError::forbidden(err.to_string())
         }
         ServiceError::TaskAlreadyClosed => ApiError::conflict(err.to_string()),
+        ServiceError::Internal(m) => ApiError::internal(m),
         other => ApiError::bad_request(other.to_string()),
     }
 }
@@ -783,7 +787,10 @@ pub fn openapi_routes() -> OpenApiRouter<AppState> {
 
 pub fn raw_routes() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/open/runs/{task_id}/shards", post(upload_open_shard))
+        .route(
+            "/api/v1/open/runs/{task_id}/shards",
+            post(upload_open_shard),
+        )
         .route(
             "/api/v1/open/runs/{task_id}/shards/{shard_id}/download",
             get(download_open_shard),

@@ -289,8 +289,9 @@ impl PostgresStore {
         let st = query.status.trim();
         let kw = query.keyword.trim();
 
-        let mut count_qb =
-            QueryBuilder::<Postgres>::new("SELECT COUNT(*)::bigint FROM task_cases WHERE task_id = ");
+        let mut count_qb = QueryBuilder::<Postgres>::new(
+            "SELECT COUNT(*)::bigint FROM task_cases WHERE task_id = ",
+        );
         count_qb.push_bind(task_id);
         if !mc.is_empty() && mc != "__all__" {
             count_qb.push(" AND COALESCE(machine_code, '') = ");
@@ -743,7 +744,7 @@ impl PostgresStore {
                 item
             })
             .collect();
-        fw_list.sort_by(|a, b| b.total_tasks.cmp(&a.total_tasks));
+        fw_list.sort_by_key(|a| std::cmp::Reverse(a.total_tasks));
         overview.framework_breakdown = fw_list;
 
         Ok(overview)

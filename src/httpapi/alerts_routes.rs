@@ -34,7 +34,10 @@ pub struct AlertsUnreadCountResponse {
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct AlertResolveBatchRequest {
-    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_null_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::deserialize_null_default"
+    )]
     pub ids: Vec<String>,
 }
 

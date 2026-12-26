@@ -16,9 +16,9 @@ use tokio::net::TcpListener;
 
 use testx::domain;
 use testx::hci::{
-    normalize_power_state, reset_mock_clusters, reset_sangfor_scp_caches,
-    rsa_pkcs1v15_encrypt_hex, set_mock_vm_snapshots, CloneVMRequest, ClusterConfig,
-    ManualCloneInput, Provider, ResizeVMRequest, SangforSCPProvider, VMSnapshotInfo,
+    normalize_power_state, reset_mock_clusters, reset_sangfor_scp_caches, rsa_pkcs1v15_encrypt_hex,
+    set_mock_vm_snapshots, CloneVMRequest, ClusterConfig, ManualCloneInput, Provider,
+    ResizeVMRequest, SangforSCPProvider, VMSnapshotInfo,
 };
 use testx::service::{
     AlertService, BridgeService, HCIClusterUpsertInput, HCIService, HCIVmTemplateUpsertInput,
@@ -27,7 +27,13 @@ use testx::service::{
 use testx::store::memory::MemoryStore;
 use testx::store::Store;
 
-fn sangfor_cfg(base_url: &str, auth_type: &str, user: &str, secret: &str, opts: Value) -> ClusterConfig {
+fn sangfor_cfg(
+    base_url: &str,
+    auth_type: &str,
+    user: &str,
+    secret: &str,
+    opts: Value,
+) -> ClusterConfig {
     ClusterConfig {
         cluster: domain::HCICluster {
             id: "c-scp-test".into(),
@@ -442,8 +448,17 @@ async fn test_sangfor_scp_health_403_fallback_and_full_protocol_parity() {
     // A. health() 在 /system/version 403 后成功回退 /servers?page_size=1，并自动锁定分组与 AZ
     let health = prov.health().await.expect("health with 403 fallback");
     assert_eq!(health.status, "ok");
-    assert_eq!(health.raw.get("group_id").and_then(|v| v.as_str()), Some("grp-auto"));
-    assert_eq!(health.raw.get("scoped_group_count").and_then(|v| v.as_u64()), Some(2));
+    assert_eq!(
+        health.raw.get("group_id").and_then(|v| v.as_str()),
+        Some("grp-auto")
+    );
+    assert_eq!(
+        health
+            .raw
+            .get("scoped_group_count")
+            .and_then(|v| v.as_u64()),
+        Some(2)
+    );
     // Profile 1(401) -> Profile 2(401) -> Profile 3(403 立即终止循环并回退 /servers)，只应调用 3 次而非 6 次！
     assert_eq!(st.version_calls.load(Ordering::SeqCst), 3);
 
@@ -470,8 +485,14 @@ async fn test_sangfor_scp_health_403_fallback_and_full_protocol_parity() {
 
     // D. batch_get_vms() + normalize stoping -> stopping
     assert_eq!(normalize_power_state("stoping"), domain::HCI_POWER_STOPPING);
-    let batch = prov.batch_get_vms(&["vm-a".into()]).await.expect("batch_get_vms");
-    assert_eq!(batch.get("vm-a").unwrap().power_state, domain::HCI_POWER_STOPPING);
+    let batch = prov
+        .batch_get_vms(&["vm-a".into()])
+        .await
+        .expect("batch_get_vms");
+    assert_eq!(
+        batch.get("vm-a").unwrap().power_state,
+        domain::HCI_POWER_STOPPING
+    );
 
     // E. 三态 check_vm_deleted
     assert_eq!(prov.check_vm_deleted("vm-deleted-404").await, Some(true));
@@ -479,7 +500,10 @@ async fn test_sangfor_scp_health_403_fallback_and_full_protocol_parity() {
     assert_eq!(prov.check_vm_deleted("vm-other-group").await, Some(false));
 
     // F. power_on 空请求体 + HTTP 429 幂等命中
-    let p_res = prov.power_on("vm-1", "req-429").await.expect("power_on 429 idempotent");
+    let p_res = prov
+        .power_on("vm-1", "req-429")
+        .await
+        .expect("power_on 429 idempotent");
     assert!(st.start_body_empty.load(Ordering::SeqCst));
     assert!(p_res.accepted && p_res.already_in_state);
 
@@ -526,10 +550,16 @@ async fn test_sangfor_scp_health_403_fallback_and_full_protocol_parity() {
     assert!(st.resize_called.load(Ordering::SeqCst));
     assert_eq!(r_res.vcpu, Some(8));
 
-    assert!(prov.ensure_vm_group("vm-c1", Some("grp-auto"), "req-grp").await);
+    assert!(
+        prov.ensure_vm_group("vm-c1", Some("grp-auto"), "req-grp")
+            .await
+    );
     assert!(st.group_move_called.load(Ordering::SeqCst));
 
-    let d_res = prov.delete_vm("vm-c1", true, "req-del").await.expect("delete_vm");
+    let d_res = prov
+        .delete_vm("vm-c1", true, "req-del")
+        .await
+        .expect("delete_vm");
     assert!(d_res.accepted);
     assert_eq!(*st.delete_force_seen.lock().unwrap(), Some(1));
 }
@@ -539,12 +569,17 @@ async fn test_sangfor_scp_health_403_fallback_and_full_protocol_parity() {
 fn test_sangfor_rsa_0x_prefix_and_missing_credentials() {
     let mut rng = rand::thread_rng();
     let priv_key = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
-    let mod_hex = format!("0x{}", rsa::traits::PublicKeyParts::n(&priv_key).to_str_radix(16));
+    let mod_hex = format!(
+        "0x{}",
+        rsa::traits::PublicKeyParts::n(&priv_key).to_str_radix(16)
+    );
     let enc = rsa_pkcs1v15_encrypt_hex("secret-pass", &mod_hex).expect("encrypt with 0x prefix");
     assert!(!enc.is_empty());
 
     let bad_cfg = sangfor_cfg("https://10.0.0.1", "sangfor_ec2", "AK_ONLY", "", json!({}));
-    let err = SangforSCPProvider::new(bad_cfg).err().expect("missing SK must error");
+    let err = SangforSCPProvider::new(bad_cfg)
+        .err()
+        .expect("missing SK must error");
     assert!(err.message.contains("AK / SK"));
 }
 
@@ -985,7 +1020,9 @@ async fn test_cloned_vm_reusing_template_machine_code_is_rejected_without_pollut
 
     let open_after_claim = alerts.list("open", "hci", 50).await.unwrap();
     assert!(
-        !open_after_claim.iter().any(|a| a.fingerprint == conflict_fp),
+        !open_after_claim
+            .iter()
+            .any(|a| a.fingerprint == conflict_fp),
         "conflict alert should be resolved once clone is claimed"
     );
 
@@ -1015,8 +1052,13 @@ async fn test_cloned_vm_reusing_template_machine_code_is_rejected_without_pollut
             ..Default::default()
         })
         .await
-        .expect_err("heartbeat from timed-out cloned VM using template machine_code must be rejected");
-    assert!(matches!(stale_err, testx::service::ServiceError::Conflict(_)));
+        .expect_err(
+            "heartbeat from timed-out cloned VM using template machine_code must be rejected",
+        );
+    assert!(matches!(
+        stale_err,
+        testx::service::ServiceError::Conflict(_)
+    ));
 
     // 5. 非超融合克隆场景：两台在线机器同时使用同一 machine_code 且不同实例 ID + 不同 MAC -> 拒绝覆盖在线原机
     bridge
@@ -1174,7 +1216,10 @@ async fn test_delete_cloned_machine_permanently_deletes_hci_vm_and_preserves_sto
         .delete_machine_with_actor("m-cloned-del", "admin")
         .await
         .expect("deleting cloned machine should also destroy HCI VM");
-    assert!(hci_deleted, "expected hci_deleted = true for cloned machine");
+    assert!(
+        hci_deleted,
+        "expected hci_deleted = true for cloned machine"
+    );
     assert!(
         repo.get_machine("m-cloned-del").await.is_err(),
         "platform machine record should be removed"

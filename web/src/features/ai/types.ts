@@ -94,6 +94,8 @@ export interface AiSessionRecord {
   model_id: string | null
   thinking_level: string
   permission_mode: PermissionMode
+  target_machine_code?: string | null
+  target_work_dir?: string | null
   parent_session_id: string | null
   is_archived: boolean
   share_token?: string | null
@@ -210,7 +212,7 @@ export interface UserMessageImage {
 
 export interface DisplayMessage {
   id: string
-  role: 'user' | 'assistant' | 'tool' | 'platform_action' | 'compaction' | string
+  role: 'user' | 'assistant' | 'tool' | 'platform_action' | 'subagent_message' | 'compaction' | string
   text: string
   thinking?: string
   has_image?: boolean
@@ -454,10 +456,90 @@ export interface ContextUsageSummary {
   measured: boolean
 }
 
+export interface ToolTimingRecord {
+  started_at: number
+  ended_at?: number
+  duration_ms?: number
+}
+
+export interface SubagentToolStep {
+  id: string
+  name: string
+  args?: unknown
+  status: 'running' | 'done' | 'failed' | string
+  started_at: number
+  ended_at?: number
+  duration_ms?: number
+  preview?: string
+}
+
+export interface SubagentMessagePayload {
+  id: string
+  tool_call_id: string
+  subagent_id: string
+  role: string
+  mode?: string
+  title?: string
+  message: string
+  status?: 'done' | 'progress' | 'blocked' | 'failed' | 'aborted' | string
+  turns?: number
+  tool_calls?: number
+  duration_ms?: number
+  timestamp?: number
+  waking_parent?: boolean
+}
+
+export type SubagentTraceBlock =
+  | { kind: 'user'; id: string; text: string; timestamp: number }
+  | { kind: 'thinking'; id: string; text: string; pending?: boolean; started_at?: number }
+  | ({ kind: 'tool' } & SubagentToolStep)
+  | { kind: 'assistant'; id: string; text: string; closed?: boolean }
+  | { kind: 'report'; id: string; title?: string; text: string; status: string; timestamp: number }
+
+export interface SubagentRunRecord {
+  tool_call_id: string
+  child_session_id?: string
+  role: string
+  task: string
+  context?: string
+  mode: 'readonly' | 'full' | string
+  downgraded_from_full?: boolean
+  status: 'running' | 'done' | 'failed' | 'aborted' | string
+  status_label?: string
+  started_at?: number
+  ended_at?: number
+  duration_ms?: number
+  turns: number
+  tool_calls: number
+  last_sub_seq?: number
+  error?: string
+  steps_log?: string[]
+  fallback_text?: string
+  blocks: SubagentTraceBlock[]
+}
+
+export interface SessionStateEventPayload {
+  session_id?: string
+  running: boolean
+  run_started_at?: number | null
+  server_time_ms?: number
+  current_seq: number
+  resync_required?: boolean
+  pending_steers?: Array<{ entry_id: string; text: string }>
+  pending_ui?: AskUserRequestPayload[]
+  tool_timings?: Record<string, ToolTimingRecord>
+  subagent_runs?: Record<string, SubagentRunRecord>
+}
+
 export interface SessionDetailResponse {
   session: AiSessionRecord
   running: boolean
+  run_started_at?: number | null
+  server_time_ms?: number
+  tool_timings?: Record<string, ToolTimingRecord>
+  subagent_runs?: Record<string, SubagentRunRecord>
   pending_steers?: Array<{ entry_id: string; text: string }>
+  pending_ui?: AskUserRequestPayload[]
   active_leaf_id: string | null
   context_usage?: ContextUsageSummary
   messages: DisplayMessage[]
@@ -480,6 +562,7 @@ export interface PublicSharedSessionResponse {
   share_token: string
   export_url: string
   running: boolean
+  subagent_runs?: Record<string, SubagentRunRecord>
   session: {
     id: string
     title: string
@@ -487,6 +570,8 @@ export interface PublicSharedSessionResponse {
     agent_name: string
     model_name?: string | null
     thinking_level?: string
+    target_machine_code?: string | null
+    target_work_dir?: string | null
     message_count: number
     shared_at?: string | null
     created_at: string

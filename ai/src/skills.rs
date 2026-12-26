@@ -102,7 +102,11 @@ pub async fn resolve_active_skills(
     allow_user_skills: bool,
 ) -> Vec<SkillRecord> {
     let prefs = store.get_user_prefs(user_id).await.unwrap_or_default();
-    let disabled: HashSet<&str> = prefs.disabled_skill_ids.iter().map(String::as_str).collect();
+    let disabled: HashSet<&str> = prefs
+        .disabled_skill_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
     let mut out = Vec::new();
     for s in store.list_global_skills().await.unwrap_or_default() {
         if s.is_enabled && !disabled.contains(s.id.as_str()) {
@@ -139,8 +143,10 @@ pub fn render_skills_index(skills: &[SkillRecord]) -> String {
     buf
 }
 
+pub type ParsedSkillZip = (String, String, String, String, BTreeMap<String, String>);
+
 /// 解析用户上传的纯 Markdown 技能压缩包（仅提取 `.md`/`.txt` 文档，自动拦截可执行脚本与路径穿越）。
-pub fn parse_skill_zip(bytes: &[u8]) -> Result<(String, String, String, String, BTreeMap<String, String>), String> {
+pub fn parse_skill_zip(bytes: &[u8]) -> Result<ParsedSkillZip, String> {
     if bytes.is_empty() || bytes.len() > MAX_ZIP_BYTES {
         return Err(format!("技能压缩包大小需在 1B..={MAX_ZIP_BYTES}B 之间"));
     }
@@ -152,7 +158,9 @@ pub fn parse_skill_zip(bytes: &[u8]) -> Result<(String, String, String, String, 
 
     let mut raw_docs: BTreeMap<String, String> = BTreeMap::new();
     for i in 0..archive.len() {
-        let mut file = archive.by_index(i).map_err(|e| format!("读取压缩项失败: {e}"))?;
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| format!("读取压缩项失败: {e}"))?;
         if file.is_dir() {
             continue;
         }
@@ -235,7 +243,10 @@ pub fn parse_skill_zip(bytes: &[u8]) -> Result<(String, String, String, String, 
 
 fn parse_frontmatter(md: &str) -> (String, String, String) {
     let trimmed = md.trim_start_matches('\u{feff}');
-    if let Some(rest) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n")) {
+    if let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
+    {
         if let Some(end) = rest.find("\n---") {
             let fm = &rest[..end];
             let body = rest[end + 4..].trim_start_matches(['\r', '\n']).to_string();
@@ -719,9 +730,15 @@ mod tests {
         assert!(dbg.content.contains("SDK"));
         assert!(dbg.content.contains("input()"));
         assert!(dbg.content.contains("[AI_DEBUG]"));
-        assert!(dbg.files.contains_key("references/breakpoint-and-state-restore.md"));
-        assert!(dbg.files.contains_key("references/blocking-screenshot-and-report.md"));
-        assert!(dbg.files.contains_key("references/debug-print-instrumentation.md"));
+        assert!(dbg
+            .files
+            .contains_key("references/breakpoint-and-state-restore.md"));
+        assert!(dbg
+            .files
+            .contains_key("references/blocking-screenshot-and-report.md"));
+        assert!(dbg
+            .files
+            .contains_key("references/debug-print-instrumentation.md"));
 
         let bp_ref = &dbg.files["references/breakpoint-and-state-restore.md"];
         assert!(bp_ref.contains("markrunner.run"));

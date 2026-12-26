@@ -91,9 +91,7 @@ async fn create_framework(
     tag = "Frameworks",
     responses((status = 200, body = FrameworkListResponse))
 )]
-async fn list_frameworks(
-    State(state): State<AppState>,
-) -> ApiResult<Json<FrameworkListResponse>> {
+async fn list_frameworks(State(state): State<AppState>) -> ApiResult<Json<FrameworkListResponse>> {
     let items = state
         .frameworks()?
         .list()

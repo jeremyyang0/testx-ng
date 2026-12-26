@@ -234,7 +234,11 @@ async fn test_failure_triage_and_analytics_overview() {
 
     let oapi_yaml = ts.req(Method::GET, "/openapi.yaml", None, None).await;
     assert_eq!(oapi_yaml.status().as_u16(), 200);
-    assert!(oapi_yaml.text().await.unwrap().contains("/api/v1/tasks/{id}/failure-analysis"));
+    assert!(oapi_yaml
+        .text()
+        .await
+        .unwrap()
+        .contains("/api/v1/tasks/{id}/failure-analysis"));
 
     let docs = ts.req(Method::GET, "/docs", None, None).await;
     assert_eq!(docs.status().as_u16(), 200);
@@ -294,7 +298,12 @@ async fn test_framework_params_stage_env_teardown_and_extensible_report() {
         ]
     });
     let resp = ts
-        .req(Method::POST, "/api/v1/frameworks", None, Some(&create_fw_body))
+        .req(
+            Method::POST,
+            "/api/v1/frameworks",
+            None,
+            Some(&create_fw_body),
+        )
         .await;
     assert_eq!(resp.status().as_u16(), 201);
 
@@ -355,11 +364,29 @@ async fn test_framework_params_stage_env_teardown_and_extensible_report() {
     )
     .unwrap();
     assert_eq!(resolved.teardown_command, "echo teardown-prod");
-    assert_eq!(resolved.env.get("GLOBAL_KEY").map(String::as_str), Some("from-global"));
-    assert_eq!(resolved.setup_env.get("OVERRIDE_KEY").map(String::as_str), Some("setup-val"));
-    assert_eq!(resolved.collect_env.get("STAGE_NAME").map(String::as_str), Some("collect"));
-    assert_eq!(resolved.run_env.get("TESTX_ENABLE_SHARDS").map(String::as_str), Some("1"));
-    assert_eq!(resolved.teardown_env.get("TARGET_ENV").map(String::as_str), Some("prod"));
+    assert_eq!(
+        resolved.env.get("GLOBAL_KEY").map(String::as_str),
+        Some("from-global")
+    );
+    assert_eq!(
+        resolved.setup_env.get("OVERRIDE_KEY").map(String::as_str),
+        Some("setup-val")
+    );
+    assert_eq!(
+        resolved.collect_env.get("STAGE_NAME").map(String::as_str),
+        Some("collect")
+    );
+    assert_eq!(
+        resolved
+            .run_env
+            .get("TESTX_ENABLE_SHARDS")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        resolved.teardown_env.get("TARGET_ENV").map(String::as_str),
+        Some("prod")
+    );
 
     let resolved_agg = resolve_execution_commands(
         &fw_after_update,
@@ -372,13 +399,21 @@ async fn test_framework_params_stage_env_teardown_and_extensible_report() {
     )
     .unwrap();
     assert_eq!(
-        resolved_agg.run_env.get("TESTX_REPORT_BACKEND").map(String::as_str),
+        resolved_agg
+            .run_env
+            .get("TESTX_REPORT_BACKEND")
+            .map(String::as_str),
         Some("both")
     );
 
     // 删除刚加的 tags 参数
     let del_resp = ts
-        .req(Method::DELETE, "/api/v1/frameworks/markrunner/params/tags", None, None)
+        .req(
+            Method::DELETE,
+            "/api/v1/frameworks/markrunner/params/tags",
+            None,
+            None,
+        )
         .await;
     assert_eq!(del_resp.status().as_u16(), 200);
 
@@ -400,7 +435,13 @@ async fn test_framework_params_stage_env_teardown_and_extensible_report() {
         .await
         .unwrap();
     let (raw_tok, _) = tokens
-        .issue(&task.id, "alloc-agg", "m-1", "aggregator", Duration::from_secs(3600))
+        .issue(
+            &task.id,
+            "alloc-agg",
+            "m-1",
+            "aggregator",
+            Duration::from_secs(3600),
+        )
         .await
         .unwrap();
 
@@ -430,5 +471,8 @@ async fn test_framework_params_stage_env_teardown_and_extensible_report() {
         .ends_with("/custom-report.html"));
 
     let meta_path: PathBuf = report_dir.path().join(&task.id).join(".testx-report.json");
-    assert!(meta_path.is_file(), "expected .testx-report.json metadata file");
+    assert!(
+        meta_path.is_file(),
+        "expected .testx-report.json metadata file"
+    );
 }
