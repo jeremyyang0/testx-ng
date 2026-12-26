@@ -37,6 +37,8 @@ export function SlicedMarkdownViewer({
   charStart,
   quote,
   headingPath,
+  claimText,
+  messageHint,
   chunkIndex,
   navigationSeq = 0,
   fillHeight = false,
@@ -49,6 +51,8 @@ export function SlicedMarkdownViewer({
   charStart?: number | null
   quote?: string | null
   headingPath?: string | null
+  claimText?: string | null
+  messageHint?: string | null
   chunkIndex?: number | null
   navigationSeq?: number
   fillHeight?: boolean
@@ -247,7 +251,7 @@ export function SlicedMarkdownViewer({
       cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [docId, anchor, charStart, quote, headingPath, chunkIndex, navigationSeq])
+  }, [docId, anchor, charStart, quote, headingPath, claimText, messageHint, chunkIndex, navigationSeq])
 
   const locateAnchor = useCallback(
     async (targetAnchor: string) => {
@@ -311,7 +315,13 @@ export function SlicedMarkdownViewer({
     let cancelled = false
     const frame = requestAnimationFrame(() => {
       if (cancelled || !containerRef.current) return
-      const hit = findEvidenceBlockInDom(containerRef.current, quote, headingPath)
+      const hit = findEvidenceBlockInDom(
+        containerRef.current,
+        quote,
+        headingPath,
+        claimText,
+        messageHint,
+      )
       if (hit) {
         applyEvidenceHighlight(containerRef.current, hit)
       }
@@ -320,7 +330,7 @@ export function SlicedMarkdownViewer({
       cancelled = true
       cancelAnimationFrame(frame)
     }
-  }, [pendingEvidenceSeq, loading, chunks, quote, headingPath])
+  }, [pendingEvidenceSeq, loading, chunks, quote, headingPath, claimText, messageHint])
 
   const handleLoadPrev = async () => {
     if (startOffset <= 0 || loadingPrev) return

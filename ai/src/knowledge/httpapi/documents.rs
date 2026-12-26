@@ -319,7 +319,7 @@ pub(super) async fn kb_locate_document_anchor(
     Path(doc_id): Path<String>,
     Query(q): Query<LocateAnchorQuery>,
 ) -> ApiResult<Json<Value>> {
-    let offset = state
+    let located = state
         .knowledge
         .locate_document_anchor(
             &id,
@@ -332,8 +332,9 @@ pub(super) async fn kb_locate_document_anchor(
         .map_err(map_kb_err)?;
     Ok(Json(json!({
         "ok": true,
-        "found": offset.is_some(),
-        "char_offset": offset
+        "found": located.is_some(),
+        "char_offset": located.map(|(s, _)| s),
+        "char_end": located.and_then(|(_, e)| e)
     })))
 }
 

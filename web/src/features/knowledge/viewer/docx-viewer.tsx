@@ -3,7 +3,10 @@ import { AlertTriangle, FileText, LoaderCircle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { formatFileSize } from '../api'
-import { applyEvidenceHighlight, extractQuoteProbes, findByQuote } from '../locator'
+import {
+  applyEvidenceHighlight,
+  findEvidenceBlockInDom,
+} from '../locator'
 import { SlicedMarkdownViewer } from './text-viewer'
 
 const LARGE_DOCX_BYTES = 6 * 1024 * 1024
@@ -20,6 +23,8 @@ export default function DocxViewer({
   fileSize = 0,
   quote,
   headingPath,
+  claimText,
+  messageHint,
   charStart,
   chunkIndex,
   navigationSeq = 0,
@@ -30,6 +35,8 @@ export default function DocxViewer({
   fileSize?: number
   quote?: string | null
   headingPath?: string | null
+  claimText?: string | null
+  messageHint?: string | null
   charStart?: number | null
   chunkIndex?: number | null
   navigationSeq?: number
@@ -103,18 +110,10 @@ export default function DocxViewer({
   // 渲染完成后按证据引用文本高亮并滚动到对应段落/表格行
   useEffect(() => {
     const root = containerRef.current
-    if (!rendered || !root || (!quote && !headingPath)) return
-    const blocks = Array.from(
-      root.querySelectorAll<HTMLElement>('section.docx > article > p, section.docx > article > table, p, tr'),
-    )
-    const probes = extractQuoteProbes(quote, headingPath)
-    let hit: HTMLElement | null = null
-    for (const p of probes) {
-      hit = findByQuote(blocks, p)
-      if (hit) break
-    }
+    if (!rendered || !root || (!quote && !headingPath && !claimText)) return
+    const hit = findEvidenceBlockInDom(root, quote, headingPath, claimText, messageHint)
     if (hit) applyEvidenceHighlight(root, hit)
-  }, [rendered, quote, headingPath, navigationSeq])
+  }, [rendered, quote, headingPath, claimText, messageHint, navigationSeq])
 
   if (!forceOriginal) {
     return (
@@ -137,6 +136,8 @@ export default function DocxViewer({
           docId={docId}
           quote={quote}
           headingPath={headingPath}
+          claimText={claimText}
+          messageHint={messageHint}
           charStart={charStart}
           chunkIndex={chunkIndex}
           navigationSeq={navigationSeq}

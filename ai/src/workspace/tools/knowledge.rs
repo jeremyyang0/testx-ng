@@ -423,7 +423,7 @@ impl AgentTool for KnowledgeReadDocumentTool {
         for c in &readable {
             let ref_id = make_evidence_ref(&doc.id, c.chunk_index);
             text.push_str(&format!(
-                "--- 分块 #{} | 引用 `[{}](#evidence:{})` {}---\n{}\n\n",
+                "--- 分块 #{} 开始 | 引用 `[{}](#evidence:{})` {}---\n{}\n--- 分块 #{} 结束（仅上述内容属于该引用）---\n\n",
                 c.chunk_index,
                 doc.file_name,
                 ref_id,
@@ -432,7 +432,8 @@ impl AgentTool for KnowledgeReadDocumentTool {
                 } else {
                     format!("| {} ", c.heading_path)
                 },
-                c.content
+                c.content,
+                c.chunk_index
             ));
             evidences.push(json!({
                 "ref": ref_id,
@@ -447,6 +448,8 @@ impl AgentTool for KnowledgeReadDocumentTool {
                 "chunk_index": c.chunk_index,
                 "heading_path": c.heading_path,
                 "page_no": c.page_no,
+                "char_start": c.char_start,
+                "char_end": c.char_end,
                 "score": 1.0,
                 "snippet": c.content,
                 "asset_ids": c.asset_ids,

@@ -131,7 +131,15 @@ function useRevealChunks(content: string, enabled: boolean) {
 }
 
 type LinkHandler = (href: string) => void
-type EvidenceHandler = (ev: KbEvidenceItem) => void
+type EvidenceContext = { claimText?: string; messageHint?: string }
+type EvidenceHandler = (ev: KbEvidenceItem, ctx?: EvidenceContext) => void
+
+function readBlockTextWithoutEvidenceBadges(el: Element | null | undefined): string {
+  if (!el) return ''
+  const clone = el.cloneNode(true) as Element
+  clone.querySelectorAll('[data-evidence-ref]').forEach((btn) => btn.remove())
+  return (clone.textContent || '').replace(/\s+/g, ' ').trim()
+}
 
 function markdownComponents(
   linkRef: { current?: LinkHandler },
@@ -168,7 +176,14 @@ function markdownComponents(
             title={tip}
             data-evidence-ref={refId}
             className="mx-0.5 inline-flex cursor-pointer items-center gap-1 rounded-md border border-primary/25 bg-primary/8 px-1.5 py-0.5 align-baseline text-[11px] font-medium text-primary transition-colors hover:bg-primary/15"
-            onClick={() => evidenceClickRef.current?.(ev)}
+            onClick={(event) => {
+              const claimEl = event.currentTarget.closest('li, p, td, th, blockquote')
+              const claimText = readBlockTextWithoutEvidenceBadges(claimEl).slice(0, 400)
+              const proseRoot = event.currentTarget.closest('.ws-prose')
+              const firstBlock = proseRoot?.querySelector('h1, h2, h3, p')
+              const messageHint = readBlockTextWithoutEvidenceBadges(firstBlock).slice(0, 240)
+              evidenceClickRef.current?.(ev, { claimText, messageHint })
+            }}
           >
             <FileIcon fileName={ev.file_name} className="size-3.5 shrink-0" />
             <span className="max-w-44 truncate">{children}</span>

@@ -265,7 +265,7 @@ export const knowledgeApi = {
     if (opts.anchor?.trim()) params.set('anchor', opts.anchor.trim())
     if (opts.quote?.trim()) params.set('quote', opts.quote.trim().slice(0, 240))
     if (opts.chunkIndex && opts.chunkIndex > 0) params.set('chunk_index', String(opts.chunkIndex))
-    return request<{ ok: boolean; found: boolean; char_offset: number | null }>(
+    return request<{ ok: boolean; found: boolean; char_offset: number | null; char_end?: number | null }>(
       `/api/v1/knowledge/documents/${encodeURIComponent(docId)}/locate-anchor?${params.toString()}`,
     )
   },

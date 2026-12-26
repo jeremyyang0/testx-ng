@@ -64,30 +64,19 @@ const documentUrlTransform: UrlTransform = (url, key, node) => {
 }
 
 /**
- * 清理 Pandoc 转换 Word/HTML 文档时附在图片后的 `{width="..." height="..."}` 属性尾巴
- * （避开围栏代码块，避免标准 Markdown 渲染器把属性当成乱码正文打印在图片旁边）。
+ * 清理 Pandoc 转换 Word/HTML 文档时附在图片后的 `{width="..." height="..."}` 属性尾巴（兼容单行与多行换行，
+ * 避开围栏代码块，避免标准 Markdown 渲染器把属性当成乱码正文打印在图片旁边）。
  */
 function stripPandocImageAttrs(markdown: string): string {
   if (!markdown.includes('{')) return markdown
-  const lines = markdown.split('\n')
-  let inFence = false
-  let fenceChar = ''
-  const out = lines.map((line) => {
-    const trimmed = line.trimStart()
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      const ch = trimmed[0]
-      if (!inFence) {
-        inFence = true
-        fenceChar = ch
-      } else if (ch === fenceChar) {
-        inFence = false
-      }
-      return line
-    }
-    if (inFence) return line
-    return line.replace(/(!\[[^\]]*\]\([^)]+\))\{[^}\n]*(?:width|height)[^}\n]*\}/gi, '$1')
-  })
-  return out.join('\n')
+  const parts = markdown.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~)/g)
+  for (let i = 0; i < parts.length; i += 2) {
+    parts[i] = parts[i].replace(
+      /(!\[[^\]]*\]\([^)]+\))\{[^}]*(?:width|height)[^}]*\}/gi,
+      '$1',
+    )
+  }
+  return parts.join('')
 }
 
 interface LightboxImage {

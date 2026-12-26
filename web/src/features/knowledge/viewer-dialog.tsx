@@ -47,6 +47,8 @@ export interface DocumentViewerTarget {
   charEnd?: number | null
   quote?: string | null
   headingPath?: string | null
+  claimText?: string | null
+  messageHint?: string | null
   evidenceRef?: string | null
   anchor?: string | null
   initialTab?: 'preview' | 'chunks' | 'assets'
@@ -181,6 +183,8 @@ function DocumentViewerCore({
   const evCharStart = isInitialDoc ? target.charStart : null
   const evQuote = isInitialDoc ? target.quote : null
   const evHeadingPath = isInitialDoc ? target.headingPath : null
+  const evClaimText = isInitialDoc ? target.claimText : null
+  const evMessageHint = isInitialDoc ? target.messageHint : null
   const evChunkIndex = isInitialDoc ? target.chunkIndex : null
   const evPageNo = isInitialDoc ? target.pageNo : null
   const hasEvidenceLocator = Boolean(
@@ -212,6 +216,8 @@ function DocumentViewerCore({
             fileSize={doc.file_size}
             quote={evQuote}
             headingPath={evHeadingPath}
+            claimText={evClaimText}
+            messageHint={evMessageHint}
             charStart={evCharStart}
             chunkIndex={evChunkIndex}
             navigationSeq={navSeq}
@@ -280,6 +286,8 @@ function DocumentViewerCore({
           charStart={evCharStart}
           quote={evQuote}
           headingPath={evHeadingPath}
+          claimText={evClaimText}
+          messageHint={evMessageHint}
           chunkIndex={evChunkIndex}
           navigationSeq={navSeq}
           fillHeight={isPanel}
@@ -319,6 +327,8 @@ function DocumentViewerCore({
           charStart={evCharStart}
           quote={evQuote}
           headingPath={evHeadingPath}
+          claimText={evClaimText}
+          messageHint={evMessageHint}
           chunkIndex={evChunkIndex}
           navigationSeq={navSeq}
           fillHeight={isPanel}
@@ -473,6 +483,8 @@ function DocumentViewerCore({
             charStart={evCharStart}
             quote={evQuote}
             headingPath={evHeadingPath}
+            claimText={evClaimText}
+            messageHint={evMessageHint}
             chunkIndex={evChunkIndex}
             navigationSeq={navSeq}
             fillHeight={isPanel}

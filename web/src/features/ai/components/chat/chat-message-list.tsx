@@ -119,7 +119,7 @@ export function ChatMessageList({
       content={blockText}
       streaming={streaming}
       evidences={evidencesMap}
-      onEvidenceClick={(ev) =>
+      onEvidenceClick={(ev, ctx) =>
         onOpenKnowledgePreview({
           docId: ev.doc_id,
           chunkIndex: ev.chunk_index,
@@ -128,6 +128,8 @@ export function ChatMessageList({
           charEnd: ev.char_end,
           quote: ev.snippet,
           headingPath: ev.heading_path,
+          claimText: ctx?.claimText,
+          messageHint: ctx?.messageHint,
           evidenceRef: ev.ref,
           initialTab: 'preview',
           title: ev.file_name,

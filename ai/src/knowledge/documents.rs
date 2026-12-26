@@ -573,10 +573,10 @@ impl KnowledgeService {
         })
     }
 
-    /// 在大文档中定位目标锚点 / 分块 / 引用正文，返回字符偏移量供前端正文窗口精准跳窗与高亮。
+    /// 在大文档中定位目标锚点 / 分块 / 引用正文，返回 `(char_start, char_end)` 供前端正文窗口精准跳窗与高亮。
     /// 优先级：1. `chunk_index` 查 `kb_chunks.char_start`（索引秒查，兼容历史旧会话）
-    ///        2. `anchor` 查 HTML `id`/`name` 或 Markdown 标题
-    ///        3. `quote` 查正文首段特征文本
+    ///        2. `quote` 查正文首段特征文本
+    ///        3. `anchor` 查 HTML `id`/`name` 或 Markdown 标题
     pub async fn locate_document_anchor(
         &self,
         id: &RequestIdentity,
@@ -584,7 +584,7 @@ impl KnowledgeService {
         anchor: Option<&str>,
         quote: Option<&str>,
         chunk_index: Option<i32>,
-    ) -> KbResult<Option<usize>> {
+    ) -> KbResult<Option<(usize, Option<usize>)>> {
         let (doc_meta, _) = self
             .store
             .get_document_meta(doc_id)
@@ -593,7 +593,7 @@ impl KnowledgeService {
         self.require_kb_role(id, &doc_meta.kb_id, KbRole::Viewer)
             .await?;
 
-        // 1. 若提供了 chunk_index，优先直接从分块表 O(1) 获取 char_start（无需扫描数 MB 正文）
+        // 1. 若提供了 chunk_index，优先直接从分块表 O(1) 获取 char_start/char_end（无需扫描数 MB 正文）
         if let Some(cidx) = chunk_index.filter(|&n| n > 0) {
             if let Ok(Some(pos)) = self.store.find_chunk_position(doc_id, cidx).await {
                 if let Ok((items, _)) = self
@@ -603,7 +603,8 @@ impl KnowledgeService {
                 {
                     if let Some(ch) = items.into_iter().find(|c| c.chunk_index == cidx) {
                         if ch.char_start >= 0 {
-                            return Ok(Some(ch.char_start as usize));
+                            let end = (ch.char_end > ch.char_start).then_some(ch.char_end as usize);
+                            return Ok(Some((ch.char_start as usize, end)));
                         }
                     }
                 }
@@ -627,12 +628,12 @@ impl KnowledgeService {
 
         if let Some(q) = clean_quote {
             if let Some(off) = find_markdown_quote_offset(&doc.parsed_markdown, q) {
-                return Ok(Some(off));
+                return Ok(Some((off, None)));
             }
         }
         if let Some(a) = clean_anchor {
             if let Some(off) = find_markdown_anchor_offset(&doc.parsed_markdown, a) {
-                return Ok(Some(off));
+                return Ok(Some((off, None)));
             }
         }
         Ok(None)

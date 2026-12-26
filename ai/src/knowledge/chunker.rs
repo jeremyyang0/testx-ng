@@ -841,9 +841,53 @@ fn split_text_window(
             break;
         }
         let next_start = end.saturating_sub(overlap_chars);
-        start = if next_start <= start { end } else { next_start };
+        start = if next_start <= start {
+            end
+        } else {
+            snap_overlap_start(&chars, start, next_start, end)
+        };
     }
     out
+}
+
+/// 将重叠窗口起点对齐到换行或空白边界，避免分块从单词、URL 或 Markdown 链接中间硬截断。
+fn snap_overlap_start(chars: &[char], prev_start: usize, raw_next: usize, end: usize) -> usize {
+    if raw_next <= prev_start || raw_next >= end {
+        return end;
+    }
+    // 1. 优先在 [raw_next, end) 内向后寻找最近换行（跳过少量残余行尾片段）
+    let line_scan_end = (raw_next + 160).min(end);
+    for (i, ch) in chars[raw_next..line_scan_end].iter().enumerate() {
+        if *ch == '\n' {
+            let after = raw_next + i + 1;
+            if after < end {
+                return after;
+            }
+        }
+    }
+    // 2. 次优：若 raw_next 处于单词或 URL 中间，向后寻找最近空白符
+    if !chars[raw_next].is_whitespace() && !chars[raw_next - 1].is_whitespace() {
+        let ws_scan_end = (raw_next + 80).min(end);
+        for (i, ch) in chars[raw_next..ws_scan_end].iter().enumerate() {
+            if ch.is_whitespace() {
+                let after = raw_next + i + 1;
+                if after < end {
+                    return after;
+                }
+            }
+        }
+        // 3. 兜底：若向后直到块尾都在同一个长 URL/无空白 token 内，则向前对齐到该 token 起点；若整个窗口仍是单一 token 则直接推进到块尾
+        for i in (prev_start + 1..raw_next).rev() {
+            if chars[i].is_whitespace() {
+                let after = i + 1;
+                if after > prev_start && after < end {
+                    return after;
+                }
+            }
+        }
+        return end;
+    }
+    raw_next
 }
 
 fn find_separator_break(
@@ -978,5 +1022,37 @@ mod tests {
         assert_eq!(chunks[0].heading_path, "第一章 总则");
         assert_eq!(chunks[1].heading_path, "第一章 总则 > 1.1 权限原则");
         assert_eq!(chunks[2].heading_path, "第一章 总则 > 1.2 审计原则");
+    }
+
+    #[test]
+    fn overlap_start_snaps_to_line_or_word_boundary() {
+        let long_text = concat!(
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi.\n",
+            "https://example.com/some/very/long/path/Contain_UsingCommandLineSwitchesMacros_id49ee5302.html\n",
+            "Second section explains CIS tab configuration and ODBC data source setup steps cleanly.\n",
+            "Third section continues with Field Alias, Transfer to Design, Visibility in CIS, and Browsable.\n",
+        );
+        let cfg = KbBaseConfig {
+            chunk_strategy: "legacy".to_string(),
+            parent_child_enabled: false,
+            chunk_size: 160,
+            chunk_overlap: 50,
+            ..KbBaseConfig::default()
+        };
+        let chunks = chunk_markdown("d1", "k1", "s1", long_text, &cfg, &HashMap::new(), "admin");
+        assert!(chunks.len() >= 2);
+        for c in chunks.iter().skip(1) {
+            let start_ch = c.char_start as usize;
+            if start_ch > 0 {
+                let chars: Vec<char> = long_text.chars().collect();
+                assert!(
+                    chars[start_ch - 1].is_whitespace() || chars[start_ch].is_whitespace(),
+                    "chunk {} started mid-token at char {}: {:?}",
+                    c.chunk_index,
+                    start_ch,
+                    c.content.chars().take(40).collect::<String>()
+                );
+            }
+        }
     }
 }
