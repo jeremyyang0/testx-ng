@@ -115,6 +115,27 @@ pub(super) async fn project_session_view(
     ))
 }
 
+/// 计算主分支上截至 `base_leaf`（含）为止的可展示消息条数，用于前端在运行期间精确隔离历史消息与本轮活跃消息。
+pub(super) fn count_display_messages_up_to_leaf(
+    branch: &[Entry],
+    session_id: &str,
+    base_leaf: &str,
+) -> Option<usize> {
+    if base_leaf.is_empty() {
+        return Some(0);
+    }
+    let mut count = 0usize;
+    for e in branch {
+        if entry_to_display_message(e, session_id).is_some() {
+            count += 1;
+        }
+        if e.id() == base_leaf {
+            return Some(count);
+        }
+    }
+    None
+}
+
 pub(super) fn rewrite_urls_for_public_share(val: &mut Value, session_id: &str, share_token: &str) {
     let entry_prefix = format!("/api/v1/ai/workspace/sessions/{session_id}/entries/");
     let public_entry_prefix = format!("/api/v1/ai/public/shares/{share_token}/entries/");

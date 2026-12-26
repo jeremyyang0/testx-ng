@@ -379,6 +379,9 @@ export function buildRenderedBlocks(
     optimisticUser: OptimisticUserMessage | null
     blocks: LiveStreamBlock[]
     actions: ActionCardPayload[]
+    resynced?: boolean
+    runBaseMessageCount?: number | null
+    detailRunning?: boolean
   },
   persisted: {
     audits: ActionAuditRecord[]
@@ -406,6 +409,64 @@ export function buildRenderedBlocks(
     | { kind: 'generated_file'; id: string; file: GeneratedFileCardPayload }
   > = []
 
+  const liveToolCallIds = new Set<string>()
+  if (live.running) {
+    for (const blk of live.blocks) {
+      if (blk.kind === 'activity') {
+        for (const item of blk.items) {
+          if (item.role === 'tool' && item.id) liveToolCallIds.add(item.id)
+        }
+      } else if (blk.kind === 'subagent_group') {
+        for (const rid of blk.runIds) {
+          if (rid) liveToolCallIds.add(rid)
+        }
+      }
+    }
+  }
+
+  // 运行期间若后端返回了精确的 run_base_message_count 且 SSE 流未发生溢出重置，
+  // 历史渲染严格止步于本轮起始边界（仅保留本轮首条持久化 user 消息），本轮工具/思考/正文统一由 live.blocks 呈现，
+  // 彻底避免 8s 轮询或切页重连拉取到本轮已落盘消息后与 SSE 实时时间线双重展示。
+  const hasValidRunBase =
+    live.running &&
+    typeof live.runBaseMessageCount === 'number' &&
+    live.runBaseMessageCount >= 0 &&
+    live.runBaseMessageCount <= messages.length
+  const liveOwnsCurrentRun = hasValidRunBase && !live.resynced && live.blocks.length > 0
+
+  let historyMessages: DisplayMessage[] = messages
+  let hasPersistedCurrentRunUser = false
+  const activeRunPlatformActions: DisplayMessage[] = []
+  if (liveOwnsCurrentRun) {
+    const baseCount = live.runBaseMessageCount!
+    const preRunMessages = messages.slice(0, baseCount)
+    const activeRunMessages = messages.slice(baseCount)
+    if (activeRunMessages[0]?.role === 'user') {
+      hasPersistedCurrentRunUser = true
+      historyMessages = [...preRunMessages, activeRunMessages[0]]
+    } else {
+      historyMessages = preRunMessages
+    }
+    for (const am of activeRunMessages) {
+      if (am.role === 'platform_action') {
+        activeRunPlatformActions.push(am)
+      }
+    }
+  } else if (hasValidRunBase) {
+    hasPersistedCurrentRunUser = messages
+      .slice(live.runBaseMessageCount!)
+      .some((m) => m.role === 'user')
+  }
+
+  const fallbackCurrentRunStartIdx = hasValidRunBase
+    ? live.runBaseMessageCount!
+    : (() => {
+        for (let idx = historyMessages.length - 1; idx >= 0; idx -= 1) {
+          if (historyMessages[idx].role === 'user') return idx
+        }
+        return 0
+      })()
+
   const auditsById = new Map<string, ActionAuditRecord>()
   for (const a of persisted.audits) {
     if (a?.id) auditsById.set(a.id, a)
@@ -415,7 +476,7 @@ export function buildRenderedBlocks(
     if (c?.audit?.id) liveActionsById.set(c.audit.id, c)
   }
   const toolCallArgsById = new Map<string, unknown>()
-  for (const m of messages) {
+  for (const m of historyMessages) {
     if (m.role === 'assistant' && m.tool_calls?.length) {
       for (const tc of m.tool_calls) {
         if (tc.id) toolCallArgsById.set(tc.id, tc.arguments)
@@ -429,6 +490,11 @@ export function buildRenderedBlocks(
   const placedFileIds = new Set<string>()
   const placedSubagentIds = new Set<string>()
   const placedSubagentMessageIds = new Set<string>()
+  const placedToolCallIds = new Set<string>()
+  const placedCurrentRunAssistantTexts = new Set<string>()
+  const placedCurrentRunThinkingTexts = new Set<string>()
+  const placedCurrentRunSkillKeys = new Set<string>()
+  const placedCurrentRunSteerTexts = new Set<string>()
 
   const flushSubagents = (keyPrefix: string) => {
     if (pendingSubagents.length > 0) {
@@ -460,10 +526,14 @@ export function buildRenderedBlocks(
     }
   }
 
-  for (let i = 0; i < messages.length; i += 1) {
-    const m = messages[i]
+  for (let i = 0; i < historyMessages.length; i += 1) {
+    const m = historyMessages[i]
+    const inFallbackCurrentRun = !liveOwnsCurrentRun && i >= fallbackCurrentRunStartIdx
     if (m.role === 'user') {
       flushActivity(m.id)
+      if (inFallbackCurrentRun && i > fallbackCurrentRunStartIdx && m.text.trim()) {
+        placedCurrentRunSteerTexts.add(m.text.trim())
+      }
       blocks.push({
         kind: 'user',
         id: m.id,
@@ -473,6 +543,9 @@ export function buildRenderedBlocks(
         images: m.images,
       })
     } else if (m.role === 'tool') {
+      if (m.tool_call_id) {
+        placedToolCallIds.add(m.tool_call_id)
+      }
       const details = (m.details && typeof m.details === 'object' ? m.details : {}) as Record<string, unknown>
       const matchedArgs = m.tool_call_id ? toolCallArgsById.get(m.tool_call_id) : undefined
       if (m.tool_name === 'subagent') {
@@ -516,6 +589,9 @@ export function buildRenderedBlocks(
         const skillDesc =
           (typeof details.description === 'string' && details.description.trim()) ||
           m.text?.slice(0, 240)
+        if (inFallbackCurrentRun) {
+          placedCurrentRunSkillKeys.add(`${skillName}::${skillFile ?? ''}`)
+        }
         blocks.push({
           kind: 'skill',
           id: `skill-${m.id}`,
@@ -622,6 +698,9 @@ export function buildRenderedBlocks(
         flushActivity(`${m.id}-pre`)
       }
       if (m.thinking?.trim()) {
+        if (inFallbackCurrentRun) {
+          placedCurrentRunThinkingTexts.add(m.thinking.trim())
+        }
         pendingActivity.push({
           id: `${m.id}-think`,
           role: 'thinking',
@@ -633,14 +712,19 @@ export function buildRenderedBlocks(
         for (const tc of m.tool_calls) {
           const summary = describeWorkspaceTool(tc.name, tc.arguments)
           // 仅做参数补充，真正工具结果行由后续 role=tool 提供；若紧跟没有结果行则仍保留摘要
-          const hasResultLater = messages
+          // 若当前会话仍在运行且该工具仍处于执行中（在 live.blocks 或未结束的 toolTimings 中），不伪造已完成项
+          const hasResultLater = historyMessages
             .slice(i + 1, i + 16)
             .some(
               (x) =>
                 x.role === 'tool' &&
                 ((x.tool_call_id && x.tool_call_id === tc.id) || x.tool_name === tc.name),
             )
-          if (!hasResultLater) {
+          const stillInFlight =
+            live.running &&
+            (liveToolCallIds.has(tc.id) ||
+              Boolean(toolTimings?.[tc.id]?.started_at && !toolTimings?.[tc.id]?.ended_at))
+          if (!hasResultLater && !stillInFlight) {
             if (tc.name === 'subagent') {
               if (pendingActivity.length > 0) {
                 const { startedAt, durationMs } = summarizeActivityTiming(pendingActivity, undefined, toolTimings)
@@ -684,6 +768,7 @@ export function buildRenderedBlocks(
               pendingSubagents.push(fallbackRec)
             } else {
               flushSubagents(`${m.id}-tc`)
+              if (tc.id) placedToolCallIds.add(tc.id)
               pendingActivity.push({
                 id: `${m.id}-tc-${tc.id}`,
                 role: 'tool',
@@ -697,6 +782,9 @@ export function buildRenderedBlocks(
         }
       }
       if (m.text?.trim()) {
+        if (inFallbackCurrentRun) {
+          placedCurrentRunAssistantTexts.add(m.text.trim())
+        }
         flushActivity(m.id)
         blocks.push({
           kind: 'assistant',
@@ -723,8 +811,15 @@ export function buildRenderedBlocks(
 
   // 进行中的实时流式块：严格按 SSE 事件到达时间顺序渲染（思考 / 工具调用 / 技能 / 卡片 / 正文 / 中途引导）
   if (live.running) {
-    const lastHistUser = [...messages].reverse().find((m) => m.role === 'user')
-    if (live.optimisticUser && lastHistUser?.text !== live.optimisticUser.text) {
+    const lastHistUser = [...historyMessages].reverse().find((m) => m.role === 'user')
+    const shouldShowOptimisticUser =
+      Boolean(live.optimisticUser) &&
+      (hasValidRunBase
+        ? !hasPersistedCurrentRunUser
+        : live.detailRunning
+          ? lastHistUser?.text !== live.optimisticUser!.text
+          : true)
+    if (shouldShowOptimisticUser && live.optimisticUser) {
       blocks.push({
         kind: 'user',
         id: '__draft_user__',
@@ -747,8 +842,25 @@ export function buildRenderedBlocks(
         const isTail = i === live.blocks.length - 1
         switch (blk.kind) {
           case 'activity': {
-            const enrichedItems = blk.items.map((item) => {
+            const filteredItems = liveOwnsCurrentRun
+              ? blk.items
+              : blk.items.filter((item) => {
+                  if (item.role === 'tool' && item.id && placedToolCallIds.has(item.id)) {
+                    return false
+                  }
+                  if (
+                    item.role === 'thinking' &&
+                    !item.pending &&
+                    placedCurrentRunThinkingTexts.has(item.text.trim())
+                  ) {
+                    return false
+                  }
+                  return true
+                })
+            if (filteredItems.length === 0) break
+            const enrichedItems = filteredItems.map((item) => {
               if (item.role !== 'tool') return item
+              if (item.id) placedToolCallIds.add(item.id)
               const rec = toolTimings?.[item.id]
               if (!rec) return item
               return {
@@ -811,9 +923,12 @@ export function buildRenderedBlocks(
             blocks.push({ kind: 'subagent_message', id: blk.id, payload: blk.payload })
             break
           }
-          case 'skill':
+          case 'skill': {
+            const skillKey = `${blk.skill.name}::${blk.skill.file ?? ''}`
+            if (!liveOwnsCurrentRun && placedCurrentRunSkillKeys.has(skillKey)) break
             blocks.push({ kind: 'skill', id: blk.id, skill: blk.skill })
             break
+          }
           case 'action': {
             if (placedAuditIds.has(blk.auditId)) break
             placedAuditIds.add(blk.auditId)
@@ -842,6 +957,13 @@ export function buildRenderedBlocks(
             blocks.push({ kind: 'generated_file', id: blk.id, file: blk.file })
             break
           case 'assistant':
+            if (
+              !liveOwnsCurrentRun &&
+              blk.closed &&
+              placedCurrentRunAssistantTexts.has(blk.text.trim())
+            ) {
+              break
+            }
             blocks.push({
               kind: 'assistant',
               id: blk.id,
@@ -850,10 +972,16 @@ export function buildRenderedBlocks(
             })
             break
           case 'user':
+            if (!liveOwnsCurrentRun && placedCurrentRunSteerTexts.has(blk.text.trim())) {
+              break
+            }
             blocks.push({ kind: 'user', id: blk.id, text: blk.text })
             break
         }
       }
+    }
+    for (const pa of activeRunPlatformActions) {
+      blocks.push({ kind: 'status', id: pa.id, text: pa.text, failed: Boolean(pa.is_error) })
     }
     // 兜底：若 ring 溢出导致 subagent_start 未重放，仍把内存中活跃运行中的子 Agent 渲染出来
     if (liveSubagentRuns) {

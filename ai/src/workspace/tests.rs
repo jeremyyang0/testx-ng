@@ -6,7 +6,9 @@ use rpi_agent::types::AgentToolResult;
 use serde_json::json;
 
 use super::hub::{HubEmitter, SessionHub};
-use super::projection::{extract_user_context_tags, strip_page_context};
+use super::projection::{
+    count_display_messages_up_to_leaf, extract_user_context_tags, strip_page_context,
+};
 use super::prompt::{build_compaction_settings, build_system_prompt};
 
 #[test]
@@ -219,4 +221,73 @@ fn default_agent_config_uses_500_turns_and_3600s_timeout() {
     let cfg = crate::domain::WorkspaceAgentConfig::default();
     assert_eq!(cfg.max_tool_turns, 500);
     assert_eq!(cfg.tool_timeout_secs, 3600);
+}
+
+#[test]
+fn session_hub_tracks_run_base_leaf_and_counts_pre_run_messages() {
+    use rpi_agent::message::AgentMessage;
+    use rpi_ai::types::{UserContent, UserMessage, UserRole};
+    use rpi_harness::session::types::{CustomEntry, Entry, EntryBase, MessageEntry};
+
+    let hub = SessionHub::new();
+    assert!(hub.run_base_leaf_id().is_none());
+
+    hub.running.store(true, Ordering::SeqCst);
+    hub.begin_run();
+    assert!(hub.run_base_leaf_id().is_none());
+
+    hub.set_run_base_leaf_id_if_unset("e-trace".to_string());
+    // 同一 run 内二次调用不覆盖首个边界
+    hub.set_run_base_leaf_id_if_unset("e-later".to_string());
+    assert_eq!(hub.run_base_leaf_id().as_deref(), Some("e-trace"));
+
+    let make_user = |id: &str, text: &str| {
+        Entry::Message(MessageEntry {
+            base: EntryBase {
+                entry_type: "message".to_string(),
+                id: id.to_string(),
+                parent_id: None,
+                seq: 0,
+                timestamp: 1,
+            },
+            message: AgentMessage::User(UserMessage {
+                role: UserRole,
+                content: UserContent::Text(text.to_string()),
+                timestamp: 1,
+            }),
+            terminate: None,
+        })
+    };
+    let branch = vec![
+        make_user("e-1", "上一轮提问"),
+        Entry::Custom(CustomEntry {
+            base: EntryBase {
+                entry_type: "custom".to_string(),
+                id: "e-trace".to_string(),
+                parent_id: Some("e-1".to_string()),
+                seq: 1,
+                timestamp: 2,
+            },
+            custom_type: "subagent_trace_update".to_string(),
+            data: Some(json!({ "tool_call_id": "tc-1" })),
+        }),
+        make_user("e-2", "本轮提问"),
+    ];
+
+    // 即使 run_base_leaf_id 指向非展示条目（如 subagent_trace_update），仍准确统计其前的展示消息数
+    assert_eq!(
+        count_display_messages_up_to_leaf(&branch, "s-1", "e-trace"),
+        Some(1)
+    );
+    assert_eq!(
+        count_display_messages_up_to_leaf(&branch, "s-1", ""),
+        Some(0)
+    );
+    assert_eq!(
+        count_display_messages_up_to_leaf(&branch, "s-1", "missing"),
+        None
+    );
+
+    hub.end_run();
+    assert!(hub.run_base_leaf_id().is_none());
 }

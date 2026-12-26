@@ -535,6 +535,7 @@ export interface SessionDetailResponse {
   session: AiSessionRecord
   running: boolean
   run_started_at?: number | null
+  run_base_message_count?: number | null
   server_time_ms?: number
   tool_timings?: Record<string, ToolTimingRecord>
   subagent_runs?: Record<string, SubagentRunRecord>

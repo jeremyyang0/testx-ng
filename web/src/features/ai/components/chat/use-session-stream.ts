@@ -94,6 +94,7 @@ export function useSessionStream({
   const [queuedSteers, setQueuedSteers] = useState<PendingSteerItem[]>([])
   const [liveContextTokens, setLiveContextTokens] = useState<number | null>(null)
   const [runStartedAt, setRunStartedAt] = useState<number | null>(null)
+  const [streamResynced, setStreamResynced] = useState(false)
   const [clockOffsetMs, setClockOffsetMs] = useState(0)
   const [toolTimings, setToolTimings] = useState<Record<string, ToolTimingRecord>>({})
   const [subagentRuns, setSubagentRuns] = useState<Record<string, SubagentRunRecord>>({})
@@ -117,6 +118,7 @@ export function useSessionStream({
     setPendingAsks([])
     setLiveContextTokens(null)
     setRunStartedAt(null)
+    setStreamResynced(false)
   }, [])
 
   const mergeToolTimings = useCallback((incoming?: Record<string, ToolTimingRecord>) => {
@@ -282,6 +284,7 @@ export function useSessionStream({
                 setPendingAsks((prev) => mergePendingUi(prev, st.pending_ui!))
               }
               if (st.resync_required) {
+                setStreamResynced(true)
                 setLiveBlocks([])
                 void qc.invalidateQueries({ queryKey: ['ai-session-detail', sessionId] })
               }
@@ -291,6 +294,7 @@ export function useSessionStream({
           case 'agent_start': {
             setRunning(true)
             setStreamError(null)
+            setStreamResynced(false)
             const ts = typeof payload.ts === 'number' && payload.ts > 0 ? payload.ts : undefined
             if (ts) setRunStartedAt(ts)
             setLiveBlocks((prev) => closeLiveTurn(prev))
@@ -690,6 +694,8 @@ export function useSessionStream({
     liveContextTokens,
     runStartedAt,
     setRunStartedAt,
+    streamResynced,
+    runBaseMessageCount: detailQuery.data?.run_base_message_count ?? null,
     clockOffsetMs,
     toolTimings,
     subagentRuns,

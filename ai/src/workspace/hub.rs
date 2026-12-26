@@ -61,6 +61,9 @@ pub struct SessionHub {
     pub(super) storage_mu: Arc<Mutex<()>>,
     /// 活跃运行/压缩期间共享的唯一 `DbSessionStorage` 实例，审批卡片等并发写入直接落入同一内存树再刷盘。
     pub(super) active_storage: Mutex<Option<Arc<DbSessionStorage>>>,
+    /// 当前活跃 run 开始前主分支最后一条 entry ID（空会话为 `""`，空闲为 `None`），
+    /// 供 `get_session_detail` 计算本轮起始边界，避免前端把本轮已落盘条目与 SSE 实时时间线重复渲染。
+    run_base_leaf_id: StdMutex<Option<String>>,
     pub(super) pending_ui: PendingUiMap,
     /// 记录已入队尚未被模型消费的 steer（entry_id, text），用于匹配 `MessageStart(User)` 触发 `steer_delivered`
     pending_steers: StdMutex<VecDeque<(String, String)>>,
@@ -97,6 +100,7 @@ impl SessionHub {
             active_harness: Mutex::new(None),
             storage_mu: Arc::new(Mutex::new(())),
             active_storage: Mutex::new(None),
+            run_base_leaf_id: StdMutex::new(None),
             pending_ui: Arc::new(Mutex::new(HashMap::new())),
             pending_steers: StdMutex::new(VecDeque::new()),
             ephemeral_cards: StdMutex::new(Vec::new()),
@@ -264,11 +268,36 @@ impl SessionHub {
             .store(self.seq.load(Ordering::Relaxed), Ordering::SeqCst);
         self.run_started_at
             .store(Utc::now().timestamp_millis(), Ordering::SeqCst);
+        *self
+            .run_base_leaf_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.pending_steers.lock().unwrap().clear();
+    }
+
+    pub(super) fn set_run_base_leaf_id_if_unset(&self, leaf_id: String) {
+        let mut guard = self
+            .run_base_leaf_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(leaf_id);
+        }
+    }
+
+    pub(super) fn run_base_leaf_id(&self) -> Option<String> {
+        self.run_base_leaf_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(super) fn end_run(&self) -> Option<i64> {
         let started = self.run_started_at.swap(0, Ordering::SeqCst);
+        *self
+            .run_base_leaf_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.clear_pending_steers();
         self.running.store(false, Ordering::SeqCst);
         (started > 0).then_some(Utc::now().timestamp_millis().saturating_sub(started).max(0))
@@ -350,10 +379,15 @@ impl SessionHub {
         let oldest_seq = ring.front().map(|e| e.seq).unwrap_or(0);
 
         // 客户端持有的 after_seq > 服务端当前 seq（说明服务端刚重启），或 ring 已淘汰所需帧 -> 要求前端立即全量对账
+        let run_start = self.run_start_seq.load(Ordering::SeqCst);
         let resync_required = if after_seq > current_seq {
             true
+        } else if after_seq > 0 {
+            oldest_seq > after_seq.saturating_add(1)
+        } else if self.is_running() {
+            oldest_seq > run_start.saturating_add(1)
         } else {
-            after_seq > 0 && oldest_seq > after_seq.saturating_add(1)
+            false
         };
 
         // `after_seq == 0` 表示首次建立连接：空闲时不再重放已结束的历史流事件（前端已由 GET /sessions/{id} 拉取持久化消息）；
@@ -361,7 +395,7 @@ impl SessionHub {
         let min_seq = if after_seq > 0 && after_seq <= current_seq {
             after_seq
         } else if self.is_running() {
-            self.run_start_seq.load(Ordering::SeqCst)
+            run_start
         } else {
             return (resync_required, Vec::new(), rx);
         };

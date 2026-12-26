@@ -484,6 +484,17 @@ impl WorkspaceOrchestrator {
             .await
             .map_err(|e| format!("加载会话存储失败: {e}"))?;
             let shared = Arc::new(loaded);
+            if hub.run_base_leaf_id().is_none() {
+                let base_leaf = shared
+                    .get_lanes()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|l| l.lane == "main")
+                    .and_then(|l| l.leaf_id)
+                    .unwrap_or_default();
+                hub.set_run_base_leaf_id_if_unset(base_leaf);
+            }
             *hub.active_storage.lock().await = Some(Arc::clone(&shared));
             shared
         };

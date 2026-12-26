@@ -513,6 +513,7 @@ pub(super) async fn ws_session_events(
     let after = q.after_seq.max(last_id);
     let hub = state.orchestrator.hub_for(&id);
     let (resync_required, replay, rx) = hub.subscribe(after);
+    let max_replayed_seq = replay.last().map(|e| e.seq).unwrap_or(after);
     let initial_state = hub.state_snapshot(resync_required).await;
 
     let initial_stream = stream::once(async move {
@@ -533,29 +534,35 @@ pub(super) async fn ws_session_events(
     }));
 
     let hub_live = Arc::clone(&hub);
-    let live_stream = BroadcastStream::new(rx).then(move |item| {
-        let hub_live = Arc::clone(&hub_live);
-        async move {
-            match item {
-                Ok(ev) => {
-                    let mut sse_ev = Event::default().event(ev.event).data(ev.data.to_string());
-                    if ev.seq > 0 {
-                        sse_ev = sse_ev.id(ev.seq.to_string());
+    let live_stream = BroadcastStream::new(rx)
+        .then(move |item| {
+            let hub_live = Arc::clone(&hub_live);
+            async move {
+                match item {
+                    Ok(ev) => {
+                        // 跳过与初始 replay 重叠的 seq，防止订阅窗口边界帧被下发两次
+                        if ev.seq > 0 && ev.seq <= max_replayed_seq {
+                            return None;
+                        }
+                        let mut sse_ev = Event::default().event(ev.event).data(ev.data.to_string());
+                        if ev.seq > 0 {
+                            sse_ev = sse_ev.id(ev.seq.to_string());
+                        }
+                        Some(Ok::<Event, Infallible>(sse_ev))
                     }
-                    Ok::<Event, Infallible>(sse_ev)
-                }
-                // 广播队列发生 Lagged 丢帧时不再静默吞掉，立即下发 session_state(resync_required=true) 触发前端对账
-                Err(_) => {
-                    let snap = hub_live.state_snapshot(true).await;
-                    Ok::<Event, Infallible>(
-                        Event::default()
-                            .event("session_state")
-                            .data(snap.to_string()),
-                    )
+                    // 广播队列发生 Lagged 丢帧时不再静默吞掉，立即下发 session_state(resync_required=true) 触发前端对账
+                    Err(_) => {
+                        let snap = hub_live.state_snapshot(true).await;
+                        Some(Ok::<Event, Infallible>(
+                            Event::default()
+                                .event("session_state")
+                                .data(snap.to_string()),
+                        ))
+                    }
                 }
             }
-        }
-    });
+        })
+        .filter_map(|opt| opt);
 
     Ok(
         Sse::new(initial_stream.chain(replay_stream).chain(live_stream)).keep_alive(

@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 use crate::domain::{AiSessionRecord, RequestIdentity};
 use crate::session_store::DbSessionStorage;
-use crate::workspace::projection::{project_session_view, rewrite_urls_for_public_share};
+use crate::workspace::projection::{
+    count_display_messages_up_to_leaf, project_session_view, rewrite_urls_for_public_share,
+};
 use crate::workspace::prompt::{
     build_compaction_settings, build_entry_projectors, build_gateway_provider, build_rpi_model,
     compute_context_usage, extract_user_text,
@@ -77,10 +79,19 @@ impl WorkspaceOrchestrator {
             .unwrap_or_default();
 
         let running = hub.is_running();
+        let run_base_message_count: Option<usize> = if running {
+            match hub.run_base_leaf_id() {
+                Some(base) => count_display_messages_up_to_leaf(&branch, &session.id, &base),
+                None => Some(messages.len()),
+            }
+        } else {
+            None
+        };
         Ok(json!({
             "session": session,
             "running": running,
             "run_started_at": if running { hub.run_started_at() } else { None },
+            "run_base_message_count": run_base_message_count,
             "server_time_ms": Utc::now().timestamp_millis(),
             "tool_timings": hub.tool_timings_snapshot(),
             "subagent_runs": merged_subagent_runs,
