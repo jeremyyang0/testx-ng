@@ -1,12 +1,9 @@
-//! 知识库 HTTP API 路由层（挂载在 `testx-ai` 上，经由 `NG/testx` `:18090` 反向代理对外提供服务）。
-
 use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::{Method, Response, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::SeekFrom;
@@ -16,454 +13,14 @@ use tokio_util::io::ReaderStream;
 use crate::domain::RequestIdentity;
 use crate::httpapi::AppState;
 use crate::knowledge::domain::*;
-use crate::knowledge::{
-    CreateBaseInput, CreateSpaceInput, KbError, UpdateBaseInput, UpdateChunkInput,
-    UpdateSettingsInput, UpdateSpaceInput,
-};
+use crate::knowledge::KbError;
 
-type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
-
-fn map_kb_err(err: KbError) -> (StatusCode, Json<Value>) {
-    let (code, msg) = match err {
-        KbError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
-        KbError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
-        KbError::NotFound(m) => (StatusCode::NOT_FOUND, m),
-        KbError::Conflict(m) => (StatusCode::CONFLICT, m),
-        KbError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
-    };
-    (code, Json(json!({ "ok": false, "detail": msg })))
-}
-
-pub fn knowledge_routes() -> Router<AppState> {
-    Router::new()
-        // --- 管理员知识库全局配置 ---
-        .route(
-            "/api/v1/ai/admin/knowledge/settings",
-            get(admin_get_kb_settings).put(admin_save_kb_settings),
-        )
-        .route("/api/v1/ai/admin/knowledge/ocr/test", post(admin_test_ocr))
-        // --- 目录树与检索 ---
-        .route("/api/v1/knowledge/tree", get(kb_tree))
-        .route("/api/v1/knowledge/search", post(kb_search))
-        .route("/api/v1/knowledge/users", get(kb_search_users))
-        // --- 知识空间 ---
-        .route(
-            "/api/v1/knowledge/spaces",
-            get(kb_list_spaces).post(kb_create_space),
-        )
-        .route(
-            "/api/v1/knowledge/spaces/{id}",
-            put(kb_update_space).delete(kb_delete_space),
-        )
-        .route(
-            "/api/v1/knowledge/spaces/{id}/members",
-            get(kb_list_space_members).put(kb_update_space_members),
-        )
-        // --- 知识库 ---
-        .route(
-            "/api/v1/knowledge/bases",
-            get(kb_list_bases).post(kb_create_base),
-        )
-        .route(
-            "/api/v1/knowledge/bases/{id}",
-            get(kb_get_base).put(kb_update_base).delete(kb_delete_base),
-        )
-        .route("/api/v1/knowledge/bases/{id}/move", post(kb_move_base))
-        .route(
-            "/api/v1/knowledge/bases/{id}/rebuild",
-            post(kb_rebuild_base),
-        )
-        .route(
-            "/api/v1/knowledge/bases/{id}/members",
-            get(kb_list_base_members).put(kb_update_base_members),
-        )
-        // --- 文档上传与治理 ---
-        .route(
-            "/api/v1/knowledge/bases/{id}/documents",
-            get(kb_list_documents).post(kb_upload_document),
-        )
-        .route(
-            "/api/v1/knowledge/bases/{id}/documents/folders",
-            get(kb_list_document_folders),
-        )
-        .route(
-            "/api/v1/knowledge/bases/{id}/documents/ids",
-            get(kb_list_document_ids),
-        )
-        .route("/api/v1/knowledge/documents/move", post(kb_move_documents))
-        .route("/api/v1/knowledge/documents/stop", post(kb_stop_documents))
-        .route(
-            "/api/v1/knowledge/documents/{id}",
-            get(kb_get_document).delete(kb_delete_document),
-        )
-        .route(
-            "/api/v1/knowledge/documents/{id}/reparse",
-            post(kb_reparse_document),
-        )
-        .route(
-            "/api/v1/knowledge/documents/{id}/file",
-            get(kb_get_document_file).head(kb_get_document_file),
-        )
-        .route(
-            "/api/v1/knowledge/documents/{id}/content",
-            get(kb_get_document_content),
-        )
-        .route(
-            "/api/v1/knowledge/documents/{id}/locate-anchor",
-            get(kb_locate_document_anchor),
-        )
-        .route(
-            "/api/v1/knowledge/documents/{id}/sheet",
-            get(kb_get_document_sheet),
-        )
-        .route(
-            "/api/v1/knowledge/documents/{id}/assets/{index}",
-            get(kb_get_document_asset),
-        )
-        // --- 分块与在线修订历史 ---
-        .route(
-            "/api/v1/knowledge/documents/{id}/chunks",
-            get(kb_list_document_chunks),
-        )
-        .route(
-            "/api/v1/knowledge/chunks/{id}",
-            put(kb_update_chunk).patch(kb_toggle_chunk),
-        )
-        .route(
-            "/api/v1/knowledge/chunks/{id}/revisions",
-            get(kb_list_chunk_revisions),
-        )
-        .route(
-            "/api/v1/knowledge/chunks/{id}/revert",
-            post(kb_revert_chunk),
-        )
-}
-
-// ---------------- Admin Settings ----------------
-
-async fn admin_get_kb_settings(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let settings = state.knowledge.get_settings().await.map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "settings": settings })))
-}
-
-async fn admin_save_kb_settings(
-    State(state): State<AppState>,
-    Json(body): Json<UpdateSettingsInput>,
-) -> ApiResult<Json<Value>> {
-    let settings = state
-        .knowledge
-        .save_settings(body)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "settings": settings })))
-}
-
-#[derive(Debug, Deserialize)]
-struct TestOcrBody {
-    #[serde(default)]
-    ocr_parser_url: Option<String>,
-    #[serde(default)]
-    ocr_parser_token: Option<String>,
-}
-
-async fn admin_test_ocr(
-    State(state): State<AppState>,
-    Json(body): Json<TestOcrBody>,
-) -> ApiResult<Json<Value>> {
-    let (status_code, message) = state
-        .knowledge
-        .test_ocr_connection(
-            body.ocr_parser_url.as_deref(),
-            body.ocr_parser_token.as_deref(),
-        )
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({
-        "ok": true,
-        "status_code": status_code,
-        "message": message
-    })))
-}
-
-// ---------------- Tree / Search / Users ----------------
-
-async fn kb_tree(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-) -> ApiResult<Json<Value>> {
-    let items = state.knowledge.get_tree(&id).await.map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "items": items })))
-}
-
-async fn kb_search(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Json(body): Json<KbSearchRequest>,
-) -> ApiResult<Json<Value>> {
-    let res = state
-        .knowledge
-        .search(&id, body)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "result": res })))
-}
-
-#[derive(Debug, Deserialize)]
-struct UserSearchQuery {
-    #[serde(default)]
-    keyword: String,
-}
-
-async fn kb_search_users(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Query(q): Query<UserSearchQuery>,
-) -> ApiResult<Json<Value>> {
-    match state
-        .core_client
-        .search_users(id.delegated_auth.as_deref(), &q.keyword)
-        .await
-    {
-        Ok(val) => Ok(Json(val)),
-        Err((code, msg)) => Err((
-            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
-            Json(json!({ "ok": false, "detail": msg })),
-        )),
-    }
-}
-
-// ---------------- Spaces ----------------
-
-async fn kb_list_spaces(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-) -> ApiResult<Json<Value>> {
-    let items = state.knowledge.list_spaces(&id).await.map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "items": items })))
-}
-
-async fn kb_create_space(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Json(body): Json<CreateSpaceInput>,
-) -> ApiResult<Json<Value>> {
-    let item = state
-        .knowledge
-        .create_space(&id, body)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "item": item })))
-}
-
-async fn kb_update_space(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(space_id): Path<String>,
-    Json(body): Json<UpdateSpaceInput>,
-) -> ApiResult<Json<Value>> {
-    let item = state
-        .knowledge
-        .update_space(&id, &space_id, body)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "item": item })))
-}
-
-async fn kb_delete_space(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(space_id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    state
-        .knowledge
-        .delete_space(&id, &space_id)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-async fn kb_list_space_members(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(space_id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    let items = state
-        .knowledge
-        .list_space_members(&id, &space_id)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "items": items })))
-}
-
-#[derive(Debug, Deserialize)]
-struct MembersUpdateBody {
-    #[serde(default)]
-    members: Vec<KbMemberInput>,
-}
-
-async fn kb_update_space_members(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(space_id): Path<String>,
-    Json(body): Json<MembersUpdateBody>,
-) -> ApiResult<Json<Value>> {
-    let items = state
-        .knowledge
-        .update_space_members(&id, &space_id, body.members)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "items": items })))
-}
-
-// ---------------- Bases ----------------
-
-#[derive(Debug, Deserialize)]
-struct ListBasesQuery {
-    #[serde(default)]
-    space_id: Option<String>,
-}
-
-async fn kb_list_bases(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Query(q): Query<ListBasesQuery>,
-) -> ApiResult<Json<Value>> {
-    let items = state
-        .knowledge
-        .list_bases(&id, q.space_id.as_deref())
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "items": items })))
-}
-
-async fn kb_get_base(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(kb_id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    let item = state
-        .knowledge
-        .get_base_view(&id, &kb_id)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "item": item })))
-}
-
-async fn kb_create_base(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Json(body): Json<CreateBaseInput>,
-) -> ApiResult<Json<Value>> {
-    let item = state
-        .knowledge
-        .create_base(&id, body)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "item": item })))
-}
-
-async fn kb_update_base(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(kb_id): Path<String>,
-    Json(body): Json<UpdateBaseInput>,
-) -> ApiResult<Json<Value>> {
-    let item = state
-        .knowledge
-        .update_base(&id, &kb_id, body)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "item": item })))
-}
-
-#[derive(Debug, Deserialize)]
-struct MoveBaseBody {
-    target_space_id: String,
-}
-
-async fn kb_move_base(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(kb_id): Path<String>,
-    Json(body): Json<MoveBaseBody>,
-) -> ApiResult<Json<Value>> {
-    let item = state
-        .knowledge
-        .move_base(&id, &kb_id, &body.target_space_id)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "item": item })))
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct RebuildBaseBody {
-    #[serde(default)]
-    embedding_model_id: Option<String>,
-}
-
-async fn kb_rebuild_base(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(kb_id): Path<String>,
-    body: Option<Json<RebuildBaseBody>>,
-) -> ApiResult<Json<Value>> {
-    let emb = body.and_then(|b| b.0.embedding_model_id);
-    let scheduled = state
-        .knowledge
-        .rebuild_base(&id, &kb_id, emb)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({
-        "ok": true,
-        "scheduled_documents": scheduled,
-        "message": format!("已排入 {scheduled} 个文档重建索引任务")
-    })))
-}
-
-async fn kb_delete_base(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(kb_id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    state
-        .knowledge
-        .delete_base(&id, &kb_id)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-async fn kb_list_base_members(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(kb_id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    let items = state
-        .knowledge
-        .list_base_members(&id, &kb_id)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "items": items })))
-}
-
-async fn kb_update_base_members(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(kb_id): Path<String>,
-    Json(body): Json<MembersUpdateBody>,
-) -> ApiResult<Json<Value>> {
-    let items = state
-        .knowledge
-        .update_base_members(&id, &kb_id, body.members)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "items": items })))
-}
+use super::{map_kb_err, ApiResult};
 
 // ---------------- Documents ----------------
 
 #[derive(Debug, Deserialize, Default)]
-struct ListDocumentsQuery {
+pub(super) struct ListDocumentsQuery {
     #[serde(default)]
     page: Option<usize>,
     #[serde(default)]
@@ -478,7 +35,7 @@ struct ListDocumentsQuery {
     recursive: Option<bool>,
 }
 
-async fn kb_list_documents(
+pub(super) async fn kb_list_documents(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path(kb_id): Path<String>,
@@ -550,7 +107,7 @@ async fn kb_list_documents(
     })))
 }
 
-async fn kb_list_document_folders(
+pub(super) async fn kb_list_document_folders(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path(kb_id): Path<String>,
@@ -570,7 +127,7 @@ async fn kb_list_document_folders(
     })))
 }
 
-async fn kb_list_document_ids(
+pub(super) async fn kb_list_document_ids(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path(kb_id): Path<String>,
@@ -606,7 +163,7 @@ async fn kb_list_document_ids(
     })))
 }
 
-async fn kb_upload_document(
+pub(super) async fn kb_upload_document(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path(kb_id): Path<String>,
@@ -670,12 +227,12 @@ async fn kb_upload_document(
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct GetDocumentQuery {
+pub(super) struct GetDocumentQuery {
     #[serde(default)]
     include_markdown: bool,
 }
 
-async fn kb_get_document(
+pub(super) async fn kb_get_document(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path(doc_id): Path<String>,
@@ -704,7 +261,7 @@ async fn kb_get_document(
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct DocumentContentQuery {
+pub(super) struct DocumentContentQuery {
     #[serde(default = "default_content_kind")]
     kind: String,
     #[serde(default)]
@@ -723,7 +280,7 @@ fn default_content_limit() -> usize {
     131_072
 }
 
-async fn kb_get_document_content(
+pub(super) async fn kb_get_document_content(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path(doc_id): Path<String>,
@@ -747,7 +304,7 @@ async fn kb_get_document_content(
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct LocateAnchorQuery {
+pub(super) struct LocateAnchorQuery {
     #[serde(default)]
     anchor: Option<String>,
     #[serde(default)]
@@ -756,7 +313,7 @@ struct LocateAnchorQuery {
     chunk_index: Option<i32>,
 }
 
-async fn kb_locate_document_anchor(
+pub(super) async fn kb_locate_document_anchor(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path(doc_id): Path<String>,
@@ -780,7 +337,7 @@ async fn kb_locate_document_anchor(
     })))
 }
 
-async fn kb_delete_document(
+pub(super) async fn kb_delete_document(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path(doc_id): Path<String>,
@@ -793,7 +350,7 @@ async fn kb_delete_document(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn kb_reparse_document(
+pub(super) async fn kb_reparse_document(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path(doc_id): Path<String>,
@@ -807,12 +364,12 @@ async fn kb_reparse_document(
 }
 
 #[derive(Debug, Deserialize)]
-struct StopDocsBody {
+pub(super) struct StopDocsBody {
     #[serde(default)]
     doc_ids: Vec<String>,
 }
 
-async fn kb_stop_documents(
+pub(super) async fn kb_stop_documents(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Json(body): Json<StopDocsBody>,
@@ -826,13 +383,13 @@ async fn kb_stop_documents(
 }
 
 #[derive(Debug, Deserialize)]
-struct MoveDocsBody {
+pub(super) struct MoveDocsBody {
     #[serde(default)]
     doc_ids: Vec<String>,
     target_kb_id: String,
 }
 
-async fn kb_move_documents(
+pub(super) async fn kb_move_documents(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Json(body): Json<MoveDocsBody>,
@@ -902,7 +459,7 @@ fn build_content_disposition(file_name: &str) -> HeaderValue {
     HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static("inline"))
 }
 
-async fn kb_get_document_file(
+pub(super) async fn kb_get_document_file(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path(doc_id): Path<String>,
@@ -986,7 +543,7 @@ async fn kb_get_document_file(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn kb_get_document_sheet(
+pub(super) async fn kb_get_document_sheet(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path(doc_id): Path<String>,
@@ -999,7 +556,7 @@ async fn kb_get_document_sheet(
     Ok(Json(json!({ "ok": true, "sheets": sheets })))
 }
 
-async fn kb_get_document_asset(
+pub(super) async fn kb_get_document_asset(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path((doc_id, asset_index)): Path<(String, i32)>,
@@ -1021,106 +578,4 @@ async fn kb_get_document_asset(
         }
         Err(e) => map_kb_err(e).into_response(),
     }
-}
-
-// ---------------- Chunks & Revisions ----------------
-
-#[derive(Debug, Deserialize, Default)]
-struct ListChunksQuery {
-    #[serde(default)]
-    page: Option<usize>,
-    #[serde(default)]
-    page_size: Option<usize>,
-    #[serde(default)]
-    keyword: String,
-    #[serde(default)]
-    around_chunk: Option<i32>,
-}
-
-async fn kb_list_document_chunks(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(doc_id): Path<String>,
-    Query(q): Query<ListChunksQuery>,
-) -> ApiResult<Json<Value>> {
-    let page = q.page.unwrap_or(1);
-    let page_size = q.page_size.unwrap_or(40);
-    let res = state
-        .knowledge
-        .list_document_chunks_page(&id, &doc_id, page, page_size, &q.keyword, q.around_chunk)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({
-        "ok": true,
-        "items": res.items,
-        "total": res.total,
-        "page": res.page,
-        "page_size": res.page_size,
-        "has_more": res.has_more
-    })))
-}
-
-async fn kb_update_chunk(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(chunk_id): Path<String>,
-    Json(body): Json<UpdateChunkInput>,
-) -> ApiResult<Json<Value>> {
-    let item = state
-        .knowledge
-        .update_chunk(&id, &chunk_id, body)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "item": item })))
-}
-
-#[derive(Debug, Deserialize)]
-struct ToggleChunkBody {
-    is_enabled: bool,
-}
-
-async fn kb_toggle_chunk(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(chunk_id): Path<String>,
-    Json(body): Json<ToggleChunkBody>,
-) -> ApiResult<Json<Value>> {
-    let item = state
-        .knowledge
-        .set_chunk_enabled(&id, &chunk_id, body.is_enabled)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "item": item })))
-}
-
-async fn kb_list_chunk_revisions(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(chunk_id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    let items = state
-        .knowledge
-        .list_chunk_revisions(&id, &chunk_id)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "items": items })))
-}
-
-#[derive(Debug, Deserialize)]
-struct RevertChunkBody {
-    revision_id: String,
-}
-
-async fn kb_revert_chunk(
-    State(state): State<AppState>,
-    Extension(id): Extension<RequestIdentity>,
-    Path(chunk_id): Path<String>,
-    Json(body): Json<RevertChunkBody>,
-) -> ApiResult<Json<Value>> {
-    let item = state
-        .knowledge
-        .revert_chunk(&id, &chunk_id, &body.revision_id)
-        .await
-        .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "item": item })))
 }

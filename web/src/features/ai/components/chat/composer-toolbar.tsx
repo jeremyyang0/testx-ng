@@ -15,10 +15,10 @@ import {
   Plus,
   Puzzle,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Terminal,
-  Zap,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
@@ -371,25 +371,26 @@ export function ComposerToolbar({
             )}
           >
             {permissionMode === 'bypass' ? (
-              <Zap className="size-3.5 text-amber-600 dark:text-amber-400" />
+              <ShieldAlert className="size-3 shrink-0 text-amber-600 dark:text-amber-400" strokeWidth={1.85} />
             ) : (
-              <ShieldCheck className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+              <ShieldCheck className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={1.85} />
             )}
             <span>{PERMISSION_MODE_META[permissionMode].label}</span>
             <ChevronDown className="size-3 opacity-60" />
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent side="top" align="end" className="w-72 rounded-xl p-1.5" data-testid="permission-mode-menu">
-          <DropdownMenuLabel className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
-            Agent 执行权限
-          </DropdownMenuLabel>
+        <DropdownMenuContent side="top" align="end" className="w-44 rounded-xl p-1" data-testid="permission-mode-menu">
           {(['request_review', 'bypass'] as PermissionMode[]).map((mode) => {
             const meta = PERMISSION_MODE_META[mode]
             const active = permissionMode === mode
             return (
               <DropdownMenuItem
                 key={mode}
-                className={cn('flex items-start gap-2.5 rounded-lg px-2.5 py-2 text-xs', active && 'bg-accent/70')}
+                title={meta.description}
+                className={cn(
+                  'flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs',
+                  active && 'bg-accent/70',
+                )}
                 onSelect={() => {
                   if (mode === permissionMode) return
                   void onPatchConfig({ permission_mode: mode })
@@ -401,22 +402,12 @@ export function ComposerToolbar({
                 }}
               >
                 {mode === 'bypass' ? (
-                  <Zap className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <ShieldAlert className="size-3 shrink-0 text-amber-600 dark:text-amber-400" strokeWidth={1.85} />
                 ) : (
-                  <ShieldCheck className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <ShieldCheck className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={1.85} />
                 )}
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-medium text-foreground">{meta.label}</span>
-                    <Badge variant={mode === 'bypass' ? 'secondary' : 'outline'} className="h-4 px-1 text-[10px] font-normal">
-                      {meta.badge}
-                    </Badge>
-                  </div>
-                  <p className="mt-0.5 whitespace-normal text-[11px] leading-snug text-muted-foreground">
-                    {meta.description}
-                  </p>
-                </div>
-                {active && <Check className="mt-0.5 size-3.5 shrink-0 text-primary" />}
+                <span className="flex-1 truncate font-medium text-foreground">{meta.label}</span>
+                {active && <Check className="size-3.5 shrink-0 text-primary" />}
               </DropdownMenuItem>
             )
           })}
