@@ -13,38 +13,92 @@ use axum::response::IntoResponse;
 use axum::routing::{any, get};
 use axum::{Extension, Json, Router};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
 
 use crate::httpapi::{current_user_from_ext, AppState, CurrentUser};
+
+/// testx 与 testx-ai 同仓同版发布，因此期望的 testx-ai 版本就是 testx 自身版本。
+const EXPECTED_AI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Serialize)]
 pub struct AiStatusResponse {
     pub enabled: bool,
     pub reachable: bool,
+    /// testx-ai 自报版本；未启用、不可达或旧版未上报时为 null。
+    pub version: Option<String>,
+    pub expected_version: &'static str,
+    pub version_matched: bool,
+}
+
+async fn probe_ai_service(client: &reqwest::Client, base_url: &str) -> AiStatusResponse {
+    let base = base_url.trim();
+    let mut status = AiStatusResponse {
+        enabled: !base.is_empty(),
+        reachable: false,
+        version: None,
+        expected_version: EXPECTED_AI_VERSION,
+        version_matched: false,
+    };
+    if !status.enabled {
+        return status;
+    }
+    let resp = client
+        .get(format!("{base}/healthz"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await;
+    if let Ok(resp) = resp {
+        status.reachable = resp.status().is_success();
+        if status.reachable {
+            status.version = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|body| body["version"].as_str().map(str::to_string));
+            status.version_matched = status.version.as_deref() == Some(EXPECTED_AI_VERSION);
+        }
+    }
+    status
 }
 
 async fn ai_status(State(state): State<AppState>) -> Json<AiStatusResponse> {
-    let base = state.ai_service_url.trim();
-    if base.is_empty() {
-        return Json(AiStatusResponse {
-            enabled: false,
-            reachable: false,
-        });
+    Json(probe_ai_service(&state.short_client, &state.ai_service_url).await)
+}
+
+/// 后台核对 testx-ai 版本，仅在首次连通或版本变化时记录日志。
+/// 两个镜像可独立重启，只在 testx 启动时检查一次会漏掉之后单独升级 testx-ai 的情况。
+pub async fn run_ai_version_watch(ai_service_url: String, cancel: CancellationToken) {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let mut ticker = tokio::time::interval(Duration::from_secs(30));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut logged: Option<Option<String>> = None;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = ticker.tick() => {}
+        }
+        let status = probe_ai_service(&client, &ai_service_url).await;
+        if !status.reachable || logged.as_ref() == Some(&status.version) {
+            continue;
+        }
+        let ai_version = status.version.as_deref().unwrap_or("未上报");
+        if status.version_matched {
+            info!(ai_version, "testx-ai 版本与平台一致");
+        } else {
+            warn!(
+                ai_version,
+                expected_version = EXPECTED_AI_VERSION,
+                "testx-ai 版本与平台不一致，部分 AI 功能可能异常，请使用同一版本的镜像重新部署"
+            );
+        }
+        logged = Some(status.version);
     }
-    let url = format!("{base}/healthz");
-    let reachable = state
-        .short_client
-        .get(&url)
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
-    Json(AiStatusResponse {
-        enabled: true,
-        reachable,
-    })
 }
 
 async fn proxy_ai_request(

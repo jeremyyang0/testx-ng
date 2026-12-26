@@ -218,7 +218,7 @@ impl RemoteMcpClient {
                 json!({
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": { "name": "testx-ai", "version": "0.1.0" }
+                    "clientInfo": { "name": "testx-ai", "version": env!("CARGO_PKG_VERSION") }
                 }),
             )
             .await;

@@ -2,6 +2,7 @@
 .gitignore
 bin/
 target/
+ai/
 tests/
 docker/
 examples/

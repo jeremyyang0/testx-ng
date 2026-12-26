@@ -119,7 +119,7 @@ services:
   testx-ai:
     profiles: ["ai"]
     build:
-      context: ../testx-ai
+      context: ./ai
       dockerfile: Dockerfile
     image: pzauto/testx-ai:latest
     restart: unless-stopped

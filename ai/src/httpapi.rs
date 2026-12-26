@@ -216,7 +216,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({ "status": "ok", "service": "testx-ai" }))
+    Json(json!({ "status": "ok", "service": "testx-ai", "version": env!("CARGO_PKG_VERSION") }))
 }
 
 fn read_hdr(headers: &HeaderMap, name: &str) -> String {

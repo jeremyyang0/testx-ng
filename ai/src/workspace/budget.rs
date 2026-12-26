@@ -29,7 +29,6 @@ pub fn is_persistent_context_command(cmd_id: &str) -> bool {
         "execution.get"
             | "framework.get"
             | "template.get"
-            | "project.get"
             | "machine.diagnostic_acquire"
             | "machine.terminal_open"
     )
@@ -636,7 +635,6 @@ mod tests {
             "execution.get",
             "framework.get",
             "template.get",
-            "project.get",
             "machine.diagnostic_acquire",
             "machine.terminal_open",
         ] {

@@ -1,6 +1,9 @@
 export interface AiStatus {
   enabled: boolean
   reachable: boolean
+  version: string | null
+  expected_version: string
+  version_matched: boolean
 }
 
 export interface ModelEndpoint {

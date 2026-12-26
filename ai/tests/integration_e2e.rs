@@ -1743,6 +1743,18 @@ async fn public_session_share_link_allows_anonymous_read_export_scoped_attachmen
     });
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // testx 依赖免鉴权的 /healthz 核对两侧版本
+    let health: Value = client
+        .get(format!("{ai_base}/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["version"], json!(env!("CARGO_PKG_VERSION")));
+
     let owner_hdr = |rb: reqwest::RequestBuilder| {
         rb.header("X-TestX-Internal-Token", &internal_token)
             .header("X-TestX-User-Id", "owner-1")

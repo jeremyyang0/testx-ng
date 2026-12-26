@@ -20,6 +20,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Skeleton } from '@/components/ui/skeleton'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { aiApi } from '@/features/ai/api'
+import { AiVersionNotice } from '@/features/ai/status'
 import type { AiModelRecord } from '@/features/ai/types'
 import { AiMarkIcon } from '@/shared/ai-icons'
 import { AddModelCard, ModelCard } from './ai-config/model-card'
@@ -202,6 +203,8 @@ export default function AiConfigPage() {
           )}
         </div>
       </div>
+
+      <AiVersionNotice />
 
       {/* 顶部配置概览 KPI 条 */}
       <div className="ai-overview" aria-label="配置概览">

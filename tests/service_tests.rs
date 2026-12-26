@@ -2558,6 +2558,7 @@ async fn collect_command_failure_immediately_aborts_entire_distributed_task_and_
             cancelled: false,
             timed_out: false,
             error_message: "用例收集命令执行失败 (exit_code=Some(2))".to_string(),
+            ..Default::default()
         })
         .await
         .unwrap();

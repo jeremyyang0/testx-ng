@@ -7,6 +7,7 @@ use tracing_subscriber::EnvFilter;
 use testx::command::{Bus, Deps as CommandDeps};
 use testx::config::Config;
 use testx::hci::ensure_rustls_provider;
+use testx::httpapi::ai_proxy::run_ai_version_watch;
 use testx::httpapi::{build_router, Dependencies};
 use testx::service::{
     ActionAuditService, AgentReleaseService, AlertService, AnalyticsService, AuthService,
@@ -226,6 +227,10 @@ async fn main() {
                 }
             }
         });
+    }
+
+    if !cfg.ai_service_url.is_empty() {
+        tokio::spawn(run_ai_version_watch(cfg.ai_service_url.clone(), cancel.clone()));
     }
 
     let app = build_router(Dependencies {

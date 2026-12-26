@@ -97,7 +97,12 @@ async fn spawn_mock_pzagent() -> common::TestServer {
 
 async fn spawn_mock_ai_sidecar(expected_internal: String) -> common::TestServer {
     let app = Router::new()
-        .route("/healthz", get(|| async { Json(json!({ "status": "ok" })) }))
+        .route(
+            "/healthz",
+            get(|| async {
+                Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
+            }),
+        )
         .route(
             "/api/v1/ai/workspace/echo",
             post(move |headers: HeaderMap, Json(body): Json<Value>| {
@@ -227,6 +232,8 @@ async fn test_semantic_analytics_action_audits_machine_commands_and_ai_proxy() {
     let status_json: Value = status_resp.json().await.unwrap();
     assert_eq!(status_json["enabled"], json!(true));
     assert_eq!(status_json["reachable"], json!(true));
+    assert_eq!(status_json["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(status_json["version_matched"], json!(true));
 
     // 2. 普通用户可访问 /api/v1/ai/workspace/*（注入合法短期委托 JWT），但不能访问 /api/v1/ai/admin/*
     let normal_user = rbac_svc
@@ -440,5 +447,61 @@ async fn test_semantic_analytics_action_audits_machine_commands_and_ai_proxy() {
     assert!(
         ids.contains(&"machine.screenshot"),
         "expected machine.screenshot in search results: {ids:?}"
+    );
+}
+
+async fn ai_status_for(ai_service_url: &str) -> Value {
+    let router = build_router(Dependencies {
+        ai_service_url: ai_service_url.to_string(),
+        ..Default::default()
+    })
+    .await;
+    let ts = common::TestServer::spawn(router).await;
+    let resp = ts.req(Method::GET, "/api/v1/ai/status", None, None).await;
+    assert_eq!(resp.status().as_u16(), 200);
+    resp.json().await.unwrap()
+}
+
+async fn spawn_healthz(body: Value) -> common::TestServer {
+    let app = Router::new().route("/healthz", get(move || async move { Json(body) }));
+    common::TestServer::spawn(app).await
+}
+
+#[tokio::test]
+async fn ai_status_reports_sidecar_version_mismatch() {
+    let expected = env!("CARGO_PKG_VERSION");
+
+    let other = spawn_healthz(json!({ "status": "ok", "version": "0.0.1" })).await;
+    assert_eq!(
+        ai_status_for(&other.base_url).await,
+        json!({
+            "enabled": true, "reachable": true, "version": "0.0.1",
+            "expected_version": expected, "version_matched": false
+        })
+    );
+
+    // 合仓前的 testx-ai 不上报版本，同样视为不一致
+    let legacy = spawn_healthz(json!({ "status": "ok", "service": "testx-ai" })).await;
+    assert_eq!(
+        ai_status_for(&legacy.base_url).await,
+        json!({
+            "enabled": true, "reachable": true, "version": null,
+            "expected_version": expected, "version_matched": false
+        })
+    );
+
+    assert_eq!(
+        ai_status_for("http://127.0.0.1:1").await,
+        json!({
+            "enabled": true, "reachable": false, "version": null,
+            "expected_version": expected, "version_matched": false
+        })
+    );
+    assert_eq!(
+        ai_status_for("").await,
+        json!({
+            "enabled": false, "reachable": false, "version": null,
+            "expected_version": expected, "version_matched": false
+        })
     );
 }

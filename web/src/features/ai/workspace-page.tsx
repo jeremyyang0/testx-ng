@@ -63,7 +63,7 @@ import { AiMarkIcon } from '@/shared/ai-icons'
 import { aiApi } from './api'
 import { ChatSurface } from './components/chat-surface'
 import { clearSessionDraft } from './draft-cache'
-import { useAiStatus } from './status'
+import { AiVersionNotice, useAiStatus } from './status'
 import type { AiSessionRecord, WorkspaceProject } from './types'
 
 const SESSION_DRAG_TYPE = 'application/x-testx-session'
@@ -794,42 +794,45 @@ export default function AiWorkspacePage() {
         </SheetContent>
       </Sheet>
 
-      <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
-        {sessionId ? (
-          <ChatSurface
-            key={sessionId}
-            variant="full"
-            sessionId={sessionId}
-            sessions={activeSessions}
-            agentName={boot?.agent.name || '小测'}
-            models={boot?.models || []}
-            skills={boot?.skills || { global: [], user: [] }}
-            mcpServers={boot?.mcp_servers || { global: [], user: [] }}
-            prefs={boot?.prefs}
-            allowUserSkills={boot?.agent.allow_user_skills ?? true}
-            allowUserMcp={boot?.agent.allow_user_mcp ?? true}
-            defaultModelId={boot?.prefs.preferred_model_id || boot?.agent.default_model_id}
-            defaultThinking={boot?.agent.thinking_level || 'medium'}
-            defaultPermissionMode={boot?.agent.default_permission_mode || 'request_review'}
-            onCreateNewSession={() => createNewSession()}
-            onRefreshBootstrap={refresh}
-          />
-        ) : (
-          <Empty className="h-full border-0">
-            <EmptyHeader>
-              <EmptyMedia variant="icon">
-                <AiMarkIcon />
-              </EmptyMedia>
-              <EmptyTitle>开始一个新会话</EmptyTitle>
-            </EmptyHeader>
-            <EmptyContent>
-              <Button onClick={() => void createNewSession()} disabled={creating}>
-                <MessageSquarePlus data-icon="inline-start" />
-                新建会话
-              </Button>
-            </EmptyContent>
-          </Empty>
-        )}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <AiVersionNotice className="mx-4 mt-3" />
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {sessionId ? (
+            <ChatSurface
+              key={sessionId}
+              variant="full"
+              sessionId={sessionId}
+              sessions={activeSessions}
+              agentName={boot?.agent.name || '小测'}
+              models={boot?.models || []}
+              skills={boot?.skills || { global: [], user: [] }}
+              mcpServers={boot?.mcp_servers || { global: [], user: [] }}
+              prefs={boot?.prefs}
+              allowUserSkills={boot?.agent.allow_user_skills ?? true}
+              allowUserMcp={boot?.agent.allow_user_mcp ?? true}
+              defaultModelId={boot?.prefs.preferred_model_id || boot?.agent.default_model_id}
+              defaultThinking={boot?.agent.thinking_level || 'medium'}
+              defaultPermissionMode={boot?.agent.default_permission_mode || 'request_review'}
+              onCreateNewSession={() => createNewSession()}
+              onRefreshBootstrap={refresh}
+            />
+          ) : (
+            <Empty className="h-full border-0">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <AiMarkIcon />
+                </EmptyMedia>
+                <EmptyTitle>开始一个新会话</EmptyTitle>
+              </EmptyHeader>
+              <EmptyContent>
+                <Button onClick={() => void createNewSession()} disabled={creating}>
+                  <MessageSquarePlus data-icon="inline-start" />
+                  新建会话
+                </Button>
+              </EmptyContent>
+            </Empty>
+          )}
+        </div>
       </div>
     </div>
   )
