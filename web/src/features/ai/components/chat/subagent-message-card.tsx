@@ -1,6 +1,7 @@
 import { useContext, useRef, useState } from 'react'
 import { Bot, ChevronDown, ChevronRight, ExternalLink } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import type { KbEvidenceItem } from '@/features/knowledge/types'
 import type { SubagentMessagePayload } from '../../types'
 import { MarkdownMessage, ScrollHoldContext } from '../message-parts'
 
@@ -24,16 +25,21 @@ const STATUS_BADGE: Record<string, { label: string; className: string }> = {
 }
 
 /**
- * AGY 风格子 Agent 异步回传消息卡片（`Message from <Role> v`）：
- * - 默认折叠为清爽的顶部预览 + 底部渐隐遮罩，点击标题或预览区即可展开完整 Markdown 报告；
+ * 子 Agent 异步回传消息卡片（`来自 <Role> 的消息 >`）：
+ * - 默认完全折叠为单行标题，不占用主对话空间；
+ * - 用户点击后在固定高度的可滚动容器内展开完整 Markdown 汇报（支持证据角标点击跳原文）；
  * - 悬停/右侧提供一键跳转该子 Agent 完整对话标签页的快捷入口。
  */
 export function SubagentMessageCard({
   payload,
+  evidences,
+  onEvidenceClick,
   onOpenSubagent,
   onLinkClick,
 }: {
   payload: SubagentMessagePayload
+  evidences?: Record<string, KbEvidenceItem>
+  onEvidenceClick?: (ev: KbEvidenceItem, ctx?: { claimText?: string; messageHint?: string }) => void
   onOpenSubagent?: (toolCallId: string) => void
   onLinkClick?: (href: string) => void
 }) {
@@ -46,9 +52,10 @@ export function SubagentMessageCard({
   const roleLabel = (payload.role || '子 Agent').trim()
   const modeLabel = payload.mode === 'full' ? '全权限' : payload.mode === 'readonly' ? '只读' : ''
   const statusMeta = payload.status ? STATUS_BADGE[payload.status] : undefined
-  const isLong = rawBody.length > 220 || rawBody.split('\n').length > 4 || Boolean(title && rawBody.length > 100)
+  const hasContent = Boolean(title || rawBody)
 
   const toggle = () => {
+    if (!hasContent) return
     if (rootRef.current) hold(rootRef.current)
     setExpanded((v) => !v)
   }
@@ -58,14 +65,15 @@ export function SubagentMessageCard({
       ref={rootRef}
       data-testid="subagent-message-card"
       data-subagent-id={payload.tool_call_id || payload.subagent_id}
-      className="group/smsg min-w-0 max-w-full py-1"
+      className="group/smsg min-w-0 max-w-full py-0.5"
     >
-      {/* AGY 风格静默页眉：Message from <Role> v */}
+      {/* 静默页眉：默认收起不展示正文，点击展开固定高度内容块 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"
           onClick={toggle}
           aria-expanded={expanded}
+          title={title ? `${title}（点击${expanded ? '收起' : '查看'}消息）` : undefined}
           className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm py-0.5 text-left text-[13px] font-normal text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <span className="min-w-0 truncate">
@@ -82,11 +90,12 @@ export function SubagentMessageCard({
               {statusMeta.label}
             </span>
           )}
-          {expanded ? (
-            <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-70" />
-          ) : (
-            <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 opacity-70" />
-          )}
+          {hasContent &&
+            (expanded ? (
+              <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-70" />
+            ) : (
+              <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 opacity-70" />
+            ))}
         </button>
 
         {payload.tool_call_id && onOpenSubagent && (
@@ -103,28 +112,27 @@ export function SubagentMessageCard({
         )}
       </div>
 
-      {/* 内容区：折叠时呈顶部预览 + 底部平滑渐隐，展开后展示完整 Markdown */}
-      <div
-        className={cn(
-          'relative mt-2 min-w-0 max-w-full text-[14px] font-normal leading-[1.68] text-foreground [overflow-wrap:anywhere]',
-          !expanded && isLong && 'max-h-36 cursor-pointer overflow-hidden',
-        )}
-        onClick={!expanded && isLong ? toggle : undefined}
-        title={!expanded && isLong ? '点击展开完整汇报' : undefined}
-      >
-        {title && (
-          <h3 className="mb-2 text-[15.5px] font-semibold leading-[1.4] tracking-[-0.01em] text-foreground">
-            {title}
-          </h3>
-        )}
-        {rawBody && <MarkdownMessage content={rawBody} onLinkClick={onLinkClick} />}
-        {!expanded && isLong && (
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-background via-background/80 to-transparent"
-          />
-        )}
-      </div>
+      {/* 仅在用户点击展开后，在固定高度可滚动容器内渲染子 Agent 汇报 */}
+      {expanded && hasContent && (
+        <div
+          data-testid="subagent-message-body"
+          className="mt-2 h-72 min-w-0 max-w-full overflow-y-auto rounded-lg border border-border/75 bg-muted/25 px-3.5 py-3 text-[13.5px] font-normal leading-[1.65] text-foreground [overflow-wrap:anywhere]"
+        >
+          {title && (
+            <h3 className="mb-2 text-[14.5px] font-semibold leading-[1.4] tracking-[-0.01em] text-foreground">
+              {title}
+            </h3>
+          )}
+          {rawBody && (
+            <MarkdownMessage
+              content={rawBody}
+              evidences={evidences}
+              onEvidenceClick={onEvidenceClick}
+              onLinkClick={onLinkClick}
+            />
+          )}
+        </div>
+      )}
     </div>
   )
 }

@@ -1,5 +1,5 @@
 import { describeWorkspaceTool, toolTitle } from '@/shared/tool-summary'
-import type { KbScopeChip } from '@/features/knowledge/types'
+import type { KbEvidenceItem, KbScopeChip } from '@/features/knowledge/types'
 import type {
   ActionAuditRecord,
   ActionCardPayload,
@@ -286,6 +286,7 @@ function normalizePersistedSubagentTrace(
     tool_calls: typeof obj.tool_calls === 'number' ? obj.tool_calls : 0,
     last_sub_seq: typeof obj.last_sub_seq === 'number' ? obj.last_sub_seq : 0,
     error: typeof obj.error === 'string' ? obj.error : undefined,
+    evidences: Array.isArray(obj.evidences) ? (obj.evidences as KbEvidenceItem[]) : undefined,
     blocks,
   }
 }

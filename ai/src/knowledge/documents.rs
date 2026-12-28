@@ -1,5 +1,7 @@
 use chrono::Utc;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::io::SeekFrom;
 use std::path::Path;
 use std::sync::Arc;
@@ -637,6 +639,117 @@ impl KnowledgeService {
             }
         }
         Ok(None)
+    }
+
+    /// 批量按 `(doc_id, chunk_index)` 解析当前用户有权访问的知识库证据详情，
+    /// 供 `get_session_detail` 补全子 Agent 回传或会话压缩后缺失的知识库证据池（严格执行 Viewer 权限与真实分块校验，防幻觉）。
+    pub async fn resolve_evidence_refs(
+        &self,
+        id: &RequestIdentity,
+        refs: &[(String, i32)],
+    ) -> HashMap<String, Value> {
+        let mut by_doc: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+        let mut total = 0usize;
+        for (doc_id, cidx) in refs {
+            let clean_doc = doc_id.trim();
+            if clean_doc.is_empty() || *cidx <= 0 {
+                continue;
+            }
+            let list = by_doc.entry(clean_doc.to_string()).or_default();
+            if !list.contains(cidx) {
+                list.push(*cidx);
+                total += 1;
+                if total >= 64 {
+                    break;
+                }
+            }
+        }
+
+        let mut out: HashMap<String, Value> = HashMap::new();
+        let mut base_cache: HashMap<String, (String, String)> = HashMap::new();
+        let mut space_cache: HashMap<String, String> = HashMap::new();
+
+        for (doc_id, chunk_indices) in by_doc {
+            let Ok((doc, _)) = self.store.get_document_meta(&doc_id).await else {
+                continue;
+            };
+            if self
+                .require_kb_role(id, &doc.kb_id, KbRole::Viewer)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let (space_id, kb_name) = if let Some(cached) = base_cache.get(&doc.kb_id) {
+                cached.clone()
+            } else {
+                let pair = self
+                    .store
+                    .get_base(&doc.kb_id)
+                    .await
+                    .map(|b| (b.space_id, b.name))
+                    .unwrap_or_default();
+                base_cache.insert(doc.kb_id.clone(), pair.clone());
+                pair
+            };
+            let space_name = if space_id.is_empty() {
+                String::new()
+            } else if let Some(cached) = space_cache.get(&space_id) {
+                cached.clone()
+            } else {
+                let sname = self
+                    .store
+                    .get_space(&space_id)
+                    .await
+                    .map(|s| s.name)
+                    .unwrap_or_default();
+                space_cache.insert(space_id.clone(), sname.clone());
+                sname
+            };
+
+            for cidx in chunk_indices {
+                let Ok(Some(pos)) = self.store.find_chunk_position(&doc_id, cidx).await else {
+                    continue;
+                };
+                let Ok((items, _)) = self
+                    .store
+                    .list_document_chunks_page(&doc_id, "", pos, 1)
+                    .await
+                else {
+                    continue;
+                };
+                let Some(ch) = items
+                    .into_iter()
+                    .find(|c| c.chunk_index == cidx && c.is_enabled)
+                else {
+                    continue;
+                };
+                let ref_id = make_evidence_ref(&doc.id, ch.chunk_index);
+                out.insert(
+                    ref_id.clone(),
+                    json!({
+                        "ref": ref_id,
+                        "doc_id": doc.id,
+                        "kb_id": doc.kb_id,
+                        "space_id": space_id,
+                        "space_name": space_name,
+                        "kb_name": kb_name,
+                        "file_name": doc.file_name,
+                        "relative_path": doc.relative_path,
+                        "chunk_id": ch.id,
+                        "chunk_index": ch.chunk_index,
+                        "heading_path": ch.heading_path,
+                        "page_no": ch.page_no,
+                        "char_start": ch.char_start,
+                        "char_end": ch.char_end,
+                        "score": 1.0,
+                        "snippet": ch.content,
+                        "asset_ids": ch.asset_ids,
+                    }),
+                );
+            }
+        }
+        out
     }
 
     pub async fn read_document_sheets(

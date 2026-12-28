@@ -114,27 +114,31 @@ export function ChatMessageList({
   }, [])
   useEffect(() => () => cancelAnimationFrame(holdFrame.current), [])
 
+  const handleEvidenceClick = useCallback(
+    (ev: KbEvidenceItem, ctx?: { claimText?: string; messageHint?: string }) =>
+      onOpenKnowledgePreview({
+        docId: ev.doc_id,
+        chunkIndex: ev.chunk_index,
+        pageNo: ev.page_no,
+        charStart: ev.char_start,
+        charEnd: ev.char_end,
+        quote: ev.snippet,
+        headingPath: ev.heading_path,
+        claimText: ctx?.claimText,
+        messageHint: ctx?.messageHint,
+        evidenceRef: ev.ref,
+        initialTab: 'preview',
+        title: ev.file_name,
+      }),
+    [onOpenKnowledgePreview],
+  )
+
   const renderMarkdownBlock = (blockText: string, streaming?: boolean) => (
     <MarkdownMessage
       content={blockText}
       streaming={streaming}
       evidences={evidencesMap}
-      onEvidenceClick={(ev, ctx) =>
-        onOpenKnowledgePreview({
-          docId: ev.doc_id,
-          chunkIndex: ev.chunk_index,
-          pageNo: ev.page_no,
-          charStart: ev.char_start,
-          charEnd: ev.char_end,
-          quote: ev.snippet,
-          headingPath: ev.heading_path,
-          claimText: ctx?.claimText,
-          messageHint: ctx?.messageHint,
-          evidenceRef: ev.ref,
-          initialTab: 'preview',
-          title: ev.file_name,
-        })
-      }
+      onEvidenceClick={handleEvidenceClick}
       onLinkClick={(href) => {
         if (href.startsWith('/')) navigate(href)
         else window.open(href, '_blank', 'noopener,noreferrer')
@@ -305,6 +309,8 @@ export function ChatMessageList({
                           ) : block.kind === 'subagent_message' ? (
                             <SubagentMessageCard
                               payload={block.payload}
+                              evidences={evidencesMap}
+                              onEvidenceClick={handleEvidenceClick}
                               onOpenSubagent={onOpenSubagent}
                               onLinkClick={(href) => {
                                 if (href.startsWith('/')) navigate(href)

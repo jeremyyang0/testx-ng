@@ -1,9 +1,10 @@
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine as _;
 use chrono::Utc;
+use regex::Regex;
 use rpi_agent::message::AgentMessage;
 use rpi_ai::types::{Content, ThinkingLevel, UserContent, UserMessage, UserRole};
 use rpi_harness::agent_harness::{AgentHarness, AgentLane, CompactionOutcome};
@@ -29,8 +30,9 @@ impl WorkspaceOrchestrator {
     pub async fn get_session_detail(
         &self,
         session: &AiSessionRecord,
-        auth: Option<&str>,
+        ident: &RequestIdentity,
     ) -> Result<Value, String> {
+        let auth = ident.delegated_auth.as_deref();
         let storage = self.load_session_storage_for_read(session).await?;
 
         let (messages, tree_nodes, active_leaf, branch, persisted_subagent_runs) =
@@ -87,6 +89,9 @@ impl WorkspaceOrchestrator {
         } else {
             None
         };
+        let evidences = self
+            .collect_session_evidences(ident, &messages, &merged_subagent_runs)
+            .await;
         Ok(json!({
             "session": session,
             "running": running,
@@ -95,6 +100,7 @@ impl WorkspaceOrchestrator {
             "server_time_ms": Utc::now().timestamp_millis(),
             "tool_timings": hub.tool_timings_snapshot(),
             "subagent_runs": merged_subagent_runs,
+            "evidences": evidences,
             "pending_steers": hub.pending_steers_snapshot(),
             "pending_ui": hub.pending_ui_snapshot().await,
             "active_leaf_id": active_leaf,
@@ -105,6 +111,88 @@ impl WorkspaceOrchestrator {
             "cards": hub.cards_snapshot(),
             "attachments": attachments,
         }))
+    }
+
+    /// 聚合本会话全部可点击知识库证据（主会话工具结果 + 子 Agent 轨迹证据 + 对文中引用的 `#evidence:kb:doc:chunk` 实时权限校验补全）。
+    async fn collect_session_evidences(
+        &self,
+        ident: &RequestIdentity,
+        messages: &[Value],
+        subagent_runs: &Value,
+    ) -> Value {
+        let mut map = serde_json::Map::new();
+        let mut referenced_kb: Vec<(String, i32)> = Vec::new();
+
+        // 1. 收集主会话工具结果中的证据与正文引用
+        for m in messages {
+            if m.get("role").and_then(Value::as_str) == Some("tool") {
+                if let Some(arr) = m
+                    .get("details")
+                    .and_then(|d| d.get("evidences"))
+                    .and_then(Value::as_array)
+                {
+                    for ev in arr {
+                        if let Some(r) = ev.get("ref").and_then(Value::as_str) {
+                            if !r.is_empty() {
+                                map.insert(r.to_string(), ev.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(txt) = m.get("text").and_then(Value::as_str) {
+                extract_kb_evidence_refs(txt, &mut referenced_kb);
+            }
+            if let Some(msg) = m
+                .get("data")
+                .and_then(|d| d.get("message"))
+                .and_then(Value::as_str)
+            {
+                extract_kb_evidence_refs(msg, &mut referenced_kb);
+            }
+        }
+
+        // 2. 收集子 Agent 轨迹中持久化的证据及子对话/汇报里的引用
+        if let Some(runs_obj) = subagent_runs.as_object() {
+            for run in runs_obj.values() {
+                if let Some(arr) = run.get("evidences").and_then(Value::as_array) {
+                    for ev in arr {
+                        if let Some(r) = ev.get("ref").and_then(Value::as_str) {
+                            if !r.is_empty() {
+                                map.entry(r.to_string()).or_insert_with(|| ev.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(blocks) = run.get("blocks").and_then(Value::as_array) {
+                    for blk in blocks {
+                        if let Some(txt) = blk.get("text").and_then(Value::as_str) {
+                            extract_kb_evidence_refs(txt, &mut referenced_kb);
+                        }
+                    }
+                }
+                if let Some(fb) = run.get("fallback_text").and_then(Value::as_str) {
+                    extract_kb_evidence_refs(fb, &mut referenced_kb);
+                }
+            }
+        }
+
+        // 3. 对仍缺席的 `kb:<doc_id>:<chunk_index>` 引用（如历史子 Agent 会话或压缩后旧消息）按权限校验并补全
+        let missing: Vec<(String, i32)> = referenced_kb
+            .into_iter()
+            .filter(|(doc_id, cidx)| {
+                let key = format!("kb:{doc_id}:{cidx}");
+                !map.contains_key(&key)
+            })
+            .collect();
+        if !missing.is_empty() {
+            let hydrated = self.knowledge.resolve_evidence_refs(ident, &missing).await;
+            for (k, v) in hydrated {
+                map.entry(k).or_insert(v);
+            }
+        }
+
+        Value::Object(map)
     }
 
     /// 构造免鉴权公开分享只读视图：
@@ -597,5 +685,24 @@ impl WorkspaceOrchestrator {
             }
         }
         Ok(md)
+    }
+}
+
+/// 从 Markdown 正文中提取 `#evidence:kb:<doc_id>:<chunk_index>` 知识库证据引用（保序去重）。
+pub(super) fn extract_kb_evidence_refs(text: &str, out: &mut Vec<(String, i32)>) {
+    if !text.contains("#evidence:kb:") {
+        return;
+    }
+    static RE_KB_EVIDENCE: OnceLock<Regex> = OnceLock::new();
+    let re = RE_KB_EVIDENCE.get_or_init(|| {
+        Regex::new(r"#evidence:kb:([0-9a-fA-F-]+):(\d+)").expect("valid kb evidence regex")
+    });
+    for caps in re.captures_iter(text) {
+        let doc_id = caps[1].to_string();
+        if let Ok(cidx) = caps[2].parse::<i32>() {
+            if cidx > 0 && !out.iter().any(|(d, i)| *i == cidx && d == &doc_id) {
+                out.push((doc_id, cidx));
+            }
+        }
     }
 }

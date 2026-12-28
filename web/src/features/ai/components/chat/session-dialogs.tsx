@@ -9,6 +9,7 @@ import { copyTextToClipboard } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import { ImageLightboxDialog } from '@/shared/image-lightbox'
 import { DocumentViewerDialog, type DocumentViewerTarget } from '@/features/knowledge/viewer-dialog'
+import type { KbEvidenceItem } from '@/features/knowledge/types'
 import { aiApi } from '../../api'
 import type { McpServerRecord, SkillRecord, SubagentRunRecord, UserWorkspacePrefs } from '../../types'
 import { McpDialog, SkillsDialog } from '../skills-mcp-modals'
@@ -38,6 +39,8 @@ export function SessionDialogs({
   activeDockSubagent,
   activeDockMachineCode,
   clockOffsetMs = 0,
+  evidences,
+  onEvidenceClick,
   onCloseDockSubagent,
   onCloseDockMachine,
   onOpenMachine,
@@ -67,6 +70,11 @@ export function SessionDialogs({
   activeDockSubagent?: SubagentRunRecord | null
   activeDockMachineCode?: string | null
   clockOffsetMs?: number
+  evidences?: Record<string, KbEvidenceItem>
+  onEvidenceClick?: (
+    ev: KbEvidenceItem,
+    ctx?: { claimText?: string; messageHint?: string },
+  ) => void
   onCloseDockSubagent?: () => void
   onCloseDockMachine?: () => void
   onOpenMachine?: (machineCode: string) => void
@@ -309,6 +317,8 @@ export function SessionDialogs({
         <SubagentViewerDialog
           run={activeDockSubagent ?? null}
           clockOffsetMs={clockOffsetMs}
+          evidences={evidences}
+          onEvidenceClick={onEvidenceClick}
           onClose={() => onCloseDockSubagent?.()}
           onLinkClick={onLinkClick}
           onOpenMachine={onOpenMachine}

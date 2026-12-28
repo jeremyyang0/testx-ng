@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
-import type { KbScopeChip } from '@/features/knowledge/types'
+import type { KbEvidenceItem, KbScopeChip } from '@/features/knowledge/types'
 import { aiApi } from '../api'
 import { useWorkspaceShell } from '../dock-context'
 import { getSessionDraft, setSessionDraft } from '../draft-cache'
@@ -285,6 +285,26 @@ export function ChatSurface({
     [navigate],
   )
 
+  const handleOpenEvidence = useCallback(
+    (ev: KbEvidenceItem, ctx?: { claimText?: string; messageHint?: string }) => {
+      split.openKnowledgePreview({
+        docId: ev.doc_id,
+        chunkIndex: ev.chunk_index,
+        pageNo: ev.page_no,
+        charStart: ev.char_start,
+        charEnd: ev.char_end,
+        quote: ev.snippet,
+        headingPath: ev.heading_path,
+        claimText: ctx?.claimText,
+        messageHint: ctx?.messageHint,
+        evidenceRef: ev.ref,
+        initialTab: 'preview',
+        title: ev.file_name,
+      })
+    },
+    [split],
+  )
+
   const openRenameDialog = () => {
     setRenameValue(sessionMeta?.title || '')
     setRenameOpen(true)
@@ -444,6 +464,8 @@ export function ChatSurface({
               subagentRunsById={subagentRunsById}
               kbViewerTarget={split.kbViewerTarget}
               clockOffsetMs={stream.clockOffsetMs}
+              evidences={stream.evidencesMap}
+              onEvidenceClick={handleOpenEvidence}
               onSelectSubagentTab={split.selectSubagentTab}
               onCloseSubagentTab={split.closeSubagent}
               onSelectMachineTab={split.selectMachineTab}
@@ -482,6 +504,8 @@ export function ChatSurface({
         activeDockSubagent={activeDockSubagent}
         activeDockMachineCode={activeDockMachineCode}
         clockOffsetMs={stream.clockOffsetMs}
+        evidences={stream.evidencesMap}
+        onEvidenceClick={handleOpenEvidence}
         onCloseDockSubagent={() => split.activeSubagentId && split.closeSubagent(split.activeSubagentId)}
         onCloseDockMachine={() => split.activeMachineCode && split.closeMachine(split.activeMachineCode)}
         onOpenMachine={split.openMachine}

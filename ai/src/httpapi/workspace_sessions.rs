@@ -389,7 +389,7 @@ pub(super) async fn ws_get_session(
     let sess = load_owned_session(&state, &id, &ident).await?;
     let detail = state
         .orchestrator
-        .get_session_detail(&sess, ident.delegated_auth.as_deref())
+        .get_session_detail(&sess, &ident)
         .await
         .map_err(|m| err_resp(StatusCode::INTERNAL_SERVER_ERROR, m))?;
     Ok(Json(detail))

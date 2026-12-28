@@ -17,6 +17,7 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
 import { describeWorkspaceTool, toolTitle } from '@/shared/tool-summary'
+import type { KbEvidenceItem } from '@/features/knowledge/types'
 import { DocumentSidePane, type DocumentViewerTarget } from '@/features/knowledge/viewer-dialog'
 import { MachineConsoleView } from '@/features/machines/machine-console-page'
 import type { SubagentRunRecord, SubagentTraceBlock } from '../../types'
@@ -257,11 +258,15 @@ function TaskPromptCard({ task, context }: { task: string; context?: string }) {
 export function SubagentConversationView({
   run,
   clockOffsetMs = 0,
+  evidences,
+  onEvidenceClick,
   onLinkClick,
   onOpenMachine,
 }: {
   run: SubagentRunRecord
   clockOffsetMs?: number
+  evidences?: Record<string, KbEvidenceItem>
+  onEvidenceClick?: (ev: KbEvidenceItem, ctx?: { claimText?: string; messageHint?: string }) => void
   onLinkClick?: (href: string) => void
   onOpenMachine?: (machineCode: string) => void
 }) {
@@ -393,13 +398,24 @@ export function SubagentConversationView({
                   {sec.title && (
                     <div className="mb-1.5 text-[14.5px] font-semibold text-foreground">{sec.title}</div>
                   )}
-                  <MarkdownMessage content={sec.text} onLinkClick={onLinkClick} />
+                  <MarkdownMessage
+                    content={sec.text}
+                    evidences={evidences}
+                    onEvidenceClick={onEvidenceClick}
+                    onLinkClick={onLinkClick}
+                  />
                 </div>
               )
             }
             return (
               <div key={sec.id} className="text-[14px] font-normal leading-[1.7] text-foreground [overflow-wrap:anywhere]">
-                <MarkdownMessage content={sec.text} streaming={sec.streaming} onLinkClick={onLinkClick} />
+                <MarkdownMessage
+                  content={sec.text}
+                  streaming={sec.streaming}
+                  evidences={evidences}
+                  onEvidenceClick={onEvidenceClick}
+                  onLinkClick={onLinkClick}
+                />
               </div>
             )
           })}
@@ -436,7 +452,12 @@ export function SubagentConversationView({
               )}
               {run.fallback_text ? (
                 <div className="text-[14px] font-normal leading-[1.7] text-foreground [overflow-wrap:anywhere]">
-                  <MarkdownMessage content={run.fallback_text} onLinkClick={onLinkClick} />
+                  <MarkdownMessage
+                    content={run.fallback_text}
+                    evidences={evidences}
+                    onEvidenceClick={onEvidenceClick}
+                    onLinkClick={onLinkClick}
+                  />
                 </div>
               ) : !run.error ? (
                 <div className="text-[13px] text-muted-foreground">该历史子 Agent 未保存详细对话记录。</div>
@@ -468,6 +489,8 @@ export function WorkspaceRightSplitPane({
   subagentRunsById,
   kbViewerTarget,
   clockOffsetMs = 0,
+  evidences,
+  onEvidenceClick,
   onSelectSubagentTab,
   onCloseSubagentTab,
   onSelectMachineTab,
@@ -484,6 +507,8 @@ export function WorkspaceRightSplitPane({
   subagentRunsById: Record<string, SubagentRunRecord>
   kbViewerTarget: DocumentViewerTarget | null
   clockOffsetMs?: number
+  evidences?: Record<string, KbEvidenceItem>
+  onEvidenceClick?: (ev: KbEvidenceItem, ctx?: { claimText?: string; messageHint?: string }) => void
   onSelectSubagentTab: (id: string) => void
   onCloseSubagentTab: (id: string) => void
   onSelectMachineTab?: (code: string) => void
@@ -675,6 +700,8 @@ export function WorkspaceRightSplitPane({
             <SubagentConversationView
               run={activeRun}
               clockOffsetMs={clockOffsetMs}
+              evidences={evidences}
+              onEvidenceClick={onEvidenceClick}
               onLinkClick={onLinkClick}
               onOpenMachine={onOpenMachine}
             />
@@ -693,12 +720,16 @@ export function WorkspaceRightSplitPane({
 export function SubagentViewerDialog({
   run,
   clockOffsetMs = 0,
+  evidences,
+  onEvidenceClick,
   onClose,
   onLinkClick,
   onOpenMachine,
 }: {
   run: SubagentRunRecord | null
   clockOffsetMs?: number
+  evidences?: Record<string, KbEvidenceItem>
+  onEvidenceClick?: (ev: KbEvidenceItem, ctx?: { claimText?: string; messageHint?: string }) => void
   onClose: () => void
   onLinkClick?: (href: string) => void
   onOpenMachine?: (machineCode: string) => void
@@ -717,6 +748,8 @@ export function SubagentViewerDialog({
           <SubagentConversationView
             run={run}
             clockOffsetMs={clockOffsetMs}
+            evidences={evidences}
+            onEvidenceClick={onEvidenceClick}
             onLinkClick={onLinkClick}
             onOpenMachine={onOpenMachine}
           />

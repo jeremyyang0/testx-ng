@@ -24,6 +24,7 @@ use crate::workspace::budget;
 
 const MAX_STORED_SUBAGENT_RUNS: usize = 64;
 const MAX_TRACE_BLOCKS: usize = 120;
+const MAX_STORED_SUBAGENT_EVIDENCES: usize = 128;
 const MAX_TOOL_PREVIEW_CHARS: usize = 4000;
 const MAX_TOOL_ARGS_CHARS: usize = 2000;
 const MAX_THINKING_BLOCK_CHARS: usize = 16_000;
@@ -128,6 +129,9 @@ pub struct SubagentRunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub blocks: Vec<SubagentTraceBlock>,
+    /// 子 Agent 执行知识库检索/精读工具产生的证据清单（去重裁剪，随轨迹持久化供主对话与子对话点击跳原文）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidences: Vec<Value>,
 }
 
 pub struct SubagentRunStore {
@@ -184,6 +188,7 @@ impl SubagentRunStore {
             last_sub_seq: 0,
             error: None,
             blocks: Vec::new(),
+            evidences: Vec::new(),
         };
         let mut map = self.runs.lock().unwrap_or_else(|e| e.into_inner());
         let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
@@ -323,6 +328,11 @@ impl SubagentRunStore {
                 result,
                 is_error,
             } => {
+                if !*is_error {
+                    if let Some(arr) = result.details.get("evidences").and_then(Value::as_array) {
+                        merge_subagent_evidences(&mut rec.evidences, arr);
+                    }
+                }
                 let preview = extract_tool_preview(result, MAX_TOOL_PREVIEW_CHARS);
                 let status = if *is_error { "failed" } else { "done" };
                 let (started_at, duration_ms) =
@@ -691,6 +701,32 @@ fn find_tool_step_mut<'a>(
     None
 }
 
+fn merge_subagent_evidences(dest: &mut Vec<Value>, incoming: &[Value]) {
+    for item in incoming {
+        let Some(ref_id) = item
+            .get("ref")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let mut compact = item.clone();
+        if let Some(obj) = compact.as_object_mut() {
+            // 去除体积较大的父块上下文，保留定位与高亮所需的全部字段
+            obj.remove("parent_content");
+        }
+        if let Some(pos) = dest
+            .iter()
+            .position(|existing| existing.get("ref").and_then(Value::as_str) == Some(ref_id))
+        {
+            dest[pos] = compact;
+        } else if dest.len() < MAX_STORED_SUBAGENT_EVIDENCES {
+            dest.push(compact);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,5 +851,33 @@ mod tests {
         let snap = store.snapshot_map();
         assert_eq!(snap["call-1"]["role"], "日志分析专家");
         assert_eq!(snap["call-1"]["blocks"].as_array().unwrap().len(), 2);
+
+        // 知识库检索工具结束时应将 details.evidences 持久化沉淀到子 Agent 轨迹中（并裁剪 parent_content）
+        let mut kb_res = AgentToolResult::text("命中 1 条");
+        kb_res.details = json!({
+            "evidences": [{
+                "ref": "kb:doc-1:1495",
+                "doc_id": "doc-1",
+                "chunk_index": 1495,
+                "char_start": 660769,
+                "char_end": 662358,
+                "file_name": "output.md",
+                "snippet": "CIS tab",
+                "parent_content": "very long parent content"
+            }]
+        });
+        let _ = store.apply_agent_event(
+            "call-1",
+            &AgentEvent::ToolExecutionEnd {
+                tool_call_id: "child-kb-1".into(),
+                tool_name: "knowledge_search".into(),
+                result: kb_res,
+                is_error: false,
+            },
+        );
+        let updated = store.get_run("call-1").unwrap();
+        assert_eq!(updated.evidences.len(), 1);
+        assert_eq!(updated.evidences[0]["ref"], "kb:doc-1:1495");
+        assert!(updated.evidences[0].get("parent_content").is_none());
     }
 }

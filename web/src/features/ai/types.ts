@@ -1,3 +1,5 @@
+import type { KbEvidenceItem } from '@/features/knowledge/types'
+
 export interface AiStatus {
   enabled: boolean
   reachable: boolean
@@ -516,6 +518,7 @@ export interface SubagentRunRecord {
   steps_log?: string[]
   fallback_text?: string
   blocks: SubagentTraceBlock[]
+  evidences?: KbEvidenceItem[]
 }
 
 export interface SessionStateEventPayload {
@@ -539,6 +542,7 @@ export interface SessionDetailResponse {
   server_time_ms?: number
   tool_timings?: Record<string, ToolTimingRecord>
   subagent_runs?: Record<string, SubagentRunRecord>
+  evidences?: Record<string, KbEvidenceItem>
   pending_steers?: Array<{ entry_id: string; text: string }>
   pending_ui?: AskUserRequestPayload[]
   active_leaf_id: string | null

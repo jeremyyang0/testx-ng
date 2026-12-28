@@ -291,3 +291,19 @@ fn session_hub_tracks_run_base_leaf_and_counts_pre_run_messages() {
     hub.end_run();
     assert!(hub.run_base_leaf_id().is_none());
 }
+
+#[test]
+fn extract_kb_evidence_refs_parses_unique_doc_and_chunk_pairs() {
+    let mut refs = Vec::new();
+    super::session_ops::extract_kb_evidence_refs(
+        "结论见 [output.md](#evidence:kb:30c19765-695b-4858-a44f-5d31ed51bd69:1495) 与 [output.md](#evidence:kb:30c19765-695b-4858-a44f-5d31ed51bd69:1508)，重复引用 [output.md](#evidence:kb:30c19765-695b-4858-a44f-5d31ed51bd69:1495) 和无效 [x](#evidence:kb:bad:0) 应去重忽略。",
+        &mut refs,
+    );
+    assert_eq!(
+        refs,
+        vec![
+            ("30c19765-695b-4858-a44f-5d31ed51bd69".to_string(), 1495),
+            ("30c19765-695b-4858-a44f-5d31ed51bd69".to_string(), 1508),
+        ]
+    );
+}

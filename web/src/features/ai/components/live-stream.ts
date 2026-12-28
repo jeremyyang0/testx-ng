@@ -471,7 +471,23 @@ export function mergeSubagentRun(
     steps_log: incoming.steps_log ?? prev?.steps_log,
     fallback_text: incoming.fallback_text ?? prev?.fallback_text,
     blocks,
+    evidences: mergeSubagentEvidences(prev?.evidences, incoming.evidences),
   }
+}
+
+function mergeSubagentEvidences(
+  prev?: SubagentRunRecord['evidences'],
+  incoming?: SubagentRunRecord['evidences'],
+): SubagentRunRecord['evidences'] {
+  if (!prev?.length && !incoming?.length) return undefined
+  const map = new Map<string, NonNullable<SubagentRunRecord['evidences']>[number]>()
+  for (const item of prev || []) {
+    if (item?.ref) map.set(item.ref, item)
+  }
+  for (const item of incoming || []) {
+    if (item?.ref) map.set(item.ref, item)
+  }
+  return map.size > 0 ? Array.from(map.values()) : undefined
 }
 
 function closeSubagentOpenThinking(blocks: SubagentTraceBlock[]): SubagentTraceBlock[] {

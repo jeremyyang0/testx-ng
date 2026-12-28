@@ -667,6 +667,12 @@ export function useSessionStream({
 
   const evidencesMap = useMemo(() => {
     const map: Record<string, KbEvidenceItem> = {}
+    if (detailQuery.data?.evidences && typeof detailQuery.data.evidences === 'object') {
+      for (const [ref, ev] of Object.entries(detailQuery.data.evidences)) {
+        if (ev?.ref) map[ev.ref] = ev
+        else if (ref && ev) map[ref] = { ...ev, ref }
+      }
+    }
     for (const m of detailQuery.data?.messages || []) {
       if (m.role === 'tool' && m.details && Array.isArray(m.details.evidences)) {
         for (const ev of m.details.evidences as KbEvidenceItem[]) {
@@ -674,8 +680,15 @@ export function useSessionStream({
         }
       }
     }
+    for (const run of Object.values(subagentRuns)) {
+      if (Array.isArray(run.evidences)) {
+        for (const ev of run.evidences) {
+          if (ev?.ref) map[ev.ref] = ev
+        }
+      }
+    }
     return { ...map, ...liveEvidences }
-  }, [detailQuery.data?.messages, liveEvidences])
+  }, [detailQuery.data?.evidences, detailQuery.data?.messages, subagentRuns, liveEvidences])
 
   return {
     detailQuery,
