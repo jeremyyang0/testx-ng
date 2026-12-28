@@ -282,7 +282,7 @@ impl PostgresStore {
             .unwrap_or_default();
         let mut hci_idle_since: Option<DateTime<Utc>> =
             row.try_get("hci_idle_since").map_err(map_pg_err)?;
-        let last_heartbeat_at: DateTime<Utc> =
+        let last_heartbeat_at: Option<DateTime<Utc>> =
             row.try_get("last_heartbeat_at").map_err(map_pg_err)?;
         let ai_diag_session_id: String = row
             .try_get::<Option<String>, _>("ai_diag_session_id")
@@ -290,7 +290,7 @@ impl PostgresStore {
             .unwrap_or_default();
 
         if let Some(cutoff) = patch.require_heartbeat_before {
-            if last_heartbeat_at > cutoff {
+            if last_heartbeat_at.is_some_and(|ts| ts > cutoff) {
                 tx.commit().await.map_err(map_pg_err)?;
                 return Ok(false);
             }

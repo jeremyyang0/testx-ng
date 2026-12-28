@@ -388,6 +388,52 @@ impl CloneService {
                     }
                 }
 
+                // 防失控循环克隆熔断：任务要求交互桌面可用，但同模板已克隆上线超过 60 秒的机器仍上报无可用桌面时立即停止继续克隆
+                let require_screen = task
+                    .params
+                    .get("require_screen")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if require_screen {
+                    let now_check = Utc::now();
+                    let mut headless: Option<&domain::Machine> = None;
+                    if let Some(prev_ops) =
+                        succeeded_ops_by_task_tpl.get(&(task.id.clone(), tpl.id.clone()))
+                    {
+                        for prev in prev_ops {
+                            if let Some(claimed_m) =
+                                machines_by_code.get(&prev.claimed_machine_code)
+                            {
+                                let warmed_up = claimed_m.hci_last_boot_at.is_none_or(|boot_at| {
+                                    now_check - boot_at >= ChronoDuration::seconds(60)
+                                });
+                                if claimed_m.hci_power_state == domain::HCI_POWER_RUNNING
+                                    && claimed_m.agent_status == "online"
+                                    && warmed_up
+                                    && !claimed_m.screen_available
+                                {
+                                    headless = Some(*claimed_m);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(hm) = headless {
+                        let reason_suffix = if hm.screen_reason.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("（原因：{}）", hm.screen_reason.trim())
+                        };
+                        blocked_reasons.push(format!(
+                            "模板「{}」已克隆上线机器「{}」未检测到可用交互桌面{}，但任务勾选了「要求交互桌面可用」，已暂停继续自动克隆，请检查模板机自动登录桌面配置",
+                            tpl.name,
+                            hm.display_name(),
+                            reason_suffix
+                        ));
+                        continue;
+                    }
+                }
+
                 // 若同一源模板机当前已有上一轮阶段 1 克隆批次正在执行（持有 source_vm_lock），
                 // 或本轮已由另一模板占用该源模板机，则等待其释放锁后立即整批满额克隆，
                 // 避免在途中穿插规划零星小批次导致后续退化为 1~2 台逐批克隆（同模板多任务仍可合并进同一满额批次）

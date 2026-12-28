@@ -2654,11 +2654,10 @@ async fn test_auto_clone_maintains_full_concurrency_window_across_rounds() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
-    // 第 3 轮：剩余缺口 = 25 - 20 = 5 台（若未正确扣减全部 18 台在途 waiting_claim 则会超克隆）
-    // 注意：此处将那 2 台已认领机器分配给任务，以模拟它们正在执行任务（否则它们处于空闲会被调度占用）
+    // 第 3 轮：已有 2 台已认领在线空闲机 + 18 台在途 waiting_claim = 20 台供给，
+    // 剩余缺口严格等于 25 - 20 = 5 台（不得因在线空闲机尚未被 Dispatcher 分配而超克隆出第 26~27 台）
     let r3 = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
-    // 2 台已认领在线机目前空闲尚未被 Dispatcher 分配，shortfall=25，扣减 18 台在途 = 7（不超过并发 10）
-    assert_eq!(r3.planned_clones.len(), 7);
+    assert_eq!(r3.planned_clones.len(), 5);
 
     // 模拟有 1 台处于阶段 1 cloning 时（源模板机锁被占），巡检不得穿插规划零星小批次
     let r3_ids: Vec<String> = r3
@@ -3641,5 +3640,301 @@ async fn test_hci_restart_recovery_resumes_clones_deletes_and_cleans_orphans() {
     assert!(
         !vms.iter().any(|v| v.vm.vm_id == "vm-zombie-deleting"),
         "zombie deleting VM must be destroyed"
+    );
+}
+
+#[tokio::test]
+async fn test_over_clone_prevented_and_idle_shutdown_protected_under_queued_demand() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let fw_svc = testx::service::FrameworkService::new(Arc::clone(&repo));
+    fw_svc.ensure_default_frameworks().await.unwrap();
+
+    let hci_svc = Arc::new(HCIService::new(
+        Arc::clone(&repo),
+        "over-clone-and-reboot-guard-secret",
+        None,
+        Duration::from_secs(60),
+    ));
+
+    let base_url = "mock://hci-over-clone-reboot-guard-01";
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-src-guard".into(),
+            name: "win10-tpl-guard".into(),
+            power_state: domain::HCI_POWER_STOPPED.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            mac_addresses: vec!["52:54:00:ee:00:01".into()],
+            ..Default::default()
+        },
+    );
+
+    let mut opts = BTreeMap::new();
+    opts.insert("mock_total_vcpu".into(), json!(200));
+    opts.insert("mock_total_memory_mb".into(), json!(409600));
+
+    let cluster = hci_svc
+        .create_cluster(HCIClusterUpsertInput {
+            name: "防超克隆与防循环重启集群".into(),
+            provider_type: domain::HCI_PROVIDER_MOCK.into(),
+            base_url: base_url.into(),
+            provider_options: Some(opts),
+            enabled: Some(true),
+            auto_schedule_enabled: Some(true),
+            idle_shutdown_minutes: Some(10),
+            min_boot_hold_minutes: Some(5),
+            warm_standby_count: Some(0),
+            max_concurrent_booting: Some(10),
+            min_free_vcpu_reserve: Some(4),
+            min_free_memory_mb_reserve: Some(4096),
+            ..Default::default()
+        })
+        .await
+        .expect("create cluster");
+
+    let proj = repo
+        .create_project(domain::Project {
+            id: "proj-over-clone".into(),
+            name: "防超克隆项目".into(),
+            framework_name: "pytest".into(),
+            support_distributed: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let tpl = hci_svc
+        .create_template(
+            &cluster.id,
+            testx::service::HCIVmTemplateUpsertInput {
+                name: "Win10模板上限10".into(),
+                source_vm_id: "vm-src-guard".into(),
+                os_type: "win10".into(),
+                clone_type: "link".into(),
+                name_prefix: "win10-guard".into(),
+                project_ids: Some(vec![proj.id.clone()]),
+                default_vcpu: Some(4),
+                default_memory_mb: Some(8192),
+                enabled: Some(true),
+                auto_scale_enabled: Some(true),
+                max_cloned_vms: Some(10),
+                max_concurrent_cloning: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create template");
+
+    // 1. 最大克隆上限 10，任务并行度 5：首轮应克隆 5 台
+    let task = repo
+        .create_task(domain::Task {
+            id: "task-par-5".into(),
+            name: "并行5任务".into(),
+            project_id: proj.id.clone(),
+            framework_name: "pytest".into(),
+            status: "queued".into(),
+            parallelism: 5,
+            target_os_types: vec!["win10".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let r1 = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    assert_eq!(r1.planned_clones.len(), 5);
+    let r1_ids: Vec<String> = r1
+        .planned_clones
+        .iter()
+        .map(|c| c.operation_id.clone())
+        .collect();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut ready = 0usize;
+        for oid in &r1_ids {
+            let op = repo.get_hci_clone_operation(oid).await.unwrap();
+            assert_ne!(op.status, "failed", "clone failed: {}", op.error_message);
+            if op.status == "waiting_claim" {
+                ready += 1;
+            }
+        }
+        if ready == 5 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // 5 台全部上线并认领为在线空闲机（模拟 Dispatcher 尚未建立租约的窗口）
+    let mut claimed_codes = Vec::new();
+    for oid in &r1_ids {
+        let op = repo.get_hci_clone_operation(oid).await.unwrap();
+        let mac = op.new_mac_addresses[0].clone();
+        let code = format!("m-guard-{}", &oid[..8]);
+        repo.upsert_machine(domain::Machine {
+            machine_code: code.clone(),
+            hostname: op.target_vm_name.clone(),
+            os_type: "win10".into(),
+            agent_status: "online".into(),
+            execution_status: "idle".into(),
+            screen_available: true,
+            mac_address: mac.clone(),
+            mac_addresses: vec![mac],
+            last_heartbeat_at: Utc::now(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(hci_svc
+            .clone_service()
+            .claim_cloned_machine(&code)
+            .await
+            .unwrap());
+        claimed_codes.push(code);
+    }
+
+    // 第 2 轮巡检：已有 5 台在线空闲机满足并行度 5，绝不可再补克隆第 6~10 台！
+    let r2 = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    assert!(
+        r2.planned_clones.is_empty(),
+        "must NOT over-clone beyond parallelism=5 when 5 clones are already online idle; got {:?}",
+        r2.planned_clones
+    );
+
+    // 2. 模拟这 5 台空闲超过 30 分钟，但并行度 5 任务仍处于 queued：
+    //    auto_idle 必须保护这 5 台，防止出现“空闲关机 -> 下轮按需开机”的反复重启循环
+    let long_ago = Utc::now() - ChronoDuration::minutes(30);
+    for code in &claimed_codes {
+        let mut m = repo.get_machine(code).await.unwrap();
+        m.hci_idle_since = Some(long_ago);
+        m.hci_last_boot_at = Some(long_ago);
+        repo.upsert_machine(m).await.unwrap();
+    }
+    let r3 = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    assert!(
+        r3.planned_idle_shutdowns.is_empty(),
+        "must NOT auto_idle shut down machines needed by active queued task; got {:?}",
+        r3.planned_idle_shutdowns
+    );
+    assert!(r3.planned_clones.is_empty());
+
+    // 3. 额外放入第 6 台多余的长期空闲同项目机：应仅关闭多余的那 1 台，且下一轮不会立刻重新拉起它
+    testx::hci::set_mock_vm(
+        base_url,
+        testx::hci::VMInfo {
+            vm_id: "vm-extra-idle-6".into(),
+            name: "win10-extra-6".into(),
+            power_state: domain::HCI_POWER_RUNNING.into(),
+            vcpu: 4,
+            memory_mb: 8192,
+            mac_addresses: vec!["52:54:00:ee:00:99".into()],
+            ..Default::default()
+        },
+    );
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-zzz-extra-6".into(),
+        name: "win10-extra-6".into(),
+        os_type: "win10".into(),
+        agent_status: "online".into(),
+        execution_status: "idle".into(),
+        screen_available: true,
+        mac_address: "52:54:00:ee:00:99".into(),
+        mac_addresses: vec!["52:54:00:ee:00:99".into()],
+        last_heartbeat_at: Utc::now(),
+        hci_cluster_id: cluster.id.clone(),
+        hci_vm_id: "vm-extra-idle-6".into(),
+        hci_vm_name: "win10-extra-6".into(),
+        hci_is_cloned: true,
+        hci_template_id: tpl.id.clone(),
+        hci_power_policy: domain::HCI_POLICY_ELASTIC.into(),
+        hci_power_state: domain::HCI_POWER_RUNNING.into(),
+        hci_vcpu: 4,
+        hci_memory_mb: 8192,
+        hci_idle_since: Some(long_ago),
+        hci_last_boot_at: Some(long_ago),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.add_machine_projects("m-zzz-extra-6", std::slice::from_ref(&proj.id))
+        .await
+        .unwrap();
+
+    let r4 = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    assert_eq!(
+        r4.planned_idle_shutdowns.len(),
+        1,
+        "only the 1 excess idle machine beyond parallelism=5 should be auto_idle shut down"
+    );
+    assert_eq!(r4.planned_idle_shutdowns[0].machine_code, "m-zzz-extra-6");
+
+    // 下一轮巡检：5 台在线机已满足并行度 5，不得把刚关机的第 6 台重新拉起！
+    let r5 = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    assert!(
+        r5.planned_boots.is_empty(),
+        "must NOT immediately reboot excess stopped machine when 5 online machines satisfy demand"
+    );
+    assert!(r5.planned_clones.is_empty());
+
+    // 4. require_screen 熔断验证：任务勾选 require_screen=true，且已克隆上线超过 60s 的机器 screen_available=false 时，
+    //    必须熔断停止继续自动克隆，避免打满 max_cloned_vms
+    repo.delete_task(&task.id).await.unwrap();
+    let mut screen_params = BTreeMap::new();
+    screen_params.insert("require_screen".into(), json!(true));
+    let screen_task = repo
+        .create_task(domain::Task {
+            id: "task-req-screen".into(),
+            name: "要求桌面任务".into(),
+            project_id: proj.id.clone(),
+            framework_name: "pytest".into(),
+            status: "queued".into(),
+            parallelism: 2,
+            target_os_types: vec!["win10".into()],
+            params: screen_params,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 把现有 5 台都标记为无桌面，并登记一条本任务已完成认领的克隆单指向首台无桌面机
+    for code in &claimed_codes {
+        let mut m = repo.get_machine(code).await.unwrap();
+        m.screen_available = false;
+        m.screen_reason = "Session 0 无交互桌面".into();
+        m.hci_last_boot_at = Some(long_ago);
+        repo.upsert_machine(m).await.unwrap();
+    }
+    // 同时把多余的第 6 台移除避免唤醒它干扰克隆熔断路径
+    repo.delete_machine("m-zzz-extra-6").await.unwrap();
+    repo.create_hci_clone_operation(domain::HCICloneOperation {
+        id: "op-screen-claimed-1".into(),
+        cluster_id: cluster.id.clone(),
+        template_id: tpl.id.clone(),
+        action: "clone".into(),
+        status: "succeeded".into(),
+        trigger_source: "auto_demand".into(),
+        trigger_task_id: screen_task.id.clone(),
+        source_vm_id: "vm-src-guard".into(),
+        target_vm_name: "win10-guard-001".into(),
+        new_vm_id: repo.get_machine(&claimed_codes[0]).await.unwrap().hci_vm_id,
+        claimed_machine_code: claimed_codes[0].clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let r_screen = hci_svc.reconcile_cluster(&cluster.id).await.unwrap();
+    assert!(
+        r_screen.planned_clones.is_empty(),
+        "must trip require_screen circuit breaker instead of over-cloning headless VMs"
+    );
+    assert!(
+        r_screen
+            .blocked_reasons
+            .iter()
+            .any(|msg| msg.contains("要求交互桌面可用")),
+        "expected require_screen blocked reason, got {:?}",
+        r_screen.blocked_reasons
     );
 }

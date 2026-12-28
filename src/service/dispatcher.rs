@@ -930,9 +930,6 @@ impl Dispatcher {
                 .list_allocations_by_task(&task.id)
                 .await
                 .unwrap_or_default();
-            let mut has_ever_allocated = all_task_allocs
-                .iter()
-                .any(|a| !(a.status == "cancelled" && a.joined_at.is_none()));
 
             // 记录当前任务已失败的 worker 机器（禁止同任务无限重派同一坏机），以及仍在活跃的租约/收集者
             let mut failed_worker_machines: HashSet<String> = HashSet::new();
@@ -961,12 +958,27 @@ impl Dispatcher {
             };
 
             let pref = task.preferred_machine_code.trim().to_string();
-            let pref_failed = !pref.is_empty()
-                && failed_worker_machines
-                    .iter()
-                    .any(|code| code.eq_ignore_ascii_case(&pref));
+            // 多机并行模式（desired > 1）指定主节点时按“优先调度”语义将主节点前置排序：
+            // 主节点可用时优先由其承担首机收集与执行；若主节点离线/关机/退避/忙碌，则平滑降级到其余就绪机器，杜绝克隆机全部空闲死锁。
+            // 单机模式（desired == 1）保持严格等待指定机器的约束。
+            let ordered_machines: Vec<&domain::Machine> = if !pref.is_empty() && desired > 1 {
+                let mut preferred_first = Vec::with_capacity(machines.len());
+                for m in &machines {
+                    if m.machine_code.eq_ignore_ascii_case(&pref) {
+                        preferred_first.push(m);
+                    }
+                }
+                for m in &machines {
+                    if !m.machine_code.eq_ignore_ascii_case(&pref) {
+                        preferred_first.push(m);
+                    }
+                }
+                preferred_first
+            } else {
+                machines.iter().collect()
+            };
 
-            for m in &machines {
+            for m in ordered_machines {
                 if *active_count_by_task.get(&task.id).unwrap_or(&0) >= desired {
                     break;
                 }
@@ -976,10 +988,7 @@ impl Dispatcher {
                 if !is_machine_eligible(m, &proj, &task, &busy_machines) {
                     continue;
                 }
-                if !pref.is_empty()
-                    && (desired == 1 || (!has_ever_allocated && !pref_failed))
-                    && !m.machine_code.eq_ignore_ascii_case(&pref)
-                {
+                if !pref.is_empty() && desired == 1 && !m.machine_code.eq_ignore_ascii_case(&pref) {
                     continue;
                 }
 
@@ -1077,7 +1086,6 @@ impl Dispatcher {
                 busy_machines.insert(m.machine_code.clone());
                 active_task_machines.insert(m.machine_code.clone());
                 *active_count_by_task.entry(task.id.clone()).or_insert(0) += 1;
-                has_ever_allocated = true;
                 if assign_collector {
                     self.collector_allocs
                         .write()

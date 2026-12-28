@@ -3250,3 +3250,197 @@ async fn test_data_consistency_monotonic_task_partial_machine_project_and_backof
     let final_t = repo.get_task(&task.id).await.unwrap();
     assert_eq!(final_t.status, "cancelled");
 }
+
+#[tokio::test]
+async fn test_distributed_preferred_machine_prefers_when_ready_and_falls_back_when_unavailable() {
+    let repo: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let fw_svc = Arc::new(FrameworkService::new(Arc::clone(&repo)));
+    fw_svc.ensure_default_frameworks().await.unwrap();
+    let tokens = Arc::new(TokenService::new(Arc::clone(&repo)));
+    let bridge = Arc::new(BridgeService::new(Arc::clone(&repo), Arc::clone(&tokens)));
+    let dispatcher = Arc::new(Dispatcher::new(
+        Arc::clone(&repo),
+        Arc::clone(&tokens),
+        "http://127.0.0.1:18090/api/v1/open",
+        Duration::from_secs(60),
+    ));
+    bridge.set_dispatcher(Arc::clone(&dispatcher));
+
+    // 启动轻量模拟 PZAgent，记录收到的派发请求
+    type DispatchLog = Arc<Mutex<Vec<(String, String, bool)>>>;
+    let dispatched: DispatchLog = Arc::new(Mutex::new(Vec::new()));
+    let state_dispatched = Arc::clone(&dispatched);
+    let agent_router = Router::new()
+        .route(
+            "/api/v1/agent/executions",
+            post(
+                |State(log): State<DispatchLog>, Json(body): Json<Value>| async move {
+                    let task_id = body["task_id"].as_str().unwrap_or("").to_string();
+                    let exec_id = body["execution_id"].as_str().unwrap_or("").to_string();
+                    let has_collect = !body["collect_command"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty();
+                    log.lock().unwrap().push((task_id, exec_id, has_collect));
+                    (StatusCode::ACCEPTED, Json(json!({"ok": true})))
+                },
+            ),
+        )
+        .with_state(state_dispatched);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port() as i32;
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, agent_router).await;
+    });
+
+    let proj = bridge
+        .create_project(domain::Project {
+            name: "dist-pref-proj".to_string(),
+            framework_name: "pytest".to_string(),
+            support_distributed: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. 场景 A：分布式任务 parallelism=3 指定了一个已关机/离线的首选主节点（如源模板机），
+    //    其余 3 台在线空闲克隆机不得死锁，应立即全部派发
+    repo.upsert_machine(domain::Machine {
+        machine_code: "m-tpl-offline".to_string(),
+        hostname: "tpl-offline".to_string(),
+        os_type: "linux".to_string(),
+        agent_status: "offline".to_string(),
+        execution_status: "unknown".to_string(),
+        hci_cluster_id: "c-1".to_string(),
+        hci_vm_id: "vm-tpl".to_string(),
+        hci_power_state: domain::HCI_POWER_STOPPED.to_string(),
+        last_heartbeat_at: Utc::now() - ChronoDuration::minutes(10),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    repo.set_machine_projects("m-tpl-offline", std::slice::from_ref(&proj.id))
+        .await
+        .unwrap();
+
+    for code in ["m-clone-1", "m-clone-2", "m-clone-3"] {
+        bridge
+            .register_machine(domain::Machine {
+                machine_code: code.to_string(),
+                hostname: code.to_string(),
+                os_type: "linux".to_string(),
+                advertise_host: "127.0.0.1".to_string(),
+                api_port: port,
+                agent_instance_id: format!("inst-{code}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        repo.set_machine_projects(code, std::slice::from_ref(&proj.id))
+            .await
+            .unwrap();
+    }
+
+    let t_fallback = bridge
+        .create_task(CreateTaskInput {
+            name: "dist-pref-fallback".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 3,
+            preferred_machine_code: "m-tpl-offline".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    dispatcher.reconcile_once().await;
+
+    let allocs_a = repo.list_allocations_by_task(&t_fallback.id).await.unwrap();
+    assert_eq!(
+        allocs_a.len(),
+        3,
+        "distributed task must fall back to all 3 online clones when preferred master is offline"
+    );
+    let t_a_after = repo.get_task(&t_fallback.id).await.unwrap();
+    assert_eq!(t_a_after.status, "preparing");
+    bridge.cancel_task(&t_fallback.id, "cleanup").await.unwrap();
+
+    // 2. 场景 B：当首选主节点（按字母序排在最后）本身在线空闲时，分布式任务 parallelism=2 必须优先选它做首机收集者，
+    //    并在同一轮内一并派发第 2 台工作机
+    for code in ["m-clone-1", "m-clone-2", "m-clone-3"] {
+        bridge.update_machine_status(code, "idle").await.unwrap();
+    }
+    bridge
+        .register_machine(domain::Machine {
+            machine_code: "m-z-master".to_string(),
+            hostname: "m-z-master".to_string(),
+            os_type: "linux".to_string(),
+            advertise_host: "127.0.0.1".to_string(),
+            api_port: port,
+            agent_instance_id: "inst-z-master".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    repo.set_machine_projects("m-z-master", std::slice::from_ref(&proj.id))
+        .await
+        .unwrap();
+    dispatched.lock().unwrap().clear();
+
+    let t_prefer = bridge
+        .create_task(CreateTaskInput {
+            name: "dist-pref-ready".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 2,
+            preferred_machine_code: "m-z-master".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    dispatcher.reconcile_once().await;
+
+    let allocs_b = repo.list_allocations_by_task(&t_prefer.id).await.unwrap();
+    assert_eq!(allocs_b.len(), 2, "expected 2 allocations in same tick");
+    assert_eq!(
+        allocs_b[0].machine_code, "m-z-master",
+        "ready preferred master must be allocated FIRST even when alphabetically last"
+    );
+    let z_alloc_id = allocs_b[0].id.clone();
+    assert!(
+        dispatched
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(tid, eid, has_collect)| tid == &t_prefer.id
+                && eid == &z_alloc_id
+                && *has_collect),
+        "ready preferred master must receive the collector assignment"
+    );
+    bridge.cancel_task(&t_prefer.id, "cleanup").await.unwrap();
+
+    // 3. 场景 C：单机模式 parallelism=1 指定离线机器，依然保持严格等待，不得漂移到其他空闲机
+    for code in ["m-clone-1", "m-clone-2", "m-clone-3", "m-z-master"] {
+        bridge.update_machine_status(code, "idle").await.unwrap();
+    }
+    let t_single = bridge
+        .create_task(CreateTaskInput {
+            name: "single-strict-pref".to_string(),
+            project_id: proj.id.clone(),
+            parallelism: 1,
+            preferred_machine_code: "m-tpl-offline".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    dispatcher.reconcile_once().await;
+
+    let allocs_c = repo.list_allocations_by_task(&t_single.id).await.unwrap();
+    assert!(
+        allocs_c.is_empty(),
+        "standalone parallelism=1 task must strictly wait for its preferred machine"
+    );
+
+    server_handle.abort();
+}

@@ -918,12 +918,13 @@ impl Orchestrator {
         }
 
         let now = Utc::now();
+        let all_machines = machines;
         let mut cluster_machines = Vec::new();
         let mut running_managed_count = 0i32;
         let mut running_managed_vcpu = 0i32;
         let mut running_managed_mem_mb = 0i32;
 
-        for m in machines {
+        for m in &all_machines {
             if m.hci_cluster_id != cluster.id || m.hci_vm_id.is_empty() {
                 continue;
             }
@@ -940,7 +941,7 @@ impl Orchestrator {
                     booting_mem_mb += m.hci_memory_mb.max(1024);
                 }
             }
-            cluster_machines.push(m);
+            cluster_machines.push(m.clone());
         }
 
         let mut phys_free_vcpu = 100_000;
@@ -994,6 +995,20 @@ impl Orchestrator {
         }
 
         let demands = self.collect_task_demands(&active_count_by_task).await;
+        let demand_task_ids: Vec<String> = demands.iter().map(|d| d.task.id.clone()).collect();
+        let mut failed_workers_by_task: HashMap<String, HashSet<String>> = HashMap::new();
+        if !demand_task_ids.is_empty() {
+            if let Ok(allocs) = self.repo.list_allocations_by_tasks(&demand_task_ids).await {
+                for a in allocs {
+                    if a.role == "worker" && a.status == "failed" {
+                        failed_workers_by_task
+                            .entry(a.task_id)
+                            .or_default()
+                            .insert(a.machine_code);
+                    }
+                }
+            }
+        }
         let cluster_templates: HashMap<String, domain::HCIVmTemplate> = self
             .repo
             .list_hci_vm_templates(&cluster.id)
@@ -1012,11 +1027,72 @@ impl Orchestrator {
         let mut planned_boot_codes: HashSet<String> = HashSet::new();
         let mut planned_evict_codes: HashSet<String> = HashSet::new();
         let mut healed_online_codes: HashSet<String> = HashSet::new();
+        let mut reserved_supply_codes: HashSet<String> = HashSet::new();
         let mut unfulfilled_demands: Vec<(domain::Task, i32)> = Vec::new();
+        let mut unfulfilled_demand_indices: Vec<usize> = Vec::new();
         let mut healed_online_binding = false;
 
-        for d in &demands {
+        for (demand_idx, d) in demands.iter().enumerate() {
             let mut remaining = d.shortfall;
+            let failed_for_task = failed_workers_by_task.get(&d.task.id);
+
+            // 先扣减项目机器池内已在线空闲且满足任务约束的可用机（避免刚认领上线或等待派发窗口内反复补克隆/重复开机）
+            if remaining > 0 {
+                for m in &all_machines {
+                    if remaining <= 0 {
+                        break;
+                    }
+                    if busy_machines.contains(&m.machine_code)
+                        || reserved_supply_codes.contains(&m.machine_code)
+                        || active_op_by_machine.contains_key(&m.machine_code)
+                        || failed_for_task.is_some_and(|set| set.contains(&m.machine_code))
+                        || m.agent_status != "online"
+                        || m.execution_status != "idle"
+                    {
+                        continue;
+                    }
+                    if m.is_hci_managed()
+                        && (m.hci_power_state == domain::HCI_POWER_STOPPING
+                            || m.hci_power_state == domain::HCI_POWER_STOPPED)
+                    {
+                        continue;
+                    }
+                    if !matches_task_machine_scope(m, &d.project, &d.task)
+                        || !machine_satisfies_task_screen(m, &d.task, now)
+                    {
+                        continue;
+                    }
+                    reserved_supply_codes.insert(m.machine_code.clone());
+                    remaining -= 1;
+                }
+            }
+
+            // 再扣减项目机器池内正在开机中的匹配机器，避免在等待 Agent 上线期间继续唤醒或克隆多余机器
+            if remaining > 0 {
+                for m in &all_machines {
+                    if remaining <= 0 {
+                        break;
+                    }
+                    if busy_machines.contains(&m.machine_code)
+                        || reserved_supply_codes.contains(&m.machine_code)
+                        || failed_for_task.is_some_and(|set| set.contains(&m.machine_code))
+                        || !m.is_hci_managed()
+                        || m.agent_status == "online"
+                        || matches!(m.execution_status.as_str(), "maintenance" | "deleting")
+                    {
+                        continue;
+                    }
+                    let is_booting = m.hci_power_state == domain::HCI_POWER_STARTING
+                        || active_op_by_machine.get(&m.machine_code).is_some_and(|op| {
+                            matches!(op.action.as_str(), "power_on" | "reboot" | "force_reboot")
+                        });
+                    if !is_booting || !matches_task_machine_scope(m, &d.project, &d.task) {
+                        continue;
+                    }
+                    reserved_supply_codes.insert(m.machine_code.clone());
+                    remaining -= 1;
+                }
+            }
 
             // 先检查是否已有“在线空闲但因历史解绑缺失项目关联”的同模板授权克隆机，直接自愈补绑即可秒级派发
             if !dry_run && remaining > 0 {
@@ -1025,12 +1101,15 @@ impl Orchestrator {
                         break;
                     }
                     if busy_machines.contains(&m.machine_code)
+                        || reserved_supply_codes.contains(&m.machine_code)
                         || healed_online_codes.contains(&m.machine_code)
                         || active_op_by_machine.contains_key(&m.machine_code)
+                        || failed_for_task.is_some_and(|set| set.contains(&m.machine_code))
                         || m.agent_status != "online"
                         || m.execution_status != "idle"
                         || m.hci_power_state != domain::HCI_POWER_RUNNING
                         || d.project.machine_codes.iter().any(|c| c == &m.machine_code)
+                        || !machine_satisfies_task_screen(m, &d.task, now)
                     {
                         continue;
                     }
@@ -1041,6 +1120,7 @@ impl Orchestrator {
                         {
                             Ok(true) => {
                                 healed_online_codes.insert(m.machine_code.clone());
+                                reserved_supply_codes.insert(m.machine_code.clone());
                                 healed_online_binding = true;
                                 remaining -= 1;
                                 warn!(
@@ -1078,8 +1158,10 @@ impl Orchestrator {
                         break;
                     }
                     if planned_boot_codes.contains(&m.machine_code)
+                        || reserved_supply_codes.contains(&m.machine_code)
                         || active_op_by_machine.contains_key(&m.machine_code)
                         || busy_machines.contains(&m.machine_code)
+                        || failed_for_task.is_some_and(|set| set.contains(&m.machine_code))
                         || m.hci_power_state != domain::HCI_POWER_STOPPED
                     {
                         continue;
@@ -1224,6 +1306,7 @@ impl Orchestrator {
                         reason: reason.clone(),
                     });
                     planned_boot_codes.insert(m.machine_code.clone());
+                    reserved_supply_codes.insert(m.machine_code.clone());
                     booting_count += 1;
                     phys_free_vcpu = (phys_free_vcpu - need_vcpu).max(0);
                     phys_free_mem_mb = (phys_free_mem_mb - need_mem).max(0);
@@ -1250,6 +1333,7 @@ impl Orchestrator {
             }
             if remaining > 0 {
                 unfulfilled_demands.push((d.task.clone(), remaining));
+                unfulfilled_demand_indices.push(demand_idx);
             }
         }
         if healed_online_binding {
@@ -1287,7 +1371,22 @@ impl Orchestrator {
         }
         let _ = (eff_free_vcpu, eff_free_mem_mb);
 
-        // 4. 空闲冷却自动关机回收
+        // 4. 空闲冷却自动关机回收（受活跃排队任务需求保护的机器不得关机，防止 auto_idle 与 auto_demand 交替反复重启）
+        let mut demand_protected_codes: HashSet<String> = reserved_supply_codes;
+        for idx in &unfulfilled_demand_indices {
+            let d = &demands[*idx];
+            let failed_for_task = failed_workers_by_task.get(&d.task.id);
+            for m in &cluster_machines {
+                if failed_for_task.is_some_and(|set| set.contains(&m.machine_code)) {
+                    continue;
+                }
+                if matches_task_machine_scope(m, &d.project, &d.task)
+                    || find_authorized_template(m, &d.task, &cluster_templates).is_some()
+                {
+                    demand_protected_codes.insert(m.machine_code.clone());
+                }
+            }
+        }
         if cluster.idle_shutdown_minutes > 0 {
             let idle_threshold = ChronoDuration::minutes(cluster.idle_shutdown_minutes as i64);
             let mut idle_candidates: Vec<&domain::Machine> = Vec::new();
@@ -1300,6 +1399,7 @@ impl Orchestrator {
                 }
                 if planned_evict_codes.contains(&m.machine_code)
                     || active_op_by_machine.contains_key(&m.machine_code)
+                    || demand_protected_codes.contains(&m.machine_code)
                     || is_auto_shutdown_protected(&cluster, m, &busy_machines, now)
                 {
                     continue;
@@ -1922,6 +2022,27 @@ fn find_authorized_template<'a>(
         }
     }
     Some(tpl)
+}
+
+fn task_requires_screen(task: &domain::Task) -> bool {
+    task.params
+        .get("require_screen")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn machine_satisfies_task_screen(
+    m: &domain::Machine,
+    task: &domain::Task,
+    now: DateTime<Utc>,
+) -> bool {
+    if !task_requires_screen(task) || m.screen_available {
+        return true;
+    }
+    // 刚开机的超融合虚拟机在桌面会话自动登录完成前给予 60 秒预热宽限，避免短暂无桌面即重复扩容
+    m.is_hci_managed()
+        && m.hci_last_boot_at
+            .is_some_and(|boot_at| now - boot_at < ChronoDuration::seconds(60))
 }
 
 fn matches_task_machine_scope(
