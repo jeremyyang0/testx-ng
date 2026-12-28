@@ -702,6 +702,7 @@ pub trait Store: Send + Sync + 'static {
         session_id: &str,
         user_id: &str,
         limit: i64,
+        approval_only: bool,
     ) -> StoreResult<Vec<domain::CommandActionAudit>>;
 
     /// 若底层为 PostgreSQL 存储，返回连接池供只读语义分析事务使用；内存实现返回 None。

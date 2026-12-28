@@ -146,6 +146,8 @@ function buildSubagentSections(run: SubagentRunRecord): {
         title: toolTitle(summary, state),
         text: blk.preview || '',
         args: formatToolArgs(blk.args),
+        toolName: blk.name,
+        rawArgs: blk.args,
         pending: state === 'running',
         startedAt: blk.started_at,
         durationMs: blk.duration_ms,

@@ -118,6 +118,15 @@ function extractAuditFromDetails(details: Record<string, unknown>): ActionAuditR
   return raw as ActionAuditRecord
 }
 
+function isDirectOrBypassAudit(audit: ActionAuditRecord | undefined, autoExec?: boolean): boolean {
+  if (autoExec) return true
+  const req = audit?.request_data
+  if (!req || typeof req !== 'object') return false
+  if (req.direct === true) return true
+  const ep = typeof req.entry_point === 'string' ? req.entry_point.trim().toLowerCase() : ''
+  return ep === 'submit' || ep === 'execute'
+}
+
 function extractDataViewFromDetails(
   idFallback: string,
   details: Record<string, unknown>,
@@ -606,12 +615,16 @@ export function buildRenderedBlocks(
           title: toolTitle(summary, state),
           text: m.text || '',
           args: formatToolArgs(matchedArgs),
+          toolName: m.tool_name,
+          rawArgs: matchedArgs,
+          details,
           startedAt: rec?.started_at,
           durationMs: rec?.duration_ms,
           tool: { ...summary, state },
         })
 
         // 将工具产出的审批卡片、数据图表、测试机截屏内联插入到该轮工具活动下方，不再堆叠在会话底部
+        // Bypass 模式与免审批直执行（submit/execute）只以普通工具调用展示，不渲染审批卡片
         if (!m.is_error && m.tool_name === 'capability_invoke') {
           const detailAudit = extractAuditFromDetails(details)
           if (detailAudit && !placedAuditIds.has(detailAudit.id)) {
@@ -623,14 +636,15 @@ export function buildRenderedBlocks(
                 details.auto_executed ??
                 (typeof m.text === 'string' && m.text.startsWith('Bypass 模式已')),
             )
-            const card: ActionCardPayload = {
-              audit: latestAudit,
-              spec: liveCard?.spec ?? (details.spec as ActionCardPayload['spec']),
-              previews: liveCard?.previews ?? (details.previews as ActionCardPayload['previews']),
-              errors: liveCard?.errors ?? (details.errors as ActionCardPayload['errors']),
-              auto_executed: autoExec || undefined,
+            if (!isDirectOrBypassAudit(latestAudit, autoExec)) {
+              const card: ActionCardPayload = {
+                audit: latestAudit,
+                spec: liveCard?.spec ?? (details.spec as ActionCardPayload['spec']),
+                previews: liveCard?.previews ?? (details.previews as ActionCardPayload['previews']),
+                errors: liveCard?.errors ?? (details.errors as ActionCardPayload['errors']),
+              }
+              pendingCards.push({ kind: 'action', id: `action-${detailAudit.id}`, card })
             }
-            pendingCards.push({ kind: 'action', id: `action-${detailAudit.id}`, card })
           }
 
           const shot = extractScreenshotFromDetails(details)
@@ -776,6 +790,8 @@ export function buildRenderedBlocks(
                 title: toolTitle(summary, 'done'),
                 text: '',
                 args: formatToolArgs(tc.arguments),
+                toolName: tc.name,
+                rawArgs: tc.arguments,
                 tool: { ...summary, state: 'done' },
               })
             }
@@ -935,6 +951,7 @@ export function buildRenderedBlocks(
             placedAuditIds.add(blk.auditId)
             const latestCard = liveActionsById.get(blk.auditId) ?? blk.card
             const latestAudit = auditsById.get(blk.auditId) ?? latestCard.audit
+            if (isDirectOrBypassAudit(latestAudit, latestCard.auto_executed)) break
             blocks.push({
               kind: 'action',
               id: blk.id,
@@ -1017,10 +1034,16 @@ export function buildRenderedBlocks(
       }
     }
   }
-  for (const audit of persisted.audits) {
+  const fallbackAudits = [...persisted.audits].sort((a, b) => {
+    const ta = a?.created_at ? Date.parse(a.created_at) : 0
+    const tb = b?.created_at ? Date.parse(b.created_at) : 0
+    return (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0)
+  })
+  for (const audit of fallbackAudits) {
     if (!audit?.id || placedAuditIds.has(audit.id)) continue
     placedAuditIds.add(audit.id)
     const liveCard = liveActionsById.get(audit.id)
+    if (isDirectOrBypassAudit(audit, liveCard?.auto_executed)) continue
     blocks.push({
       kind: 'action',
       id: `action-${audit.id}`,
@@ -1030,6 +1053,7 @@ export function buildRenderedBlocks(
   for (const card of live.actions) {
     if (!card?.audit?.id || placedAuditIds.has(card.audit.id)) continue
     placedAuditIds.add(card.audit.id)
+    if (isDirectOrBypassAudit(card.audit, card.auto_executed)) continue
     blocks.push({ kind: 'action', id: `action-${card.audit.id}`, card })
   }
 

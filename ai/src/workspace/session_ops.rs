@@ -66,13 +66,35 @@ impl WorkspaceOrchestrator {
             .unwrap_or(128_000);
         let context_usage = compute_context_usage(&branch, context_window);
 
-        let audits = self
-            .core_client
-            .list_session_audits(auth, &session.id)
-            .await
-            .ok()
-            .and_then(|v| v.get("items").cloned())
-            .unwrap_or_else(|| json!([]));
+        let audits: Value = {
+            let raw = self
+                .core_client
+                .list_session_audits(auth, &session.id)
+                .await
+                .ok()
+                .and_then(|v| v.get("items").cloned())
+                .unwrap_or_else(|| json!([]));
+            // 兜底过滤 Bypass 免审批直执行审计行（direct=true / entry_point=submit|execute），仅保留审批卡片记录
+            if let Value::Array(items) = raw {
+                let filtered: Vec<Value> = items
+                    .into_iter()
+                    .filter(|it| {
+                        let req = it.get("request_data").and_then(Value::as_object);
+                        let is_direct = req.is_some_and(|obj| {
+                            obj.get("direct").and_then(Value::as_bool) == Some(true)
+                                || matches!(
+                                    obj.get("entry_point").and_then(Value::as_str),
+                                    Some("submit" | "execute")
+                                )
+                        });
+                        !is_direct
+                    })
+                    .collect();
+                Value::Array(filtered)
+            } else {
+                raw
+            }
+        };
 
         let attachments = self
             .store

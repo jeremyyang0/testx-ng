@@ -7,6 +7,7 @@ import { FileIcon } from '@/features/knowledge/file-icon'
 import type { KbEvidenceItem } from '@/features/knowledge/types'
 import { cn } from '@/lib/utils'
 import { ToolGlyph, ToolLine, type ToolView } from '@/shared/tool-line'
+import { ToolResultPanel } from './tool-result'
 
 export type ActivityItem = {
   id: string
@@ -14,6 +15,9 @@ export type ActivityItem = {
   title?: string
   text: string
   args?: string
+  toolName?: string
+  rawArgs?: unknown
+  details?: Record<string, unknown>
   pending?: boolean
   startedAt?: number
   durationMs?: number
@@ -323,12 +327,12 @@ export function ActivityBlock({
   const [expanded, setExpanded] = useState(false)
   const isTool = item.role === 'tool'
   const rawOutput = item.text || ''
-  const preview = isTool ? rawOutput.slice(0, 6000).split('\n').slice(0, 200).join('\n') : rawOutput
   const argsText = isTool && item.args ? item.args.trim() : ''
   const title = item.title || (isTool ? '工具执行结果' : '思考过程')
   const hasOutput = Boolean(rawOutput.trim())
-  const hasArgs = Boolean(argsText)
-  const hasDetail = hasOutput || hasArgs || (isTool && Boolean(item.pending))
+  const hasArgs = Boolean(argsText || (item.rawArgs && typeof item.rawArgs === 'object' && Object.keys(item.rawArgs as Record<string, unknown>).length > 0))
+  const hasDetails = Boolean(item.details && Object.keys(item.details).length > 0)
+  const hasDetail = hasOutput || hasArgs || hasDetails || (isTool && Boolean(item.pending))
   return (
     <SmoothCollapsible open={expanded} onOpenChange={setExpanded}>
       <CollapsibleTrigger
@@ -355,33 +359,20 @@ export function ActivityBlock({
         )}
       </CollapsibleTrigger>
       {hasDetail && (
-        <SmoothContent className="pt-2 text-xs leading-relaxed text-muted-foreground">
+        <SmoothContent className="pt-1 pb-1.5 text-xs leading-relaxed text-muted-foreground">
           {isTool ? (
-            <div className="flex flex-col gap-2">
-              {hasArgs && (
-                <div>
-                  <div className="mb-1 text-[11px] font-medium text-muted-foreground/80">调用参数</div>
-                  <pre className="max-h-36 overflow-y-auto rounded-md bg-muted/45 px-3 py-2 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere]">
-                    {argsText}
-                  </pre>
-                </div>
-              )}
-              {hasOutput ? (
-                <div>
-                  {hasArgs && (
-                    <div className="mb-1 text-[11px] font-medium text-muted-foreground/80">输出结果</div>
-                  )}
-                  <pre className="max-h-64 overflow-y-auto rounded-md bg-muted/60 px-3 py-2 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">
-                    {preview}
-                  </pre>
-                  {preview.length < rawOutput.length && <p className="mt-1.5 text-[11px]">已截取部分返回数据</p>}
-                </div>
-              ) : item.pending ? (
-                <div className="text-xs text-muted-foreground/80">正在执行，等待工具返回结果…</div>
-              ) : null}
-            </div>
+            <ToolResultPanel
+              toolName={item.toolName}
+              rawArgs={item.rawArgs}
+              argsText={argsText}
+              rawOutput={rawOutput}
+              details={item.details}
+              pending={Boolean(item.pending)}
+              isError={item.tool?.state === 'failed'}
+              onOpenMachine={onOpenMachine}
+            />
           ) : (
-            <div className="text-[13px] leading-[1.65] whitespace-pre-wrap [overflow-wrap:anywhere] [text-wrap:pretty]">
+            <div className="pt-1 text-[13px] leading-[1.65] whitespace-pre-wrap [overflow-wrap:anywhere] [text-wrap:pretty]">
               {item.text}
             </div>
           )}

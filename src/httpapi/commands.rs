@@ -385,6 +385,9 @@ pub struct ListActionAuditsQuery {
     pub status: String,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// 仅返回待审批/审批草稿类卡片记录，排除 Bypass 等免审批直执行（submit/execute）审计行
+    #[serde(default)]
+    pub approval_only: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -445,6 +448,7 @@ async fn list_action_audits(
             Some(&q.session_id),
             Some(&q.status),
             q.limit.unwrap_or(50),
+            q.approval_only,
             &cctx,
         )
         .await

@@ -156,6 +156,21 @@ struct PlannedExecEntry {
     href: Option<String>,
 }
 
+/// 判断审计记录是否来自 `/commands/{id}/submit` 或 `/commands/{id}/execute` 的免审批直执行路径（如 Bypass 模式）。
+/// 该类记录用于后端审计追溯，不应作为对话中的待审批/已审批卡片渲染。
+pub fn is_direct_execution_audit(audit: &domain::CommandActionAudit) -> bool {
+    let Some(obj) = audit.request_data.as_object() else {
+        return false;
+    };
+    if obj.get("direct").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    matches!(
+        obj.get("entry_point").and_then(Value::as_str),
+        Some("submit" | "execute")
+    )
+}
+
 pub struct ActionAuditService {
     repo: Arc<dyn Store>,
     bus: Arc<Bus>,
@@ -387,6 +402,7 @@ impl ActionAuditService {
         session_id: Option<&str>,
         status: Option<&str>,
         limit: usize,
+        approval_only: bool,
         cctx: &CommandContext,
     ) -> Result<Vec<domain::CommandActionAudit>, CommandError> {
         let user_filter = cctx
@@ -404,9 +420,17 @@ impl ActionAuditService {
         let st = status.map(str::trim).filter(|s| !s.is_empty());
         let mut items = self
             .repo
-            .list_command_action_audits(sess, user_filter, limit.clamp(1, 200) as i64)
+            .list_command_action_audits(
+                sess,
+                user_filter,
+                limit.clamp(1, 200) as i64,
+                approval_only,
+            )
             .await
             .map_err(|e| CommandError::new(500, format!("查询审批记录失败: {e}")))?;
+        if approval_only {
+            items.retain(|a| !is_direct_execution_audit(a));
+        }
         if let Some(status_filter) = st {
             items.retain(|a| a.status.eq_ignore_ascii_case(status_filter));
         }
@@ -611,6 +635,7 @@ impl ActionAuditService {
             "values": values,
             "source": cctx.source,
             "entry_point": entry_point,
+            "direct": true,
         });
 
         match self.bus.submit_form(&meta.id, values, cctx).await {

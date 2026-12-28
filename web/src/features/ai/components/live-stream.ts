@@ -200,6 +200,9 @@ export function startLiveTool(
       const merged: ActivityItem = {
         ...existing,
         args: existing.args ?? item.args,
+        toolName: existing.toolName ?? item.toolName,
+        rawArgs: existing.rawArgs ?? item.rawArgs,
+        details: existing.details ?? item.details,
         startedAt:
           typeof existing.startedAt === 'number' && typeof item.startedAt === 'number'
             ? Math.min(existing.startedAt, item.startedAt)

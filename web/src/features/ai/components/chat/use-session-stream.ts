@@ -378,6 +378,8 @@ export function useSessionStream({
                   title: toolTitle(summary, 'running'),
                   text: '',
                   args: formatToolArgs(rawArgs),
+                  toolName,
+                  rawArgs,
                   pending: true,
                   startedAt,
                   tool: { ...summary, state: 'running' },

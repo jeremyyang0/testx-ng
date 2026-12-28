@@ -3018,8 +3018,9 @@ impl Store for PostgresStore {
         session_id: &str,
         user_id: &str,
         limit: i64,
+        approval_only: bool,
     ) -> StoreResult<Vec<domain::CommandActionAudit>> {
-        self.pg_list_command_action_audits(session_id, user_id, limit)
+        self.pg_list_command_action_audits(session_id, user_id, limit, approval_only)
             .await
     }
 

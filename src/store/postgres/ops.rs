@@ -793,6 +793,7 @@ impl PostgresStore {
         session_id: &str,
         user_id: &str,
         limit: i64,
+        approval_only: bool,
     ) -> StoreResult<Vec<domain::CommandActionAudit>> {
         let lim = limit.clamp(1, 200);
         let rows = sqlx::query(
@@ -803,6 +804,13 @@ impl PostgresStore {
             FROM command_action_audits
             WHERE ($1 = '' OR session_id = $1)
               AND ($2 = '' OR user_id = $2)
+              AND (
+                  NOT $4
+                  OR (
+                      COALESCE(request_data->>'entry_point', '') NOT IN ('submit', 'execute')
+                      AND COALESCE(request_data->>'direct', 'false') <> 'true'
+                  )
+              )
             ORDER BY created_at DESC
             LIMIT $3
             "#,
@@ -810,6 +818,7 @@ impl PostgresStore {
         .bind(session_id)
         .bind(user_id)
         .bind(lim)
+        .bind(approval_only)
         .fetch_all(&self.pool)
         .await
         .map_err(map_pg_err)?;

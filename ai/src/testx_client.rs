@@ -432,9 +432,11 @@ impl TestXCoreClient {
         let url = format!("{}/api/v1/commands/actions", self.base_url);
         let resp = self
             .apply_headers(
-                self.http
-                    .get(&url)
-                    .query(&[("session_id", session_id.to_string())]),
+                self.http.get(&url).query(&[
+                    ("session_id", session_id.to_string()),
+                    ("approval_only", "true".to_string()),
+                    ("limit", "200".to_string()),
+                ]),
                 auth,
             )
             .send()

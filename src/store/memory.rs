@@ -3382,6 +3382,7 @@ impl Store for MemoryStore {
         session_id: &str,
         user_id: &str,
         limit: i64,
+        approval_only: bool,
     ) -> StoreResult<Vec<domain::CommandActionAudit>> {
         let st = self.state.read().unwrap();
         let lim = limit.clamp(1, 200) as usize;
@@ -3389,8 +3390,16 @@ impl Store for MemoryStore {
             .command_action_audits
             .values()
             .filter(|a| {
+                let is_direct = a.request_data.as_object().is_some_and(|obj| {
+                    obj.get("direct").and_then(serde_json::Value::as_bool) == Some(true)
+                        || matches!(
+                            obj.get("entry_point").and_then(serde_json::Value::as_str),
+                            Some("submit" | "execute")
+                        )
+                });
                 (session_id.is_empty() || a.session_id == session_id)
                     && (user_id.is_empty() || a.user_id == user_id)
+                    && (!approval_only || !is_direct)
             })
             .cloned()
             .collect();

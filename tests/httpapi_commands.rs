@@ -1146,7 +1146,7 @@ async fn test_execute_write_command_enforces_form_validation_and_audits() {
     assert_eq!(ok_json["data"]["hci_name_locked"], json!(true));
     assert_eq!(ok_json["data"]["project_ids"], json!([proj_id]));
 
-    // 3. 查询审计表验证两条直执行写记录（failed + confirmed）均已落库
+    // 3. 查询审计表验证两条直执行写记录（failed + confirmed）均已落库（带 direct=true 标记）
     let audits: Value = ts
         .req(
             Method::GET,
@@ -1160,15 +1160,90 @@ async fn test_execute_write_command_enforces_form_validation_and_audits() {
         .unwrap();
     let items = audits["items"].as_array().unwrap();
     assert!(
-        items
-            .iter()
-            .any(|a| a["command_id"] == "machine.update" && a["status"] == "failed"),
-        "expected failed audit record for rejected /execute write, got: {items:?}"
+        items.iter().any(|a| a["command_id"] == "machine.update"
+            && a["status"] == "failed"
+            && a["request_data"]["direct"] == json!(true)),
+        "expected failed direct audit record for rejected /execute write, got: {items:?}"
     );
     assert!(
-        items
-            .iter()
-            .any(|a| a["command_id"] == "machine.update" && a["status"] == "confirmed"),
-        "expected confirmed audit record for succeeded /execute write, got: {items:?}"
+        items.iter().any(|a| a["command_id"] == "machine.update"
+            && a["status"] == "confirmed"
+            && a["request_data"]["direct"] == json!(true)),
+        "expected confirmed direct audit record for succeeded /execute write, got: {items:?}"
     );
+
+    // 4. Bypass 经 /submit 携带 X-AI-Session-Id 执行写命令时仍落库审计，但 approval_only=true 会过滤直执行记录、仅保留审批草稿
+    let submit_bypass = ts
+        .client
+        .post(format!(
+            "{}/api/v1/commands/machine.update/submit",
+            ts.base_url
+        ))
+        .bearer_auth(&admin_token)
+        .header("X-AI-Session-Id", "sess-bypass-filter")
+        .json(&json!({
+            "values": {
+                "machine_code": "m-audit-01",
+                "description": "bypass-direct-edit"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit_bypass.status().as_u16(), 200);
+
+    let draft_review = ts
+        .req(
+            Method::POST,
+            "/api/v1/commands/actions/draft",
+            Some(&admin_token),
+            Some(&json!({
+                "session_id": "sess-bypass-filter",
+                "command_id": "machine.update",
+                "values": {
+                    "machine_code": "m-audit-01",
+                    "description": "review-draft-edit"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(draft_review.status().as_u16(), 200);
+    let draft_json: Value = draft_review.json().await.unwrap();
+    let draft_id = draft_json["audit"]["id"].as_str().unwrap().to_string();
+
+    let all_sess_audits: Value = ts
+        .req(
+            Method::GET,
+            "/api/v1/commands/actions?session_id=sess-bypass-filter&limit=20",
+            Some(&admin_token),
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        all_sess_audits["items"].as_array().unwrap().len(),
+        2,
+        "full audit query must retain both Bypass direct submit and Request Review draft"
+    );
+
+    let approval_only_audits: Value = ts
+        .req(
+            Method::GET,
+            "/api/v1/commands/actions?session_id=sess-bypass-filter&approval_only=true&limit=20",
+            Some(&admin_token),
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let approval_items = approval_only_audits["items"].as_array().unwrap();
+    assert_eq!(
+        approval_items.len(),
+        1,
+        "approval_only=true must exclude Bypass direct-execution audit rows, got: {approval_items:?}"
+    );
+    assert_eq!(approval_items[0]["id"], json!(draft_id));
 }
