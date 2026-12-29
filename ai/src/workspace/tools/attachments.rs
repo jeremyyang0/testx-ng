@@ -607,13 +607,13 @@ impl CreateDownloadableFileTool {
             ctx,
             schema: Tool {
                 name: "create_downloadable_file".into(),
-                description: "在服务器生成一份 UTF-8 纯文本文件（如修复补丁 `.patch`/`.diff`、分析汇总 `.csv`、排查报告 `.md`、脚本 `.py`/`.sh`/`.ps1`、配置 `.json`/`.yaml`/`.txt` 等），并在对话界面直接渲染带预览与一键下载按钮的文件卡片供用户下载。仅支持纯文本，单文件最大 5 MiB；`.csv` 默认自动添加 UTF-8 BOM 防止 Windows Excel 乱码。".into(),
+                description: "在服务器生成一份 UTF-8 纯文本文件（如交互式报告 `.html`、修复补丁 `.patch`/`.diff`、分析汇总 `.csv`、排查报告 `.md`、脚本 `.py`/`.sh`/`.ps1`、配置 `.json`/`.yaml`/`.txt` 等），并在对话界面展示紧凑文件标签供用户在右侧预览面板直接查看（`.html` 支持渲染页面与源码切换）或一键下载。仅支持纯文本，单文件最大 5 MiB；`.csv` 默认自动添加 UTF-8 BOM 防止 Windows Excel 乱码。".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "filename": { "type": "string", "description": "文件名（含后缀），例如 fix_login_timeout.patch、failed_cases_summary.csv、triage_report.md" },
+                        "filename": { "type": "string", "description": "文件名（含后缀），例如 report.html、fix_login_timeout.patch、failed_cases_summary.csv、triage_report.md" },
                         "content": { "type": "string", "description": "完整 UTF-8 纯文本内容" },
-                        "description": { "type": "string", "description": "可选：一句话说明文件用途，展示在对话卡片上" },
+                        "description": { "type": "string", "description": "可选：一句话说明文件用途，展示在悬停提示与右侧预览页头" },
                         "utf8_bom": { "type": "boolean", "description": "可选：是否写入 UTF-8 BOM（.csv 留空时默认 true 以兼容 Excel 中文打开，其余格式默认 false）" }
                     },
                     "required": ["filename", "content"]
@@ -745,7 +745,7 @@ impl AgentTool for CreateDownloadableFileTool {
         (self.ctx.emit_event)("file_generated", card.clone());
 
         let summary_text = format!(
-            "已在服务器生成可下载纯文本文件 `{}`（{} 字节，{} 行，attachment_id={}），并在对话界面展示了下载卡片。",
+            "已在服务器生成文件 `{}`（{} 字节，{} 行，attachment_id={}），可在对话中点击文件标签在右侧面板预览或下载。",
             rec.filename, rec.size_bytes, line_count, rec.id
         );
         let details = json!({

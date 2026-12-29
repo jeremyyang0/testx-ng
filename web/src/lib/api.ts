@@ -496,6 +496,33 @@ export const api = {
       { method: 'POST', body: fd },
     )
   },
+  readMachineFile: (
+    code: string,
+    params: {
+      path: string
+      offset_line?: number
+      limit_lines?: number
+      tail_lines?: number
+      max_bytes?: number
+    },
+  ) => {
+    const qs = new URLSearchParams({ path: params.path })
+    if (params.offset_line !== undefined) qs.set('offset_line', String(params.offset_line))
+    if (params.limit_lines !== undefined) qs.set('limit_lines', String(params.limit_lines))
+    if (params.tail_lines !== undefined) qs.set('tail_lines', String(params.tail_lines))
+    if (params.max_bytes !== undefined) qs.set('max_bytes', String(params.max_bytes))
+    return request<{
+      path: string
+      size: number
+      encoding: string
+      is_binary: boolean
+      total_lines: number
+      start_line: number
+      end_line: number
+      truncated: boolean
+      content: string
+    }>(`/api/v1/machines/${encodeURIComponent(code)}/files/read?${qs.toString()}`)
+  },
   machineFileDownloadUrl: (code: string, path: string) => {
     const tok = getAuthToken()
     const qs = new URLSearchParams({ path })

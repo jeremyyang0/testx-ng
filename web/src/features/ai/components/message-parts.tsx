@@ -1,12 +1,17 @@
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ChevronRight, FileText, Puzzle } from 'lucide-react'
-import ReactMarkdown, { type Components } from 'react-markdown'
+import { ChevronRight, Puzzle } from 'lucide-react'
+import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { FileIcon } from '@/features/knowledge/file-icon'
 import type { KbEvidenceItem } from '@/features/knowledge/types'
 import { cn } from '@/lib/utils'
 import { ToolGlyph, ToolLine, type ToolView } from '@/shared/tool-line'
+import {
+  makeRemoteFileTarget,
+  parseMachineFileHref,
+  type FileViewerTarget,
+} from '../file-viewer-utils'
 import { ToolResultPanel } from './tool-result'
 
 export type ActivityItem = {
@@ -137,6 +142,14 @@ function useRevealChunks(content: string, enabled: boolean) {
 type LinkHandler = (href: string) => void
 type EvidenceContext = { claimText?: string; messageHint?: string }
 type EvidenceHandler = (ev: KbEvidenceItem, ctx?: EvidenceContext) => void
+type OpenFileHandler = (target: Omit<FileViewerTarget, 'navigationSeq'>) => void
+
+const messageUrlTransform: UrlTransform = (url, key, node) => {
+  if (key === 'href' && node.tagName === 'a' && /^machine:\/\//i.test(url)) {
+    return url
+  }
+  return defaultUrlTransform(url)
+}
 
 function readBlockTextWithoutEvidenceBadges(el: Element | null | undefined): string {
   if (!el) return ''
@@ -149,6 +162,8 @@ function markdownComponents(
   linkRef: { current?: LinkHandler },
   evidencesRef: { current?: Record<string, KbEvidenceItem> },
   evidenceClickRef: { current?: EvidenceHandler },
+  openFileRef: { current?: OpenFileHandler },
+  defaultWorkDirRef: { current?: string | null },
 ): Components {
   return {
     p: ({ children, id }) => <p id={id} className="mb-3 last:mb-0">{children}</p>,
@@ -193,6 +208,54 @@ function markdownComponents(
             <span className="max-w-44 truncate">{children}</span>
           </button>
         )
+      }
+      if (href && /^machine:\/\//i.test(href)) {
+        const parsed = parseMachineFileHref(href, defaultWorkDirRef.current)
+        if (parsed) {
+          const lineSuffix =
+            parsed.lineStart !== undefined
+              ? parsed.lineEnd && parsed.lineEnd > parsed.lineStart
+                ? `:L${parsed.lineStart}-L${parsed.lineEnd}`
+                : `:L${parsed.lineStart}`
+              : ''
+          const openFile = openFileRef.current
+          if (!openFile) {
+            return (
+              <span
+                id={id}
+                title={`[${parsed.machineCode}] ${parsed.path}${lineSuffix}（公开分享页面不支持预览远端测试机文件）`}
+                data-machine-file-readonly="true"
+                className="mx-0.5 inline-flex max-w-full items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-1.5 py-0.5 align-baseline font-mono text-[12px] text-muted-foreground"
+              >
+                <FileIcon fileName={parsed.filename} className="size-3.5 shrink-0 opacity-75" />
+                <span className="max-w-56 truncate">{children}</span>
+              </span>
+            )
+          }
+          return (
+            <button
+              type="button"
+              id={id}
+              title={`[${parsed.machineCode}] ${parsed.path}${lineSuffix} · 点击在右侧预览`}
+              data-machine-file-link={`${parsed.machineCode}:${parsed.path}`}
+              onClick={() =>
+                openFileRef.current?.(
+                  makeRemoteFileTarget({
+                    machineCode: parsed.machineCode,
+                    path: parsed.path,
+                    filename: parsed.filename,
+                    lineStart: parsed.lineStart,
+                    lineEnd: parsed.lineEnd,
+                  }),
+                )
+              }
+              className="mx-0.5 inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border/75 bg-muted/45 px-1.5 py-0.5 align-baseline font-mono text-[12px] font-medium text-foreground/90 transition-colors hover:border-primary/40 hover:bg-muted/85 hover:text-foreground"
+            >
+              <FileIcon fileName={parsed.filename} className="size-3.5 shrink-0" />
+              <span className="max-w-56 truncate">{children}</span>
+            </button>
+          )
+        }
       }
       return (
         <a
@@ -239,12 +302,16 @@ export const MarkdownMessage = memo(function MarkdownMessage({
   onLinkClick,
   evidences,
   onEvidenceClick,
+  onOpenFile,
+  defaultWorkDir,
   streaming = false,
 }: {
   content: string
   onLinkClick?: LinkHandler
   evidences?: Record<string, KbEvidenceItem>
   onEvidenceClick?: EvidenceHandler
+  onOpenFile?: OpenFileHandler
+  defaultWorkDir?: string | null
   streaming?: boolean
 }) {
   const chunks = useRevealChunks(content, streaming)
@@ -255,15 +322,26 @@ export const MarkdownMessage = memo(function MarkdownMessage({
   const linkRef = useRef(onLinkClick)
   const evidencesRef = useRef(evidences)
   const evidenceClickRef = useRef(onEvidenceClick)
+  const openFileRef = useRef(onOpenFile)
+  const defaultWorkDirRef = useRef(defaultWorkDir)
   useEffect(() => {
     linkRef.current = onLinkClick
     evidencesRef.current = evidences
     evidenceClickRef.current = onEvidenceClick
+    openFileRef.current = onOpenFile
+    defaultWorkDirRef.current = defaultWorkDir
   })
-  const [components] = useState(() => markdownComponents(linkRef, evidencesRef, evidenceClickRef))
+  const [components] = useState(() =>
+    markdownComponents(linkRef, evidencesRef, evidenceClickRef, openFileRef, defaultWorkDirRef),
+  )
   return (
     <div className="ws-prose">
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={rehypePlugins} components={components}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={rehypePlugins}
+        urlTransform={messageUrlTransform}
+        components={components}
+      >
         {content}
       </ReactMarkdown>
     </div>
@@ -319,10 +397,12 @@ export function ActivityBlock({
   item,
   clockOffsetMs = 0,
   onOpenMachine,
+  onOpenFile,
 }: {
   item: ActivityItem
   clockOffsetMs?: number
   onOpenMachine?: (machineCode: string) => void
+  onOpenFile?: OpenFileHandler
 }) {
   const [expanded, setExpanded] = useState(false)
   const isTool = item.role === 'tool'
@@ -370,6 +450,7 @@ export function ActivityBlock({
               pending={Boolean(item.pending)}
               isError={item.tool?.state === 'failed'}
               onOpenMachine={onOpenMachine}
+              onOpenFile={onOpenFile}
             />
           ) : (
             <div className="pt-1 text-[13px] leading-[1.65] whitespace-pre-wrap [overflow-wrap:anywhere] [text-wrap:pretty]">
@@ -498,6 +579,7 @@ export function ActivityGroup({
   durationMs,
   clockOffsetMs = 0,
   onOpenMachine,
+  onOpenFile,
 }: {
   items: ActivityItem[]
   pending?: boolean
@@ -506,6 +588,7 @@ export function ActivityGroup({
   durationMs?: number
   clockOffsetMs?: number
   onOpenMachine?: (machineCode: string) => void
+  onOpenFile?: OpenFileHandler
 }) {
   const [expanded, setExpanded] = useState(false)
   const tools = items.filter((item) => item.role === 'tool').length
@@ -575,6 +658,7 @@ export function ActivityGroup({
                 item={item}
                 clockOffsetMs={clockOffsetMs}
                 onOpenMachine={onOpenMachine}
+                onOpenFile={onOpenFile}
               />
             ))
           )}

@@ -248,6 +248,15 @@ export interface UserMessageImage {
   filename?: string
 }
 
+export interface UserMessageAttachment {
+  attachment_id: string
+  filename: string
+  kind: 'text' | 'document' | string
+  size_bytes: number
+  content_url: string
+  download_url: string
+}
+
 export interface DisplayMessage {
   id: string
   role: 'user' | 'assistant' | 'tool' | 'platform_action' | 'subagent_message' | 'compaction' | string
@@ -255,6 +264,7 @@ export interface DisplayMessage {
   thinking?: string
   has_image?: boolean
   images?: UserMessageImage[]
+  attachments?: UserMessageAttachment[]
   context_tags?: UserContextTag[]
   tool_call_id?: string
   tool_name?: string

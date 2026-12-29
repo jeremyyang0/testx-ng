@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useEffect, useMemo, useRef, type Dispatch, type SetStateAction } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { Camera, LoaderCircle, Monitor } from 'lucide-react'
@@ -20,11 +20,12 @@ import { AiMarkIcon } from '@/shared/ai-icons'
 import type { KbEvidenceItem } from '@/features/knowledge/types'
 import type { DocumentViewerTarget } from '@/features/knowledge/viewer-dialog'
 import { authBlobUrl } from '../../api'
-import type { ActionCardPayload } from '../../types'
+import type { FileViewerTarget } from '../../file-viewer-utils'
+import type { ActionCardPayload, GeneratedFileCardPayload } from '../../types'
 import { ActionApprovalCard } from '../action-approval-card'
 import { UserMessageContextTags } from '../context-mention-picker'
 import { DataViewCard } from '../data-view-card'
-import { GeneratedFileCard } from '../generated-file-card'
+import { GeneratedFileCard, UserAttachmentPill } from '../generated-file-card'
 import { MessageActions } from '../message-actions'
 import {
   ActivityGroup,
@@ -48,6 +49,31 @@ function FollowOnSend({ signal }: { signal: number }) {
   return null
 }
 
+type DisplayRow =
+  | RenderedBlock
+  | { kind: 'generated_file_group'; id: string; files: GeneratedFileCardPayload[] }
+
+function groupBlocksForDisplay(blocks: RenderedBlock[]): DisplayRow[] {
+  const out: DisplayRow[] = []
+  for (const blk of blocks) {
+    if (blk.kind === 'generated_file') {
+      const prev = out[out.length - 1]
+      if (prev && prev.kind === 'generated_file_group') {
+        prev.files.push(blk.file)
+      } else {
+        out.push({
+          kind: 'generated_file_group',
+          id: blk.id,
+          files: [blk.file],
+        })
+      }
+    } else {
+      out.push(blk)
+    }
+  }
+  return out
+}
+
 export function ChatMessageList({
   isDock,
   sessionId,
@@ -55,6 +81,7 @@ export function ChatMessageList({
   running,
   clockOffsetMs = 0,
   activeSubagentId,
+  activeFileId,
   targetMachineCode,
   targetWorkDir,
   archived,
@@ -67,6 +94,7 @@ export function ChatMessageList({
   onOpenKnowledgePreview,
   onOpenSubagent,
   onOpenMachine,
+  onOpenFile,
   onSendPrompt,
   onRewind,
   onFork,
@@ -77,6 +105,7 @@ export function ChatMessageList({
   running: boolean
   clockOffsetMs?: number
   activeSubagentId?: string | null
+  activeFileId?: string | null
   targetMachineCode?: string | null
   targetWorkDir?: string | null
   archived: boolean
@@ -89,6 +118,7 @@ export function ChatMessageList({
   onOpenKnowledgePreview: (next: Omit<DocumentViewerTarget, 'navigationSeq'>) => void
   onOpenSubagent?: (toolCallId: string) => void
   onOpenMachine?: (machineCode: string) => void
+  onOpenFile?: (target: Omit<FileViewerTarget, 'navigationSeq'>) => void
   onSendPrompt: (text: string) => void
   onRewind: (entryId: string, originalText: string) => Promise<void>
   onFork: (entryId: string) => Promise<void>
@@ -133,12 +163,16 @@ export function ChatMessageList({
     [onOpenKnowledgePreview],
   )
 
+  const displayRows = useMemo(() => groupBlocksForDisplay(blocks), [blocks])
+
   const renderMarkdownBlock = (blockText: string, streaming?: boolean) => (
     <MarkdownMessage
       content={blockText}
       streaming={streaming}
       evidences={evidencesMap}
       onEvidenceClick={handleEvidenceClick}
+      onOpenFile={onOpenFile}
+      defaultWorkDir={targetWorkDir}
       onLinkClick={(href) => {
         if (href.startsWith('/')) navigate(href)
         else window.open(href, '_blank', 'noopener,noreferrer')
@@ -194,7 +228,7 @@ export function ChatMessageList({
                   </MessageScrollerItem>
                 )}
 
-                {blocks.map((block) => {
+                {displayRows.map((block) => {
                   if (block.kind === 'action') {
                     if (!sessionId) return null
                     return (
@@ -229,10 +263,32 @@ export function ChatMessageList({
                       </MessageScrollerItem>
                     )
                   }
+                  if (block.kind === 'generated_file_group') {
+                    return (
+                      <MessageScrollerItem key={block.id} messageId={block.id} className="-mt-2">
+                        <div className="flex flex-wrap items-center gap-1.5" data-testid="generated-file-group">
+                          {block.files.map((file) => (
+                            <GeneratedFileCard
+                              key={file.attachment_id}
+                              file={file}
+                              active={activeFileId === `attachment:${file.attachment_id}`}
+                              onOpenFile={onOpenFile}
+                            />
+                          ))}
+                        </div>
+                      </MessageScrollerItem>
+                    )
+                  }
                   if (block.kind === 'generated_file') {
                     return (
                       <MessageScrollerItem key={block.id} messageId={block.id} className="-mt-2">
-                        <GeneratedFileCard file={block.file} />
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <GeneratedFileCard
+                            file={block.file}
+                            active={activeFileId === `attachment:${block.file.attachment_id}`}
+                            onOpenFile={onOpenFile}
+                          />
+                        </div>
                       </MessageScrollerItem>
                     )
                   }
@@ -312,6 +368,8 @@ export function ChatMessageList({
                               evidences={evidencesMap}
                               onEvidenceClick={handleEvidenceClick}
                               onOpenSubagent={onOpenSubagent}
+                              onOpenFile={onOpenFile}
+                              defaultWorkDir={targetWorkDir}
                               onLinkClick={(href) => {
                                 if (href.startsWith('/')) navigate(href)
                                 else window.open(href, '_blank', 'noopener,noreferrer')
@@ -325,6 +383,7 @@ export function ChatMessageList({
                               durationMs={block.durationMs}
                               clockOffsetMs={clockOffsetMs}
                               onOpenMachine={onOpenMachine}
+                              onOpenFile={onOpenFile}
                             />
                           ) : (
                             <>
@@ -334,6 +393,21 @@ export function ChatMessageList({
                                   onNavigate={(route) => navigate(route)}
                                   onOpenMachine={onOpenMachine}
                                 />
+                              )}
+                              {block.kind === 'user' && block.attachments && block.attachments.length > 0 && (
+                                <div
+                                  className="mb-1.5 flex flex-wrap justify-end gap-1.5"
+                                  data-testid="user-message-attachments"
+                                >
+                                  {block.attachments.map((att) => (
+                                    <UserAttachmentPill
+                                      key={att.attachment_id}
+                                      attachment={att}
+                                      active={activeFileId === `attachment:${att.attachment_id}`}
+                                      onOpenFile={onOpenFile}
+                                    />
+                                  ))}
+                                </div>
                               )}
                               {block.kind === 'user' && block.images && block.images.length > 0 && (
                                 <div

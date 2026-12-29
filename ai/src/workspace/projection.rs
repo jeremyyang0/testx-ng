@@ -334,6 +334,72 @@ pub(super) fn extract_user_context_tags(raw: &str) -> Vec<Value> {
     tags
 }
 
+const USER_ATTACHMENTS_HEADER: &str = "[随消息附带的文本/文档附件]";
+
+fn parse_user_attachment_line(line: &str) -> Option<Value> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("- 附件 `")?;
+    let sep = rest.find("` (attachment_id=")?;
+    let filename = rest[..sep].trim();
+    if filename.is_empty() {
+        return None;
+    }
+    let meta_start = sep + "` (".len();
+    let meta_rest = &rest[meta_start..];
+    let meta_end = meta_rest.find(')')?;
+    let meta = &meta_rest[..meta_end];
+
+    let mut attachment_id = "";
+    let mut kind = "text";
+    let mut size_bytes: u64 = 0;
+
+    for part in meta.split(',').map(str::trim) {
+        if let Some(id) = part.strip_prefix("attachment_id=") {
+            attachment_id = id.trim();
+        } else if let Some(k) = part.strip_prefix("kind=") {
+            kind = k.trim();
+        } else if let Some(bytes_str) = part.strip_suffix('B') {
+            if let Ok(parsed) = bytes_str.trim().parse::<u64>() {
+                size_bytes = parsed;
+            }
+        }
+    }
+
+    if attachment_id.is_empty() {
+        return None;
+    }
+
+    let content_url = format!("/api/v1/ai/workspace/attachments/{attachment_id}/content");
+    let download_url = format!("{content_url}?download=1");
+    Some(json!({
+        "attachment_id": attachment_id,
+        "filename": filename,
+        "kind": kind,
+        "size_bytes": size_bytes,
+        "content_url": content_url,
+        "download_url": download_url,
+    }))
+}
+
+fn split_user_attachments_section(raw: &str) -> (&str, Vec<Value>) {
+    let Some(header_pos) = raw.rfind(USER_ATTACHMENTS_HEADER) else {
+        return (raw, Vec::new());
+    };
+    let after_header = &raw[header_pos + USER_ATTACHMENTS_HEADER.len()..];
+    let items: Vec<Value> = after_header
+        .lines()
+        .filter_map(parse_user_attachment_line)
+        .collect();
+    if items.is_empty() {
+        return (raw, Vec::new());
+    }
+    (raw[..header_pos].trim_end(), items)
+}
+
+pub(super) fn extract_user_attachments(raw: &str) -> Vec<Value> {
+    split_user_attachments_section(raw).1
+}
+
 fn is_rpi_image_hint_line(line: &str) -> bool {
     let t = line.trim();
     (t.starts_with("[Image converted from ") && t.ends_with(".]"))
@@ -341,7 +407,8 @@ fn is_rpi_image_hint_line(line: &str) -> bool {
 }
 
 pub(super) fn strip_page_context(raw: &str) -> String {
-    let s = raw.trim();
+    let (without_att, _) = split_user_attachments_section(raw);
+    let s = without_att.trim();
     for (open, close) in [
         ("<testx-page-context>", "</testx-page-context>"),
         ("<testx-knowledge-scope>", "</testx-knowledge-scope>"),
@@ -416,6 +483,7 @@ fn entry_to_display_message(entry: &Entry, session_id: &str) -> Option<Value> {
                     }
                 }
                 let context_tags = extract_user_context_tags(&raw_full);
+                let attachments = extract_user_attachments(&raw_full);
                 let mut obj = json!({
                     "id": m.base.id,
                     "role": "user",
@@ -425,6 +493,9 @@ fn entry_to_display_message(entry: &Entry, session_id: &str) -> Option<Value> {
                 });
                 if !images.is_empty() {
                     obj["images"] = Value::Array(images);
+                }
+                if !attachments.is_empty() {
+                    obj["attachments"] = Value::Array(attachments);
                 }
                 if !context_tags.is_empty() {
                     obj["context_tags"] = Value::Array(context_tags);

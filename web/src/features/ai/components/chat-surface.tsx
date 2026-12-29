@@ -321,6 +321,7 @@ export function ChatSurface({
   const activeDockSubagent =
     isDock && split.activeSubagentId ? subagentRunsById[split.activeSubagentId] ?? null : null
   const activeDockMachineCode = isDock ? split.activeMachineCode : null
+  const activeDockFile = isDock ? split.activeFileTarget : null
 
   const handleSubagentLinkClick = useCallback(
     (href: string) => {
@@ -396,6 +397,7 @@ export function ChatSurface({
           running={stream.running}
           clockOffsetMs={stream.clockOffsetMs}
           activeSubagentId={split.activeSubagentId}
+          activeFileId={split.activeFileId}
           targetMachineCode={actions.targetMachineCode}
           targetWorkDir={actions.targetWorkDir}
           archived={archived}
@@ -408,6 +410,7 @@ export function ChatSurface({
           onOpenKnowledgePreview={split.openKnowledgePreview}
           onOpenSubagent={split.openSubagent}
           onOpenMachine={split.openMachine}
+          onOpenFile={split.openFile}
           onSendPrompt={(text) => void mq.handleSend(text)}
           onRewind={actions.handleRewind}
           onFork={actions.handleFork}
@@ -516,16 +519,21 @@ export function ChatSurface({
               activePaneTab={split.activePaneTab}
               openSubagentIds={split.openSubagentIds}
               openMachineCodes={split.openMachineCodes}
+              openFiles={split.openFiles}
               subagentRunsById={subagentRunsById}
               kbViewerTarget={split.kbViewerTarget}
               clockOffsetMs={stream.clockOffsetMs}
               evidences={stream.evidencesMap}
+              defaultWorkDir={actions.targetWorkDir}
               onEvidenceClick={handleOpenEvidence}
               onSelectSubagentTab={split.selectSubagentTab}
               onCloseSubagentTab={split.closeSubagent}
               onSelectMachineTab={split.selectMachineTab}
               onCloseMachineTab={split.closeMachine}
               onOpenMachine={split.openMachine}
+              onSelectFileTab={split.selectFileTab}
+              onCloseFileTab={split.closeFile}
+              onOpenFile={split.openFile}
               onSelectKbTab={split.selectKbTab}
               onCloseKbTab={split.closeKbTab}
               onClosePane={split.closeRightPane}
@@ -563,12 +571,16 @@ export function ChatSurface({
         onCloseKbViewer={split.closeKbTab}
         activeDockSubagent={activeDockSubagent}
         activeDockMachineCode={activeDockMachineCode}
+        activeDockFile={activeDockFile}
+        defaultWorkDir={actions.targetWorkDir}
         clockOffsetMs={stream.clockOffsetMs}
         evidences={stream.evidencesMap}
         onEvidenceClick={handleOpenEvidence}
         onCloseDockSubagent={() => split.activeSubagentId && split.closeSubagent(split.activeSubagentId)}
         onCloseDockMachine={() => split.activeMachineCode && split.closeMachine(split.activeMachineCode)}
+        onCloseDockFile={() => split.activeFileId && split.closeFile(split.activeFileId)}
         onOpenMachine={split.openMachine}
+        onOpenFile={split.openFile}
         onLinkClick={handleSubagentLinkClick}
         onRefreshBootstrap={onRefreshBootstrap}
       />

@@ -7,10 +7,11 @@ import {
   type DragEvent as ReactDragEvent,
   type SetStateAction,
 } from 'react'
-import { ArrowUp, Compass, FileText, Square, X } from 'lucide-react'
+import { ArrowUp, Compass, Square, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
+import { FileIcon } from '@/features/knowledge/file-icon'
 import { cn } from '@/lib/utils'
 import type { KbScopeChip } from '@/features/knowledge/types'
 import type { DocumentViewerTarget } from '@/features/knowledge/viewer-dialog'
@@ -463,8 +464,8 @@ export function ChatComposer({
                     </button>
                   </div>
                 ) : (
-                  <Badge key={att.id} variant="secondary" className="gap-1 pr-1 text-xs font-normal">
-                    <FileText className="size-3" />
+                  <Badge key={att.id} variant="secondary" className="gap-1.5 pr-1 text-xs font-normal">
+                    <FileIcon fileName={att.filename} className="size-3.5 shrink-0" />
                     <span className="max-w-36 truncate">{att.filename}</span>
                     <button
                       type="button"

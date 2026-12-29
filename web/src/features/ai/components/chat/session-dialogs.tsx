@@ -11,6 +11,7 @@ import { ImageLightboxDialog } from '@/shared/image-lightbox'
 import { DocumentViewerDialog, type DocumentViewerTarget } from '@/features/knowledge/viewer-dialog'
 import type { KbEvidenceItem } from '@/features/knowledge/types'
 import { aiApi } from '../../api'
+import type { FileViewerTarget } from '../../file-viewer-utils'
 import type {
   McpServerRecord,
   SkillRecord,
@@ -18,6 +19,7 @@ import type {
   UserWorkspacePrefs,
   WorkspaceSkillsSnapshot,
 } from '../../types'
+import { FileViewerDialog } from '../file-viewer-pane'
 import { McpDialog, SkillsDialog } from '../skills-mcp-modals'
 import { MachineViewerDialog, SubagentViewerDialog } from './subagent-side-pane'
 
@@ -49,12 +51,16 @@ export function SessionDialogs({
   onCloseKbViewer,
   activeDockSubagent,
   activeDockMachineCode,
+  activeDockFile,
+  defaultWorkDir,
   clockOffsetMs = 0,
   evidences,
   onEvidenceClick,
   onCloseDockSubagent,
   onCloseDockMachine,
+  onCloseDockFile,
   onOpenMachine,
+  onOpenFile,
   onLinkClick,
   onRefreshBootstrap,
 }: {
@@ -85,6 +91,8 @@ export function SessionDialogs({
   onCloseKbViewer: () => void
   activeDockSubagent?: SubagentRunRecord | null
   activeDockMachineCode?: string | null
+  activeDockFile?: FileViewerTarget | null
+  defaultWorkDir?: string | null
   clockOffsetMs?: number
   evidences?: Record<string, KbEvidenceItem>
   onEvidenceClick?: (
@@ -93,7 +101,9 @@ export function SessionDialogs({
   ) => void
   onCloseDockSubagent?: () => void
   onCloseDockMachine?: () => void
+  onCloseDockFile?: () => void
   onOpenMachine?: (machineCode: string) => void
+  onOpenFile?: (target: Omit<FileViewerTarget, 'navigationSeq'>) => void
   onLinkClick?: (href: string) => void
   onRefreshBootstrap?: () => void
 }) {
@@ -344,12 +354,21 @@ export function SessionDialogs({
           onClose={() => onCloseDockSubagent?.()}
           onLinkClick={onLinkClick}
           onOpenMachine={onOpenMachine}
+          onOpenFile={onOpenFile}
+          defaultWorkDir={defaultWorkDir}
         />
       )}
       {isDock && (
         <MachineViewerDialog
           machineCode={activeDockMachineCode ?? null}
           onClose={() => onCloseDockMachine?.()}
+        />
+      )}
+      {isDock && (
+        <FileViewerDialog
+          target={activeDockFile ?? null}
+          onClose={() => onCloseDockFile?.()}
+          onOpenMachine={onOpenMachine}
         />
       )}
     </>

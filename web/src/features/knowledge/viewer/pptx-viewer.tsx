@@ -157,6 +157,20 @@ export default function PptxViewer({
   }
 
   if (fallbackMd || !slides) {
+    if (!docId) {
+      return (
+        <div className="flex flex-col items-center justify-center gap-3 rounded-lg border bg-muted/25 p-8 text-center text-sm text-muted-foreground">
+          <p>暂无法在线解析该演示文稿内容，请下载原件查看。</p>
+          <a
+            href={url}
+            download={fileName}
+            className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-xs hover:bg-muted"
+          >
+            <Download className="size-3.5" /> 下载 {fileName}
+          </a>
+        </div>
+      )
+    }
     return (
       <SlicedMarkdownViewer
         docId={docId}

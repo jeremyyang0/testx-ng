@@ -7,7 +7,8 @@ use serde_json::json;
 
 use super::hub::{HubEmitter, SessionHub};
 use super::projection::{
-    count_display_messages_up_to_leaf, extract_user_context_tags, strip_page_context,
+    count_display_messages_up_to_leaf, extract_user_attachments, extract_user_context_tags,
+    strip_page_context,
 };
 use super::prompt::{build_compaction_settings, build_system_prompt};
 
@@ -306,4 +307,45 @@ fn extract_kb_evidence_refs_parses_unique_doc_and_chunk_pairs() {
             ("30c19765-695b-4858-a44f-5d31ed51bd69".to_string(), 1508),
         ]
     );
+}
+
+#[test]
+fn extract_and_strip_user_text_attachments() {
+    let raw = "请帮我分析这两份报告\n\n[随消息附带的文本/文档附件]\n\
+- 附件 `report (final).html` (attachment_id=att-001, kind=text, 4096B)，大文件优先用 `grep_attachment` / `query_attachment_json` 定位，必要时用 `read_attachment` 分页阅读。预览：<html>\n<body>hi</body>\n\
+- 附件 `failures.csv` (attachment_id=att-002, kind=document, 1280B)，大文件优先用 `grep_attachment` / `query_attachment_json` 定位，必要时用 `read_attachment` 分页阅读。预览：case,status";
+
+    assert_eq!(strip_page_context(raw), "请帮我分析这两份报告");
+    let atts = extract_user_attachments(raw);
+    assert_eq!(atts.len(), 2);
+    assert_eq!(atts[0]["attachment_id"], "att-001");
+    assert_eq!(atts[0]["filename"], "report (final).html");
+    assert_eq!(atts[0]["kind"], "text");
+    assert_eq!(atts[0]["size_bytes"], 4096);
+    assert_eq!(
+        atts[0]["content_url"],
+        "/api/v1/ai/workspace/attachments/att-001/content"
+    );
+    assert_eq!(
+        atts[0]["download_url"],
+        "/api/v1/ai/workspace/attachments/att-001/content?download=1"
+    );
+    assert_eq!(atts[1]["attachment_id"], "att-002");
+    assert_eq!(atts[1]["filename"], "failures.csv");
+    assert_eq!(atts[1]["kind"], "document");
+    assert_eq!(atts[1]["size_bytes"], 1280);
+
+    // 不含真实附件条目的普通文本不应被误裁
+    let plain = "正文提及 [随消息附带的文本/文档附件] 字样但不含附件条目";
+    assert_eq!(strip_page_context(plain), plain);
+    assert!(extract_user_attachments(plain).is_empty());
+}
+
+#[test]
+fn build_system_prompt_includes_machine_file_link_and_html_report_guidance() {
+    let cfg = crate::domain::WorkspaceAgentConfig::default();
+    let prompt = build_system_prompt(&cfg, None, &[], &[], "bypass", Some("WIN-01"), None);
+    assert!(prompt.contains("machine://<machine_code>/<path>"));
+    assert!(prompt.contains("machine://WIN-01/"));
+    assert!(prompt.contains(".html"));
 }

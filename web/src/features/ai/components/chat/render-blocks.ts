@@ -14,6 +14,7 @@ import type {
   SubagentTraceBlock,
   ToolTimingRecord,
   UserContextTag,
+  UserMessageAttachment,
   UserMessageImage,
 } from '../../types'
 import { mergeSubagentRun, type LiveStreamBlock } from '../live-stream'
@@ -48,6 +49,7 @@ export type RenderedBlock =
       entryId?: string
       contextTags?: UserContextTag[]
       images?: UserMessageImage[]
+      attachments?: UserMessageAttachment[]
     }
   | { kind: 'activity'; id: string; items: ActivityItem[]; pending?: boolean; startedAt?: number; durationMs?: number }
   | { kind: 'subagent_group'; id: string; runs: SubagentRunRecord[] }
@@ -65,6 +67,7 @@ export interface OptimisticUserMessage {
   text: string
   contextTags?: UserContextTag[]
   images?: UserMessageImage[]
+  attachments?: UserMessageAttachment[]
 }
 
 export interface QueuedMessage {
@@ -551,6 +554,7 @@ export function buildRenderedBlocks(
         entryId: m.id,
         contextTags: m.context_tags,
         images: m.images,
+        attachments: m.attachments,
       })
     } else if (m.role === 'tool') {
       if (m.tool_call_id) {
@@ -843,6 +847,7 @@ export function buildRenderedBlocks(
         text: live.optimisticUser.text,
         contextTags: live.optimisticUser.contextTags,
         images: live.optimisticUser.images,
+        attachments: live.optimisticUser.attachments,
       })
     }
     if (live.blocks.length === 0) {

@@ -2,6 +2,7 @@ import { useContext, useRef, useState } from 'react'
 import { Bot, ChevronDown, ChevronRight, ExternalLink } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { KbEvidenceItem } from '@/features/knowledge/types'
+import type { FileViewerTarget } from '../../file-viewer-utils'
 import type { SubagentMessagePayload } from '../../types'
 import { MarkdownMessage, ScrollHoldContext } from '../message-parts'
 
@@ -35,12 +36,16 @@ export function SubagentMessageCard({
   evidences,
   onEvidenceClick,
   onOpenSubagent,
+  onOpenFile,
+  defaultWorkDir,
   onLinkClick,
 }: {
   payload: SubagentMessagePayload
   evidences?: Record<string, KbEvidenceItem>
   onEvidenceClick?: (ev: KbEvidenceItem, ctx?: { claimText?: string; messageHint?: string }) => void
   onOpenSubagent?: (toolCallId: string) => void
+  onOpenFile?: (target: Omit<FileViewerTarget, 'navigationSeq'>) => void
+  defaultWorkDir?: string | null
   onLinkClick?: (href: string) => void
 }) {
   const [expanded, setExpanded] = useState(false)
@@ -129,6 +134,8 @@ export function SubagentMessageCard({
               evidences={evidences}
               onEvidenceClick={onEvidenceClick}
               onLinkClick={onLinkClick}
+              onOpenFile={onOpenFile}
+              defaultWorkDir={defaultWorkDir}
             />
           )}
         </div>

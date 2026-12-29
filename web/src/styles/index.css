@@ -206,6 +206,77 @@
   --code-property: #79c0ff;
   --code-definition: #e6edf3;
 }
+/* 统一代码预览（highlight.js）主题映射：自动适配亮/暗双模式 */
+.fv-code .hljs-keyword,
+.fv-code .hljs-selector-tag,
+.fv-code .hljs-doctag,
+.fv-code .hljs-template-tag,
+.fv-code .hljs-template-variable,
+.fv-code .hljs-type,
+.fv-code .hljs-variable.language_ {
+  color: var(--code-keyword);
+}
+.fv-code .hljs-title,
+.fv-code .hljs-title.function_,
+.fv-code .hljs-title.class_,
+.fv-code .hljs-title.class_.inherited__ {
+  color: var(--code-function);
+}
+.fv-code .hljs-attr,
+.fv-code .hljs-attribute,
+.fv-code .hljs-literal,
+.fv-code .hljs-number,
+.fv-code .hljs-operator,
+.fv-code .hljs-selector-attr,
+.fv-code .hljs-selector-class,
+.fv-code .hljs-selector-id,
+.fv-code .hljs-variable {
+  color: var(--code-number);
+}
+.fv-code .hljs-string,
+.fv-code .hljs-regexp,
+.fv-code .hljs-meta .hljs-string {
+  color: var(--code-string);
+}
+.fv-code .hljs-built_in,
+.fv-code .hljs-symbol,
+.fv-code .hljs-params {
+  color: var(--code-type);
+}
+.fv-code .hljs-comment,
+.fv-code .hljs-code,
+.fv-code .hljs-formula {
+  color: var(--code-comment);
+  font-style: italic;
+}
+.fv-code .hljs-name,
+.fv-code .hljs-quote,
+.fv-code .hljs-selector-pseudo,
+.fv-code .hljs-meta,
+.fv-code .hljs-tag {
+  color: var(--code-meta);
+}
+.fv-code .hljs-property {
+  color: var(--code-property);
+}
+.fv-code .hljs-addition {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 10%, transparent);
+}
+.fv-code .hljs-deletion {
+  color: var(--destructive);
+  background: color-mix(in srgb, var(--destructive) 10%, transparent);
+}
+.fv-code .hljs-section {
+  color: var(--code-number);
+  font-weight: 600;
+}
+.fv-code .hljs-emphasis {
+  font-style: italic;
+}
+.fv-code .hljs-strong {
+  font-weight: 600;
+}
 :root {
   --chart-1: #2563eb;
   --chart-2: #15803d;

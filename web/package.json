@@ -1,6 +1,6 @@
 {
   "name": "testx-ng-web",
-  "version": "1.6.4",
+  "version": "1.6.5",
   "private": true,
   "type": "module",
   "scripts": {
@@ -24,6 +24,7 @@
     "clsx": "^2.1.1",
     "cn": "^0.2.6",
     "docx-preview": "^0.4.1",
+    "highlight.js": "^11.13.0",
     "jszip": "^3.10.2",
     "lucide-react": "^0.468.0",
     "pdfjs-dist": "^6.5.438",

@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import {
   ArrowUp,
   Download,
+  Eye,
   Folder,
   FolderPlus,
   HardDrive,
@@ -19,13 +20,18 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { FileViewerDialog } from '@/features/ai/components/file-viewer-pane'
+import { makeRemoteFileTarget, type FileViewerTarget } from '@/features/ai/file-viewer-utils'
+import { FileIcon } from '@/features/knowledge/file-icon'
 
 export function MachineFilesPanel({
   machineCode,
   compact = false,
+  onPreviewFile,
 }: {
   machineCode: string
   compact?: boolean
+  onPreviewFile?: (path: string, name: string, size?: number) => void
 }) {
   const { can } = useAuth()
   const canWrite =
@@ -33,13 +39,31 @@ export function MachineFilesPanel({
     can('post/api/v1/machines/{machine_code}/files/mkdir') ||
     can('delete/api/v1/machines/{machine_code}/files')
   const canDownload = can('get/api/v1/machines/{machine_code}/files/download')
+  const canPreview =
+    can('get/api/v1/machines/{machine_code}/files/read') || canDownload
 
   const [filePath, setFilePath] = useState('')
   const [pathInput, setPathInput] = useState('')
   const [newDirName, setNewDirName] = useState('')
   const [renaming, setRenaming] = useState<{ path: string; name: string } | null>(null)
   const [renameTo, setRenameTo] = useState('')
+  const [localPreview, setLocalPreview] = useState<FileViewerTarget | null>(null)
   const uploadInputRef = useRef<HTMLInputElement | null>(null)
+
+  const handleOpenPreview = (path: string, name: string, size?: number) => {
+    if (onPreviewFile) {
+      onPreviewFile(path, name, size)
+      return
+    }
+    setLocalPreview(
+      makeRemoteFileTarget({
+        machineCode,
+        path,
+        filename: name,
+        sizeBytes: size,
+      }),
+    )
+  }
 
   const { data: roots } = useQuery({
     queryKey: ['machine-file-roots', machineCode],
@@ -202,8 +226,21 @@ export function MachineFilesPanel({
                       <Folder className="size-3.5 shrink-0 text-amber-500" />
                       <span className="truncate">{entry.name}</span>
                     </button>
+                  ) : canPreview ? (
+                    <button
+                      type="button"
+                      title={`点击预览 ${entry.name}`}
+                      onClick={() => handleOpenPreview(entry.path, entry.name, entry.size)}
+                      className="inline-flex max-w-full cursor-pointer items-center gap-1.5 font-mono text-xs text-foreground hover:text-primary hover:underline"
+                    >
+                      <FileIcon fileName={entry.name} className="size-3.5 shrink-0" />
+                      <span className="truncate">{entry.name}</span>
+                    </button>
                   ) : (
-                    <span className="font-mono text-xs">{entry.name}</span>
+                    <span className="inline-flex max-w-full items-center gap-1.5 font-mono text-xs">
+                      <FileIcon fileName={entry.name} className="size-3.5 shrink-0" />
+                      <span className="truncate">{entry.name}</span>
+                    </span>
                   )}
                   {entry.protected && (
                     <Shield className="ml-1.5 inline size-3 text-muted-foreground" aria-label="受保护路径" />
@@ -214,6 +251,18 @@ export function MachineFilesPanel({
                 </TableCell>
                 <TableCell className="py-1.5 text-right">
                   <div className="flex items-center justify-end gap-0.5">
+                    {!entry.is_dir && canPreview && (
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="size-7"
+                        title="预览"
+                        aria-label={`预览 ${entry.name}`}
+                        onClick={() => handleOpenPreview(entry.path, entry.name, entry.size)}
+                      >
+                        <Eye className="size-3.5" />
+                      </Button>
+                    )}
                     {!entry.is_dir && canDownload && (
                       <Button size="icon" variant="ghost" className="size-7" asChild title="下载">
                         <a href={api.machineFileDownloadUrl(machineCode, entry.path)}>
@@ -299,6 +348,10 @@ export function MachineFilesPanel({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      {/* 独立文件预览弹窗（未由外部右侧分栏接管时启用） */}
+      {!onPreviewFile && (
+        <FileViewerDialog target={localPreview} onClose={() => setLocalPreview(null)} />
+      )}
     </div>
   )
 }

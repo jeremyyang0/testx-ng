@@ -17,10 +17,13 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
 import { describeWorkspaceTool, toolTitle } from '@/shared/tool-summary'
+import { FileIcon } from '@/features/knowledge/file-icon'
 import type { KbEvidenceItem } from '@/features/knowledge/types'
 import { DocumentSidePane, type DocumentViewerTarget } from '@/features/knowledge/viewer-dialog'
 import { MachineConsoleView } from '@/features/machines/machine-console-page'
+import { makeRemoteFileTarget, type FileViewerTarget } from '../../file-viewer-utils'
 import type { SubagentRunRecord, SubagentTraceBlock } from '../../types'
+import { FileViewerPane } from '../file-viewer-pane'
 import {
   ActivityGroup,
   Elapsed,
@@ -264,6 +267,8 @@ export function SubagentConversationView({
   onEvidenceClick,
   onLinkClick,
   onOpenMachine,
+  onOpenFile,
+  defaultWorkDir,
 }: {
   run: SubagentRunRecord
   clockOffsetMs?: number
@@ -271,6 +276,8 @@ export function SubagentConversationView({
   onEvidenceClick?: (ev: KbEvidenceItem, ctx?: { claimText?: string; messageHint?: string }) => void
   onLinkClick?: (href: string) => void
   onOpenMachine?: (machineCode: string) => void
+  onOpenFile?: (target: Omit<FileViewerTarget, 'navigationSeq'>) => void
+  defaultWorkDir?: string | null
 }) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const stickBottomRef = useRef(true)
@@ -381,6 +388,7 @@ export function SubagentConversationView({
                     durationMs={sec.durationMs}
                     clockOffsetMs={clockOffsetMs}
                     onOpenMachine={onOpenMachine}
+                    onOpenFile={onOpenFile}
                   />
                 </div>
               )
@@ -405,6 +413,8 @@ export function SubagentConversationView({
                     evidences={evidences}
                     onEvidenceClick={onEvidenceClick}
                     onLinkClick={onLinkClick}
+                    onOpenFile={onOpenFile}
+                    defaultWorkDir={defaultWorkDir}
                   />
                 </div>
               )
@@ -417,6 +427,8 @@ export function SubagentConversationView({
                   evidences={evidences}
                   onEvidenceClick={onEvidenceClick}
                   onLinkClick={onLinkClick}
+                  onOpenFile={onOpenFile}
+                  defaultWorkDir={defaultWorkDir}
                 />
               </div>
             )
@@ -459,6 +471,8 @@ export function SubagentConversationView({
                     evidences={evidences}
                     onEvidenceClick={onEvidenceClick}
                     onLinkClick={onLinkClick}
+                    onOpenFile={onOpenFile}
+                    defaultWorkDir={defaultWorkDir}
                   />
                 </div>
               ) : !run.error ? (
@@ -488,16 +502,21 @@ export function WorkspaceRightSplitPane({
   activePaneTab,
   openSubagentIds,
   openMachineCodes = [],
+  openFiles = [],
   subagentRunsById,
   kbViewerTarget,
   clockOffsetMs = 0,
   evidences,
+  defaultWorkDir,
   onEvidenceClick,
   onSelectSubagentTab,
   onCloseSubagentTab,
   onSelectMachineTab,
   onCloseMachineTab,
   onOpenMachine,
+  onSelectFileTab,
+  onCloseFileTab,
+  onOpenFile,
   onSelectKbTab,
   onCloseKbTab,
   onClosePane,
@@ -506,16 +525,21 @@ export function WorkspaceRightSplitPane({
   activePaneTab: RightPaneTab | null
   openSubagentIds: string[]
   openMachineCodes?: string[]
+  openFiles?: FileViewerTarget[]
   subagentRunsById: Record<string, SubagentRunRecord>
   kbViewerTarget: DocumentViewerTarget | null
   clockOffsetMs?: number
   evidences?: Record<string, KbEvidenceItem>
+  defaultWorkDir?: string | null
   onEvidenceClick?: (ev: KbEvidenceItem, ctx?: { claimText?: string; messageHint?: string }) => void
   onSelectSubagentTab: (id: string) => void
   onCloseSubagentTab: (id: string) => void
   onSelectMachineTab?: (code: string) => void
   onCloseMachineTab?: (code: string) => void
   onOpenMachine?: (code: string) => void
+  onSelectFileTab?: (id: string) => void
+  onCloseFileTab?: (id: string) => void
+  onOpenFile?: (target: Omit<FileViewerTarget, 'navigationSeq'>) => void
   onSelectKbTab: () => void
   onCloseKbTab: () => void
   onClosePane: () => void
@@ -523,11 +547,12 @@ export function WorkspaceRightSplitPane({
 }) {
   if (!activePaneTab) return null
 
-  // 仅打开知识库预览且无子 Agent / 测试机标签：保持原 DocumentSidePane 完整外观
+  // 仅打开知识库预览且无子 Agent / 测试机 / 文件标签：保持原 DocumentSidePane 完整外观
   if (
     activePaneTab.kind === 'kb' &&
     openSubagentIds.length === 0 &&
     openMachineCodes.length === 0 &&
+    openFiles.length === 0 &&
     kbViewerTarget
   ) {
     return <DocumentSidePane target={kbViewerTarget} onClose={onCloseKbTab} />
@@ -535,6 +560,8 @@ export function WorkspaceRightSplitPane({
 
   const activeRun =
     activePaneTab.kind === 'subagent' ? subagentRunsById[activePaneTab.id] : undefined
+  const activeFile =
+    activePaneTab.kind === 'file' ? openFiles.find((f) => f.id === activePaneTab.id) : undefined
 
   return (
     <aside
@@ -620,6 +647,50 @@ export function WorkspaceRightSplitPane({
             )
           })}
 
+          {openFiles.map((file) => {
+            const isActive = activePaneTab.kind === 'file' && activePaneTab.id === file.id
+            const tabTitle =
+              file.source === 'remote' && file.machineCode
+                ? `[${file.machineCode}] ${file.path}`
+                : file.description
+                  ? `${file.filename} — ${file.description}`
+                  : file.filename
+            return (
+              <div
+                key={file.id}
+                role="tab"
+                data-testid="file-pane-tab"
+                data-file-id={file.id}
+                data-active={isActive ? 'true' : undefined}
+                aria-selected={isActive}
+                className={cn(
+                  'group/tab inline-flex h-7 max-w-52 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[12.5px] font-normal transition-colors',
+                  isActive
+                    ? 'bg-muted font-medium text-foreground'
+                    : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+                )}
+              >
+                <button
+                  type="button"
+                  onClick={() => onSelectFileTab?.(file.id)}
+                  className="inline-flex min-w-0 items-center gap-1.5 truncate"
+                  title={tabTitle}
+                >
+                  <FileIcon fileName={file.filename} className="size-3.5 shrink-0" />
+                  <span className="truncate">{file.filename}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`关闭文件 ${file.filename}`}
+                  onClick={() => onCloseFileTab?.(file.id)}
+                  className="rounded-full p-0.5 text-muted-foreground/70 transition-colors hover:bg-background/80 hover:text-foreground"
+                >
+                  <X className="size-3" />
+                </button>
+              </div>
+            )
+          })}
+
           {openMachineCodes.map((code) => {
             const isActive = activePaneTab.kind === 'machine' && activePaneTab.code === code
             return (
@@ -689,13 +760,28 @@ export function WorkspaceRightSplitPane({
                 active={isActive}
                 defaultReadOnly
                 autoDetectScreen
+                onPreviewFile={
+                  onOpenFile
+                    ? (path, name, size) =>
+                        onOpenFile(
+                          makeRemoteFileTarget({
+                            machineCode: code,
+                            path,
+                            filename: name,
+                            sizeBytes: size,
+                          }),
+                        )
+                    : undefined
+                }
                 onClose={() => onCloseMachineTab?.(code)}
               />
             </div>
           )
         })}
 
-        {activePaneTab.kind === 'kb' && kbViewerTarget ? (
+        {activePaneTab.kind === 'file' && activeFile ? (
+          <FileViewerPane target={activeFile} onOpenMachine={onOpenMachine} />
+        ) : activePaneTab.kind === 'kb' && kbViewerTarget ? (
           <DocumentSidePane target={kbViewerTarget} onClose={onCloseKbTab} hideBorder hideClose />
         ) : activePaneTab.kind === 'subagent' ? (
           activeRun ? (
@@ -706,6 +792,8 @@ export function WorkspaceRightSplitPane({
               onEvidenceClick={onEvidenceClick}
               onLinkClick={onLinkClick}
               onOpenMachine={onOpenMachine}
+              onOpenFile={onOpenFile}
+              defaultWorkDir={defaultWorkDir}
             />
           ) : (
             <div className="flex flex-1 items-center justify-center p-6 text-sm text-muted-foreground">
@@ -727,6 +815,8 @@ export function SubagentViewerDialog({
   onClose,
   onLinkClick,
   onOpenMachine,
+  onOpenFile,
+  defaultWorkDir,
 }: {
   run: SubagentRunRecord | null
   clockOffsetMs?: number
@@ -735,6 +825,8 @@ export function SubagentViewerDialog({
   onClose: () => void
   onLinkClick?: (href: string) => void
   onOpenMachine?: (machineCode: string) => void
+  onOpenFile?: (target: Omit<FileViewerTarget, 'navigationSeq'>) => void
+  defaultWorkDir?: string | null
 }) {
   return (
     <Dialog open={Boolean(run)} onOpenChange={(open) => !open && onClose()}>
@@ -754,6 +846,8 @@ export function SubagentViewerDialog({
             onEvidenceClick={onEvidenceClick}
             onLinkClick={onLinkClick}
             onOpenMachine={onOpenMachine}
+            onOpenFile={onOpenFile}
+            defaultWorkDir={defaultWorkDir}
           />
         )}
       </DialogContent>

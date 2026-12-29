@@ -2,6 +2,7 @@ import { memo, useMemo, useState, type ReactNode } from 'react'
 import { AlertCircle, Check, CheckCircle2, Code2, Copy, LayoutList, LoaderCircle } from 'lucide-react'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
+import type { FileViewerTarget } from '../../file-viewer-utils'
 import { GenericStructuredView } from './generic-view'
 import { formatPrettyJson, parseToolArgsData, parseToolOutputData } from './parse'
 import { renderSpecializedToolView, summarizeToolResult } from './specialized-views'
@@ -18,6 +19,7 @@ export type ToolResultPanelProps = {
   pending?: boolean
   isError?: boolean
   onOpenMachine?: (machineCode: string) => void
+  onOpenFile?: (target: Omit<FileViewerTarget, 'navigationSeq'>) => void
 }
 
 /** 轻量安全的 JSON 语法着色（无 dangerouslySetInnerHTML），用于「JSON」调试视图 */
@@ -98,6 +100,7 @@ export const ToolResultPanel = memo(function ToolResultPanel({
   pending = false,
   isError = false,
   onOpenMachine,
+  onOpenFile,
 }: ToolResultPanelProps) {
   const [viewMode, setViewMode] = useState<'formatted' | 'json'>('formatted')
   const [copied, setCopied] = useState(false)
@@ -123,16 +126,49 @@ export const ToolResultPanel = memo(function ToolResultPanel({
   const terminalPayload = parsedOutput.envelope ? parsedOutput.envelope.data : parsedOutput.json
   const isTerminalCard = isTerminalOutputData(terminalPayload, parsedArgs.commandId)
 
+  const machineCode = useMemo(() => {
+    const argMachine = parsedArgs.displayParams?.machine_code
+    if (typeof argMachine === 'string' && argMachine.trim()) return argMachine.trim()
+    const rootArgMachine = parsedArgs.parsed?.machine_code
+    if (typeof rootArgMachine === 'string' && rootArgMachine.trim()) return rootArgMachine.trim()
+    if (terminalPayload && typeof terminalPayload === 'object' && !Array.isArray(terminalPayload)) {
+      const m = (terminalPayload as Record<string, unknown>).machine_code
+      if (typeof m === 'string' && m.trim()) return m.trim()
+    }
+    if (details) {
+      const dm = details.machine_code
+      if (typeof dm === 'string' && dm.trim()) return dm.trim()
+      const nested = details.data
+      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+        const nm = (nested as Record<string, unknown>).machine_code
+        if (typeof nm === 'string' && nm.trim()) return nm.trim()
+      }
+    }
+    return undefined
+  }, [parsedArgs.displayParams, parsedArgs.parsed, terminalPayload, details])
+
   const ctx: ToolVisualContext = useMemo(
     () => ({
       toolName,
       commandId: parsedArgs.commandId,
       commandInput,
+      machineCode,
       isError: isError || parsedOutput.envelope?.ok === false,
       pending,
       onOpenMachine,
+      onOpenFile,
     }),
-    [toolName, parsedArgs.commandId, commandInput, isError, parsedOutput.envelope?.ok, pending, onOpenMachine],
+    [
+      toolName,
+      parsedArgs.commandId,
+      commandInput,
+      machineCode,
+      isError,
+      parsedOutput.envelope?.ok,
+      pending,
+      onOpenMachine,
+      onOpenFile,
+    ],
   )
 
   const summary = useMemo(() => summarizeToolResult(parsedOutput, ctx), [parsedOutput, ctx])

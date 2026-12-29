@@ -11,6 +11,7 @@ import type {
   ContextMention,
   PermissionMode,
   UserContextTag,
+  UserMessageAttachment,
   UserMessageImage,
 } from '../../types'
 import type { LiveStreamBlock } from '../live-stream'
@@ -133,6 +134,19 @@ export function useMessageQueue({
           url: `/api/v1/ai/workspace/attachments/${encodeURIComponent(a.id)}/content`,
           filename: a.filename,
         }))
+      const optimisticAttachments: UserMessageAttachment[] = item.attachments
+        .filter((a) => a.kind !== 'image')
+        .map((a) => {
+          const contentUrl = `/api/v1/ai/workspace/attachments/${encodeURIComponent(a.id)}/content`
+          return {
+            attachment_id: a.id,
+            filename: a.filename,
+            kind: a.kind,
+            size_bytes: a.size_bytes,
+            content_url: contentUrl,
+            download_url: `${contentUrl}?download=1`,
+          }
+        })
       const kbScopePayload = buildKnowledgeScopePayload(item.kbScopeChips)
       const mentionsPayload = item.contextMentions.length > 0 ? item.contextMentions : undefined
       const optimisticTags: UserContextTag[] = [
@@ -157,6 +171,7 @@ export function useMessageQueue({
         text: finalText,
         contextTags: optimisticTags.length > 0 ? optimisticTags : undefined,
         images: optimisticImages.length > 0 ? optimisticImages : undefined,
+        attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
       })
       setLiveBlocks([])
       setStreamError(null)

@@ -39,7 +39,7 @@ import { WorkspaceRightSplitPane } from './components/chat/subagent-side-pane'
 import { useSplitPane } from './components/chat/use-split-pane'
 import { UserMessageContextTags } from './components/context-mention-picker'
 import { DataViewCard } from './components/data-view-card'
-import { GeneratedFileCard } from './components/generated-file-card'
+import { GeneratedFileCard, UserAttachmentPill } from './components/generated-file-card'
 import { MessageActions } from './components/message-actions'
 import {
   ActivityGroup,
@@ -48,7 +48,7 @@ import {
   SkillLoadedMarker,
   TurnStatus,
 } from './components/message-parts'
-import type { ActionCardPayload, SubagentRunRecord } from './types'
+import type { ActionCardPayload, GeneratedFileCardPayload, SubagentRunRecord } from './types'
 
 const COLLAPSE_HOLD_MS = 320
 
@@ -153,6 +153,25 @@ export default function SharedAiSessionPage() {
       },
     )
   }, [data])
+
+  const displayRows = useMemo(() => {
+    const out: Array<
+      RenderedBlock | { kind: 'generated_file_group'; id: string; files: GeneratedFileCardPayload[] }
+    > = []
+    for (const blk of blocks) {
+      if (blk.kind === 'generated_file') {
+        const prev = out[out.length - 1]
+        if (prev && prev.kind === 'generated_file_group') {
+          prev.files.push(blk.file)
+        } else {
+          out.push({ kind: 'generated_file_group', id: blk.id, files: [blk.file] })
+        }
+      } else {
+        out.push(blk)
+      }
+    }
+    return out
+  }, [blocks])
 
   const subagentRunsById = useMemo(() => {
     const map: Record<string, SubagentRunRecord> = { ...(data?.subagent_runs || {}) }
@@ -316,7 +335,7 @@ export default function SharedAiSessionPage() {
                 </EmptyHeader>
               </Empty>
             ) : (
-              blocks.map((block) => {
+              displayRows.map((block) => {
                 if (block.kind === 'action') {
                   return (
                     <div key={block.id} className="-mt-2">
@@ -331,10 +350,30 @@ export default function SharedAiSessionPage() {
                     </div>
                   )
                 }
+                if (block.kind === 'generated_file_group') {
+                  return (
+                    <div key={block.id} className="-mt-2 flex flex-wrap items-center gap-1.5">
+                      {block.files.map((file) => (
+                        <GeneratedFileCard
+                          key={file.attachment_id}
+                          file={file}
+                          publicMode
+                          active={split.activeFileId === `attachment:${file.attachment_id}`}
+                          onOpenFile={split.openFile}
+                        />
+                      ))}
+                    </div>
+                  )
+                }
                 if (block.kind === 'generated_file') {
                   return (
-                    <div key={block.id} className="-mt-2">
-                      <GeneratedFileCard file={block.file} publicMode />
+                    <div key={block.id} className="-mt-2 flex flex-wrap items-center gap-1.5">
+                      <GeneratedFileCard
+                        file={block.file}
+                        publicMode
+                        active={split.activeFileId === `attachment:${block.file.attachment_id}`}
+                        onOpenFile={split.openFile}
+                      />
                     </div>
                   )
                 }
@@ -407,6 +446,19 @@ export default function SharedAiSessionPage() {
                         ) : (
                           <>
                             {block.kind === 'user' && <UserMessageContextTags tags={block.contextTags} />}
+                            {block.kind === 'user' && block.attachments && block.attachments.length > 0 && (
+                              <div className="mb-1.5 flex flex-wrap justify-end gap-1.5">
+                                {block.attachments.map((att) => (
+                                  <UserAttachmentPill
+                                    key={att.attachment_id}
+                                    attachment={att}
+                                    publicMode
+                                    active={split.activeFileId === `attachment:${att.attachment_id}`}
+                                    onOpenFile={split.openFile}
+                                  />
+                                ))}
+                              </div>
+                            )}
                             {block.kind === 'user' && block.images && block.images.length > 0 && (
                               <div className="mb-1.5 flex flex-wrap justify-end gap-2">
                                 {block.images.map((img, idx) => {
@@ -479,10 +531,13 @@ export default function SharedAiSessionPage() {
               <WorkspaceRightSplitPane
                 activePaneTab={split.activePaneTab}
                 openSubagentIds={split.openSubagentIds}
+                openFiles={split.openFiles}
                 subagentRunsById={subagentRunsById}
                 kbViewerTarget={null}
                 onSelectSubagentTab={split.selectSubagentTab}
                 onCloseSubagentTab={split.closeSubagent}
+                onSelectFileTab={split.selectFileTab}
+                onCloseFileTab={split.closeFile}
                 onSelectKbTab={split.selectKbTab}
                 onCloseKbTab={split.closeKbTab}
                 onClosePane={split.closeRightPane}

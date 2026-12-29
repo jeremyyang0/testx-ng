@@ -1,10 +1,14 @@
+import type { FileViewerTarget } from '../../file-viewer-utils'
+
 export type ToolVisualContext = {
   toolName?: string
   commandId?: string
   commandInput?: string
+  machineCode?: string
   isError: boolean
   pending: boolean
   onOpenMachine?: (machineCode: string) => void
+  onOpenFile?: (target: Omit<FileViewerTarget, 'navigationSeq'>) => void
 }
 
 export type ParsedToolArgs = {

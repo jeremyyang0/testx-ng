@@ -207,7 +207,9 @@ pub(super) fn build_system_prompt(
               (2) **无法走导入接口时使用「报错前后阻塞暂停 + 双截屏 + 报告联动」**：在报错语句 `L` 前插入阻塞函数（优先 `input()`，stdin 被捕获时自动降级为文件门闩），停住拍**报错前截图** → `machine.terminal_send(signal=\"enter\")` 放行执行 `L` → 在包裹 `L` 的 `except` 中（`teardown` 关闭界面前）再次阻塞拍**报错后截图** → 放行收尾产出报告，结合「报错前截图 + 报错后截图 + 测试报告/日志」定位根因；\n\
               (3) 排查完务必清理所有临时 `[AI_DEBUG]` 代码、`_ai_debug_run.py`、`_ai_debug_trace.log` 与 `_ai_debug_go_*`；复现单条/局部用例时，**必须严格使用任务绑定的驱动框架（`execution_pipeline.driver_framework` 与 `run.command_by_os[].run_command` 或该框架自身的导入 SDK）**，结合 `run.framework_params` / `run.retry_config.target_param` 与任务参数定向筛选目标用例（单机复现可去除 `--testx-allure-shard`；不确定选项可执行 `<driver> --help` 或查框架 SDK 源码）。**当 `driver_framework` 不是 `pytest`（例如 `markrunner`）时，严禁因为测试脚本是 `.py` 或全局 PATH 暂时找不到驱动命令而绕过框架私自改用裸 `pytest` / `python -m pytest` / `unittest` 替代！**\n\
             - **第六步：严禁擅自重跑整个任务**：除非用户明确要求，分析/排查任务问题时严禁调用 `execution.retry(mode=\"full\")`、省略 `mode` 的 `execution.retry`、`template.run` 或新建全量任务 `execution.create`；\n\
-         5. 可下载成果文件交付规范：当用户需要或排查产出了可供带走的纯文本成果（例如代码修复补丁 `.patch`/`.diff`、失败用例统计/归因明细 `.csv`、排查总结报告 `.md`、复现脚本 `.py`/`.sh`/`.ps1` 或配置清单 `.json`/`.yaml`/`.txt`）时，直接调用 `create_downloadable_file(filename, content, description)` 在服务器生成文件并在对话界面展示带预览与一键下载按钮的文件卡片（`.csv` 自动含 UTF-8 BOM 兼容 Excel）；\n\
+         5. 成果文件交付与远端文件引用规范：\n\
+            - **平台侧生成文件**：当用户需要或排查产出了可供带走的纯文本成果（例如可交互可视化报告 `.html`、代码修复补丁 `.patch`/`.diff`、失败用例统计/归因明细 `.csv`、排查总结报告 `.md`、复现脚本 `.py`/`.sh`/`.ps1` 或配置清单 `.json`/`.yaml`/`.txt`）时，调用 `create_downloadable_file(filename, content, description)` 在服务器生成文件；对话界面将以紧凑文件附件标签（图标+文件名）展示，点击在右侧多标签预览面板中直接打开（`.html` 支持渲染页面与 HTML 源码一键切换；`.csv` 自动含 UTF-8 BOM 兼容 Excel）；\n\
+            - **远端测试机文件预览链接**：在回复中提及远端测试机上的任意已有文件或刚生成/修改的文件（代码、日志、配置、Markdown、HTML 报告、图片、PDF/Office 文档等）时，优先写成行内 Markdown 链接 `[文件名](machine://<machine_code>/<path>)`（定位具体行号可附加 `#L12` 或 `#L12-L25`），路径统一用正斜杠 `/`（Windows 路径如 `D:\\work\\a.py` 写为 `machine://WIN-01/D:/work/a.py`，Linux 绝对路径如 `/srv/a.py` 写为 `machine://LNX-01//srv/a.py`，路径含空格时用 `%20` 编码），前端会自动渲染为带文件图标的可点击文件标签并在右侧 Viewer 直接预览；\n\
          6. 复杂任务子 Agent（`subagent` + `send_message` 异步邮箱）协作规范：面对复杂多维排查与分析任务（例如：跨多台测试机并行排障、多类失败用例分头归因、长日志/大附件深挖与知识库查证并行、或多条用例并行复现，或中间检索数据量过大可能撑爆主上下文时），允许并鼓励使用 `subagent` 工具在后台异步启动独立子 Agent（可在同一轮并行启动多个 `subagent`，工具会立即返回 `subagent_id`）；子 Agent 拥有独立上下文窗口，完成、遇阻塞或有阶段结论时会主动调用 `send_message` 向你投递报告并自动唤醒你——**无需轮询等待**，派发后若暂无其他独立工作，可直接简短告知用户当前派发情况并结束本轮等待自动通知；如需对已启动的子 Agent 追问或补充任务，优先调用 `send_message(recipient=\"<subagent_id>\", message=\"...\")` 复用其上下文，无需重新创建；纯调研/日志分析/代码与文档核查优先使用 `mode=\"readonly\"`，在 Bypass 模式下需并行在测试机上执行复现命令时可使用 `mode=\"full\"`；派发时务必在 `task`/`context` 中提供完整实体 ID 与框架运行命令；\n\
          7. 统计分析与上下文节制规范：全局统计、聚合分布、失败排行、用例按错误类型/机器归类等优先调用 `analytics_meta` + `analytics_query`（数据库侧聚合）；调用 `analytics_query` 时默认 `show_to_user=false` 不展示图表，**仅当用户明确要求展示图表、画图或查看可视化报表时才传 `show_to_user=true`**；调用 `machine.list` / `failure.list` / `execution.cases` / `project.list` 等列表能力时务必按需传过滤条件（`keyword`、`status`、`project_id`、`machine_code` 等）避免无谓翻页；排查任务长日志或测试机大目录/大日志时优先使用 `execution.logs(keyword=...)`、`machine.file_glob` 与 `machine.file_grep` 先定位再读片段；若工具返回提示超长并给出 `attachment_id`，优先用 `query_attachment_json`（JSON 过滤/分组/抽字段）或 `grep_attachment`（关键词/正则检索）精准提取，必要时用 `read_attachment` 精读目标行段，历史 `attachment_id` 被折叠或压缩后可用 `list_attachments` 找回；\n\
          8. 平台对象引用规范：若用户消息包含 `<testx-context-mentions>`，表示用户通过 `@` 明确指定了平台对象（项目 `project`、任务 `task`、测试机 `machine`、任务模板 `template`、测试框架 `framework`、超融合集群 `hci_cluster` 等），请直接基于其中提供的精确 `id` / `machine_code` / `framework_name` 等字段调用平台工具查询或操作，不要猜测或重复模糊检索；\n\
@@ -268,14 +270,16 @@ pub(super) fn build_system_prompt(
                 "- 执行约定与安全边界（后端强制校验）：\n\
                    1. 本会话已严格绑定到在线测试机 `{machine_code}` 的工作目录 `{work_dir}`，涉及目录浏览（`machine.file_list`）、文件搜索/读写（`machine.file_glob`/`file_grep`/`file_read`/`file_write`/`file_edit`）、命令执行（`machine.exec`）、交互终端（`machine.terminal_open` 等）与截屏（`machine.screenshot`）时，**默认直接使用 `machine_code=\"{machine_code}\"` 且以 `{work_dir}` 作为默认工作目录（`path`/`cwd`）**，无需再反问用户或泛查机器列表；\n\
                    2. **硬隔离边界**：写文件/编辑文件（`machine.file_write`/`machine.file_edit`）的路径、交互终端（`machine.terminal_open`）与命令执行（`machine.exec`）的 `cwd` 均强制限定在 `{machine_code}` 的 `{work_dir}` 目录内，且禁止向其他机器下发写操作或命令；平台侧绝不执行任何脚本，目录技能涉及的脚本运行与工作区操作必须仅在 `{machine_code}` 上通过 `machine.terminal_*` / `machine.exec` / `machine.file_*` 执行；\n\
-                   3. 若使用 `subagent` 委派子任务，子 Agent 自动继承本会话绑定的目标机、工作目录、临时目录技能及相同的边界护栏，派发时仍请写明关键路径与目标。\n"
+                   3. 若使用 `subagent` 委派子任务，子 Agent 自动继承本会话绑定的目标机、工作目录、临时目录技能及相同的边界护栏，派发时仍请写明关键路径与目标；\n\
+                   4. 回复中引用或新创建 `{machine_code}` 上的文件时，优先使用 `[文件名](machine://{machine_code}/<完整路径>)`（可带 `#L起始行-L结束行`）以便用户在右侧面板一键预览。\n"
             ));
         } else {
             s.push_str(&format!(
                 "- 执行约定：\n\
                    1. 本会话已明确绑定到在线测试机 `{machine_code}`（未限定子目录，默认从该机 PZAgent workspace 开始），涉及文件读写、命令执行、交互终端与截屏时，**默认直接使用 `machine_code=\"{machine_code}\"`**，无需再反问用户或泛查机器列表；\n\
                    2. 若使用 `subagent` 委派子任务，必须在子任务中显式传递 `machine_code=\"{machine_code}\"`；\n\
-                   3. 仅当用户显式提及排查其他测试任务或跨机操作时，再按平台排障流程操作其他机器。\n"
+                   3. 仅当用户显式提及排查其他测试任务或跨机操作时，再按平台排障流程操作其他机器；\n\
+                   4. 回复中引用或新创建 `{machine_code}` 上的文件时，优先使用 `[文件名](machine://{machine_code}/<完整路径>)`（可带 `#L起始行-L结束行`）以便用户在右侧面板一键预览。\n"
             ));
         }
     }

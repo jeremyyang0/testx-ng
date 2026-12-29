@@ -6,12 +6,19 @@ import {
   ChevronDown,
   ChevronRight,
   Database,
+  ExternalLink,
   FileCode2,
   FolderTree,
   Search,
 } from 'lucide-react'
 import { FileIcon, FolderIcon } from '@/features/knowledge/file-icon'
 import { cn } from '@/lib/utils'
+import {
+  basenameFromPath,
+  joinRemotePath,
+  makeAttachmentFileTarget,
+  makeRemoteFileTarget,
+} from '../../file-viewer-utils'
 import {
   CompactObjectTable,
   FormattedScalar,
@@ -380,7 +387,13 @@ function BatchOrPlanView({
 /* 4. File List / Glob Explorer                                                */
 /* -------------------------------------------------------------------------- */
 
-function FileListView({ data }: { data: Record<string, unknown> }) {
+function FileListView({
+  data,
+  ctx,
+}: {
+  data: Record<string, unknown>
+  ctx: ToolVisualContext
+}) {
   const dirPath = typeof data.path === 'string' ? data.path : typeof data.base_path === 'string' ? data.base_path : ''
   const rawEntries = Array.isArray(data.entries)
     ? data.entries
@@ -392,6 +405,19 @@ function FileListView({ data }: { data: Record<string, unknown> }) {
   const total = typeof data.total === 'number' ? data.total : rawEntries.length
   const [showAll, setShowAll] = useState(false)
   const visible = showAll ? rawEntries : rawEntries.slice(0, 14)
+  const canOpenRemote = Boolean(ctx.onOpenFile && ctx.machineCode)
+
+  const openRemoteEntry = (fullPath: string, size?: number) => {
+    if (!ctx.onOpenFile || !ctx.machineCode || !fullPath) return
+    ctx.onOpenFile(
+      makeRemoteFileTarget({
+        machineCode: ctx.machineCode,
+        path: fullPath,
+        filename: basenameFromPath(fullPath),
+        sizeBytes: size,
+      }),
+    )
+  }
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -413,7 +439,22 @@ function FileListView({ data }: { data: Record<string, unknown> }) {
         <div className="max-h-72 divide-y divide-border/50 overflow-auto rounded-lg border border-border/75 bg-background/60">
           {visible.map((entry, idx) => {
             if (typeof entry === 'string') {
-              return (
+              const fullPath = joinRemotePath(dirPath, entry)
+              return canOpenRemote ? (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => openRemoteEntry(fullPath)}
+                  title={`点击在右侧预览 ${fullPath}`}
+                  className="group flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-muted/45"
+                >
+                  <FileIcon fileName={entry} className="size-3.5 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate font-mono text-foreground/90 group-hover:text-primary">
+                    {entry}
+                  </span>
+                  <ExternalLink className="size-3 shrink-0 text-muted-foreground/50 opacity-0 transition-opacity group-hover:opacity-100" />
+                </button>
+              ) : (
                 <div key={idx} className="flex items-center gap-2 px-2.5 py-1.5 text-[12px]">
                   <FileIcon fileName={entry} className="size-3.5" />
                   <span className="min-w-0 flex-1 truncate font-mono text-foreground/90">{entry}</span>
@@ -422,6 +463,8 @@ function FileListView({ data }: { data: Record<string, unknown> }) {
             }
             if (!isPlainObject(entry)) return null
             const name = String(entry.relative_path || entry.name || entry.path || '')
+            const rawEntryPath = typeof entry.path === 'string' && entry.path.trim() ? entry.path.trim() : name
+            const fullPath = joinRemotePath(dirPath, rawEntryPath)
             const isDir = entry.is_dir === true || entry.type === 'dir' || entry.type === 'directory'
             const size =
               typeof entry.size_bytes === 'number'
@@ -435,17 +478,29 @@ function FileListView({ data }: { data: Record<string, unknown> }) {
                 : typeof entry.mtime === 'string'
                   ? entry.mtime
                   : undefined
+            const clickable = !isDir && canOpenRemote
             return (
               <div
                 key={name || idx}
-                className="flex items-center gap-2 px-2.5 py-1.5 text-[12px] hover:bg-muted/35"
+                onClick={clickable ? () => openRemoteEntry(fullPath, size) : undefined}
+                title={clickable ? `点击在右侧预览 ${fullPath}` : name}
+                className={cn(
+                  'group flex items-center gap-2 px-2.5 py-1.5 text-[12px] hover:bg-muted/35',
+                  clickable && 'cursor-pointer hover:bg-muted/50',
+                )}
               >
                 {isDir ? (
-                  <FolderIcon name={name} className="size-3.5" />
+                  <FolderIcon name={name} className="size-3.5 shrink-0" />
                 ) : (
-                  <FileIcon fileName={name} className="size-3.5" />
+                  <FileIcon fileName={name} className="size-3.5 shrink-0" />
                 )}
-                <span className="min-w-0 flex-1 truncate font-mono text-foreground/90" title={name}>
+                <span
+                  className={cn(
+                    'min-w-0 flex-1 truncate font-mono text-foreground/90',
+                    clickable && 'group-hover:text-primary',
+                  )}
+                  title={name}
+                >
                   {name}
                 </span>
                 {!isDir && size !== undefined && (
@@ -457,6 +512,9 @@ function FileListView({ data }: { data: Record<string, unknown> }) {
                   <span className="hidden shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground/80 sm:inline">
                     {formatShortDateTime(mtime)}
                   </span>
+                )}
+                {clickable && (
+                  <ExternalLink className="size-3 shrink-0 text-muted-foreground/50 opacity-0 transition-opacity group-hover:opacity-100" />
                 )}
               </div>
             )
@@ -481,8 +539,15 @@ function FileListView({ data }: { data: Record<string, unknown> }) {
 /* 6. File Read / Attachment Slice                                             */
 /* -------------------------------------------------------------------------- */
 
-function FileContentView({ data }: { data: Record<string, unknown> }) {
+function FileContentView({
+  data,
+  ctx,
+}: {
+  data: Record<string, unknown>
+  ctx: ToolVisualContext
+}) {
   const filePath = String(data.path || data.filename || data.file_name || '')
+  const attachmentId = typeof data.attachment_id === 'string' ? data.attachment_id.trim() : ''
   const content =
     typeof data.content === 'string'
       ? data.content
@@ -499,17 +564,56 @@ function FileContentView({ data }: { data: Record<string, unknown> }) {
   const encoding = typeof data.encoding === 'string' ? data.encoding : ''
   const lines = content.replace(/\r\n/g, '\n').split('\n')
 
+  const canOpen = Boolean(
+    ctx.onOpenFile &&
+      filePath &&
+      (attachmentId || ctx.machineCode),
+  )
+
+  const handleOpen = () => {
+    if (!ctx.onOpenFile || !filePath) return
+    if (attachmentId) {
+      ctx.onOpenFile(
+        makeAttachmentFileTarget(
+          { attachment_id: attachmentId, filename: basenameFromPath(filePath) },
+          { lineStart: startLine > 1 ? startLine : undefined },
+        ),
+      )
+    } else if (ctx.machineCode) {
+      ctx.onOpenFile(
+        makeRemoteFileTarget({
+          machineCode: ctx.machineCode,
+          path: filePath,
+          filename: basenameFromPath(filePath),
+          lineStart: startLine > 1 ? startLine : undefined,
+        }),
+      )
+    }
+  }
+
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground">
-        {filePath && (
-          <span className="inline-flex min-w-0 items-center gap-1.5 font-mono text-foreground/85">
-            <FileIcon fileName={filePath} className="size-3.5" />
-            <span className="truncate" title={filePath}>
-              {filePath}
+        {filePath &&
+          (canOpen ? (
+            <button
+              type="button"
+              onClick={handleOpen}
+              title={`点击在右侧 Viewer 打开 ${filePath}`}
+              className="group inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 font-mono text-foreground/90 transition-colors hover:bg-muted hover:text-primary"
+            >
+              <FileIcon fileName={filePath} className="size-3.5 shrink-0" />
+              <span className="truncate">{filePath}</span>
+              <ExternalLink className="size-3 shrink-0 opacity-60 group-hover:opacity-100" />
+            </button>
+          ) : (
+            <span className="inline-flex min-w-0 items-center gap-1.5 font-mono text-foreground/85">
+              <FileIcon fileName={filePath} className="size-3.5" />
+              <span className="truncate" title={filePath}>
+                {filePath}
+              </span>
             </span>
-          </span>
-        )}
+          ))}
         <span className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
           <span>
             L{startLine}–L{startLine + Math.max(0, lines.length - 1)}
@@ -560,30 +664,97 @@ function highlightPattern(text: string, pattern: string): ReactNode {
   )
 }
 
-function GrepResultView({ data }: { data: Record<string, unknown> }) {
+function GrepResultView({
+  data,
+  ctx,
+}: {
+  data: Record<string, unknown>
+  ctx: ToolVisualContext
+}) {
   const pattern = typeof data.pattern === 'string' ? data.pattern : ''
   const totalMatches = typeof data.total_matches === 'number' ? data.total_matches : undefined
   const filesScanned = typeof data.files_scanned === 'number' ? data.files_scanned : undefined
+  const basePath =
+    typeof data.base_path === 'string'
+      ? data.base_path
+      : typeof data.root === 'string'
+        ? data.root
+        : ''
+  const topAttachmentId = typeof data.attachment_id === 'string' ? data.attachment_id.trim() : ''
 
-  const fileGroups: Array<{ file: string; matches: Record<string, unknown>[] }> = []
+  const fileGroups: Array<{
+    file: string
+    fullPath: string
+    attachmentId?: string
+    matches: Record<string, unknown>[]
+  }> = []
   if (Array.isArray(data.files)) {
     for (const f of data.files) {
       if (!isPlainObject(f)) continue
       const name = String(f.filename || f.path || f.relative_path || '未知文件')
+      const rawPath = typeof f.path === 'string' && f.path.trim() ? f.path.trim() : name
+      const attId = typeof f.attachment_id === 'string' ? f.attachment_id.trim() : topAttachmentId || undefined
       const matches = Array.isArray(f.matches) ? f.matches.filter(isPlainObject) : []
-      fileGroups.push({ file: name, matches })
+      fileGroups.push({
+        file: name,
+        fullPath: joinRemotePath(basePath, rawPath),
+        attachmentId: attId,
+        matches,
+      })
     }
   } else if (Array.isArray(data.matches)) {
-    const byFile = new Map<string, Record<string, unknown>[]>()
+    const byFile = new Map<
+      string,
+      { fullPath: string; attachmentId?: string; matches: Record<string, unknown>[] }
+    >()
     for (const m of data.matches) {
       if (!isPlainObject(m)) continue
       const f = String(m.path || m.relative_path || m.filename || data.path || data.filename || '匹配结果')
-      const list = byFile.get(f) ?? []
-      list.push(m)
-      byFile.set(f, list)
+      const rawPath =
+        typeof m.path === 'string' && m.path.trim()
+          ? m.path.trim()
+          : typeof data.path === 'string' && data.path.trim()
+            ? data.path.trim()
+            : f
+      const attId =
+        typeof m.attachment_id === 'string'
+          ? m.attachment_id.trim()
+          : topAttachmentId || undefined
+      const existing = byFile.get(f) ?? {
+        fullPath: joinRemotePath(basePath, rawPath),
+        attachmentId: attId,
+        matches: [],
+      }
+      existing.matches.push(m)
+      byFile.set(f, existing)
     }
-    for (const [file, matches] of byFile.entries()) {
-      fileGroups.push({ file, matches })
+    for (const [file, info] of byFile.entries()) {
+      fileGroups.push({ file, fullPath: info.fullPath, attachmentId: info.attachmentId, matches: info.matches })
+    }
+  }
+
+  const openGrepTarget = (
+    group: { file: string; fullPath: string; attachmentId?: string },
+    lineNo?: number,
+  ) => {
+    if (!ctx.onOpenFile) return
+    const validLine = typeof lineNo === 'number' && Number.isFinite(lineNo) && lineNo >= 1 ? lineNo : undefined
+    if (group.attachmentId) {
+      ctx.onOpenFile(
+        makeAttachmentFileTarget(
+          { attachment_id: group.attachmentId, filename: basenameFromPath(group.file) },
+          { lineStart: validLine },
+        ),
+      )
+    } else if (ctx.machineCode && group.fullPath) {
+      ctx.onOpenFile(
+        makeRemoteFileTarget({
+          machineCode: ctx.machineCode,
+          path: group.fullPath,
+          filename: basenameFromPath(group.fullPath),
+          lineStart: validLine,
+        }),
+      )
     }
   }
 
@@ -604,33 +775,68 @@ function GrepResultView({ data }: { data: Record<string, unknown> }) {
         <div className="text-xs text-muted-foreground">未命中任何内容</div>
       ) : (
         <div className="flex max-h-72 flex-col gap-2 overflow-auto">
-          {fileGroups.map((g, gi) => (
-            <div key={gi} className="overflow-hidden rounded-lg border border-border/75 bg-background/60">
-              <div className="flex items-center gap-1.5 border-b border-border/60 bg-muted/45 px-2.5 py-1 font-mono text-[11.5px] text-foreground/85">
-                <FileIcon fileName={g.file} className="size-3.5" />
-                <span className="truncate">{g.file}</span>
-                <span className="ml-auto text-[10.5px] text-muted-foreground">{g.matches.length} 处</span>
-              </div>
-              <div className="divide-y divide-border/45 font-mono text-[11.5px] leading-[1.55]">
-                {g.matches.slice(0, 20).map((m, mi) => {
-                  const lineNo = m.line_number ?? m.line ?? m.line_no
-                  const text = String(m.text ?? m.line_text ?? m.content ?? '')
-                  return (
-                    <div key={mi} className="flex gap-2 px-2.5 py-1">
-                      {lineNo !== undefined && (
-                        <span className="w-9 shrink-0 select-none text-right text-[10.5px] tabular-nums text-muted-foreground/70">
-                          {String(lineNo)}
+          {fileGroups.map((g, gi) => {
+            const clickable = Boolean(ctx.onOpenFile && (g.attachmentId || ctx.machineCode))
+            return (
+              <div key={gi} className="overflow-hidden rounded-lg border border-border/75 bg-background/60">
+                {clickable ? (
+                  <button
+                    type="button"
+                    onClick={() => openGrepTarget(g)}
+                    title={`点击在右侧 Viewer 打开 ${g.fullPath}`}
+                    className="group flex w-full cursor-pointer items-center gap-1.5 border-b border-border/60 bg-muted/45 px-2.5 py-1 text-left font-mono text-[11.5px] text-foreground/85 transition-colors hover:bg-muted/75 hover:text-primary"
+                  >
+                    <FileIcon fileName={g.file} className="size-3.5 shrink-0" />
+                    <span className="truncate">{g.file}</span>
+                    <ExternalLink className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
+                    <span className="ml-auto text-[10.5px] text-muted-foreground">{g.matches.length} 处</span>
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1.5 border-b border-border/60 bg-muted/45 px-2.5 py-1 font-mono text-[11.5px] text-foreground/85">
+                    <FileIcon fileName={g.file} className="size-3.5" />
+                    <span className="truncate">{g.file}</span>
+                    <span className="ml-auto text-[10.5px] text-muted-foreground">{g.matches.length} 处</span>
+                  </div>
+                )}
+                <div className="divide-y divide-border/45 font-mono text-[11.5px] leading-[1.55]">
+                  {g.matches.slice(0, 20).map((m, mi) => {
+                    const lineNoRaw = m.line_number ?? m.line ?? m.line_no
+                    const lineNoNum =
+                      typeof lineNoRaw === 'number'
+                        ? lineNoRaw
+                        : typeof lineNoRaw === 'string'
+                          ? Number.parseInt(lineNoRaw, 10)
+                          : undefined
+                    const text = String(m.text ?? m.line_text ?? m.content ?? '')
+                    return (
+                      <div
+                        key={mi}
+                        onClick={clickable ? () => openGrepTarget(g, lineNoNum) : undefined}
+                        title={
+                          clickable && lineNoNum
+                            ? `点击跳转到第 ${lineNoNum} 行`
+                            : undefined
+                        }
+                        className={cn(
+                          'flex gap-2 px-2.5 py-1',
+                          clickable && 'cursor-pointer hover:bg-muted/45',
+                        )}
+                      >
+                        {lineNoRaw !== undefined && (
+                          <span className="w-9 shrink-0 select-none text-right text-[10.5px] tabular-nums text-muted-foreground/70">
+                            {String(lineNoRaw)}
+                          </span>
+                        )}
+                        <span className="min-w-0 flex-1 whitespace-pre-wrap text-foreground/90 [overflow-wrap:anywhere]">
+                          {highlightPattern(text, pattern)}
                         </span>
-                      )}
-                      <span className="min-w-0 flex-1 whitespace-pre-wrap text-foreground/90 [overflow-wrap:anywhere]">
-                        {highlightPattern(text, pattern)}
-                      </span>
-                    </div>
-                  )
-                })}
+                      </div>
+                    )
+                  })}
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
     </div>
@@ -975,7 +1181,13 @@ function KnowledgeEvidencesView({
 /* 10. Attachment List & JSON Query Group Distribution                         */
 /* -------------------------------------------------------------------------- */
 
-function AttachmentListView({ data }: { data: Record<string, unknown> }) {
+function AttachmentListView({
+  data,
+  ctx,
+}: {
+  data: Record<string, unknown>
+  ctx: ToolVisualContext
+}) {
   const items = Array.isArray(data.items) ? data.items.filter(isPlainObject) : []
   if (items.length === 0) {
     return <div className="text-xs text-muted-foreground">当前会话暂无附件</div>
@@ -983,15 +1195,43 @@ function AttachmentListView({ data }: { data: Record<string, unknown> }) {
   return (
     <div className="max-h-64 divide-y divide-border/55 overflow-auto rounded-lg border border-border/75 bg-background/60">
       {items.map((it, i) => {
-        const name = String(it.filename || it.attachment_id || `附件 #${i + 1}`)
+        const attId = typeof it.attachment_id === 'string' ? it.attachment_id.trim() : ''
+        const name = String(it.filename || attId || `附件 #${i + 1}`)
         const size = typeof it.size_bytes === 'number' ? it.size_bytes : undefined
         const lines = typeof it.total_lines === 'number' ? it.total_lines : undefined
+        const mimeType = typeof it.mime_type === 'string' ? it.mime_type : undefined
         const preview = typeof it.preview === 'string' ? it.preview : ''
+        const clickable = Boolean(ctx.onOpenFile && attId)
         return (
-          <div key={String(it.attachment_id || i)} className="px-3 py-2">
+          <div
+            key={attId || i}
+            onClick={
+              clickable
+                ? () =>
+                    ctx.onOpenFile?.(
+                      makeAttachmentFileTarget({
+                        attachment_id: attId,
+                        filename: name,
+                        size_bytes: size,
+                        line_count: lines,
+                        mime_type: mimeType,
+                      }),
+                    )
+                : undefined
+            }
+            title={clickable ? `点击在右侧预览 ${name}` : undefined}
+            className={cn('group px-3 py-2', clickable && 'cursor-pointer hover:bg-muted/45')}
+          >
             <div className="flex items-center gap-2 text-[12px]">
-              <FileIcon fileName={name} className="size-3.5" />
-              <span className="min-w-0 flex-1 truncate font-medium text-foreground">{name}</span>
+              <FileIcon fileName={name} className="size-3.5 shrink-0" />
+              <span
+                className={cn(
+                  'min-w-0 flex-1 truncate font-medium text-foreground',
+                  clickable && 'group-hover:text-primary',
+                )}
+              >
+                {name}
+              </span>
               {size !== undefined && (
                 <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
                   {formatBytes(size)}
@@ -1001,6 +1241,9 @@ function AttachmentListView({ data }: { data: Record<string, unknown> }) {
                 <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
                   {lines} 行
                 </span>
+              )}
+              {clickable && (
+                <ExternalLink className="size-3 shrink-0 text-muted-foreground/60 opacity-0 transition-opacity group-hover:opacity-100" />
               )}
             </div>
             {preview && (
@@ -1161,15 +1404,78 @@ export function renderSpecializedToolView(
   if (typeof payload.diff === 'string' || typeof payload.diff_preview === 'string') {
     const diff = String(payload.diff || payload.diff_preview)
     const filePath = typeof payload.path === 'string' ? payload.path : ''
+    const canOpenEdited = Boolean(filePath && ctx.onOpenFile && ctx.machineCode)
     return (
       <div className="flex flex-col gap-2">
-        {filePath && (
-          <div className="flex items-center gap-1.5 font-mono text-[11.5px] text-foreground/85">
-            <FileCode2 className="size-3.5 text-muted-foreground" />
-            <span className="truncate">{filePath}</span>
-          </div>
-        )}
+        {filePath &&
+          (canOpenEdited ? (
+            <button
+              type="button"
+              onClick={() =>
+                ctx.onOpenFile?.(
+                  makeRemoteFileTarget({
+                    machineCode: ctx.machineCode!,
+                    path: filePath,
+                    filename: basenameFromPath(filePath),
+                  }),
+                )
+              }
+              title={`点击在右侧预览 ${filePath}`}
+              className="group inline-flex cursor-pointer items-center gap-1.5 self-start rounded px-1 py-0.5 font-mono text-[11.5px] text-foreground/90 transition-colors hover:bg-muted hover:text-primary"
+            >
+              <FileIcon fileName={filePath} className="size-3.5 shrink-0" />
+              <span className="truncate">{filePath}</span>
+              <ExternalLink className="size-3 shrink-0 opacity-60 group-hover:opacity-100" />
+            </button>
+          ) : (
+            <div className="flex items-center gap-1.5 font-mono text-[11.5px] text-foreground/85">
+              <FileCode2 className="size-3.5 text-muted-foreground" />
+              <span className="truncate">{filePath}</span>
+            </div>
+          ))}
         <UnifiedDiffBlock diff={diff} />
+      </div>
+    )
+  }
+
+  // File write (machine.file_write)
+  if (cmd === 'machine.file_write' && typeof payload.path === 'string' && payload.path.trim()) {
+    const filePath = payload.path.trim()
+    const bytes = typeof payload.bytes === 'number' ? payload.bytes : typeof payload.size === 'number' ? payload.size : undefined
+    const canOpenWritten = Boolean(ctx.onOpenFile && ctx.machineCode)
+    return (
+      <div className="flex flex-wrap items-center gap-2 text-[12px]">
+        {canOpenWritten ? (
+          <button
+            type="button"
+            onClick={() =>
+              ctx.onOpenFile?.(
+                makeRemoteFileTarget({
+                  machineCode: ctx.machineCode!,
+                  path: filePath,
+                  filename: basenameFromPath(filePath),
+                  sizeBytes: bytes,
+                }),
+              )
+            }
+            title={`点击在右侧预览 ${filePath}`}
+            className="group inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md border border-border/75 bg-muted/45 px-2 py-1 font-mono text-[11.5px] text-foreground/90 transition-colors hover:border-primary/40 hover:bg-muted hover:text-primary"
+          >
+            <FileIcon fileName={filePath} className="size-3.5 shrink-0" />
+            <span className="truncate">{filePath}</span>
+            <ExternalLink className="size-3 shrink-0 opacity-60 group-hover:opacity-100" />
+          </button>
+        ) : (
+          <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-foreground/85">
+            <FileIcon fileName={filePath} className="size-3.5 shrink-0" />
+            <span className="truncate">{filePath}</span>
+          </span>
+        )}
+        {bytes !== undefined && (
+          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+            {formatBytes(bytes)}
+          </span>
+        )}
       </div>
     )
   }
@@ -1180,7 +1486,7 @@ export function renderSpecializedToolView(
     tool === 'grep_attachment' ||
     (typeof payload.pattern === 'string' && (Array.isArray(payload.matches) || Array.isArray(payload.files)))
   ) {
-    return <GrepResultView data={payload} />
+    return <GrepResultView data={payload} ctx={ctx} />
   }
 
   // File Read / Read Attachment
@@ -1190,7 +1496,7 @@ export function renderSpecializedToolView(
     (typeof payload.content === 'string' &&
       ('offset_line' in payload || 'start_line' in payload || 'total_lines' in payload || 'path' in payload || 'filename' in payload))
   ) {
-    return <FileContentView data={payload} />
+    return <FileContentView data={payload} ctx={ctx} />
   }
 
   // File List / Glob
@@ -1199,12 +1505,12 @@ export function renderSpecializedToolView(
     cmd === 'machine.file_glob' ||
     Array.isArray(payload.entries)
   ) {
-    return <FileListView data={payload} />
+    return <FileListView data={payload} ctx={ctx} />
   }
 
   // Attachments
   if (tool === 'list_attachments' && Array.isArray(payload.items)) {
-    return <AttachmentListView data={payload} />
+    return <AttachmentListView data={payload} ctx={ctx} />
   }
   if (tool === 'query_attachment_json' && (Array.isArray(payload.groups) || Array.isArray(payload.buckets))) {
     return <JsonGroupDistributionView data={payload} />

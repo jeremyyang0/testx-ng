@@ -81,6 +81,7 @@ export interface MachineConsoleViewProps {
     channel?: 'hci' | 'agent'
     readOnly?: boolean
   }) => void
+  onPreviewFile?: (path: string, name: string, size?: number) => void
   onClose?: () => void
 }
 
@@ -91,6 +92,7 @@ export function MachineConsoleView({
   defaultReadOnly = false,
   autoDetectScreen = false,
   onStatusChange,
+  onPreviewFile,
   onClose,
 }: MachineConsoleViewProps) {
   const { can } = useAuth()
@@ -693,7 +695,7 @@ export function MachineConsoleView({
                 </div>
                 <div className="min-h-0 flex-1 overflow-hidden">
                   {online ? (
-                    <MachineFilesPanel machineCode={machineCode} compact />
+                    <MachineFilesPanel machineCode={machineCode} compact onPreviewFile={onPreviewFile} />
                   ) : (
                     <div className="py-12 text-center text-xs text-muted-foreground">等待 PZAgent 上线后可使用文件管理</div>
                   )}
@@ -725,7 +727,7 @@ export function MachineConsoleView({
                 {canFiles && (
                   <TabsContent value="files" className="mt-0 flex-1 overflow-hidden px-2.5 pb-2.5">
                     {online ? (
-                      <MachineFilesPanel machineCode={machineCode} compact />
+                      <MachineFilesPanel machineCode={machineCode} compact onPreviewFile={onPreviewFile} />
                     ) : (
                       <div className="py-12 text-center text-xs text-muted-foreground">等待 PZAgent 上线后可使用文件管理</div>
                     )}
