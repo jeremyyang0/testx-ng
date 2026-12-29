@@ -16,6 +16,7 @@ use crate::workspace::budget::{
     slim_command_describe_payload, slim_command_search_payload, AUTO_EXPIRE_RESULT_THRESHOLD_CHARS,
     DEFAULT_TOOL_OUTPUT_MAX_CHARS, DISCOVERY_TOOL_MAX_CHARS, PERSISTENT_CONTEXT_RETENTION_TURNS,
 };
+use crate::workspace::guardrail::guard_machine_command;
 
 use super::{text_result, ToolRuntimeContext};
 
@@ -408,7 +409,25 @@ impl AgentTool for CapabilityInvokeTool {
                             merged.insert(k.clone(), v.clone());
                         }
                     }
-                    let merged_val = Value::Object(merged);
+                    let merged_val = match guard_machine_command(
+                        &cmd_id,
+                        mode,
+                        Value::Object(merged),
+                        self.ctx.target_machine_code.as_deref(),
+                        self.ctx.target_work_dir.as_deref(),
+                    ) {
+                        Ok(v) => v,
+                        Err(err_msg) => {
+                            failed += 1;
+                            results.push(json!({
+                                "index": idx,
+                                "command_id": cmd_id,
+                                "ok": false,
+                                "error": err_msg,
+                            }));
+                            continue;
+                        }
+                    };
                     let call_res = if mode == "read" {
                         self.ctx
                             .core_client
@@ -566,12 +585,36 @@ impl AgentTool for CapabilityInvokeTool {
                 let mut failed = 0usize;
                 for (idx, step) in steps.iter().enumerate() {
                     let scid = step["command_id"].as_str().unwrap_or("").trim();
-                    let svals = step
+                    let raw_svals = step
                         .get("values")
                         .or_else(|| step.get("payload"))
                         .cloned()
                         .unwrap_or_else(|| json!({}));
-                    let step_is_read = mode_cache.get(scid).map(String::as_str) == Some("read");
+                    let step_mode = mode_cache
+                        .get(scid)
+                        .map(String::as_str)
+                        .unwrap_or("write");
+                    let step_is_read = step_mode == "read";
+                    let svals = match guard_machine_command(
+                        scid,
+                        step_mode,
+                        raw_svals,
+                        self.ctx.target_machine_code.as_deref(),
+                        self.ctx.target_work_dir.as_deref(),
+                    ) {
+                        Ok(v) => v,
+                        Err(err_msg) => {
+                            failed += 1;
+                            results.push(json!({
+                                "index": idx,
+                                "order": idx + 1,
+                                "command_id": scid,
+                                "ok": false,
+                                "error": err_msg,
+                            }));
+                            continue;
+                        }
+                    };
                     let call_res = if step_is_read {
                         self.ctx
                             .core_client
@@ -693,11 +736,51 @@ impl AgentTool for CapabilityInvokeTool {
             if !cmd_id.is_empty() {
                 draft_req["command_id"] = json!(cmd_id);
             }
-            if let Some(items) = params.get("items") {
-                draft_req["items"] = items.clone();
+            if let Some(items) = items_opt {
+                let common_map = values.as_object().cloned().unwrap_or_default();
+                let mut guarded_items = Vec::with_capacity(items.len());
+                for item in items {
+                    let mut merged = common_map.clone();
+                    if let Some(obj) = item.as_object() {
+                        for (k, v) in obj {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                    let checked = guard_machine_command(
+                        &cmd_id,
+                        "write",
+                        Value::Object(merged),
+                        self.ctx.target_machine_code.as_deref(),
+                        self.ctx.target_work_dir.as_deref(),
+                    )
+                    .map_err(AgentError::Tool)?;
+                    guarded_items.push(checked);
+                }
+                draft_req["items"] = Value::Array(guarded_items);
             }
-            if let Some(steps) = params.get("steps") {
-                draft_req["steps"] = steps.clone();
+            if let Some(steps) = steps_opt {
+                let mut guarded_steps = Vec::with_capacity(steps.len());
+                for step in steps {
+                    let scid = step["command_id"].as_str().unwrap_or("").trim();
+                    let raw_svals = step
+                        .get("values")
+                        .or_else(|| step.get("payload"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let checked = guard_machine_command(
+                        scid,
+                        "write",
+                        raw_svals,
+                        self.ctx.target_machine_code.as_deref(),
+                        self.ctx.target_work_dir.as_deref(),
+                    )
+                    .map_err(AgentError::Tool)?;
+                    guarded_steps.push(json!({
+                        "command_id": scid,
+                        "values": checked,
+                    }));
+                }
+                draft_req["steps"] = Value::Array(guarded_steps);
             }
             if let Some(title) = params.get("title").and_then(Value::as_str) {
                 draft_req["title"] = json!(title);
@@ -748,6 +831,14 @@ impl AgentTool for CapabilityInvokeTool {
             .await
             .map_err(|(_, m)| AgentError::Tool(m))?;
         let mode = desc["command"]["mode"].as_str().unwrap_or("write");
+        let values = guard_machine_command(
+            &cmd_id,
+            mode,
+            values,
+            self.ctx.target_machine_code.as_deref(),
+            self.ctx.target_work_dir.as_deref(),
+        )
+        .map_err(AgentError::Tool)?;
 
         if mode == "read" {
             let res = self

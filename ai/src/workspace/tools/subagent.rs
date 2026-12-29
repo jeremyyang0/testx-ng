@@ -474,6 +474,29 @@ impl AgentTool for SubagentTool {
             initial_prompt.push_str("\n\n## 补充上下文\n");
             initial_prompt.push_str(&extra_ctx);
         }
+        if let Some(mc) = self
+            .ctx
+            .target_machine_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            initial_prompt.push_str(&format!(
+                "\n\n## 会话绑定的目标测试机与工作目录约束\n- 目标测试机：`{mc}`\n"
+            ));
+            if let Some(wd) = self
+                .ctx
+                .target_work_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                initial_prompt.push_str(&format!(
+                    "- 绑定工作目录：`{wd}`\n\
+                     - 硬约束：所有 `machine.*` 写操作、远程终端与命令执行强制锁定在 `{mc}` 的 `{wd}` 目录内，禁止向其他测试机或目录外执行写操作/命令；当前会话已加载的工作目录技能同样可通过 `load_skill` 按需只读加载，脚本仅限在 `{mc}` 上运行。\n"
+                ));
+            }
+        }
 
         // 后台异步运行子 Agent，并在完成后等待主 Agent 可能的 send_message 续发指令
         let semaphore = Arc::clone(&self.ctx.subagent_semaphore);

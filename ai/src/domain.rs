@@ -221,6 +221,16 @@ pub struct AiSessionRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSkillLocation {
+    pub machine_code: String,
+    pub work_dir: String,
+    pub source_root: String,
+    pub relative_dir: String,
+    pub remote_dir: String,
+    pub remote_skill_md: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SkillRecord {
     pub id: String,
@@ -235,9 +245,60 @@ pub struct SkillRecord {
     pub files: BTreeMap<String, String>,
     pub is_builtin: bool,
     pub is_enabled: bool,
-    pub scope: String, // "global" | "user"
+    pub scope: String, // "global" | "user" | "workspace"
+    /// 临时工作目录技能（scope == "workspace"）在目标测试机上的位置元数据，仅存内存态、绝不落库
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceSkillLocation>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl SkillRecord {
+    pub fn is_workspace(&self) -> bool {
+        self.scope == "workspace" && self.workspace.is_some()
+    }
+}
+
+/// 当前会话临时注册的远程工作目录技能快照（仅存活于内存态，随切换目录/删除会话清空）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceSkillsSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<SkillRecord>,
+    #[serde(default)]
+    pub disabled_skill_ids: Vec<String>,
+    #[serde(default)]
+    pub scanned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl WorkspaceSkillsSnapshot {
+    pub fn matches_target(&self, machine_code: &str, work_dir: &str) -> bool {
+        self.scanned
+            && self.machine_code.as_deref() == Some(machine_code)
+            && self.work_dir.as_deref() == Some(work_dir)
+    }
+
+    pub fn enabled_skills(&self) -> Vec<SkillRecord> {
+        let disabled: std::collections::HashSet<&str> = self
+            .disabled_skill_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        self.skills
+            .iter()
+            .filter(|s| s.is_enabled && !disabled.contains(s.id.as_str()))
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot, Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::domain::{AiModelRecord, AiSessionRecord, RequestIdentity};
+use crate::domain::{AiModelRecord, AiSessionRecord, RequestIdentity, WorkspaceSkillsSnapshot};
 use crate::session_store::DbSessionStorage;
 use crate::workspace::prompt::extract_user_text;
 use crate::workspace::subagent_trace::{
@@ -85,6 +85,8 @@ pub struct SessionHub {
     pub(super) live_subagents: Arc<StdMutex<HashMap<String, LiveSubagentHandle>>>,
     pub(super) subagent_semaphore: Arc<Semaphore>,
     subagents_cancel: StdMutex<CancellationToken>,
+    /// 会话级临时注册的远程工作目录技能快照（纯内存态，不落全局/个人技能表）
+    workspace_skills: Mutex<WorkspaceSkillsSnapshot>,
 }
 
 impl SessionHub {
@@ -116,7 +118,38 @@ impl SessionHub {
             live_subagents: Arc::new(StdMutex::new(HashMap::new())),
             subagent_semaphore: Arc::new(Semaphore::new(4)),
             subagents_cancel: StdMutex::new(CancellationToken::new()),
+            workspace_skills: Mutex::new(WorkspaceSkillsSnapshot::default()),
         }
+    }
+
+    pub async fn workspace_skills_snapshot(&self) -> WorkspaceSkillsSnapshot {
+        self.workspace_skills.lock().await.clone()
+    }
+
+    pub async fn set_workspace_skills(&self, snap: WorkspaceSkillsSnapshot) {
+        *self.workspace_skills.lock().await = snap;
+    }
+
+    pub async fn clear_workspace_skills(&self) {
+        *self.workspace_skills.lock().await = WorkspaceSkillsSnapshot::default();
+    }
+
+    pub async fn set_disabled_workspace_skill_ids(
+        &self,
+        disabled_ids: Vec<String>,
+    ) -> WorkspaceSkillsSnapshot {
+        let mut guard = self.workspace_skills.lock().await;
+        let valid: HashSet<&str> = guard.skills.iter().map(|s| s.id.as_str()).collect();
+        let mut dedup = Vec::new();
+        let mut seen = HashSet::new();
+        for id in disabled_ids {
+            let trimmed = id.trim().to_string();
+            if valid.contains(trimmed.as_str()) && seen.insert(trimmed.clone()) {
+                dedup.push(trimmed);
+            }
+        }
+        guard.disabled_skill_ids = dedup;
+        guard.clone()
     }
 
     pub(super) fn current_subagents_cancel(&self) -> CancellationToken {

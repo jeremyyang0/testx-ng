@@ -166,6 +166,8 @@ async fn create_downloadable_file_saves_patch_and_csv_with_bom_and_blocks_binari
             delegated_auth: None,
         },
         permission_mode: "request_review".into(),
+        target_machine_code: None,
+        target_work_dir: None,
         delegated_auth: None,
         core_client: TestXCoreClient::new("http://127.0.0.1:1"),
         store: Arc::clone(&store),
@@ -257,6 +259,312 @@ async fn create_downloadable_file_saves_patch_and_csv_with_bom_and_blocks_binari
         .await
         .unwrap_err();
     assert!(nul_err.to_string().contains("NUL"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn load_skill_tool_and_capability_invoke_enforce_remote_workspace_boundaries() {
+    use crate::attachments::AttachmentService;
+    use crate::domain::{SkillRecord, WorkspaceSkillLocation};
+    use crate::store::memory::MemoryAiStore;
+    use crate::testx_client::TestXCoreClient;
+    use axum::extract::{Path, Query};
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use serde::Deserialize;
+    use tokio::net::TcpListener;
+
+    use super::{CapabilityInvokeTool, LoadSkillTool};
+
+    #[derive(Deserialize)]
+    struct PathQ {
+        path: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct ReadQ {
+        path: String,
+    }
+
+    let recorded_submits: Arc<StdMutex<Vec<(String, Value)>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let submits_clone = Arc::clone(&recorded_submits);
+    let recorded_reads: Arc<StdMutex<Vec<(String, Value)>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let reads_clone = Arc::clone(&recorded_reads);
+
+    let app = Router::new()
+        .route(
+            "/api/v1/machines/{code}/files/list",
+            get(|Path(_code): Path<String>, Query(q): Query<PathQ>| async move {
+                let entries = match q.path.as_deref().unwrap_or("") {
+                    r"D:\repo\skills\local-tool" => vec![
+                        json!({"name": "SKILL.md", "path": r"D:\repo\skills\local-tool\SKILL.md", "is_dir": false}),
+                        json!({"name": "scripts", "path": r"D:\repo\skills\local-tool\scripts", "is_dir": true}),
+                    ],
+                    r"D:\repo\skills\local-tool\scripts" => vec![
+                        json!({"name": "verify.py", "path": r"D:\repo\skills\local-tool\scripts\verify.py", "is_dir": false}),
+                    ],
+                    _ => vec![],
+                };
+                (StatusCode::OK, Json(json!({ "entries": entries })))
+            }),
+        )
+        .route(
+            "/api/v1/machines/{code}/files/read",
+            get(|Path(_code): Path<String>, Query(q): Query<ReadQ>| async move {
+                let content = match q.path.as_str() {
+                    r"D:\repo\skills\local-tool\SKILL.md" => "# Local Tool\nRun `python scripts/verify.py`.",
+                    r"D:\repo\skills\local-tool\scripts\verify.py" => "print('ok')\n",
+                    _ => {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "detail": "not found" })),
+                        )
+                    }
+                };
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "path": q.path,
+                        "is_binary": false,
+                        "total_lines": 2,
+                        "start_line": 1,
+                        "end_line": 2,
+                        "truncated": false,
+                        "content": content,
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/commands/{id}",
+            get(|Path(id): Path<String>| async move {
+                let mode = if matches!(id.as_str(), "machine.file_read" | "machine.file_list") {
+                    "read"
+                } else {
+                    "write"
+                };
+                Json(json!({ "command": { "id": id, "mode": mode, "batchable": false } }))
+            }),
+        )
+        .route(
+            "/api/v1/commands/{id}/submit",
+            post(move |Path(id): Path<String>, Json(body): Json<Value>| {
+                let submits = Arc::clone(&submits_clone);
+                async move {
+                    submits
+                        .lock()
+                        .unwrap()
+                        .push((id.clone(), body["values"].clone()));
+                    Json(json!({ "ok": true, "command_id": id, "data": { "exit_code": 0 } }))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/commands/{id}/execute",
+            post(move |Path(id): Path<String>, Json(body): Json<Value>| {
+                let reads = Arc::clone(&reads_clone);
+                async move {
+                    reads
+                        .lock()
+                        .unwrap()
+                        .push((id.clone(), body["payload"].clone()));
+                    Json(json!({ "ok": true, "command_id": id, "data": { "content": "log line" } }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = std::env::temp_dir().join(format!("testx-ai-wsskill-{}", Uuid::new_v4()));
+    let store: Arc<dyn crate::store::AiStore> = Arc::new(MemoryAiStore::new());
+    let attachments = Arc::new(AttachmentService::new(
+        Arc::clone(&store),
+        tmp.clone(),
+        24,
+        String::new(),
+        String::new(),
+    ));
+    let kb_store: Arc<dyn crate::knowledge::store::KbStore> =
+        Arc::new(crate::knowledge::store::MemoryKbStore::new());
+    let gateway = Arc::new(crate::gateway::ModelGateway::new(
+        Arc::clone(&store),
+        "secret-key",
+    ));
+    let bm25 = Arc::new(crate::knowledge::bm25::TantivyBm25Index::open_in_ram().unwrap());
+    let knowledge = Arc::new(crate::knowledge::KnowledgeService::new(
+        kb_store,
+        gateway,
+        bm25,
+        tmp.join("kb"),
+        "secret-key",
+    ));
+
+    let ws_skill = SkillRecord {
+        id: "ws:skills:local-tool".into(),
+        slug: "local-tool".into(),
+        name: "本地工具技能".into(),
+        description: "在测试机工作区执行脚本".into(),
+        scope: "workspace".into(),
+        is_enabled: true,
+        workspace: Some(WorkspaceSkillLocation {
+            machine_code: "WIN-01".into(),
+            work_dir: r"D:\repo".into(),
+            source_root: "skills".into(),
+            relative_dir: "skills/local-tool".into(),
+            remote_dir: r"D:\repo\skills\local-tool".into(),
+            remote_skill_md: r"D:\repo\skills\local-tool\SKILL.md".into(),
+        }),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        ..Default::default()
+    };
+
+    let ctx = ToolRuntimeContext {
+        session_id: "sess-ws-1".into(),
+        user_id: "u1".into(),
+        identity: RequestIdentity {
+            user_id: "u1".into(),
+            username: "tester".into(),
+            is_superuser: false,
+            delegated_auth: None,
+        },
+        permission_mode: "bypass".into(),
+        target_machine_code: Some("WIN-01".into()),
+        target_work_dir: Some(r"D:\repo".into()),
+        delegated_auth: None,
+        core_client: TestXCoreClient::new(format!("http://{addr}")),
+        store: Arc::clone(&store),
+        attachments: Arc::clone(&attachments),
+        knowledge,
+        active_skills: vec![ws_skill],
+        emit_event: Arc::new(|_, _| {}),
+        emit_live_event: Arc::new(|_, _| {}),
+        pending_ui: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        parent_harness: Arc::new(StdMutex::new(None)),
+        readonly_child_scopes: Arc::new(StdMutex::new(HashSet::new())),
+        scope_identities: Arc::new(StdMutex::new(HashMap::new())),
+        live_subagents: Arc::new(StdMutex::new(HashMap::new())),
+        subagent_semaphore: Arc::new(Semaphore::new(4)),
+        subagent_runs: Arc::new(SubagentRunStore::new()),
+        subagents_cancel: CancellationToken::new(),
+        subagent_bridge: Arc::new(NoopSubagentMailboxBridge),
+        tool_timeout_secs: 60,
+    };
+
+    // 1) load_skill 按需只读加载目标机 SKILL.md、脚本清单与脚本源码，拦截路径穿越
+    let load_tool = LoadSkillTool::new(ctx.clone());
+    let l2 = load_tool
+        .execute(
+            "tc-l2",
+            json!({ "slug": "local-tool" }),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("level 2 remote skill load");
+    assert_eq!(l2.details["scope"], "workspace");
+    assert_eq!(l2.details["machine_code"], "WIN-01");
+    assert_eq!(l2.details["scripts"], json!(["scripts/verify.py"]));
+
+    let l3 = load_tool
+        .execute(
+            "tc-l3",
+            json!({ "slug": "local-tool", "file": "scripts/verify.py" }),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("level 3 script source read");
+    assert_eq!(l3.details["file"], "scripts/verify.py");
+
+    assert!(load_tool
+        .execute(
+            "tc-trav",
+            json!({ "slug": "local-tool", "file": "../../secret.txt" }),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .is_err());
+
+    // 2) capability_invoke 强制拦截跨机命令与工作目录外写入，缺省自动补全绑定机与工作目录
+    let cap_tool = CapabilityInvokeTool::new(ctx);
+
+    let cross_err = cap_tool
+        .execute(
+            "tc-cross",
+            json!({
+                "command_id": "machine.exec",
+                "values": { "machine_code": "WIN-02", "command": "python scripts/verify.py" }
+            }),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap_err();
+    assert!(cross_err.to_string().contains("WIN-01"));
+
+    let escape_err = cap_tool
+        .execute(
+            "tc-escape",
+            json!({
+                "command_id": "machine.file_write",
+                "values": { "path": r"..\outside.py", "content": "bad" }
+            }),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap_err();
+    assert!(escape_err.to_string().contains("越出"));
+
+    cap_tool
+        .execute(
+            "tc-exec-ok",
+            json!({
+                "command_id": "machine.exec",
+                "values": { "command": "python skills/local-tool/scripts/verify.py" }
+            }),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("bound exec should auto-fill machine_code and cwd");
+
+    {
+        let subs = recorded_submits.lock().unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].0, "machine.exec");
+        assert_eq!(subs[0].1["machine_code"], "WIN-01");
+        assert_eq!(subs[0].1["cwd"], r"D:\repo");
+    }
+
+    // 只读排查仍允许读取目录外路径（如虚拟环境/系统日志）
+    cap_tool
+        .execute(
+            "tc-read-outside",
+            json!({
+                "command_id": "machine.file_read",
+                "values": { "path": r"C:\logs\agent.log" }
+            }),
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("readonly file_read outside workdir should succeed");
+    {
+        let rds = recorded_reads.lock().unwrap();
+        assert_eq!(rds.len(), 1);
+        assert_eq!(rds[0].1["machine_code"], "WIN-01");
+        assert_eq!(rds[0].1["path"], r"C:\logs\agent.log");
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

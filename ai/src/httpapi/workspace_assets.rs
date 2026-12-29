@@ -65,6 +65,7 @@ pub(super) async fn ws_upsert_user_skill(
             is_builtin: false,
             is_enabled: req.is_enabled,
             scope: "user".into(),
+            workspace: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         })
@@ -150,6 +151,7 @@ pub(super) async fn ws_upload_user_skill_zip(
             is_builtin: false,
             is_enabled: true,
             scope: "user".into(),
+            workspace: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         })

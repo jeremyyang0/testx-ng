@@ -2514,3 +2514,475 @@ async fn public_session_share_link_allows_anonymous_read_export_scoped_attachmen
         .unwrap();
     assert_eq!(after_revoke.status(), reqwest::StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn workspace_skills_temp_registration_isolation_preview_and_prompt_e2e() {
+    use axum::extract::{Path as AxPath, Query as AxQuery};
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct PathQ {
+        path: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct ReadQ {
+        path: String,
+    }
+
+    let recorded_llm_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let recorded_submits = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let llm_queue = Arc::new(Mutex::new(VecDeque::from(vec![
+        // Turn 1: 调用 load_skill 加载目录技能，同时尝试越界跨机调用（会被拦截）和合法工作目录内调用
+        [
+            sse_chunk(json!({"id":"ws1","model":"qwen-coder","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"t1","type":"function","function":{"name":"load_skill","arguments":"{\"slug\":\"local-runner\"}"}}]},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"ws1","model":"qwen-coder","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":80,"completion_tokens":15,"total_tokens":95}})),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat(),
+        // Turn 2: 尝试在另一台机器上执行脚本（拦截）+ 在绑定机器默认工作目录内执行脚本（放行）
+        [
+            sse_chunk(json!({"id":"ws2","model":"qwen-coder","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"t2","type":"function","function":{"name":"capability_invoke","arguments":"{\"command_id\":\"machine.exec\",\"values\":{\"machine_code\":\"WIN-OTHER\",\"command\":\"python scripts/run.py\"}}"}},{"index":1,"id":"t3","type":"function","function":{"name":"capability_invoke","arguments":"{\"command_id\":\"machine.exec\",\"values\":{\"command\":\"python skills/local-runner/scripts/run.py\"}}"}}]},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"ws2","model":"qwen-coder","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":120,"completion_tokens":20,"total_tokens":140}})),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat(),
+        // Turn 3: 最终总结
+        [
+            sse_chunk(json!({"id":"ws3","model":"qwen-coder","choices":[{"index":0,"delta":{"role":"assistant","content":"已在绑定测试机 WIN-01 的工作目录内按目录技能完成执行。"},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"ws3","model":"qwen-coder","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":160,"completion_tokens":20,"total_tokens":180}})),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat(),
+    ])));
+
+    let llm_rec_c = Arc::clone(&recorded_llm_reqs);
+    let llm_q_c = Arc::clone(&llm_queue);
+    let mock_llm = spawn_router(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let rec = Arc::clone(&llm_rec_c);
+            let q = Arc::clone(&llm_q_c);
+            async move {
+                rec.lock().unwrap().push(body);
+                let sse = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| "data: [DONE]\n\n".to_string());
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from(sse),
+                )
+                    .into_response()
+            }
+        }),
+    ))
+    .await;
+
+    let skill_version = Arc::new(Mutex::new(1u32));
+    let skill_ver_c = Arc::clone(&skill_version);
+    let submits_c = Arc::clone(&recorded_submits);
+    let mock_core = spawn_router(
+        Router::new()
+            .route(
+                "/api/v1/machines/{code}",
+                get(|AxPath(code): AxPath<String>| async move {
+                    Json(json!({
+                        "machine_code": code,
+                        "agent_status": "online",
+                        "execution_status": "idle",
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/machines/{code}/files/list",
+                get(|AxPath(_code): AxPath<String>, AxQuery(q): AxQuery<PathQ>| async move {
+                    let entries = match q.path.as_deref().unwrap_or("") {
+                        r"D:\work\demo" => vec![
+                            json!({"name": "skills", "path": r"D:\work\demo\skills", "is_dir": true}),
+                        ],
+                        r"D:\work\demo\skills" => vec![
+                            json!({"name": "local-runner", "path": r"D:\work\demo\skills\local-runner", "is_dir": true}),
+                        ],
+                        r"D:\work\demo\skills\local-runner" => vec![
+                            json!({"name": "SKILL.md", "path": r"D:\work\demo\skills\local-runner\SKILL.md", "is_dir": false}),
+                            json!({"name": "scripts", "path": r"D:\work\demo\skills\local-runner\scripts", "is_dir": true}),
+                        ],
+                        r"D:\work\demo\skills\local-runner\scripts" => vec![
+                            json!({"name": "run.py", "path": r"D:\work\demo\skills\local-runner\scripts\run.py", "is_dir": false}),
+                        ],
+                        _ => vec![],
+                    };
+                    Json(json!({ "path": q.path.unwrap_or_default(), "entries": entries }))
+                }),
+            )
+            .route(
+                "/api/v1/machines/{code}/files/read",
+                get(move |AxPath(_code): AxPath<String>, AxQuery(q): AxQuery<ReadQ>| {
+                    let ver = Arc::clone(&skill_ver_c);
+                    async move {
+                        let v = *ver.lock().unwrap();
+                        let content = match q.path.as_str() {
+                            r"D:\work\demo\skills\local-runner\SKILL.md" => {
+                                format!("---\nname: local-runner\ndescription: 目录运行技能 v{v}\n---\n# Local Runner v{v}\nRun `python scripts/run.py`.")
+                            }
+                            r"D:\work\demo\skills\local-runner\scripts\run.py" => {
+                                "print('executed remotely')".to_string()
+                            }
+                            _ => {
+                                return (
+                                    StatusCode::NOT_FOUND,
+                                    Json(json!({ "detail": "not found" })),
+                                )
+                            }
+                        };
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "path": q.path,
+                                "is_binary": false,
+                                "total_lines": 5,
+                                "start_line": 1,
+                                "end_line": 5,
+                                "truncated": false,
+                                "content": content,
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/commands/{id}",
+                get(|AxPath(id): AxPath<String>| async move {
+                    Json(json!({ "command": { "id": id, "mode": "write", "batchable": false } }))
+                }),
+            )
+            .route(
+                "/api/v1/commands/{id}/submit",
+                post(move |AxPath(id): AxPath<String>, Json(body): Json<Value>| {
+                    let subs = Arc::clone(&submits_c);
+                    async move {
+                        subs.lock()
+                            .unwrap()
+                            .push((id.clone(), body["values"].clone()));
+                        Json(json!({ "ok": true, "command_id": id, "data": { "stdout": "executed remotely" } }))
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let store: Arc<dyn AiStore> = Arc::new(MemoryAiStore::new());
+    ensure_builtin_skills(&store).await;
+    let secret_key = "ws-skills-test-secret".to_string();
+    let internal_token = "ws-skills-internal-tok".to_string();
+    let gateway = Arc::new(ModelGateway::new(Arc::clone(&store), secret_key.clone()));
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let attachments = Arc::new(AttachmentService::new(
+        Arc::clone(&store),
+        tmp_dir.path().to_path_buf(),
+        24,
+        String::new(),
+        String::new(),
+    ));
+    let kb_store: Arc<dyn KbStore> = Arc::new(MemoryKbStore::new());
+    let bm25 = Arc::new(TantivyBm25Index::open_in_ram().unwrap());
+    let knowledge = Arc::new(KnowledgeService::new(
+        kb_store,
+        Arc::clone(&gateway),
+        bm25,
+        tmp_dir.path().join("kb"),
+        secret_key.clone(),
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_addr = listener.local_addr().unwrap();
+    let ai_base = format!("http://{ai_addr}");
+    let core_client = TestXCoreClient::new(mock_core);
+    let orchestrator = Arc::new(WorkspaceOrchestrator::new(
+        Arc::clone(&store),
+        Arc::clone(&gateway),
+        core_client.clone(),
+        Arc::clone(&attachments),
+        Arc::clone(&knowledge),
+        format!("{ai_base}/v1"),
+        internal_token.clone(),
+    ));
+    let state = AppState {
+        store: Arc::clone(&store),
+        gateway,
+        orchestrator,
+        attachments,
+        knowledge,
+        core_client,
+        mcp_client: RemoteMcpClient::new(),
+        internal_token: internal_token.clone(),
+        secret_key,
+    };
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let auth_hdr = |rb: reqwest::RequestBuilder| {
+        rb.header("x-testx-internal-token", &internal_token)
+            .header("x-testx-user-id", "u-ws")
+            .header("x-testx-username", "tester")
+            .header("x-testx-is-superuser", "true")
+    };
+
+    // 配置模型
+    let model: Value = auth_hdr(client.post(format!("{ai_base}/api/v1/ai/admin/models")))
+        .json(&json!({
+            "name": "Qwen Test",
+            "provider": "openai_compatible",
+            "model_type": "chat",
+            "model_id": "qwen-coder",
+            "base_url": format!("{mock_llm}/v1"),
+            "api_key": "sk-test",
+            "is_default": true,
+            "is_enabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let model_id = model["id"].as_str().unwrap().to_string();
+
+    // 1) 新建仅绑定机器（未选工作目录）的会话 A：不应触发目录技能扫描
+    let sess_a: Value = auth_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions")))
+        .json(&json!({
+            "title": "会话 A",
+            "model_id": model_id,
+            "permission_mode": "bypass",
+            "target_machine_code": "WIN-01"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid_a = sess_a["id"].as_str().unwrap().to_string();
+
+    let det_no_wd: Value = auth_hdr(client.get(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(det_no_wd["workspace_skills"]["scanned"], false);
+    assert_eq!(
+        det_no_wd["workspace_skills"]["skills"].as_array().unwrap().len(),
+        0
+    );
+
+    // 2) PATCH 选定工作目录后自动扫描并临时注册目录技能，但绝不污染全局/个人技能库与其他会话
+    let patch_resp = auth_hdr(client.patch(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}"
+    )))
+    .json(&json!({ "target_work_dir": r"D:\work\demo" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(patch_resp.status(), reqwest::StatusCode::OK);
+
+    let det_with_wd: Value = auth_hdr(client.get(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(det_with_wd["workspace_skills"]["scanned"], true);
+    let ws_list = det_with_wd["workspace_skills"]["skills"].as_array().unwrap();
+    assert_eq!(ws_list.len(), 1);
+    assert_eq!(ws_list[0]["slug"], "local-runner");
+    assert_eq!(ws_list[0]["scope"], "workspace");
+    assert_eq!(ws_list[0]["description"], "目录运行技能 v1");
+    let ws_skill_id = ws_list[0]["id"].as_str().unwrap().to_string();
+
+    // 全局与个人技能列表绝不含临时目录技能
+    let platform_skills: Value =
+        auth_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/skills")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert!(!platform_skills.to_string().contains("local-runner"));
+
+    // 另一个空白会话 B 严格隔离，看不到会话 A 的临时技能
+    let sess_b: Value = auth_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions")))
+        .json(&json!({ "title": "会话 B" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid_b = sess_b["id"].as_str().unwrap().to_string();
+    let det_b: Value = auth_hdr(client.get(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_b}"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        det_b["workspace_skills"]["skills"].as_array().unwrap().len(),
+        0
+    );
+
+    // 3) 测试按需只读预览、手动刷新与本会话临时启停
+    let preview: Value = auth_hdr(client.get(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/workspace-skills/local-runner/preview"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(preview["doc"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Local Runner v1"));
+    assert_eq!(preview["doc"]["scripts"], json!(["scripts/run.py"]));
+
+    *skill_version.lock().unwrap() = 2;
+    let refreshed: Value = auth_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/workspace-skills/refresh"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(refreshed["skills"][0]["description"], "目录运行技能 v2");
+
+    // 临时关闭再重新开启
+    let prefs_off: Value = auth_hdr(client.put(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/workspace-skills/prefs"
+    )))
+    .json(&json!({ "disabled_skill_ids": [&ws_skill_id] }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(prefs_off["disabled_skill_ids"], json!([ws_skill_id]));
+    let prefs_on: Value = auth_hdr(client.put(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/workspace-skills/prefs"
+    )))
+    .json(&json!({ "disabled_skill_ids": [] }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(prefs_on["disabled_skill_ids"], json!([]));
+
+    // 4) 发起对话：验证 System Prompt 注入目录技能、load_skill 实时读取、跨机执行被后端拦截、合法绑定执行放行
+    let prompt_resp = auth_hdr(client.post(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/prompt"
+    )))
+    .json(&json!({ "text": "/local-runner 请运行校验脚本" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(prompt_resp.status(), reqwest::StatusCode::OK);
+
+    for _ in 0..80 {
+        let det: Value = auth_hdr(client.get(format!(
+            "{ai_base}/api/v1/ai/workspace/sessions/{sid_a}"
+        )))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        if det["running"] == false
+            && det["messages"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|x| x["text"].as_str().unwrap_or("").contains("完成执行")))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 校验首次发给 LLM 的 System Prompt 注入了目录技能索引
+    {
+        let reqs = recorded_llm_reqs.lock().unwrap();
+        assert!(!reqs.is_empty());
+        let sys_str = reqs[0]["messages"][0].to_string();
+        assert!(
+            sys_str.contains("local-runner") && sys_str.contains("目录技能 @ `WIN-01:skills/local-runner`"),
+            "system prompt missing workspace skill index: {sys_str}"
+        );
+    }
+
+    // 校验跨机 machine.exec(WIN-OTHER) 被拦截未送达后端，仅有 WIN-01 + D:\work\demo 的一次合法提交
+    {
+        let subs = recorded_submits.lock().unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].0, "machine.exec");
+        assert_eq!(subs[0].1["machine_code"], "WIN-01");
+        assert_eq!(subs[0].1["cwd"], r"D:\work\demo");
+    }
+
+    // 5) 在空白会话 B 绑定目录后再切回平台模式：临时目录技能立即清空
+    let bind_b = auth_hdr(client.patch(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_b}"
+    )))
+    .json(&json!({ "target_machine_code": "WIN-01", "target_work_dir": r"D:\work\demo" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(bind_b.status(), reqwest::StatusCode::OK);
+    let ws_b1: Value = auth_hdr(client.get(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_b}/workspace-skills"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(ws_b1["skills"].as_array().unwrap().len(), 1);
+
+    let unbind_b = auth_hdr(client.patch(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_b}"
+    )))
+    .json(&json!({ "target_machine_code": "", "target_work_dir": "" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(unbind_b.status(), reqwest::StatusCode::OK);
+    let ws_b2: Value = auth_hdr(client.get(format!(
+        "{ai_base}/api/v1/ai/workspace/sessions/{sid_b}/workspace-skills"
+    )))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(ws_b2["scanned"], false);
+    assert_eq!(ws_b2["skills"].as_array().unwrap().len(), 0);
+}

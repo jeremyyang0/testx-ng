@@ -108,6 +108,15 @@ export interface AiSessionRecord {
   updated_at: string
 }
 
+export interface WorkspaceSkillLocation {
+  machine_code: string
+  work_dir: string
+  source_root: string
+  relative_dir: string
+  remote_dir: string
+  remote_skill_md: string
+}
+
 export interface SkillRecord {
   id: string
   user_id?: string | null
@@ -118,9 +127,36 @@ export interface SkillRecord {
   files: Record<string, string>
   is_builtin: boolean
   is_enabled: boolean
-  scope: 'global' | 'user' | string
+  scope: 'global' | 'user' | 'workspace' | string
+  workspace?: WorkspaceSkillLocation
   created_at: string
   updated_at: string
+}
+
+export interface WorkspaceSkillsSnapshot {
+  machine_code?: string | null
+  work_dir?: string | null
+  skills: SkillRecord[]
+  disabled_skill_ids: string[]
+  scanned: boolean
+  scanned_at?: string | null
+  error?: string | null
+  warnings?: string[]
+}
+
+export interface WorkspaceSkillPreviewDoc {
+  file: string
+  remote_path: string
+  content: string
+  truncated: boolean
+  references: string[]
+  scripts: string[]
+  other_files: string[]
+}
+
+export interface WorkspaceSkillPreviewResponse {
+  skill: SkillRecord
+  doc: WorkspaceSkillPreviewDoc
 }
 
 export interface McpServerRecord {
@@ -543,6 +579,7 @@ export interface SessionDetailResponse {
   tool_timings?: Record<string, ToolTimingRecord>
   subagent_runs?: Record<string, SubagentRunRecord>
   evidences?: Record<string, KbEvidenceItem>
+  workspace_skills?: WorkspaceSkillsSnapshot
   pending_steers?: Array<{ entry_id: string; text: string }>
   pending_ui?: AskUserRequestPayload[]
   active_leaf_id: string | null

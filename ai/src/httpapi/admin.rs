@@ -353,6 +353,7 @@ pub(super) async fn admin_upsert_skill(
             is_builtin: false,
             is_enabled: req.is_enabled,
             scope: "global".into(),
+            workspace: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         })
@@ -449,6 +450,7 @@ pub(super) async fn admin_upload_skill_zip(
             is_builtin: false,
             is_enabled: true,
             scope: "global".into(),
+            workspace: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         })

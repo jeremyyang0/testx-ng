@@ -82,6 +82,56 @@ impl TestXCoreClient {
         Self::decode_response(resp).await
     }
 
+    /// 列出目标测试机指定目录的直接子项（经 testx-ng 代理至 PZAgent `/api/v1/agent/files/list`，继承用户 RBAC）。
+    pub async fn list_machine_files(
+        &self,
+        auth: Option<&str>,
+        machine_code: &str,
+        path: Option<&str>,
+    ) -> Result<Value, (u16, String)> {
+        let code = machine_code.trim();
+        let url = format!("{}/api/v1/machines/{}/files/list", self.base_url, code);
+        let mut req = self.apply_headers(self.http.get(&url), auth);
+        if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.query(&[("path", p)]);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;
+        Self::decode_response(resp).await
+    }
+
+    /// 读取目标测试机文本文件切片（经 testx-ng 代理至 PZAgent `/api/v1/agent/files/read`，仅只读文本、绝不执行）。
+    pub async fn read_machine_file(
+        &self,
+        auth: Option<&str>,
+        machine_code: &str,
+        path: &str,
+        offset_line: Option<usize>,
+        limit_lines: Option<usize>,
+        max_bytes: Option<usize>,
+    ) -> Result<Value, (u16, String)> {
+        let code = machine_code.trim();
+        let url = format!("{}/api/v1/machines/{}/files/read", self.base_url, code);
+        let mut q: Vec<(&str, String)> = vec![("path", path.to_string())];
+        if let Some(off) = offset_line {
+            q.push(("offset_line", off.to_string()));
+        }
+        if let Some(lim) = limit_lines {
+            q.push(("limit_lines", lim.to_string()));
+        }
+        if let Some(mb) = max_bytes {
+            q.push(("max_bytes", mb.to_string()));
+        }
+        let resp = self
+            .apply_headers(self.http.get(&url).query(&q), auth)
+            .send()
+            .await
+            .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;
+        Self::decode_response(resp).await
+    }
+
     pub async fn search_commands(
         &self,
         auth: Option<&str>,

@@ -270,6 +270,7 @@ pub(super) fn scan_skill(row: &PgRow, scope: &str) -> StoreResult<SkillRecord> {
         },
         is_enabled: row.try_get("is_enabled").map_err(map_pg_err)?,
         scope: scope.to_string(),
+        workspace: None,
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
         updated_at: row.try_get("updated_at").map_err(map_pg_err)?,
     })

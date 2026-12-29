@@ -52,6 +52,7 @@ pub async fn ensure_builtin_skills(store: &Arc<dyn AiStore>) {
             is_builtin: true,
             is_enabled: prev.map(|s| s.is_enabled).unwrap_or(true),
             scope: "global".to_string(),
+            workspace: None,
             created_at: prev.map(|s| s.created_at).unwrap_or_else(Utc::now),
             updated_at: Utc::now(),
         };
@@ -88,6 +89,7 @@ pub async fn ensure_builtin_skills(store: &Arc<dyn AiStore>) {
             is_builtin: true,
             is_enabled: prev_dbg.map(|s| s.is_enabled).unwrap_or(true),
             scope: "global".to_string(),
+            workspace: None,
             created_at: prev_dbg.map(|s| s.created_at).unwrap_or_else(Utc::now),
             updated_at: Utc::now(),
         };
@@ -123,22 +125,66 @@ pub async fn resolve_active_skills(
     out
 }
 
+/// 合并平台/个人技能与当前会话临时目录技能：
+/// - 目录技能置顶展示；
+/// - 若存在同名 `slug`（不区分大小写），当前会话内由目录技能优先覆盖平台/个人技能。
+pub fn merge_active_skills(
+    platform_skills: Vec<SkillRecord>,
+    workspace_skills: Vec<SkillRecord>,
+) -> Vec<SkillRecord> {
+    if workspace_skills.is_empty() {
+        return platform_skills;
+    }
+    let mut seen_slugs: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(workspace_skills.len() + platform_skills.len());
+    for ws in workspace_skills {
+        let key = ws.slug.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen_slugs.insert(key) {
+            out.push(ws);
+        }
+    }
+    for ps in platform_skills {
+        let key = ps.slug.trim().to_ascii_lowercase();
+        if !seen_slugs.contains(&key) {
+            out.push(ps);
+        }
+    }
+    out
+}
+
 /// 为 System Prompt 生成 Level 1 轻量技能目录（仅注入名称与简介，正文按需经 `load_skill` 读取）。
 pub fn render_skills_index(skills: &[SkillRecord]) -> String {
     if skills.is_empty() {
         return String::new();
     }
+    let has_workspace_skills = skills.iter().any(SkillRecord::is_workspace);
     let mut buf = String::from(
         "\n## 可用技能目录（按需调用 `load_skill` 加载全文或参考文档）\n\
          规则：当用户在消息中显式使用 `/<slug>` 触发指令（例如 `/testx-business-workflow`），或当前问题明显匹配某个技能时，必须先调用 `load_skill` 加载对应技能规范后再继续执行。\n",
     );
+    if has_workspace_skills {
+        buf.push_str(
+            "目录技能约束：标有 `[目录技能]` 的技能临时加载自当前会话绑定的远程测试机工作目录，正文与附属文档/脚本源码仅通过 `load_skill` 按需只读加载，平台侧绝不执行任何脚本；若技能要求运行脚本、修改文件或操作环境，必须通过 `machine.terminal_*` / `machine.exec` / `machine.file_*` 在对应目标机器的绑定工作目录内执行。\n",
+        );
+    }
     for s in skills {
-        buf.push_str(&format!(
-            "- `{}` ({}): {}\n",
-            s.slug,
-            s.name,
-            s.description.trim()
-        ));
+        if let Some(ws) = s.workspace.as_ref().filter(|_| s.scope == "workspace") {
+            buf.push_str(&format!(
+                "- `{}` ({}) [目录技能 @ `{}:{}`]: {}\n",
+                s.slug,
+                s.name,
+                ws.machine_code,
+                ws.relative_dir,
+                s.description.trim()
+            ));
+        } else {
+            buf.push_str(&format!(
+                "- `{}` ({}): {}\n",
+                s.slug,
+                s.name,
+                s.description.trim()
+            ));
+        }
     }
     buf
 }
@@ -241,7 +287,7 @@ pub fn parse_skill_zip(bytes: &[u8]) -> Result<ParsedSkillZip, String> {
     Ok((slug, name, desc, body, docs))
 }
 
-fn parse_frontmatter(md: &str) -> (String, String, String) {
+pub(crate) fn parse_frontmatter(md: &str) -> (String, String, String) {
     let trimmed = md.trim_start_matches('\u{feff}');
     if let Some(rest) = trimmed
         .strip_prefix("---\n")
@@ -252,16 +298,46 @@ fn parse_frontmatter(md: &str) -> (String, String, String) {
             let body = rest[end + 4..].trim_start_matches(['\r', '\n']).to_string();
             let mut name = String::new();
             let mut desc = String::new();
-            for line in fm.lines() {
+            let lines: Vec<&str> = fm.lines().collect();
+            let mut idx = 0;
+            while idx < lines.len() {
+                let line = lines[idx];
                 if let Some((k, v)) = line.split_once(':') {
                     let key = k.trim().to_ascii_lowercase();
-                    let val = v.trim().trim_matches(['"', '\'']).to_string();
+                    let raw_val = v.trim();
+                    if matches!(raw_val, "|" | "|-" | ">" | ">-")
+                        && (key == "name" || key == "description")
+                    {
+                        let mut block_lines = Vec::new();
+                        idx += 1;
+                        while idx < lines.len() {
+                            let next = lines[idx];
+                            if next.starts_with(' ') || next.starts_with('\t') {
+                                block_lines.push(next.trim());
+                                idx += 1;
+                            } else if next.trim().is_empty() {
+                                block_lines.push("");
+                                idx += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let joined = block_lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+                        if key == "name" {
+                            name = joined;
+                        } else if key == "description" {
+                            desc = joined;
+                        }
+                        continue;
+                    }
+                    let val = raw_val.trim_matches(['"', '\'']).to_string();
                     if key == "name" {
                         name = val;
                     } else if key == "description" {
                         desc = val;
                     }
                 }
+                idx += 1;
             }
             return (name, desc, body);
         }
@@ -749,5 +825,66 @@ mod tests {
 
         let idx = render_skills_index(&skills);
         assert!(idx.contains("case-live-debugging"));
+    }
+
+    #[test]
+    fn merge_active_skills_workspace_overrides_same_slug_and_renders_remote_rules() {
+        let now = Utc::now();
+        let platform = vec![
+            SkillRecord {
+                id: "builtin-shared".into(),
+                slug: "deploy-check".into(),
+                name: "平台部署检查".into(),
+                description: "平台默认版".into(),
+                scope: "global".into(),
+                is_builtin: true,
+                is_enabled: true,
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            },
+            SkillRecord {
+                id: "builtin-other".into(),
+                slug: "case-live-debugging".into(),
+                name: "断点排障".into(),
+                description: "内置排障".into(),
+                scope: "global".into(),
+                is_builtin: true,
+                is_enabled: true,
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            },
+        ];
+        let ws = vec![SkillRecord {
+            id: "ws:skills:deploy-check".into(),
+            slug: "deploy-check".into(),
+            name: "项目定制部署检查".into(),
+            description: "项目目录覆盖版".into(),
+            scope: "workspace".into(),
+            is_enabled: true,
+            workspace: Some(crate::domain::WorkspaceSkillLocation {
+                machine_code: "WIN-01".into(),
+                work_dir: r"D:\repo".into(),
+                source_root: "skills".into(),
+                relative_dir: "skills/deploy-check".into(),
+                remote_dir: r"D:\repo\skills\deploy-check".into(),
+                remote_skill_md: r"D:\repo\skills\deploy-check\SKILL.md".into(),
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        }];
+
+        let merged = merge_active_skills(platform, ws);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].slug, "deploy-check");
+        assert_eq!(merged[0].scope, "workspace");
+        assert_eq!(merged[0].name, "项目定制部署检查");
+        assert_eq!(merged[1].slug, "case-live-debugging");
+
+        let idx = render_skills_index(&merged);
+        assert!(idx.contains("[目录技能 @ `WIN-01:skills/deploy-check`]"));
+        assert!(idx.contains("平台侧绝不执行任何脚本"));
     }
 }

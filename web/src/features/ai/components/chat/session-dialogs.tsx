@@ -11,7 +11,13 @@ import { ImageLightboxDialog } from '@/shared/image-lightbox'
 import { DocumentViewerDialog, type DocumentViewerTarget } from '@/features/knowledge/viewer-dialog'
 import type { KbEvidenceItem } from '@/features/knowledge/types'
 import { aiApi } from '../../api'
-import type { McpServerRecord, SkillRecord, SubagentRunRecord, UserWorkspacePrefs } from '../../types'
+import type {
+  McpServerRecord,
+  SkillRecord,
+  SubagentRunRecord,
+  UserWorkspacePrefs,
+  WorkspaceSkillsSnapshot,
+} from '../../types'
 import { McpDialog, SkillsDialog } from '../skills-mcp-modals'
 import { MachineViewerDialog, SubagentViewerDialog } from './subagent-side-pane'
 
@@ -29,11 +35,16 @@ export function SessionDialogs({
   onClosePreviewImg,
   environmentOpen,
   onEnvironmentOpenChange,
+  skillsInitialFilter = 'all',
   skills,
+  workspaceSkills = null,
+  refreshingWorkspaceSkills = false,
   mcpServers,
   prefs,
   allowUserSkills,
   allowUserMcp,
+  onRefreshWorkspaceSkills,
+  onToggleWorkspaceSkill,
   kbViewerTarget,
   onCloseKbViewer,
   activeDockSubagent,
@@ -60,11 +71,16 @@ export function SessionDialogs({
   onClosePreviewImg: () => void
   environmentOpen: 'skills' | 'mcp' | null
   onEnvironmentOpenChange: (tab: 'skills' | 'mcp' | null) => void
+  skillsInitialFilter?: 'all' | 'workspace' | 'user' | 'global'
   skills: { global: SkillRecord[]; user: SkillRecord[] }
+  workspaceSkills?: WorkspaceSkillsSnapshot | null
+  refreshingWorkspaceSkills?: boolean
   mcpServers: { global: McpServerRecord[]; user: McpServerRecord[] }
   prefs: UserWorkspacePrefs
   allowUserSkills: boolean
   allowUserMcp: boolean
+  onRefreshWorkspaceSkills?: () => void
+  onToggleWorkspaceSkill?: (skillId: string, enable: boolean) => Promise<void>
   kbViewerTarget: DocumentViewerTarget | null
   onCloseKbViewer: () => void
   activeDockSubagent?: SubagentRunRecord | null
@@ -293,13 +309,19 @@ export function SessionDialogs({
       <SkillsDialog
         open={environmentOpen === 'skills'}
         onOpenChange={(o) => onEnvironmentOpenChange(o ? 'skills' : null)}
+        sessionId={sessionId}
         skills={skills}
+        workspaceSkills={workspaceSkills}
+        initialFilter={skillsInitialFilter}
+        refreshingWorkspaceSkills={refreshingWorkspaceSkills}
         prefs={prefs}
         allowUserSkills={allowUserSkills}
         onChanged={() => {
           onRefreshBootstrap?.()
           void qc.invalidateQueries({ queryKey: ['ai-bootstrap'] })
         }}
+        onRefreshWorkspaceSkills={onRefreshWorkspaceSkills}
+        onToggleWorkspaceSkill={onToggleWorkspaceSkill}
       />
       <McpDialog
         open={environmentOpen === 'mcp'}

@@ -265,10 +265,10 @@ pub(super) fn build_system_prompt(
         if let Some(work_dir) = target_work_dir.map(str::trim).filter(|d| !d.is_empty()) {
             s.push_str(&format!("- 指定工作目录：`{work_dir}`\n"));
             s.push_str(&format!(
-                "- 执行约定：\n\
-                   1. 本会话已明确绑定到在线测试机 `{machine_code}` 的工作目录 `{work_dir}`，涉及目录浏览（`machine.file_list`）、文件搜索/读写（`machine.file_glob`/`file_grep`/`file_read`/`file_write`/`file_edit`）、命令执行（`machine.exec`）、交互终端（`machine.terminal_open` 等）与截屏（`machine.screenshot`）时，**默认直接使用 `machine_code=\"{machine_code}\"` 且以 `{work_dir}` 作为默认工作目录（`path`/`cwd`）**，无需再反问用户或泛查机器列表；\n\
-                   2. 若使用 `subagent` 委派子任务，必须在子任务中显式传递 `machine_code=\"{machine_code}\"` 与工作目录 `{work_dir}`；\n\
-                   3. 仅当用户显式提及排查其他测试任务或跨机操作时，再按平台排障流程操作其他机器。\n"
+                "- 执行约定与安全边界（后端强制校验）：\n\
+                   1. 本会话已严格绑定到在线测试机 `{machine_code}` 的工作目录 `{work_dir}`，涉及目录浏览（`machine.file_list`）、文件搜索/读写（`machine.file_glob`/`file_grep`/`file_read`/`file_write`/`file_edit`）、命令执行（`machine.exec`）、交互终端（`machine.terminal_open` 等）与截屏（`machine.screenshot`）时，**默认直接使用 `machine_code=\"{machine_code}\"` 且以 `{work_dir}` 作为默认工作目录（`path`/`cwd`）**，无需再反问用户或泛查机器列表；\n\
+                   2. **硬隔离边界**：写文件/编辑文件（`machine.file_write`/`machine.file_edit`）的路径、交互终端（`machine.terminal_open`）与命令执行（`machine.exec`）的 `cwd` 均强制限定在 `{machine_code}` 的 `{work_dir}` 目录内，且禁止向其他机器下发写操作或命令；平台侧绝不执行任何脚本，目录技能涉及的脚本运行与工作区操作必须仅在 `{machine_code}` 上通过 `machine.terminal_*` / `machine.exec` / `machine.file_*` 执行；\n\
+                   3. 若使用 `subagent` 委派子任务，子 Agent 自动继承本会话绑定的目标机、工作目录、临时目录技能及相同的边界护栏，派发时仍请写明关键路径与目标。\n"
             ));
         } else {
             s.push_str(&format!(

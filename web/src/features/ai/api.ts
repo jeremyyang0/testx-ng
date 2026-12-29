@@ -17,6 +17,8 @@ import type {
   WorkspaceAgentConfig,
   WorkspaceBootstrap,
   WorkspaceProject,
+  WorkspaceSkillPreviewResponse,
+  WorkspaceSkillsSnapshot,
 } from './types'
 
 export const aiApi = {
@@ -146,6 +148,26 @@ export const aiApi = {
       `/api/v1/ai/workspace/sessions/${encodeURIComponent(sessionId)}/share`,
       { method: 'DELETE' },
     ),
+  getSessionWorkspaceSkills: (sessionId: string) =>
+    request<WorkspaceSkillsSnapshot>(
+      `/api/v1/ai/workspace/sessions/${encodeURIComponent(sessionId)}/workspace-skills`,
+    ),
+  refreshSessionWorkspaceSkills: (sessionId: string) =>
+    request<WorkspaceSkillsSnapshot>(
+      `/api/v1/ai/workspace/sessions/${encodeURIComponent(sessionId)}/workspace-skills/refresh`,
+      { method: 'POST' },
+    ),
+  saveSessionWorkspaceSkillPrefs: (sessionId: string, disabled_skill_ids: string[]) =>
+    request<WorkspaceSkillsSnapshot>(
+      `/api/v1/ai/workspace/sessions/${encodeURIComponent(sessionId)}/workspace-skills/prefs`,
+      { method: 'PUT', body: JSON.stringify({ disabled_skill_ids }) },
+    ),
+  previewSessionWorkspaceSkill: (sessionId: string, slug: string, file?: string) => {
+    const q = file && file.trim() ? `?file=${encodeURIComponent(file.trim())}` : ''
+    return request<WorkspaceSkillPreviewResponse>(
+      `/api/v1/ai/workspace/sessions/${encodeURIComponent(sessionId)}/workspace-skills/${encodeURIComponent(slug)}/preview${q}`,
+    )
+  },
   getPublicShare: async (token: string): Promise<PublicSharedSessionResponse> => {
     const resp = await fetch(`/api/v1/ai/public/shares/${encodeURIComponent(token)}`, {
       headers: { Accept: 'application/json' },

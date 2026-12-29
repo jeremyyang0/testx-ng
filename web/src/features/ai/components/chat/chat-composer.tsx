@@ -24,6 +24,7 @@ import type {
   ContextUsageSummary,
   PermissionMode,
   SkillRecord,
+  WorkspaceSkillsSnapshot,
 } from '../../types'
 import { AskUserCard } from '../ask-user-card'
 import {
@@ -83,6 +84,8 @@ export function ChatComposer({
   permissionMode,
   targetMachineCode = null,
   targetWorkDir = null,
+  workspaceSkills = null,
+  refreshingWorkspaceSkills = false,
   models,
   effectiveModelId,
   effectiveModel,
@@ -98,6 +101,8 @@ export function ChatComposer({
   onOpenKnowledgePreview,
   onPreviewImg,
   onOpenEnvironment,
+  onRefreshWorkspaceSkills,
+  onOpenWorkspaceSkills,
   onCompact,
   onFork,
   onClone,
@@ -146,6 +151,8 @@ export function ChatComposer({
   permissionMode: PermissionMode
   targetMachineCode?: string | null
   targetWorkDir?: string | null
+  workspaceSkills?: WorkspaceSkillsSnapshot | null
+  refreshingWorkspaceSkills?: boolean
   models: AiModelRecord[]
   effectiveModelId: string
   effectiveModel: AiModelRecord | null
@@ -161,6 +168,8 @@ export function ChatComposer({
   onOpenKnowledgePreview: (next: Omit<DocumentViewerTarget, 'navigationSeq'>) => void
   onPreviewImg: (img: { url: string; title: string }) => void
   onOpenEnvironment: (tab: 'skills' | 'mcp') => void
+  onRefreshWorkspaceSkills?: () => void
+  onOpenWorkspaceSkills?: () => void
   onCompact: () => Promise<void>
   onFork: () => Promise<void>
   onClone: () => Promise<void>
@@ -343,7 +352,11 @@ export function ChatComposer({
               targetMachineCode={targetMachineCode}
               targetWorkDir={targetWorkDir}
               disabled={running || sending}
+              workspaceSkills={workspaceSkills}
+              refreshingWorkspaceSkills={refreshingWorkspaceSkills}
               onSelectTarget={(next) => void onPatchConfig(next)}
+              onRefreshWorkspaceSkills={onRefreshWorkspaceSkills}
+              onOpenWorkspaceSkills={onOpenWorkspaceSkills}
             />
           )}
 

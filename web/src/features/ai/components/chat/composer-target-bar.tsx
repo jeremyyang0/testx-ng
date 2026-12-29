@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Folder,
   FolderCheck,
+  FolderCode,
   FolderX,
   Globe,
   HardDrive,
@@ -22,6 +23,8 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { api } from '@/lib/api'
 import type { Machine } from '@/lib/types'
 import { cn } from '@/lib/utils'
+import type { WorkspaceSkillsSnapshot } from '../../types'
+import { formatWorkspaceSkillStatus } from '../../workspace-skills'
 
 function isOnlineSelectableMachine(m: Machine): boolean {
   return m.agent_status === 'online' && m.execution_status !== 'deleting'
@@ -53,12 +56,20 @@ export function ComposerTargetBar({
   targetMachineCode,
   targetWorkDir,
   disabled = false,
+  workspaceSkills = null,
+  refreshingWorkspaceSkills = false,
   onSelectTarget,
+  onRefreshWorkspaceSkills,
+  onOpenWorkspaceSkills,
 }: {
   targetMachineCode: string | null
   targetWorkDir: string | null
   disabled?: boolean
+  workspaceSkills?: WorkspaceSkillsSnapshot | null
+  refreshingWorkspaceSkills?: boolean
   onSelectTarget: (next: { target_machine_code: string | null; target_work_dir: string | null }) => void
+  onRefreshWorkspaceSkills?: () => void
+  onOpenWorkspaceSkills?: () => void
 }) {
   const [envOpen, setEnvOpen] = useState(false)
   const [dirOpen, setDirOpen] = useState(false)
@@ -176,6 +187,11 @@ export function ComposerTargetBar({
     : 'TestX 平台'
 
   const dirDisabled = disabled || !targetMachineCode
+  const hasTargetWorkDir = Boolean(targetMachineCode && targetWorkDir)
+  const wsStatus = useMemo(
+    () => formatWorkspaceSkillStatus(workspaceSkills, refreshingWorkspaceSkills, hasTargetWorkDir),
+    [workspaceSkills, refreshingWorkspaceSkills, hasTargetWorkDir],
+  )
 
   return (
     <div
@@ -555,6 +571,51 @@ export function ComposerTargetBar({
             </div>
           </PopoverContent>
         </Popover>
+      )}
+
+      {wsStatus.visible && !selectedMachineOffline && (
+        <div
+          data-testid="workspace-skills-status"
+          className="ml-0.5 inline-flex items-center gap-0.5"
+        >
+          <button
+            type="button"
+            title={wsStatus.title}
+            onClick={() => onOpenWorkspaceSkills?.()}
+            className={cn(
+              'inline-flex h-7 max-w-[200px] cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[12px] font-normal transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              wsStatus.tone === 'ready' &&
+                'bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300',
+              wsStatus.tone === 'error' &&
+                'bg-amber-500/10 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300',
+              wsStatus.tone === 'loading' && 'text-muted-foreground',
+              wsStatus.tone === 'empty' &&
+                'text-muted-foreground hover:bg-background/80 hover:text-foreground',
+            )}
+          >
+            {wsStatus.tone === 'loading' ? (
+              <LoaderCircle className="size-3 shrink-0 animate-spin" />
+            ) : wsStatus.tone === 'error' ? (
+              <AlertTriangle className="size-3 shrink-0" />
+            ) : (
+              <FolderCode className="size-3 shrink-0" />
+            )}
+            <span className="truncate">{wsStatus.label}</span>
+          </button>
+          {onRefreshWorkspaceSkills && (
+            <button
+              type="button"
+              disabled={disabled || refreshingWorkspaceSkills}
+              aria-label="刷新目录技能"
+              title="重新扫描目标工作目录中的 skills"
+              data-testid="refresh-workspace-skills-btn"
+              onClick={() => onRefreshWorkspaceSkills()}
+              className="inline-flex size-6 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <RefreshCw className={cn('size-3', refreshingWorkspaceSkills && 'animate-spin')} />
+            </button>
+          )}
+        </div>
       )}
 
       {selectedMachineOffline && (

@@ -102,6 +102,8 @@ pub struct ToolRuntimeContext {
     pub user_id: String,
     pub identity: RequestIdentity,
     pub permission_mode: String,
+    pub target_machine_code: Option<String>,
+    pub target_work_dir: Option<String>,
     pub delegated_auth: Option<String>,
     pub core_client: TestXCoreClient,
     pub store: Arc<dyn AiStore>,

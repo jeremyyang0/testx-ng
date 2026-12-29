@@ -11,3 +11,4 @@ pub mod skills;
 pub mod store;
 pub mod testx_client;
 pub mod workspace;
+pub mod workspace_skills;

@@ -4,6 +4,7 @@ use axum::{Extension, Json};
 use serde_json::{json, Value};
 
 use crate::domain::RequestIdentity;
+use crate::workspace::guardrail::guard_machine_command;
 
 use super::workspace_sessions::load_owned_session;
 use super::{err_resp, ApiResult, AppState};
@@ -93,9 +94,71 @@ pub(super) async fn ws_action_confirm(
     State(state): State<AppState>,
     Extension(ident): Extension<RequestIdentity>,
     Path((id, audit_id)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let sess = load_owned_session(&state, &id, &ident).await?;
+
+    // 绑定目标机器与工作目录的会话：对审批卡片中可能被编辑的提交字段再次执行后端硬护栏校验
+    if sess.target_machine_code.is_some() && sess.target_work_dir.is_some() {
+        if let Ok(audit_view) = state
+            .orchestrator
+            .core_client
+            .get_action_audit(ident.delegated_auth.as_deref(), &audit_id)
+            .await
+        {
+            let kind = audit_view["audit"]["kind"].as_str().unwrap_or("single");
+            let cmd_id = audit_view["audit"]["command_id"].as_str().unwrap_or("");
+            if kind == "single" && cmd_id.starts_with("machine.") {
+                let mut merged = audit_view["audit"]["request_data"]
+                    .get("values")
+                    .or_else(|| audit_view["spec"].get("values"))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(sub_obj) = body.get("values").and_then(Value::as_object) {
+                    for (k, v) in sub_obj {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+                let checked = guard_machine_command(
+                    cmd_id,
+                    "write",
+                    Value::Object(merged),
+                    sess.target_machine_code.as_deref(),
+                    sess.target_work_dir.as_deref(),
+                )
+                .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))?;
+                if let Some(bobj) = body.as_object_mut() {
+                    bobj.insert("values".to_string(), checked);
+                }
+            } else if kind == "batch" && cmd_id.starts_with("machine.") {
+                if let Some(overrides) = body.get("item_overrides").and_then(Value::as_object) {
+                    let base_vals = body
+                        .get("values")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for ov in overrides.values() {
+                        let mut merged = base_vals.clone();
+                        if let Some(obj) = ov.as_object() {
+                            for (k, v) in obj {
+                                merged.insert(k.clone(), v.clone());
+                            }
+                        }
+                        guard_machine_command(
+                            cmd_id,
+                            "write",
+                            Value::Object(merged),
+                            sess.target_machine_code.as_deref(),
+                            sess.target_work_dir.as_deref(),
+                        )
+                        .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))?;
+                    }
+                }
+            }
+        }
+    }
+
     let res = state
         .orchestrator
         .core_client

@@ -20,6 +20,7 @@ use crate::domain::*;
 use crate::store::{SessionMetadataPatch, StoreError};
 use crate::testx_client::TestXCoreClient;
 use crate::workspace::PromptRequest;
+use crate::workspace_skills::load_remote_skill_doc;
 
 use super::workspace_assets::{
     build_content_disposition, query_flag_truthy, serve_attachment_response, AttachmentContentQuery,
@@ -352,8 +353,8 @@ pub(super) async fn ws_create_session(
         .store
         .upsert_session(AiSessionRecord {
             id: Uuid::new_v4().to_string(),
-            user_id: ident.user_id,
-            username: ident.username,
+            user_id: ident.user_id.clone(),
+            username: ident.username.clone(),
             project_id: req.project_id.filter(|s| !s.trim().is_empty()),
             title: req
                 .title
@@ -378,6 +379,12 @@ pub(super) async fn ws_create_session(
         })
         .await
         .map_err(map_store_err)?;
+    if saved.target_machine_code.is_some() && saved.target_work_dir.is_some() {
+        let _ = state
+            .orchestrator
+            .ensure_workspace_skills(&saved, &ident, true)
+            .await;
+    }
     Ok(Json(saved))
 }
 
@@ -453,6 +460,8 @@ pub(super) async fn ws_patch_session(
             .await?;
     }
 
+    let target_changed =
+        next_target_machine.is_some() || next_target_work_dir.is_some();
     let patch = SessionMetadataPatch {
         title: req.title.filter(|t| !t.trim().is_empty()),
         project_id: req
@@ -472,6 +481,16 @@ pub(super) async fn ws_patch_session(
         .patch_session(&id, patch)
         .await
         .map_err(map_store_err)?;
+    if target_changed {
+        if saved.target_machine_code.is_some() && saved.target_work_dir.is_some() {
+            let _ = state
+                .orchestrator
+                .ensure_workspace_skills(&saved, &ident, true)
+                .await;
+        } else {
+            state.orchestrator.clear_workspace_skills(&saved.id).await;
+        }
+    }
     Ok(Json(saved))
 }
 
@@ -909,4 +928,89 @@ pub(super) async fn public_share_attachment_content(
         "public, max-age=3600",
     )
     .await
+}
+
+// --- 会话级临时工作目录技能（仅内存态，随绑定机器+目录自动发现，按需只读预览） ---
+
+pub(super) async fn ws_session_workspace_skills_get(
+    State(state): State<AppState>,
+    Extension(ident): Extension<RequestIdentity>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<WorkspaceSkillsSnapshot>> {
+    let sess = load_owned_session(&state, &id, &ident).await?;
+    let snap = state
+        .orchestrator
+        .ensure_workspace_skills(&sess, &ident, false)
+        .await;
+    Ok(Json(snap))
+}
+
+pub(super) async fn ws_session_workspace_skills_refresh(
+    State(state): State<AppState>,
+    Extension(ident): Extension<RequestIdentity>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<WorkspaceSkillsSnapshot>> {
+    let sess = load_owned_session(&state, &id, &ident).await?;
+    let snap = state
+        .orchestrator
+        .ensure_workspace_skills(&sess, &ident, true)
+        .await;
+    Ok(Json(snap))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct WorkspaceSkillPrefsRequest {
+    #[serde(default)]
+    disabled_skill_ids: Vec<String>,
+}
+
+pub(super) async fn ws_session_workspace_skills_prefs(
+    State(state): State<AppState>,
+    Extension(ident): Extension<RequestIdentity>,
+    Path(id): Path<String>,
+    Json(req): Json<WorkspaceSkillPrefsRequest>,
+) -> ApiResult<Json<WorkspaceSkillsSnapshot>> {
+    let sess = load_owned_session(&state, &id, &ident).await?;
+    let snap = state
+        .orchestrator
+        .set_workspace_skills_disabled(&sess, &ident, req.disabled_skill_ids)
+        .await;
+    Ok(Json(snap))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct WorkspaceSkillPreviewQuery {
+    #[serde(default)]
+    file: String,
+}
+
+pub(super) async fn ws_session_workspace_skill_preview(
+    State(state): State<AppState>,
+    Extension(ident): Extension<RequestIdentity>,
+    Path((id, slug)): Path<(String, String)>,
+    Query(q): Query<WorkspaceSkillPreviewQuery>,
+) -> ApiResult<Json<Value>> {
+    let sess = load_owned_session(&state, &id, &ident).await?;
+    let snap = state
+        .orchestrator
+        .ensure_workspace_skills(&sess, &ident, false)
+        .await;
+    let needle = slug.trim();
+    let skill = snap
+        .skills
+        .iter()
+        .find(|s| s.slug.eq_ignore_ascii_case(needle) || s.id == needle)
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("当前会话未注册目录技能 `{needle}`")))?;
+    let doc = load_remote_skill_doc(
+        &state.core_client,
+        ident.delegated_auth.as_deref(),
+        skill,
+        &q.file,
+    )
+    .await
+    .map_err(|m| err_resp(StatusCode::BAD_GATEWAY, m))?;
+    Ok(Json(json!({
+        "skill": skill,
+        "doc": doc,
+    })))
 }

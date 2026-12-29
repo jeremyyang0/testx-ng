@@ -9,6 +9,7 @@
 //! - `budget` / `subagent_trace`：上下文预算治理与子 Agent 实时轨迹存储
 
 pub mod budget;
+pub mod guardrail;
 mod hub;
 mod projection;
 mod prompt;
@@ -41,16 +42,18 @@ use uuid::Uuid;
 use crate::attachments::AttachmentService;
 use crate::domain::{
     normalize_default_thinking_level, normalize_permission_mode, normalize_thinking_levels,
-    AiSessionRecord, RequestIdentity, MAX_TOOL_TIMEOUT_SECS_UPPER, MAX_TOOL_TURNS_UPPER,
+    AiSessionRecord, RequestIdentity, WorkspaceSkillsSnapshot, MAX_TOOL_TIMEOUT_SECS_UPPER,
+    MAX_TOOL_TURNS_UPPER,
 };
 use crate::gateway::vision::compress_image_bytes;
 use crate::gateway::ModelGateway;
 use crate::knowledge::KnowledgeService;
 use crate::mcp_client::RemoteMcpClient;
 use crate::session_store::DbSessionStorage;
-use crate::skills::resolve_active_skills;
+use crate::skills::{merge_active_skills, resolve_active_skills};
 use crate::store::{AiStore, SessionPromptStartUpdate};
 use crate::testx_client::TestXCoreClient;
+use crate::workspace_skills::scan_workspace_skills;
 use crate::workspace::hub::{HubEmitter, ParentRunProfile};
 use crate::workspace::prompt::{
     build_entry_projectors, build_gateway_provider, build_rpi_model, build_system_prompt,
@@ -154,6 +157,68 @@ impl WorkspaceOrchestrator {
         if let Some(hub) = self.hubs.lock().unwrap().remove(session_id) {
             hub.cancel_all_subagents();
         }
+    }
+
+    /// 确保当前会话的临时工作目录技能索引与 `(target_machine_code, target_work_dir)` 同步。
+    /// - 仅在同时绑定机器与工作目录时触发扫描，未指定工作目录或切回平台时自动清空内存态；
+    /// - 同目标刷新时保留当前会话已关闭的目录技能偏好（剔除已不存在的 ID）。
+    pub async fn ensure_workspace_skills(
+        &self,
+        session: &AiSessionRecord,
+        ident: &RequestIdentity,
+        force_refresh: bool,
+    ) -> WorkspaceSkillsSnapshot {
+        let hub = self.hub_for(&session.id);
+        let mc_opt = session
+            .target_machine_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let wd_opt = session
+            .target_work_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (Some(mc), Some(wd)) = (mc_opt, wd_opt) else {
+            hub.clear_workspace_skills().await;
+            return WorkspaceSkillsSnapshot::default();
+        };
+
+        let prev = hub.workspace_skills_snapshot().await;
+        if !force_refresh && prev.matches_target(mc, wd) {
+            return prev;
+        }
+
+        let mut fresh =
+            scan_workspace_skills(&self.core_client, ident.delegated_auth.as_deref(), mc, wd).await;
+        if prev.machine_code.as_deref() == Some(mc) && prev.work_dir.as_deref() == Some(wd) {
+            let valid_ids: std::collections::HashSet<&str> =
+                fresh.skills.iter().map(|s| s.id.as_str()).collect();
+            fresh.disabled_skill_ids = prev
+                .disabled_skill_ids
+                .into_iter()
+                .filter(|id| valid_ids.contains(id.as_str()))
+                .collect();
+        }
+        hub.set_workspace_skills(fresh.clone()).await;
+        fresh
+    }
+
+    pub async fn clear_workspace_skills(&self, session_id: &str) {
+        let hub = self.hub_for(session_id);
+        hub.clear_workspace_skills().await;
+    }
+
+    pub async fn set_workspace_skills_disabled(
+        &self,
+        session: &AiSessionRecord,
+        ident: &RequestIdentity,
+        disabled_ids: Vec<String>,
+    ) -> WorkspaceSkillsSnapshot {
+        let _ = self.ensure_workspace_skills(session, ident, false).await;
+        let hub = self.hub_for(&session.id);
+        hub.set_disabled_workspace_skill_ids(disabled_ids).await
     }
 
     pub(in crate::workspace) async fn load_session_storage_for_read(
@@ -512,9 +577,11 @@ impl WorkspaceOrchestrator {
             thinking_str,
         )?;
 
-        // 2. 组装活动技能、用户可见知识库目录与系统提示词
-        let active_skills =
+        // 2. 组装活动技能（合并临时工作目录技能 + 平台/个人技能，同名由目录技能覆盖）、用户可见知识库目录与系统提示词
+        let platform_skills =
             resolve_active_skills(&self.store, &ident.user_id, agent_cfg.allow_user_skills).await;
+        let workspace_snap = self.ensure_workspace_skills(session_rec, ident, false).await;
+        let active_skills = merge_active_skills(platform_skills, workspace_snap.enabled_skills());
         let kb_tree = self.knowledge.get_tree(ident).await.unwrap_or_default();
         let permission_mode = normalize_permission_mode(&session_rec.permission_mode);
         let system_prompt = build_system_prompt(
@@ -551,6 +618,8 @@ impl WorkspaceOrchestrator {
             user_id: ident.user_id.clone(),
             identity: ident.clone(),
             permission_mode,
+            target_machine_code: session_rec.target_machine_code.clone(),
+            target_work_dir: session_rec.target_work_dir.clone(),
             delegated_auth: ident.delegated_auth.clone(),
             core_client: self.core_client.clone(),
             store: Arc::clone(&self.store),

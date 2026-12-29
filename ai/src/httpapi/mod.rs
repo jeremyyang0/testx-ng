@@ -221,6 +221,22 @@ pub fn build_router(state: AppState) -> Router {
             post(ws_session_share_create).delete(ws_session_share_revoke),
         )
         .route(
+            "/api/v1/ai/workspace/sessions/{id}/workspace-skills",
+            get(ws_session_workspace_skills_get),
+        )
+        .route(
+            "/api/v1/ai/workspace/sessions/{id}/workspace-skills/refresh",
+            post(ws_session_workspace_skills_refresh),
+        )
+        .route(
+            "/api/v1/ai/workspace/sessions/{id}/workspace-skills/prefs",
+            put(ws_session_workspace_skills_prefs),
+        )
+        .route(
+            "/api/v1/ai/workspace/sessions/{id}/workspace-skills/{slug}/preview",
+            get(ws_session_workspace_skill_preview),
+        )
+        .route(
             "/api/v1/ai/workspace/sessions/{id}/entries/{entry_id}/images/{index}",
             get(ws_session_entry_image),
         )

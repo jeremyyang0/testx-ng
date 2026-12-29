@@ -9,6 +9,8 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::workspace_skills::{format_remote_skill_for_llm, load_remote_skill_doc};
+
 use super::{text_result, ToolRuntimeContext};
 
 // 6. ask_user (Async HITL pause)
@@ -120,13 +122,13 @@ impl LoadSkillTool {
             ctx,
             schema: Tool {
                 name: "load_skill".into(),
-                description: "按需加载指定技能的完整 Markdown 说明（SKILL.md）或其附属参考文档（references/*.md）。".into(),
+                description: "按需只读加载指定技能的完整 Markdown 说明（SKILL.md）或其附属参考文档/脚本源码（如 references/*.md、scripts/*.py）。支持平台内置/个人技能以及当前会话绑定的远程测试机工作目录临时技能（绝不在平台侧执行任何脚本）。".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "slug": { "type": "string", "description": "技能标识 slug（也可传 name）" },
                         "name": { "type": "string", "description": "slug 的别名" },
-                        "file": { "type": "string", "description": "可选：加载技能内的附属参考文档路径，例如 references/machine-diagnostics.md" }
+                        "file": { "type": "string", "description": "可选：加载技能内的附属参考文档或脚本源码相对路径，例如 references/machine-diagnostics.md 或 scripts/check.py" }
                     }
                 })
                 .into(),
@@ -164,11 +166,45 @@ impl AgentTool for LoadSkillTool {
             .ok_or_else(|| AgentError::Tool(format!("未找到已启用的技能 `{needle}`")))?;
 
         let file = params["file"].as_str().unwrap_or("").trim();
+
+        // 远程工作目录临时技能：实时按需从目标测试机只读加载，平台侧零执行
+        if skill.is_workspace() {
+            let doc = load_remote_skill_doc(
+                &self.ctx.core_client,
+                self.ctx.delegated_auth.as_deref(),
+                skill,
+                file,
+            )
+            .await
+            .map_err(AgentError::Tool)?;
+            let ws = skill.workspace.as_ref().unwrap();
+            let details = json!({
+                "slug": skill.slug,
+                "name": skill.name,
+                "scope": "workspace",
+                "file": doc.file,
+                "description": skill.description,
+                "machine_code": ws.machine_code,
+                "work_dir": ws.work_dir,
+                "relative_dir": ws.relative_dir,
+                "remote_dir": ws.remote_dir,
+                "remote_path": doc.remote_path,
+                "references": doc.references,
+                "scripts": doc.scripts,
+                "other_files": doc.other_files,
+                "truncated": doc.truncated,
+            });
+            (self.ctx.emit_event)("skill_loaded", details.clone());
+            let body = format_remote_skill_for_llm(skill, &doc);
+            return Ok(text_result(body, details));
+        }
+
         if !file.is_empty() {
             if let Some(doc) = skill.files.get(file) {
                 let details = json!({
                     "slug": skill.slug,
                     "name": skill.name,
+                    "scope": skill.scope,
                     "file": file,
                     "description": skill.description,
                 });
@@ -186,6 +222,7 @@ impl AgentTool for LoadSkillTool {
         let details = json!({
             "slug": skill.slug,
             "name": skill.name,
+            "scope": skill.scope,
             "file": "SKILL.md",
             "description": skill.description,
             "references": refs,

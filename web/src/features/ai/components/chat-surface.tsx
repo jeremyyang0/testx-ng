@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import type { KbEvidenceItem, KbScopeChip } from '@/features/knowledge/types'
@@ -13,10 +14,12 @@ import type {
   ContextMention,
   McpServerRecord,
   PermissionMode,
+  SessionDetailResponse,
   SkillRecord,
   SubagentRunRecord,
   UserWorkspacePrefs,
 } from '../types'
+import { mergeActiveSkillsForSession } from '../workspace-skills'
 import { ChatComposer } from './chat/chat-composer'
 import { ChatHeader } from './chat/chat-header'
 import { ChatMessageList } from './chat/chat-message-list'
@@ -72,6 +75,7 @@ export function ChatSurface({
 }) {
   const isDock = variant === 'dock'
   const navigate = useNavigate()
+  const qc = useQueryClient()
   const {
     closeDock,
     pageContext,
@@ -110,6 +114,8 @@ export function ChatSurface({
   const [renameValue, setRenameValue] = useState('')
   const [shareOpen, setShareOpen] = useState(false)
   const [environmentOpen, setEnvironmentOpen] = useState<'skills' | 'mcp' | null>(null)
+  const [skillsInitialFilter, setSkillsInitialFilter] = useState<'all' | 'workspace' | 'user' | 'global'>('all')
+  const [refreshingWorkspaceSkills, setRefreshingWorkspaceSkills] = useState(false)
   const [previewImg, setPreviewImg] = useState<{ url: string; title: string } | null>(null)
 
   useEffect(() => {
@@ -184,15 +190,54 @@ export function ChatSurface({
 
   const split = useSplitPane(sessionId)
 
-  const disabledSkillSet = useMemo(() => new Set(prefs.disabled_skill_ids || []), [prefs.disabled_skill_ids])
+  const workspaceSkillsSnapshot = stream.detailQuery.data?.workspace_skills ?? null
   const disabledMcpSet = useMemo(() => new Set(prefs.disabled_mcp_ids || []), [prefs.disabled_mcp_ids])
-  const activeSkills = useMemo(
-    () => [...skills.global, ...skills.user].filter((s) => s.is_enabled && !disabledSkillSet.has(s.id)),
-    [skills, disabledSkillSet],
+  const { activeSkills } = useMemo(
+    () => mergeActiveSkillsForSession(skills, prefs.disabled_skill_ids, workspaceSkillsSnapshot),
+    [skills, prefs.disabled_skill_ids, workspaceSkillsSnapshot],
   )
   const activeMcpCount = useMemo(
     () => [...mcpServers.global, ...mcpServers.user].filter((m) => m.is_enabled && !disabledMcpSet.has(m.id)).length,
     [mcpServers, disabledMcpSet],
+  )
+
+  const handleRefreshWorkspaceSkills = useCallback(async () => {
+    if (!sessionId || refreshingWorkspaceSkills) return
+    setRefreshingWorkspaceSkills(true)
+    try {
+      const snap = await aiApi.refreshSessionWorkspaceSkills(sessionId)
+      qc.setQueryData<SessionDetailResponse | undefined>(['ai-session-detail', sessionId], (prev) =>
+        prev ? { ...prev, workspace_skills: snap } : prev,
+      )
+      void qc.invalidateQueries({ queryKey: ['ai-workspace-skill-preview', sessionId] })
+      if (snap.error) {
+        toast.error(snap.error)
+      } else {
+        toast.success(
+          snap.skills.length > 0
+            ? `已刷新目录技能，共发现 ${snap.skills.length} 个`
+            : '刷新完成，当前工作目录下未发现技能',
+        )
+      }
+    } catch (e) {
+      toast.error((e as Error).message)
+    } finally {
+      setRefreshingWorkspaceSkills(false)
+    }
+  }, [sessionId, refreshingWorkspaceSkills, qc])
+
+  const handleToggleWorkspaceSkill = useCallback(
+    async (skillId: string, enable: boolean) => {
+      if (!sessionId) return
+      const curDisabled = new Set(workspaceSkillsSnapshot?.disabled_skill_ids || [])
+      if (enable) curDisabled.delete(skillId)
+      else curDisabled.add(skillId)
+      const snap = await aiApi.saveSessionWorkspaceSkillPrefs(sessionId, Array.from(curDisabled))
+      qc.setQueryData<SessionDetailResponse | undefined>(['ai-session-detail', sessionId], (prev) =>
+        prev ? { ...prev, workspace_skills: snap } : prev,
+      )
+    },
+    [sessionId, workspaceSkillsSnapshot?.disabled_skill_ids, qc],
   )
 
   const handleUploadFiles = async (files: FileList | File[]) => {
@@ -408,6 +453,8 @@ export function ChatSurface({
           permissionMode={actions.permissionMode}
           targetMachineCode={actions.targetMachineCode}
           targetWorkDir={actions.targetWorkDir}
+          workspaceSkills={workspaceSkillsSnapshot}
+          refreshingWorkspaceSkills={refreshingWorkspaceSkills || actions.patchingTarget}
           models={models}
           effectiveModelId={actions.effectiveModelId}
           effectiveModel={actions.effectiveModel}
@@ -422,7 +469,15 @@ export function ChatSurface({
           onAbort={mq.handleAbort}
           onOpenKnowledgePreview={split.openKnowledgePreview}
           onPreviewImg={setPreviewImg}
-          onOpenEnvironment={setEnvironmentOpen}
+          onOpenEnvironment={(tab) => {
+            if (tab === 'skills') setSkillsInitialFilter('all')
+            setEnvironmentOpen(tab)
+          }}
+          onRefreshWorkspaceSkills={() => void handleRefreshWorkspaceSkills()}
+          onOpenWorkspaceSkills={() => {
+            setSkillsInitialFilter('workspace')
+            setEnvironmentOpen('skills')
+          }}
           onCompact={actions.handleCompact}
           onFork={() => actions.handleFork()}
           onClone={actions.handleClone}
@@ -494,11 +549,16 @@ export function ChatSurface({
         onClosePreviewImg={() => setPreviewImg(null)}
         environmentOpen={environmentOpen}
         onEnvironmentOpenChange={setEnvironmentOpen}
+        skillsInitialFilter={skillsInitialFilter}
         skills={skills}
+        workspaceSkills={workspaceSkillsSnapshot}
+        refreshingWorkspaceSkills={refreshingWorkspaceSkills || actions.patchingTarget}
         mcpServers={mcpServers}
         prefs={prefs}
         allowUserSkills={allowUserSkills}
         allowUserMcp={allowUserMcp}
+        onRefreshWorkspaceSkills={() => void handleRefreshWorkspaceSkills()}
+        onToggleWorkspaceSkill={handleToggleWorkspaceSkill}
         kbViewerTarget={split.kbViewerTarget}
         onCloseKbViewer={split.closeKbTab}
         activeDockSubagent={activeDockSubagent}

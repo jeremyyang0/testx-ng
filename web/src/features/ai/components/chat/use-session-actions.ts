@@ -51,6 +51,7 @@ export function useSessionActions({
   const [targetWorkDir, setTargetWorkDir] = useState<string | null>(
     sessionDetail?.target_work_dir ?? null,
   )
+  const [patchingTarget, setPatchingTarget] = useState(false)
   const [compacting, setCompacting] = useState(false)
 
   useEffect(() => {
@@ -133,17 +134,22 @@ export function useSessionActions({
         setTargetWorkDir(cleanDir)
         nextPatch.target_work_dir = cleanDir ?? ''
       }
+      const isTargetChange =
+        patch.target_machine_code !== undefined || patch.target_work_dir !== undefined
       if (sessionId && !running && !archived) {
+        if (isTargetChange) setPatchingTarget(true)
         try {
           await aiApi.patchSession(sessionId, nextPatch)
-          void qc.invalidateQueries({ queryKey: ['ai-session-detail', sessionId] })
+          await qc.invalidateQueries({ queryKey: ['ai-session-detail', sessionId] })
           void qc.invalidateQueries({ queryKey: ['ai-bootstrap'] })
         } catch (e) {
-          if (patch.target_machine_code !== undefined || patch.target_work_dir !== undefined) {
+          if (isTargetChange) {
             setTargetMachineCode(prevMachine)
             setTargetWorkDir(prevWorkDir)
           }
           toast.error((e as Error).message)
+        } finally {
+          if (isTargetChange) setPatchingTarget(false)
         }
       }
     },
@@ -218,6 +224,7 @@ export function useSessionActions({
     permissionMode,
     targetMachineCode,
     targetWorkDir,
+    patchingTarget,
     compacting,
     effectiveModelId,
     effectiveModel,

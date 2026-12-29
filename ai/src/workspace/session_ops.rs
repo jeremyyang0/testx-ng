@@ -114,6 +114,7 @@ impl WorkspaceOrchestrator {
         let evidences = self
             .collect_session_evidences(ident, &messages, &merged_subagent_runs)
             .await;
+        let workspace_skills = self.ensure_workspace_skills(session, ident, false).await;
         Ok(json!({
             "session": session,
             "running": running,
@@ -123,6 +124,7 @@ impl WorkspaceOrchestrator {
             "tool_timings": hub.tool_timings_snapshot(),
             "subagent_runs": merged_subagent_runs,
             "evidences": evidences,
+            "workspace_skills": workspace_skills,
             "pending_steers": hub.pending_steers_snapshot(),
             "pending_ui": hub.pending_ui_snapshot().await,
             "active_leaf_id": active_leaf,
@@ -494,6 +496,14 @@ impl WorkspaceOrchestrator {
             .fork_to_session(&new_id, &opts)
             .await
             .map_err(|e| format!("复制会话分支历史失败: {e}"))?;
+
+        // 分叉/克隆会话复制目标机器与工作目录绑定时，同步复制内存态临时目录技能快照（保持独立可变）
+        if created.target_machine_code.is_some() && created.target_work_dir.is_some() {
+            let src_snap = self.hub_for(&source.id).workspace_skills_snapshot().await;
+            if src_snap.scanned {
+                self.hub_for(&new_id).set_workspace_skills(src_snap).await;
+            }
+        }
 
         Ok(created)
     }
