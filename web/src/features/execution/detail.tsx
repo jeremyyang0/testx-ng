@@ -37,6 +37,7 @@ import {
   type LogLineStreamState,
 } from '@/features/execution/ansi-log'
 import { TaskActions, isTerminalTask, unhandledFailure } from '@/features/execution/actions'
+import { resolveCasePassRateLabel } from '@/features/execution/pass-rate'
 import { FailureAnalysisForm } from '@/features/failures/analysis-form'
 import { useConsoleTabs } from '@/features/machines/console-tabs-context'
 import { canOpenMachineConsole, machineDisplayName } from '@/features/machines/machine-utils'
@@ -662,10 +663,11 @@ export default function ExecutionDetailPage() {
         ) : null}
       </div>
 
-      {/* 四列统计指标条 */}
+      {/* 五列统计指标条（纯用例通过率驱动） */}
       {caps?.case_results && (
-        <div className="metric-strip">
+        <div className="metric-strip metric-strip-5">
           {[
+            ['通过率', resolveCasePassRateLabel(task)],
             ['总用例', task.total_cases || 0],
             ['通过', task.passed_cases || 0],
             ['失败 / 错误', `${task.failed_cases || 0} / ${task.error_cases || 0}`],

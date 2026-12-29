@@ -697,6 +697,9 @@ html:has(.page-fill) {
   border-block: 1px solid var(--border);
   padding: 24px 0;
 }
+.metric-strip.metric-strip-5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
 .metric {
   padding: 0 24px;
   border-left: 1px solid var(--border);
@@ -758,11 +761,12 @@ html:has(.page-fill) {
   .dashboard-charts {
     grid-template-columns: minmax(0, 1fr);
   }
-  .metric-strip {
+  .metric-strip,
+  .metric-strip.metric-strip-5 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 24px 0;
   }
-  .metric:nth-child(3) {
+  .metric:nth-child(odd) {
     border-left: 0;
     padding-left: 0;
   }
@@ -944,11 +948,12 @@ html:has(.page-fill) {
     padding: 0 16px;
     gap: 10px;
   }
-  .metric-strip {
+  .metric-strip,
+  .metric-strip.metric-strip-5 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 24px 0;
   }
-  .metric:nth-child(3) {
+  .metric:nth-child(odd) {
     border-left: 0;
     padding-left: 0;
   }

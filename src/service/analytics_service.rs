@@ -356,6 +356,8 @@ impl AnalyticsService {
                 }
             );
 
+            let pass_rate =
+                domain::optional_case_pass_rate(t.total_cases, t.passed_cases, t.skipped_cases);
             all_items.push(domain::WorkbenchTimelineItem {
                 id: format!("task:{}", t.id),
                 kind: "task".to_string(),
@@ -378,7 +380,9 @@ impl AnalyticsService {
                 progress: t.progress,
                 passed_cases: t.passed_cases,
                 failed_cases: t.failed_cases + t.error_cases,
+                skipped_cases: t.skipped_cases,
                 total_cases: t.total_cases,
+                pass_rate,
             });
         }
 
@@ -469,7 +473,9 @@ impl AnalyticsService {
                         progress: 0,
                         passed_cases: 0,
                         failed_cases: 0,
+                        skipped_cases: 0,
                         total_cases: 0,
+                        pass_rate: None,
                     });
                 }
             }
@@ -532,12 +538,59 @@ fn classify_task_timeline_state(t: &domain::Task) -> String {
     if t.status == "cancelled" {
         return "cancelled".to_string();
     }
-    if matches!(t.status.as_str(), "failed" | "error" | "timeout")
-        || matches!(t.result.as_str(), "failed" | "error")
-        || t.failed_cases > 0
-        || t.error_cases > 0
-    {
+    if domain::is_task_execution_failed(&t.status, &t.result, t.total_cases) {
         return "failed".to_string();
     }
+    // 纯通过率驱动：正常完结但含失败/错误用例的任务标记为 partial，区别于执行异常/崩溃 failed
+    if t.total_cases > 0 && (t.failed_cases > 0 || t.error_cases > 0) {
+        return "partial".to_string();
+    }
     "passed".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_task_timeline_state_pass_rate_driven() {
+        let completed_partial = domain::Task {
+            status: "completed".into(),
+            result: "completed".into(),
+            total_cases: 100,
+            passed_cases: 98,
+            failed_cases: 2,
+            ..Default::default()
+        };
+        assert_eq!(classify_task_timeline_state(&completed_partial), "partial");
+
+        // 兼容历史库中 status=completed 且 result=failed 的用例任务
+        let legacy_partial = domain::Task {
+            status: "completed".into(),
+            result: "failed".into(),
+            total_cases: 100,
+            passed_cases: 99,
+            failed_cases: 1,
+            ..Default::default()
+        };
+        assert_eq!(classify_task_timeline_state(&legacy_partial), "partial");
+
+        let all_passed = domain::Task {
+            status: "completed".into(),
+            result: "passed".into(),
+            total_cases: 50,
+            passed_cases: 50,
+            ..Default::default()
+        };
+        assert_eq!(classify_task_timeline_state(&all_passed), "passed");
+
+        let infra_error = domain::Task {
+            status: "error".into(),
+            result: "error".into(),
+            total_cases: 50,
+            passed_cases: 10,
+            ..Default::default()
+        };
+        assert_eq!(classify_task_timeline_state(&infra_error), "failed");
+    }
 }

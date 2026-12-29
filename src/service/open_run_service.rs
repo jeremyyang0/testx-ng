@@ -255,15 +255,11 @@ impl OpenRunService {
             && !input.status.eq_ignore_ascii_case("cancelled");
 
         if agg_reported_failure {
-            // 报告合并失败不算任务失败：强制按用例统计收敛为 completed + passed/failed
+            // 报告合并失败不算任务失败：按纯通过率语义收敛为 completed
             task.status = "completed".to_string();
             task.framework_finalized = true;
             task.completed_at = Some(now);
-            task.result = if task.failed_cases > 0 || task.error_cases > 0 {
-                "failed".to_string()
-            } else {
-                "passed".to_string()
-            };
+            task.result = domain::completed_case_task_result(task.failed_cases, task.error_cases);
             task.progress = 100;
             let fail_detail = if !input.error_message.trim().is_empty() {
                 input.error_message.trim().to_string()
@@ -272,13 +268,12 @@ impl OpenRunService {
             } else {
                 format!("聚合节点上报状态 {}", input.status)
             };
-            let base_summary = format!(
-                "共 {} 条用例：通过 {}，失败 {}，错误 {}，跳过 {}",
+            let base_summary = domain::format_case_summary(
                 task.total_cases,
                 task.passed_cases,
                 task.failed_cases,
                 task.error_cases,
-                task.skipped_cases
+                task.skipped_cases,
             );
             task.summary = format!("{base_summary}；报告合并失败（不影响任务结果）：{fail_detail}");
         } else {
@@ -287,6 +282,17 @@ impl OpenRunService {
             task.completed_at = Some(now);
             if !input.summary.trim().is_empty() {
                 task.summary = input.summary.trim().to_string();
+            } else if task.status == "completed"
+                && task.framework_snapshot.capabilities.case_results
+                && task.total_cases > 0
+            {
+                task.summary = domain::format_case_summary(
+                    task.total_cases,
+                    task.passed_cases,
+                    task.failed_cases,
+                    task.error_cases,
+                    task.skipped_cases,
+                );
             }
             if !input.error_message.trim().is_empty() {
                 task.error_message = input.error_message.trim().to_string();
@@ -295,13 +301,18 @@ impl OpenRunService {
             if !is_aggregator && !input.result.trim().is_empty() {
                 task.result = input.result.trim().to_string();
             } else if task.framework_snapshot.capabilities.case_results {
-                if task.failed_cases > 0
-                    || task.error_cases > 0
-                    || (!is_aggregator && (input.status == "failed" || input.status == "error"))
+                if !is_aggregator && matches!(input.status.as_str(), "failed" | "error" | "timeout")
                 {
+                    task.result = if input.status == "timeout" {
+                        "error".to_string()
+                    } else {
+                        input.status.clone()
+                    };
+                } else if input.status == "cancelled" {
                     task.result = "failed".to_string();
                 } else {
-                    task.result = "passed".to_string();
+                    task.result =
+                        domain::completed_case_task_result(task.failed_cases, task.error_cases);
                 }
             } else if input.status == "completed" {
                 task.result = "passed".to_string();

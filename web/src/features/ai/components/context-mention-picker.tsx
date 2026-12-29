@@ -22,6 +22,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { FileIcon } from '@/features/knowledge/file-icon'
+import { computeCasePassRate, isTaskExecutionFailed } from '@/features/execution/pass-rate'
 import { KnowledgeScopeCards } from '@/features/knowledge/scope-picker'
 import type { KbDocumentRecord, KbScopeChip } from '@/features/knowledge/types'
 import { api } from '@/lib/api'
@@ -146,11 +147,18 @@ function formatTaskStatus(task: Task): { dot: EntityOptionRow['statusDot']; labe
   if (st === 'cancelled' || st === 'canceled') {
     return { dot: 'gray', label: '已取消' }
   }
-  if (st === 'failed' || st === 'error' || st === 'timeout' || res === 'failed' || task.failed_cases > 0 || task.error_cases > 0) {
-    return { dot: 'red', label: '失败' }
+  if (isTaskExecutionFailed(task)) {
+    return { dot: 'red', label: '执行异常' }
   }
   if (st === 'completed' || st === 'passed' || st === 'success' || res === 'passed') {
-    return { dot: 'green', label: '通过' }
+    const rate = computeCasePassRate(task)
+    if (rate !== null) {
+      if ((task.failed_cases || 0) > 0 || (task.error_cases || 0) > 0) {
+        return { dot: 'amber', label: `${rate.toFixed(1)}%` }
+      }
+      return { dot: 'green', label: `${rate.toFixed(1)}%` }
+    }
+    return { dot: 'green', label: '已完成' }
   }
   return { dot: 'gray', label: task.status || '未知' }
 }

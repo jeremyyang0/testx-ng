@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use std::time::Duration;
 
-use crate::domain::{BatchWatchdogLimits, CaseResult, Task};
+use crate::domain::{completed_case_task_result, BatchWatchdogLimits, CaseResult, Task};
 
 /// 判断任务是否已进入终态。
 pub fn is_terminal_task_status(status: &str) -> bool {
@@ -77,7 +77,9 @@ pub fn can_transition_case_status(current: &str, incoming: &str) -> bool {
 /// 在框架未通过 Open HTTP 主动调用 `/finish` 时，按 PZAgent 退出码自动兜底收敛任务终态。
 ///
 /// 报告聚合阶段（`stage == "aggregate"` 或任务处于 `aggregating`）失败/超时不算任务失败，
-/// 仍按用例统计结果收敛为 `completed` + `passed/failed`（仅手动取消时收敛为 `cancelled`）。
+/// 仍按纯通过率语义收敛为 `completed`（仅手动取消时收敛为 `cancelled`）。
+/// 用例级框架（如 pytest）在全部用例完整运行完毕但含失败用例时，退出码通常为非 0（如 1），
+/// 此时亦按正常完结 `completed` 收敛，由用例通过率表达质量，由失败用例数驱动失败归因。
 pub fn settle_from_process_exit(
     task: &Task,
     stage: &str,
@@ -90,12 +92,8 @@ pub fn settle_from_process_exit(
         return ("cancelled".into(), "failed".into(), err_msg.into());
     }
     if stage.eq_ignore_ascii_case("aggregate") || task.status.eq_ignore_ascii_case("aggregating") {
-        let result = if task.failed_cases > 0 || task.error_cases > 0 {
-            "failed"
-        } else {
-            "passed"
-        };
-        return ("completed".into(), result.into(), String::new());
+        let result = completed_case_task_result(task.failed_cases, task.error_cases);
+        return ("completed".into(), result, String::new());
     }
     if timed_out {
         return ("timeout".into(), "error".into(), err_msg.into());
@@ -107,12 +105,22 @@ pub fn settle_from_process_exit(
         return ("error".into(), "error".into(), err_msg.into());
     }
     if exit_code == Some(0) {
-        if task.framework_snapshot.capabilities.case_results
-            && (task.failed_cases > 0 || task.error_cases > 0)
-        {
-            return ("completed".into(), "failed".into(), err_msg.into());
+        if task.framework_snapshot.capabilities.case_results {
+            return (
+                "completed".into(),
+                completed_case_task_result(task.failed_cases, task.error_cases),
+                String::new(),
+            );
         }
         return ("completed".into(), "passed".into(), String::new());
+    }
+    if task.framework_snapshot.capabilities.case_results && task.total_cases > 0 {
+        let reported_terminal =
+            task.passed_cases + task.failed_cases + task.error_cases + task.skipped_cases;
+        if reported_terminal >= task.total_cases && (task.failed_cases > 0 || task.error_cases > 0)
+        {
+            return ("completed".into(), "completed".into(), String::new());
+        }
     }
     ("failed".into(), "failed".into(), err_msg.into())
 }
@@ -319,6 +327,54 @@ mod tests {
         let (st, res, _) =
             settle_from_process_exit(&bare_task, "setup", Some(1), false, false, "pip failed");
         assert_eq!((st.as_str(), res.as_str()), ("error", "error"));
+
+        // 用例级框架：全部用例均已跑完且含失败用例时，无论退出码 0 还是 1（pytest 失败退出码）均收敛为 completed
+        let case_task_partial = Task {
+            total_cases: 10,
+            passed_cases: 9,
+            failed_cases: 1,
+            framework_snapshot: FrameworkSnapshot {
+                capabilities: FrameworkCapabilities {
+                    case_results: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (st, res, _) =
+            settle_from_process_exit(&case_task_partial, "run", Some(0), false, false, "");
+        assert_eq!((st.as_str(), res.as_str()), ("completed", "completed"));
+        let (st, res, _) =
+            settle_from_process_exit(&case_task_partial, "run", Some(1), false, false, "exit 1");
+        assert_eq!((st.as_str(), res.as_str()), ("completed", "completed"));
+        let (st, res, _) = settle_from_process_exit(
+            &case_task_partial,
+            "aggregate",
+            Some(1),
+            false,
+            false,
+            "agg err",
+        );
+        assert_eq!((st.as_str(), res.as_str()), ("completed", "completed"));
+
+        // 若进程中途崩溃（仍有未出结果的用例），非 0 退出码仍判定为执行失败
+        let case_task_crashed = Task {
+            total_cases: 10,
+            passed_cases: 2,
+            failed_cases: 1,
+            framework_snapshot: FrameworkSnapshot {
+                capabilities: FrameworkCapabilities {
+                    case_results: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (st, res, _) =
+            settle_from_process_exit(&case_task_crashed, "run", Some(2), false, false, "segfault");
+        assert_eq!((st.as_str(), res.as_str()), ("failed", "failed"));
     }
 
     #[test]

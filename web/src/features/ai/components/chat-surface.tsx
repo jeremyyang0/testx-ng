@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
@@ -6,7 +6,12 @@ import { cn } from '@/lib/utils'
 import type { KbEvidenceItem, KbScopeChip } from '@/features/knowledge/types'
 import { aiApi } from '../api'
 import { useWorkspaceShell } from '../dock-context'
-import { getSessionDraft, setSessionDraft } from '../draft-cache'
+import {
+  getSessionDraftState,
+  setSessionDraft,
+  setSessionDraftKbChips,
+  setSessionDraftMentions,
+} from '../draft-cache'
 import type {
   AiModelRecord,
   AiSessionRecord,
@@ -89,7 +94,7 @@ export function ChatSurface({
   const sendingRef = useRef(false)
   const reclaimedHandlerRef = useRef<(texts: string[]) => void>(() => {})
 
-  const [input, setInputState] = useState(() => getSessionDraft(sessionId))
+  const [input, setInputState] = useState(() => getSessionDraftState(sessionId).text)
   const setInput = useCallback(
     (next: string | ((prev: string) => string)) => {
       setInputState((prev) => {
@@ -100,15 +105,36 @@ export function ChatSurface({
     },
     [sessionId],
   )
-  useEffect(() => {
-    setInputState(getSessionDraft(sessionId))
-  }, [sessionId])
 
   const [cursorPos, setCursorPos] = useState<number | null>(null)
   const [pendingAttachments, setPendingAttachments] = useState<AttachmentRecord[]>([])
   const [uploading, setUploading] = useState(false)
-  const [kbScopeChips, setKbScopeChips] = useState<KbScopeChip[]>([])
-  const [contextMentions, setContextMentions] = useState<ContextMention[]>([])
+  const [kbScopeChips, setKbScopeChipsState] = useState<KbScopeChip[]>(
+    () => getSessionDraftState(sessionId).kbScopeChips,
+  )
+  const setKbScopeChips = useCallback<Dispatch<SetStateAction<KbScopeChip[]>>>(
+    (next) => {
+      setKbScopeChipsState((prev) => {
+        const val = typeof next === 'function' ? next(prev) : next
+        setSessionDraftKbChips(sessionId, val)
+        return val
+      })
+    },
+    [sessionId],
+  )
+  const [contextMentions, setContextMentionsState] = useState<ContextMention[]>(
+    () => getSessionDraftState(sessionId).contextMentions,
+  )
+  const setContextMentions = useCallback<Dispatch<SetStateAction<ContextMention[]>>>(
+    (next) => {
+      setContextMentionsState((prev) => {
+        const val = typeof next === 'function' ? next(prev) : next
+        setSessionDraftMentions(sessionId, val)
+        return val
+      })
+    },
+    [sessionId],
+  )
   const [scopePickerOpen, setScopePickerOpen] = useState(false)
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameValue, setRenameValue] = useState('')
@@ -119,8 +145,10 @@ export function ChatSurface({
   const [previewImg, setPreviewImg] = useState<{ url: string; title: string } | null>(null)
 
   useEffect(() => {
-    setKbScopeChips([])
-    setContextMentions([])
+    const draft = getSessionDraftState(sessionId)
+    setInputState(draft.text)
+    setKbScopeChipsState(draft.kbScopeChips)
+    setContextMentionsState(draft.contextMentions)
     setScopePickerOpen(false)
   }, [sessionId])
 

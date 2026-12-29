@@ -554,7 +554,8 @@ impl PostgresStore {
         let rows = sqlx::query(
             r#"
             SELECT t.id, t.framework_name, t.status, COALESCE(t.result, '') AS result,
-                   t.total_cases, t.failed_cases, t.error_cases, t.created_at,
+                   t.total_cases, t.passed_cases, t.failed_cases, t.error_cases, t.skipped_cases,
+                   t.created_at,
                    COALESCE((t.framework_snapshot->'capabilities'->>'case_results')::boolean, false) AS has_case_results,
                    fa.status AS fa_status
             FROM tasks t
@@ -598,8 +599,10 @@ impl PostgresStore {
             let status: String = r.try_get("status").map_err(map_pg_err)?;
             let result: String = r.try_get("result").map_err(map_pg_err)?;
             let total_cases: i32 = r.try_get("total_cases").map_err(map_pg_err)?;
+            let passed_cases: i32 = r.try_get("passed_cases").map_err(map_pg_err)?;
             let failed_cases: i32 = r.try_get("failed_cases").map_err(map_pg_err)?;
             let error_cases: i32 = r.try_get("error_cases").map_err(map_pg_err)?;
+            let skipped_cases: i32 = r.try_get("skipped_cases").map_err(map_pg_err)?;
             let created_at: DateTime<Utc> = r.try_get("created_at").map_err(map_pg_err)?;
             let has_case_results: bool = r.try_get("has_case_results").map_err(map_pg_err)?;
             let fa_status: Option<String> = r.try_get("fa_status").map_err(map_pg_err)?;
@@ -616,22 +619,35 @@ impl PostgresStore {
 
             if domain::is_terminal_task_status(&status) && status != "cancelled" {
                 overview.completed_tasks += 1;
+                overview.total_cases += total_cases as i64;
+                overview.passed_cases += passed_cases as i64;
+                overview.failed_cases += (failed_cases + error_cases) as i64;
+                overview.skipped_cases += skipped_cases as i64;
+
+                fw.total_cases += total_cases as i64;
+                fw.passed_cases += passed_cases as i64;
+                fw.failed_cases += (failed_cases + error_cases) as i64;
+                fw.skipped_cases += skipped_cases as i64;
+
                 if let Some(day_pt) = trend_map.get_mut(&date_key) {
                     day_pt.total += 1;
                     day_pt.case_total += total_cases;
+                    day_pt.case_passed += passed_cases;
+                    day_pt.case_failed += failed_cases + error_cases;
+                    day_pt.case_skipped += skipped_cases;
                 }
-                let is_passed = status == "completed"
-                    && result != "failed"
-                    && result != "error"
-                    && failed_cases == 0
-                    && error_cases == 0;
-                if is_passed {
+                let exec_failed =
+                    domain::is_task_execution_failed(&status, &result, total_cases);
+                if !exec_failed && status == "completed" {
                     overview.passed_tasks += 1;
                     fw.passed_tasks += 1;
                     if let Some(day_pt) = trend_map.get_mut(&date_key) {
                         day_pt.passed += 1;
                     }
-                } else if status == "error" || status == "timeout" || result == "error" {
+                } else if status == "error"
+                    || status == "timeout"
+                    || (total_cases <= 0 && result == "error")
+                {
                     overview.failed_tasks += 1;
                     if let Some(day_pt) = trend_map.get_mut(&date_key) {
                         day_pt.errored += 1;
@@ -662,7 +678,15 @@ impl PostgresStore {
             }
         }
 
-        if overview.completed_tasks > 0 {
+        let eligible_cases = (overview.total_cases - overview.skipped_cases).max(0);
+        overview.case_pass_rate = domain::compute_case_pass_rate(
+            overview.total_cases,
+            overview.passed_cases,
+            overview.skipped_cases,
+        );
+        if eligible_cases > 0 {
+            overview.task_pass_rate = overview.case_pass_rate;
+        } else if overview.completed_tasks > 0 {
             overview.task_pass_rate =
                 round1(overview.passed_tasks as f64 * 100.0 / overview.completed_tasks as f64);
         }
@@ -727,7 +751,15 @@ impl PostgresStore {
             .into_iter()
             .filter_map(|d| trend_map.remove(&d))
             .map(|mut pt| {
-                if pt.total > 0 {
+                let day_eligible = (pt.case_total as i64 - pt.case_skipped as i64).max(0);
+                pt.case_pass_rate = domain::compute_case_pass_rate(
+                    pt.case_total as i64,
+                    pt.case_passed as i64,
+                    pt.case_skipped as i64,
+                );
+                if day_eligible > 0 {
+                    pt.pass_rate = pt.case_pass_rate;
+                } else if pt.total > 0 {
                     pt.pass_rate = round1(pt.passed as f64 * 100.0 / pt.total as f64);
                 }
                 pt
@@ -737,7 +769,15 @@ impl PostgresStore {
         let mut fw_list: Vec<domain::FrameworkUsageStat> = fw_map
             .into_values()
             .map(|mut item| {
-                if item.total_tasks > 0 {
+                let fw_eligible = (item.total_cases - item.skipped_cases).max(0);
+                item.case_pass_rate = domain::compute_case_pass_rate(
+                    item.total_cases,
+                    item.passed_cases,
+                    item.skipped_cases,
+                );
+                if fw_eligible > 0 {
+                    item.pass_rate = item.case_pass_rate;
+                } else if item.total_tasks > 0 {
                     item.pass_rate =
                         round1(item.passed_tasks as f64 * 100.0 / item.total_tasks as f64);
                 }

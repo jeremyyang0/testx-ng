@@ -171,23 +171,23 @@ const DATASETS: &[DatasetDef] = &[
             },
             MeasureDef {
                 name: "passed_tasks",
-                label: "通过任务数",
-                description: "result='passed' 的任务数",
-                sql_expr: "COUNT(*) FILTER (WHERE t.result = 'passed')::bigint",
+                label: "正常完结任务数",
+                description: "正常执行完成（status='completed' 且非执行异常）的任务数",
+                sql_expr: "COUNT(*) FILTER (WHERE t.status = 'completed' AND NOT (t.total_cases <= 0 AND t.result IN ('failed','error')))::bigint",
                 value_type: "integer",
             },
             MeasureDef {
                 name: "failed_tasks",
-                label: "失败任务数",
-                description: "result IN ('failed','error') 的任务数",
-                sql_expr: "COUNT(*) FILTER (WHERE t.result IN ('failed','error'))::bigint",
+                label: "执行异常任务数",
+                description: "执行异常/超时的任务数（status IN ('failed','error','timeout')）",
+                sql_expr: "COUNT(*) FILTER (WHERE t.status IN ('failed','error','timeout') OR (t.total_cases <= 0 AND t.result IN ('failed','error')))::bigint",
                 value_type: "integer",
             },
             MeasureDef {
                 name: "pass_rate",
-                label: "任务通过率(%)",
-                description: "终态通过任务占比（0~100）",
-                sql_expr: "ROUND(COALESCE(100.0 * COUNT(*) FILTER (WHERE t.result = 'passed') / NULLIF(COUNT(*) FILTER (WHERE t.status IN ('completed','failed','cancelled')), 0), 0)::numeric, 2)::double precision",
+                label: "用例通过率(%)",
+                description: "终态非取消任务的纯用例通过率（passed_cases / (total_cases - skipped_cases)，0~100）",
+                sql_expr: "CASE WHEN COALESCE(SUM(GREATEST(t.total_cases - t.skipped_cases, 0)) FILTER (WHERE t.status IN ('completed','failed','error','timeout')), 0) > 0 THEN LEAST(CASE WHEN COALESCE(SUM(t.passed_cases) FILTER (WHERE t.status IN ('completed','failed','error','timeout')), 0) < COALESCE(SUM(GREATEST(t.total_cases - t.skipped_cases, 0)) FILTER (WHERE t.status IN ('completed','failed','error','timeout')), 0) THEN 99.9::numeric ELSE 100.0::numeric END, ROUND((100.0 * COALESCE(SUM(t.passed_cases) FILTER (WHERE t.status IN ('completed','failed','error','timeout')), 0) / NULLIF(SUM(GREATEST(t.total_cases - t.skipped_cases, 0)) FILTER (WHERE t.status IN ('completed','failed','error','timeout')), 0))::numeric, 1))::double precision ELSE 0.0::double precision END",
                 value_type: "number",
             },
             MeasureDef {
@@ -198,10 +198,24 @@ const DATASETS: &[DatasetDef] = &[
                 value_type: "integer",
             },
             MeasureDef {
+                name: "passed_cases_sum",
+                label: "通过用例数",
+                description: "任务累计通过用例总数",
+                sql_expr: "COALESCE(SUM(t.passed_cases), 0)::bigint",
+                value_type: "integer",
+            },
+            MeasureDef {
                 name: "failed_cases_sum",
                 label: "失败用例数",
                 description: "任务累计失败+报错用例总数",
                 sql_expr: "COALESCE(SUM(t.failed_cases + t.error_cases), 0)::bigint",
+                value_type: "integer",
+            },
+            MeasureDef {
+                name: "skipped_cases_sum",
+                label: "跳过用例数",
+                description: "任务累计跳过用例总数",
+                sql_expr: "COALESCE(SUM(t.skipped_cases), 0)::bigint",
                 value_type: "integer",
             },
             MeasureDef {
@@ -1104,6 +1118,8 @@ impl SemanticAnalyticsService {
                             json!(t.created_at.format("%G-W%V").to_string()),
                         );
                         m.insert("_total_cases".into(), json!(t.total_cases));
+                        m.insert("_passed_cases".into(), json!(t.passed_cases));
+                        m.insert("_skipped_cases".into(), json!(t.skipped_cases));
                         m.insert(
                             "_failed_cases".into(),
                             json!(t.failed_cases + t.error_cases),
@@ -1420,43 +1436,55 @@ fn eval_memory_measure(dataset: &str, measure: &str, rows: &[&HashMap<String, Va
         (_, "count") => json!(total),
         ("tasks", "passed_tasks") => json!(rows
             .iter()
-            .filter(|r| r.get("result").and_then(Value::as_str) == Some("passed"))
+            .filter(|r| {
+                let st = r.get("status").and_then(Value::as_str).unwrap_or("");
+                let res = r.get("result").and_then(Value::as_str).unwrap_or("");
+                let tc = r.get("_total_cases").and_then(Value::as_i64).unwrap_or(0) as i32;
+                st == "completed" && !crate::domain::is_task_execution_failed(st, res, tc)
+            })
             .count() as i64),
         ("tasks", "failed_tasks") => json!(rows
             .iter()
-            .filter(|r| matches!(
-                r.get("result").and_then(Value::as_str),
-                Some("failed" | "error")
-            ))
+            .filter(|r| {
+                let st = r.get("status").and_then(Value::as_str).unwrap_or("");
+                let res = r.get("result").and_then(Value::as_str).unwrap_or("");
+                let tc = r.get("_total_cases").and_then(Value::as_i64).unwrap_or(0) as i32;
+                crate::domain::is_task_execution_failed(st, res, tc)
+            })
             .count() as i64),
         ("tasks", "pass_rate") => {
-            let terminal = rows
-                .iter()
-                .filter(|r| {
-                    matches!(
-                        r.get("status").and_then(Value::as_str),
-                        Some("completed" | "failed" | "cancelled")
-                    )
-                })
-                .count();
-            let passed = rows
-                .iter()
-                .filter(|r| r.get("result").and_then(Value::as_str) == Some("passed"))
-                .count();
-            let pct = if terminal == 0 {
-                0.0
-            } else {
-                ((passed as f64 * 100.0 / terminal as f64) * 100.0).round() / 100.0
-            };
-            json!(pct)
+            let mut eligible: i64 = 0;
+            let mut passed: i64 = 0;
+            for r in rows {
+                if !matches!(
+                    r.get("status").and_then(Value::as_str),
+                    Some("completed" | "failed" | "error" | "timeout")
+                ) {
+                    continue;
+                }
+                let tc = r.get("_total_cases").and_then(Value::as_i64).unwrap_or(0);
+                let sc = r.get("_skipped_cases").and_then(Value::as_i64).unwrap_or(0);
+                let pc = r.get("_passed_cases").and_then(Value::as_i64).unwrap_or(0);
+                eligible += (tc - sc).max(0);
+                passed += pc;
+            }
+            json!(crate::domain::compute_case_pass_rate(eligible, passed, 0))
         }
         ("tasks", "total_cases_sum") => json!(rows
             .iter()
             .filter_map(|r| r.get("_total_cases").and_then(Value::as_i64))
             .sum::<i64>()),
+        ("tasks", "passed_cases_sum") => json!(rows
+            .iter()
+            .filter_map(|r| r.get("_passed_cases").and_then(Value::as_i64))
+            .sum::<i64>()),
         ("tasks", "failed_cases_sum") => json!(rows
             .iter()
             .filter_map(|r| r.get("_failed_cases").and_then(Value::as_i64))
+            .sum::<i64>()),
+        ("tasks", "skipped_cases_sum") => json!(rows
+            .iter()
+            .filter_map(|r| r.get("_skipped_cases").and_then(Value::as_i64))
             .sum::<i64>()),
         ("tasks", "avg_duration_secs") => {
             let vals: Vec<f64> = rows
@@ -1670,4 +1698,42 @@ fn pick_chart_hint(dims: &[&DimensionDef], measures: &[&MeasureDef]) -> String {
         return "bar".to_string();
     }
     "table".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_eval_memory_tasks_pass_rate_is_case_driven() {
+        let mut r1 = HashMap::new();
+        r1.insert("status".into(), json!("completed"));
+        r1.insert("result".into(), json!("passed"));
+        r1.insert("_total_cases".into(), json!(100));
+        r1.insert("_passed_cases".into(), json!(100));
+        r1.insert("_skipped_cases".into(), json!(0));
+        r1.insert("_failed_cases".into(), json!(0));
+
+        let mut r2 = HashMap::new();
+        r2.insert("status".into(), json!("completed"));
+        r2.insert("result".into(), json!("completed"));
+        r2.insert("_total_cases".into(), json!(100));
+        r2.insert("_passed_cases".into(), json!(96));
+        r2.insert("_skipped_cases".into(), json!(2));
+        r2.insert("_failed_cases".into(), json!(2));
+
+        let rows = vec![&r1, &r2];
+        // 196 / (200 - 2) = 196 / 198 = 98.9898... -> 99.0%
+        assert_eq!(eval_memory_measure("tasks", "pass_rate", &rows), json!(99.0));
+        assert_eq!(eval_memory_measure("tasks", "passed_tasks", &rows), json!(2));
+        assert_eq!(eval_memory_measure("tasks", "failed_tasks", &rows), json!(0));
+        assert_eq!(
+            eval_memory_measure("tasks", "passed_cases_sum", &rows),
+            json!(196)
+        );
+        assert_eq!(
+            eval_memory_measure("tasks", "skipped_cases_sum", &rows),
+            json!(2)
+        );
+    }
 }

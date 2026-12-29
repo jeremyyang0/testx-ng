@@ -2748,16 +2748,26 @@ impl Store for MemoryStore {
 
             if domain::is_terminal_task_status(&task.status) && task.status != "cancelled" {
                 overview.completed_tasks += 1;
+                overview.total_cases += task.total_cases as i64;
+                overview.passed_cases += task.passed_cases as i64;
+                overview.failed_cases += (task.failed_cases + task.error_cases) as i64;
+                overview.skipped_cases += task.skipped_cases as i64;
+
+                fw.total_cases += task.total_cases as i64;
+                fw.passed_cases += task.passed_cases as i64;
+                fw.failed_cases += (task.failed_cases + task.error_cases) as i64;
+                fw.skipped_cases += task.skipped_cases as i64;
+
                 if let Some(day_pt) = trend_map.get_mut(&date_key) {
                     day_pt.total += 1;
                     day_pt.case_total += task.total_cases;
+                    day_pt.case_passed += task.passed_cases;
+                    day_pt.case_failed += task.failed_cases + task.error_cases;
+                    day_pt.case_skipped += task.skipped_cases;
                 }
-                let is_passed = task.status == "completed"
-                    && task.result != "failed"
-                    && task.result != "error"
-                    && task.failed_cases == 0
-                    && task.error_cases == 0;
-                if is_passed {
+                let exec_failed =
+                    domain::is_task_execution_failed(&task.status, &task.result, task.total_cases);
+                if !exec_failed && task.status == "completed" {
                     overview.passed_tasks += 1;
                     fw.passed_tasks += 1;
                     if let Some(day_pt) = trend_map.get_mut(&date_key) {
@@ -2765,7 +2775,7 @@ impl Store for MemoryStore {
                     }
                 } else if task.status == "error"
                     || task.status == "timeout"
-                    || task.result == "error"
+                    || (task.total_cases <= 0 && task.result == "error")
                 {
                     overview.failed_tasks += 1;
                     if let Some(day_pt) = trend_map.get_mut(&date_key) {
@@ -2791,7 +2801,15 @@ impl Store for MemoryStore {
         }
 
         let round1 = |v: f64| (v * 10.0).round() / 10.0;
-        if overview.completed_tasks > 0 {
+        let eligible_cases = (overview.total_cases - overview.skipped_cases).max(0);
+        overview.case_pass_rate = domain::compute_case_pass_rate(
+            overview.total_cases,
+            overview.passed_cases,
+            overview.skipped_cases,
+        );
+        if eligible_cases > 0 {
+            overview.task_pass_rate = overview.case_pass_rate;
+        } else if overview.completed_tasks > 0 {
             overview.task_pass_rate =
                 round1(overview.passed_tasks as f64 * 100.0 / overview.completed_tasks as f64);
         }
@@ -2850,7 +2868,15 @@ impl Store for MemoryStore {
             .into_iter()
             .filter_map(|d| trend_map.remove(&d))
             .map(|mut pt| {
-                if pt.total > 0 {
+                let day_eligible = (pt.case_total as i64 - pt.case_skipped as i64).max(0);
+                pt.case_pass_rate = domain::compute_case_pass_rate(
+                    pt.case_total as i64,
+                    pt.case_passed as i64,
+                    pt.case_skipped as i64,
+                );
+                if day_eligible > 0 {
+                    pt.pass_rate = pt.case_pass_rate;
+                } else if pt.total > 0 {
                     pt.pass_rate = round1(pt.passed as f64 * 100.0 / pt.total as f64);
                 }
                 pt
@@ -2860,7 +2886,15 @@ impl Store for MemoryStore {
         let mut fw_list: Vec<domain::FrameworkUsageStat> = fw_map
             .into_values()
             .map(|mut item| {
-                if item.total_tasks > 0 {
+                let fw_eligible = (item.total_cases - item.skipped_cases).max(0);
+                item.case_pass_rate = domain::compute_case_pass_rate(
+                    item.total_cases,
+                    item.passed_cases,
+                    item.skipped_cases,
+                );
+                if fw_eligible > 0 {
+                    item.pass_rate = item.case_pass_rate;
+                } else if item.total_tasks > 0 {
                     item.pass_rate =
                         round1(item.passed_tasks as f64 * 100.0 / item.total_tasks as f64);
                 }

@@ -142,9 +142,31 @@ impl NotifierService {
         } else {
             format!("{}/test/execution/{}", self.public_base, task.id)
         };
-        let title = format!("[TestX NG] {} ({}/{})", task.name, task.status, task.result);
-        let mut lines = vec![
-            title,
+        let pass_rate = domain::optional_case_pass_rate(
+            task.total_cases,
+            task.passed_cases,
+            task.skipped_cases,
+        );
+        let title = if let Some(rate) = pass_rate {
+            format!("[TestX NG] {} ({} · 通过率 {:.1}%)", task.name, task.status, rate)
+        } else if task.result.is_empty() || task.result == task.status {
+            format!("[TestX NG] {} ({})", task.name, task.status)
+        } else {
+            format!("[TestX NG] {} ({}/{})", task.name, task.status, task.result)
+        };
+        let case_line = if let Some(rate) = pass_rate {
+            format!(
+                "框架: {} | 通过率: {:.1}% | 进度: {}% | 用例: {} 通过 / {} 失败 / {} 错误 / {} 跳过 (共 {})",
+                task.framework_name,
+                rate,
+                task.progress,
+                task.passed_cases,
+                task.failed_cases,
+                task.error_cases,
+                task.skipped_cases,
+                task.total_cases
+            )
+        } else {
             format!(
                 "框架: {} | 进度: {}% | 用例: {} 通过 / {} 失败 / {} 错误 / {} 跳过 (共 {})",
                 task.framework_name,
@@ -154,8 +176,9 @@ impl NotifierService {
                 task.error_cases,
                 task.skipped_cases,
                 task.total_cases
-            ),
-        ];
+            )
+        };
+        let mut lines = vec![title, case_line];
         if !task.summary.is_empty() {
             lines.push(format!("摘要: {}", task.summary));
         }
@@ -201,6 +224,7 @@ impl NotifierService {
                     "failed": task.failed_cases,
                     "error": task.error_cases,
                     "skipped": task.skipped_cases,
+                    "pass_rate": pass_rate,
                 },
                 "timestamp": Utc::now().to_rfc3339(),
             }),

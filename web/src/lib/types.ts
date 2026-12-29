@@ -953,6 +953,10 @@ export interface DailyTrendPoint {
   errored: number
   pass_rate: number
   case_total: number
+  case_passed?: number
+  case_failed?: number
+  case_skipped?: number
+  case_pass_rate?: number
 }
 
 export interface FlakyCaseStat {
@@ -971,6 +975,11 @@ export interface FrameworkUsageStat {
   total_tasks: number
   passed_tasks: number
   pass_rate: number
+  total_cases?: number
+  passed_cases?: number
+  failed_cases?: number
+  skipped_cases?: number
+  case_pass_rate?: number
 }
 
 export interface AnalyticsOverview {
@@ -981,6 +990,11 @@ export interface AnalyticsOverview {
   failed_tasks: number
   pending_failures: number
   task_pass_rate: number
+  total_cases?: number
+  passed_cases?: number
+  failed_cases?: number
+  skipped_cases?: number
+  case_pass_rate?: number
   daily_trends: DailyTrendPoint[]
   flaky_cases: FlakyCaseStat[]
   framework_breakdown: FrameworkUsageStat[]
@@ -994,7 +1008,7 @@ export interface WorkbenchTimelineItem {
   kind: 'task' | 'scheduled' | 'machine_op' | string
   title: string
   subtitle?: string
-  state: 'running' | 'queued' | 'passed' | 'failed' | 'cancelled' | 'planned' | 'op_running' | 'op_ok' | 'op_failed' | string
+  state: 'running' | 'queued' | 'passed' | 'partial' | 'failed' | 'cancelled' | 'planned' | 'op_running' | 'op_ok' | 'op_failed' | string
   raw_status: string
   start_at: string
   end_at: string
@@ -1011,7 +1025,9 @@ export interface WorkbenchTimelineItem {
   progress: number
   passed_cases: number
   failed_cases: number
+  skipped_cases?: number
   total_cases: number
+  pass_rate?: number | null
 }
 
 export interface WorkbenchTimelineCounts {

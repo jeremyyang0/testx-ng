@@ -321,6 +321,7 @@ export function useMessageQueue({
       if (overrideText === undefined) {
         setInput('')
         clearSessionDraft(sid)
+        if (sessionId !== sid) clearSessionDraft(sessionId)
         setCursorPos(0)
       }
       setPendingAttachments([])

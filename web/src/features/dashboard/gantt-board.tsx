@@ -25,6 +25,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { HelpTip } from '@/shared/help-tip'
+import { computeCasePassRate, formatCasePassRate } from '@/features/execution/pass-rate'
 import { machineDisplayName } from '@/features/machines/machine-utils'
 
 type GanttViewMode = 'chronological' | 'machine'
@@ -45,8 +46,9 @@ const KIND_OPTIONS: Array<{ value: WorkbenchTimelineKind; label: string }> = [
 const STATE_LABEL: Record<string, string> = {
   running: '执行中',
   queued: '排队中',
-  passed: '通过',
-  failed: '失败/异常',
+  passed: '全部通过',
+  partial: '已完成(含失败用例)',
+  failed: '执行异常',
   cancelled: '已取消',
   planned: '计划触发',
   op_running: '调度中',
@@ -106,9 +108,11 @@ function barClasses(state: string): string {
     case 'running':
       return 'bg-blue-500 text-white border border-blue-600/40 shadow-xs'
     case 'queued':
-      return 'bg-amber-500/90 text-white border border-amber-600/30'
+      return 'bg-sky-400/85 text-white border border-sky-500/30'
     case 'passed':
       return 'bg-emerald-500/90 text-white border border-emerald-600/30'
+    case 'partial':
+      return 'bg-amber-500/90 text-white border border-amber-600/30'
     case 'failed':
       return 'bg-rose-500/90 text-white border border-rose-600/30'
     case 'cancelled':
@@ -274,11 +278,17 @@ export function WorkbenchGanttBoard({ machines = [] }: { machines?: Machine[] })
       : item.is_ongoing
         ? `已运行 ${formatDurationMs(nowMs - rawStart)}`
         : formatDurationMs(rawEnd - rawStart)
+    const passRate =
+      item.pass_rate !== undefined && item.pass_rate !== null
+        ? item.pass_rate
+        : computeCasePassRate(item)
     const inlineLabel =
       item.kind === 'scheduled'
         ? `${formatClock(rawStart)} ${item.title}`
         : item.total_cases > 0
-          ? `${item.passed_cases}/${item.total_cases} · ${durationText}`
+          ? passRate !== null
+            ? `${passRate.toFixed(1)}% · ${item.passed_cases}/${item.total_cases} · ${durationText}`
+            : `${item.passed_cases}/${item.total_cases} · ${durationText}`
           : item.is_ongoing && item.progress > 0
             ? `${item.progress}% · ${durationText}`
             : durationText
@@ -333,9 +343,13 @@ export function WorkbenchGanttBoard({ machines = [] }: { machines?: Machine[] })
             </div>
             <div>目标机器：{item.machine_label || '自动分配'}</div>
             {item.total_cases > 0 && (
-              <div>
-                用例统计：通过 {item.passed_cases} / 失败 {item.failed_cases} / 总计 {item.total_cases}
-              </div>
+              <>
+                <div>用例通过率：{formatCasePassRate(passRate)}</div>
+                <div>
+                  用例统计：通过 {item.passed_cases} / 失败 {item.failed_cases}
+                  {(item.skipped_cases ?? 0) > 0 ? ` / 跳过 ${item.skipped_cases}` : ''} / 总计 {item.total_cases}
+                </div>
+              </>
             )}
           </div>
         </TooltipContent>

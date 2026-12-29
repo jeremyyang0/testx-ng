@@ -472,14 +472,12 @@ impl Dispatcher {
                         task.error_cases = errored;
                         task.skipped_cases = skipped;
                         task.status = "completed".to_string();
-                        task.result = if failed > 0 || errored > 0 {
-                            "failed".to_string()
-                        } else {
-                            "passed".to_string()
-                        };
+                        task.result = domain::completed_case_task_result(failed, errored);
                         task.progress = 100;
+                        let base_summary =
+                            domain::format_case_summary(total, passed, failed, errored, skipped);
                         task.summary = format!(
-                            "共 {total} 条用例：通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}；报告合并失败（不影响任务结果）：聚合执行机 {machine_code} 心跳超时"
+                            "{base_summary}；报告合并失败（不影响任务结果）：聚合执行机 {machine_code} 心跳超时"
                         );
                         task.completed_at = Some(now);
                         let tid = task.id.clone();
@@ -661,20 +659,15 @@ impl Dispatcher {
             }
 
             task.status = "completed".to_string();
-            task.result = if failed > 0 || errored > 0 {
-                "failed".to_string()
-            } else {
-                "passed".to_string()
-            };
+            task.result = domain::completed_case_task_result(failed, errored);
             task.total_cases = total;
             task.passed_cases = passed;
             task.failed_cases = failed;
             task.error_cases = errored;
             task.skipped_cases = skipped;
             task.progress = 100;
-            let base_summary = format!(
-                "共 {total} 条用例：通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}"
-            );
+            let base_summary =
+                domain::format_case_summary(total, passed, failed, errored, skipped);
             task.summary = if has_aggregator_alloc
                 && task.result_url.is_empty()
                 && !aggregator_failure_reason.is_empty()
@@ -886,15 +879,13 @@ impl Dispatcher {
                     task.error_cases = errored;
                     task.skipped_cases = skipped;
                     task.status = "completed".to_string();
-                    task.result = if failed > 0 || errored > 0 {
-                        "failed".to_string()
-                    } else {
-                        "passed".to_string()
-                    };
+                    task.result = domain::completed_case_task_result(failed, errored);
                     task.progress = 100;
                     task.completed_at = Some(Utc::now());
+                    let base_summary =
+                        domain::format_case_summary(total, passed, failed, errored, skipped);
                     task.summary = format!(
-                        "共 {total} 条用例：通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}；报告合并失败（不影响任务结果）：{last_resolve_err}"
+                        "{base_summary}；报告合并失败（不影响任务结果）：{last_resolve_err}"
                     );
                     let tid = task.id.clone();
                     if self.repo.update_task(task.clone()).await.is_ok() {
@@ -1403,17 +1394,12 @@ impl Dispatcher {
                     ),
                 };
 
-            let base_summary = format!(
-                "共 {total} 条用例：通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}"
-            );
+            let base_summary =
+                domain::format_case_summary(total, passed, failed, errored, skipped);
 
-            // 报告合并失败不算任务失败：任务状态与通过/失败始终以用例结果为准
+            // 报告合并失败不算任务失败：纯通过率驱动，正常跑完按用例通过率收敛为 completed
             task.status = "completed".to_string();
-            task.result = if failed > 0 || errored > 0 {
-                "failed".to_string()
-            } else {
-                "passed".to_string()
-            };
+            task.result = domain::completed_case_task_result(failed, errored);
             task.total_cases = total;
             task.passed_cases = passed;
             task.failed_cases = failed;

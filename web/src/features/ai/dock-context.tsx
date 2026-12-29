@@ -85,6 +85,15 @@ export function defaultPageContext(pathname: string): PageContextInfo | null {
   if (pathname.startsWith('/system/ai-config')) {
     return { route: pathname, title: 'AI 配置', kind: 'ai_config' }
   }
+  if (pathname.startsWith('/knowledge')) {
+    return { route: pathname, title: '知识库', kind: 'knowledge' }
+  }
+  if (pathname.startsWith('/system/users')) {
+    return { route: pathname, title: '用户管理', kind: 'users' }
+  }
+  if (pathname.startsWith('/system/roles')) {
+    return { route: pathname, title: '角色与权限', kind: 'roles' }
+  }
   if (pathname.startsWith('/system/settings')) {
     return { route: pathname, title: '凭据与通知', kind: 'settings' }
   }

@@ -1,17 +1,10 @@
 import { CircleCheck } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-
-type CaseCounts = {
-  total_cases?: number
-  passed_cases?: number
-  failed_cases?: number
-  error_cases?: number
-  skipped_cases?: number
-}
+import { computeCasePassRate, formatCasePassRate, type CaseCountLike } from './pass-rate'
 
 // 结果分布独立于执行进度；未返回结果的用例保留灰色，取消任务也不误算为失败。
-export function CaseSummary({ task }: { task: CaseCounts }) {
+export function CaseSummary({ task }: { task: CaseCountLike }) {
   const total = task.total_cases || 0
   const passed = task.passed_cases || 0
   const failed = task.failed_cases || 0
@@ -20,10 +13,7 @@ export function CaseSummary({ task }: { task: CaseCounts }) {
   const reported = passed + failed + errors + skipped
   const remaining = Math.max(0, total - reported)
   const scale = Math.max(total, reported, 1)
-  // 非全通过时最多显示 99.9%，避免大批量用例四舍五入后被误读为全部通过。
-  const eligible = Math.max(0, total - skipped)
-  const rate =
-    eligible > 0 ? `${Math.min(passed < eligible ? 99.9 : 100, Math.round((passed / eligible) * 1000) / 10)}%` : '-'
+  const rate = formatCasePassRate(computeCasePassRate(task))
   const summary = `通过 ${passed} / 总数 ${total}，通过占比 ${rate}，失败 ${failed}，错误 ${errors}，跳过 ${skipped}，未出结果 ${remaining}`
   const segments = [
     { label: '通过', count: passed, color: 'bg-success' },

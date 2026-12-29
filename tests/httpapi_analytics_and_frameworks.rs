@@ -165,17 +165,40 @@ async fn test_failure_triage_and_analytics_overview() {
     .await;
     let ts = common::TestServer::spawn(router).await;
 
-    // 1. 验证总览统计
+    // 验证纯通过率驱动下 t2（2 过 1 败）保持 completed 且不被标为 result="failed"，同时摘要携带通过率
+    let t2_after = repo.get_task(&t2.id).await.unwrap();
+    assert_eq!(t2_after.status, "completed");
+    assert_eq!(t2_after.result, "completed");
+    assert!(t2_after.summary.contains("50.0%"));
+
+    // 1. 验证总览统计（纯用例通过率驱动：共 4 条用例通过 3 条 = 75.0%，同时待处理失败仍为 1）
     let resp = ts
         .req(Method::GET, "/api/v1/analytics/overview?days=7", None, None)
         .await;
     assert_eq!(resp.status().as_u16(), 200);
     let ov: domain::AnalyticsOverview = resp.json().await.unwrap();
     assert_eq!(ov.total_tasks, 2);
-    assert_eq!(ov.passed_tasks, 1);
-    assert_eq!(ov.failed_tasks, 1);
+    assert_eq!(ov.completed_tasks, 2);
+    assert_eq!(ov.passed_tasks, 2);
+    assert_eq!(ov.failed_tasks, 0);
+    assert_eq!(ov.total_cases, 4);
+    assert_eq!(ov.passed_cases, 3);
+    assert_eq!(ov.failed_cases, 1);
+    assert_eq!(ov.skipped_cases, 0);
     assert_eq!(ov.pending_failures, 1);
-    assert!((ov.task_pass_rate - 50.0).abs() < 0.01);
+    assert!((ov.case_pass_rate - 75.0).abs() < 0.01);
+    assert!((ov.task_pass_rate - 75.0).abs() < 0.01);
+    let today_pt = ov
+        .daily_trends
+        .iter()
+        .find(|p| p.case_total > 0)
+        .expect("today trend point");
+    assert_eq!(today_pt.case_passed, 3);
+    assert_eq!(today_pt.case_failed, 1);
+    assert!((today_pt.case_pass_rate - 75.0).abs() < 0.01);
+    assert!((today_pt.pass_rate - 75.0).abs() < 0.01);
+    assert_eq!(ov.framework_breakdown.len(), 1);
+    assert!((ov.framework_breakdown[0].case_pass_rate - 75.0).abs() < 0.01);
     assert_eq!(ov.flaky_cases.len(), 1);
     assert_eq!(ov.flaky_cases[0].case_key, "tests/test_app.py::test_flaky");
 

@@ -1,7 +1,16 @@
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { AlertTriangle, ArrowRight, CheckCircle2, ClipboardList, Monitor, Plus } from 'lucide-react'
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip as RechartsTooltip, XAxis, YAxis } from 'recharts'
+import {
+  Bar,
+  CartesianGrid,
+  ComposedChart,
+  Line,
+  ResponsiveContainer,
+  Tooltip as RechartsTooltip,
+  XAxis,
+  YAxis,
+} from 'recharts'
 import { api } from '@/lib/api'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -38,10 +47,32 @@ export default function DashboardPage() {
   const maintenanceMachines = onlineMachines.filter((m) => m.execution_status === 'maintenance')
   const standbyWakeMachines = machines.filter(isManagedStopped)
 
-  const trendData = (overview?.daily_trends || []).map((pt) => ({
-    ...pt,
-    shortDate: pt.date.slice(5),
-  }))
+  const totalCases = overview?.total_cases ?? 0
+  const passedCases = overview?.passed_cases ?? 0
+  const skippedCases = overview?.skipped_cases ?? 0
+  const eligibleCases = Math.max(0, totalCases - skippedCases)
+  const displayPassRate = overview
+    ? eligibleCases > 0
+      ? (overview.case_pass_rate ?? overview.task_pass_rate)
+      : overview.task_pass_rate
+    : null
+
+  const trendData = (overview?.daily_trends || []).map((pt) => {
+    const dayCaseTotal = pt.case_total ?? 0
+    const dayCasePassed = pt.case_passed ?? 0
+    const dayCaseFailed = pt.case_failed ?? 0
+    const dayCaseSkipped = pt.case_skipped ?? 0
+    const dayEligible = Math.max(0, dayCaseTotal - dayCaseSkipped)
+    return {
+      ...pt,
+      shortDate: pt.date.slice(5),
+      casePassed: dayCasePassed,
+      caseFailed: dayCaseFailed,
+      caseSkipped: dayCaseSkipped,
+      dayEligible,
+      displayRate: dayEligible > 0 ? (pt.case_pass_rate ?? pt.pass_rate) : pt.total > 0 ? pt.pass_rate : null,
+    }
+  })
 
   return (
     <div className="mx-auto max-w-7xl space-y-5">
@@ -80,15 +111,20 @@ export default function DashboardPage() {
 
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">近 14 天通过率</CardTitle>
+            <CardTitle className="inline-flex items-center gap-1 text-sm font-medium text-muted-foreground">
+              近 14 天用例通过率
+              <HelpTip content="统计近 14 天终态非取消任务的累计用例通过率：通过用例数 / (总用例数 - 跳过用例数)；若窗口内仅有无用例任务则回退为任务完成率。" />
+            </CardTitle>
             <CheckCircle2 className="size-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-semibold tabular-nums">
-              {overview ? `${overview.task_pass_rate.toFixed(1)}%` : '-'}
+              {displayPassRate !== null ? `${displayPassRate.toFixed(1)}%` : '-'}
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              通过 {overview?.passed_tasks ?? 0} / 完结 {overview?.completed_tasks ?? 0}
+              {eligibleCases > 0
+                ? `通过 ${passedCases.toLocaleString()} / 有效 ${eligibleCases.toLocaleString()} 用例 · 完结 ${overview?.completed_tasks ?? 0} 任务`
+                : `正常完结 ${overview?.passed_tasks ?? 0} / 完结 ${overview?.completed_tasks ?? 0} 任务`}
             </p>
           </CardContent>
         </Card>
@@ -97,7 +133,7 @@ export default function DashboardPage() {
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="inline-flex items-center gap-1 text-sm font-medium text-muted-foreground">
               待处理失败
-              <HelpTip content="统计近 14 天内终态失败或含失败用例、且尚未标记为“已解决/已忽略”的任务数量。" />
+              <HelpTip content="统计近 14 天内执行异常或存在失败/错误用例、且尚未标记为“已解决/已忽略”的任务数量。" />
             </CardTitle>
             <AlertTriangle className="size-4 text-muted-foreground" />
           </CardHeader>
@@ -139,28 +175,79 @@ export default function DashboardPage() {
         <Card className="lg:col-span-2">
           <CardHeader className="pb-2">
             <CardTitle className="flex items-center gap-1.5 text-base">
-              近 14 天任务执行趋势
-              <HelpTip content="按自然日统计终态任务的通过、失败与异常次数分布。" />
+              近 14 天用例通过率趋势
+              <HelpTip content="按自然日展示通过与失败/错误用例分布（左轴柱状）及纯用例通过率趋势（右轴折线，排除跳过用例）。" />
             </CardTitle>
           </CardHeader>
           <CardContent className="h-60">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={trendData} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
+              <ComposedChart data={trendData} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" />
                 <XAxis dataKey="shortDate" tick={{ fontSize: 11 }} tickLine={false} axisLine={false} />
-                <YAxis allowDecimals={false} tick={{ fontSize: 11 }} tickLine={false} axisLine={false} />
+                <YAxis yAxisId="cases" allowDecimals={false} tick={{ fontSize: 11 }} tickLine={false} axisLine={false} />
+                <YAxis
+                  yAxisId="rate"
+                  orientation="right"
+                  domain={[0, 100]}
+                  tickFormatter={(v) => `${v}%`}
+                  tick={{ fontSize: 11 }}
+                  tickLine={false}
+                  axisLine={false}
+                  width={42}
+                />
                 <RechartsTooltip
-                  contentStyle={{
-                    backgroundColor: 'var(--popover)',
-                    borderColor: 'var(--border)',
-                    borderRadius: '8px',
-                    fontSize: '12px',
+                  content={({ active, payload }) => {
+                    if (!active || !payload?.length) return null
+                    const row = payload[0]?.payload as (typeof trendData)[number] | undefined
+                    if (!row) return null
+                    return (
+                      <div className="rounded-lg border bg-popover px-3 py-2 text-xs text-popover-foreground shadow-md">
+                        <div className="mb-1 font-medium">{row.date}</div>
+                        <div className="space-y-0.5 tabular-nums">
+                          <div>
+                            用例通过率：
+                            <span className="font-semibold">
+                              {row.displayRate !== null ? `${row.displayRate.toFixed(1)}%` : '-'}
+                            </span>
+                          </div>
+                          <div className="text-emerald-600 dark:text-emerald-400">
+                            通过用例：{row.casePassed.toLocaleString()}
+                          </div>
+                          <div className="text-rose-600 dark:text-rose-400">
+                            失败/错误用例：{row.caseFailed.toLocaleString()}
+                          </div>
+                          {row.caseSkipped > 0 && (
+                            <div className="text-muted-foreground">跳过用例：{row.caseSkipped.toLocaleString()}</div>
+                          )}
+                          <div className="border-t pt-1 text-muted-foreground">
+                            完结任务：{row.total}（正常 {row.passed} / 异常 {row.failed + row.errored}）
+                          </div>
+                        </div>
+                      </div>
+                    )
                   }}
                 />
-                <Bar dataKey="passed" name="通过" stackId="a" fill="#10b981" radius={[0, 0, 0, 0]} />
-                <Bar dataKey="failed" name="失败" stackId="a" fill="#ef4444" />
-                <Bar dataKey="errored" name="异常" stackId="a" fill="#f59e0b" radius={[4, 4, 0, 0]} />
-              </BarChart>
+                <Bar yAxisId="cases" dataKey="casePassed" name="通过用例" stackId="cases" fill="#10b981" />
+                <Bar
+                  yAxisId="cases"
+                  dataKey="caseFailed"
+                  name="失败用例"
+                  stackId="cases"
+                  fill="#ef4444"
+                  radius={[4, 4, 0, 0]}
+                />
+                <Line
+                  yAxisId="rate"
+                  type="monotone"
+                  dataKey="displayRate"
+                  name="用例通过率"
+                  stroke="#3b82f6"
+                  strokeWidth={2}
+                  dot={{ r: 2.5 }}
+                  activeDot={{ r: 4 }}
+                  connectNulls
+                />
+              </ComposedChart>
             </ResponsiveContainer>
           </CardContent>
         </Card>

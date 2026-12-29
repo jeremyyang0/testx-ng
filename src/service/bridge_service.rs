@@ -1813,7 +1813,7 @@ impl BridgeService {
                             }
                             task.completed_at = Some(now);
                         } else {
-                            // 报告合并失败不算任务失败：始终按用例统计收敛为 completed + passed/failed
+                            // 报告合并失败不算任务失败：纯通过率语义收敛为 completed
                             let (total, passed, failed, errored, skipped) =
                                 match self.repo.summarize_task_cases(&task.id).await {
                                     Ok(s) if s.total > 0 => {
@@ -1833,15 +1833,11 @@ impl BridgeService {
                             task.error_cases = errored;
                             task.skipped_cases = skipped;
                             task.status = "completed".to_string();
-                            task.result = if failed > 0 || errored > 0 {
-                                "failed".to_string()
-                            } else {
-                                "passed".to_string()
-                            };
+                            task.result = domain::completed_case_task_result(failed, errored);
                             task.progress = 100;
                             task.completed_at = Some(now);
-                            let base_summary = format!(
-                                "共 {total} 条用例：通过 {passed}，失败 {failed}，错误 {errored}，跳过 {skipped}"
+                            let base_summary = domain::format_case_summary(
+                                total, passed, failed, errored, skipped,
                             );
                             task.summary = if !agg_fail_reason.is_empty() {
                                 format!(
@@ -1927,6 +1923,19 @@ impl BridgeService {
                                 if status == "completed" && t.progress < 100 {
                                     t.progress = 100;
                                 }
+                                if status == "completed"
+                                    && t.framework_snapshot.capabilities.case_results
+                                    && t.total_cases > 0
+                                    && t.summary.trim().is_empty()
+                                {
+                                    t.summary = domain::format_case_summary(
+                                        t.total_cases,
+                                        t.passed_cases,
+                                        t.failed_cases,
+                                        t.error_cases,
+                                        t.skipped_cases,
+                                    );
+                                }
                                 match outcome {
                                     Ok(AllureServerOutcome::Published {
                                         url,
@@ -1982,6 +1991,19 @@ impl BridgeService {
                             task.completed_at = Some(now);
                             if status == "completed" && task.progress < 100 {
                                 task.progress = 100;
+                            }
+                            if status == "completed"
+                                && task.framework_snapshot.capabilities.case_results
+                                && task.total_cases > 0
+                                && task.summary.trim().is_empty()
+                            {
+                                task.summary = domain::format_case_summary(
+                                    task.total_cases,
+                                    task.passed_cases,
+                                    task.failed_cases,
+                                    task.error_cases,
+                                    task.skipped_cases,
+                                );
                             }
                             if self.repo.update_task(task.clone()).await.is_ok() {
                                 self.notify_terminal(task.clone()).await;
