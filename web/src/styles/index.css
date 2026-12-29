@@ -99,6 +99,12 @@
   --pet-orb: #d97757;
   --pet-orb-hi: #f6b296;
   --pet-cheek: rgba(217, 119, 87, 0.28);
+  --scrollbar-thumb: rgba(28, 27, 25, 0.2);
+  --scrollbar-thumb-hover: rgba(28, 27, 25, 0.36);
+  --scrollbar-thumb-active: rgba(28, 27, 25, 0.48);
+  --inline-code-bg: #eef2f7;
+  --inline-code-fg: #3b506b;
+  --inline-code-border: rgba(59, 80, 107, 0.12);
 }
 
 .dark {
@@ -152,6 +158,12 @@
   --pet-orb: #e28464;
   --pet-orb-hi: #fac6b2;
   --pet-cheek: rgba(226, 132, 100, 0.34);
+  --scrollbar-thumb: rgba(242, 241, 237, 0.2);
+  --scrollbar-thumb-hover: rgba(242, 241, 237, 0.36);
+  --scrollbar-thumb-active: rgba(242, 241, 237, 0.5);
+  --inline-code-bg: rgba(148, 163, 184, 0.14);
+  --inline-code-fg: #b8cde6;
+  --inline-code-border: rgba(148, 163, 184, 0.2);
 }
 
 @layer base {
@@ -172,6 +184,50 @@
   samp,
   pre {
     font-family: var(--font-mono);
+  }
+  /* 全站统一极简无箭头圆角滚动条（WebKit/Blink），置于 base 层以便 .no-scrollbar 等工具类覆盖 */
+  *::-webkit-scrollbar {
+    width: 9px;
+    height: 9px;
+  }
+  *::-webkit-scrollbar-button,
+  *::-webkit-scrollbar-button:single-button,
+  *::-webkit-scrollbar-button:start:decrement,
+  *::-webkit-scrollbar-button:end:increment,
+  *::-webkit-scrollbar-button:vertical:start:decrement,
+  *::-webkit-scrollbar-button:vertical:end:increment,
+  *::-webkit-scrollbar-button:horizontal:start:decrement,
+  *::-webkit-scrollbar-button:horizontal:end:increment {
+    display: none;
+    width: 0;
+    height: 0;
+    background: transparent;
+  }
+  *::-webkit-scrollbar-track,
+  *::-webkit-scrollbar-track-piece,
+  *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--scrollbar-thumb);
+    border-radius: 9999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+    min-height: 28px;
+    min-width: 28px;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--scrollbar-thumb-hover);
+  }
+  *::-webkit-scrollbar-thumb:active {
+    background-color: var(--scrollbar-thumb-active);
+  }
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
   }
 }
 
@@ -2613,18 +2669,18 @@ a.bars-row:hover .bars-label b {
   display: inline-block;
   vertical-align: -0.125em;
 }
-/* 行内代码胶囊：对齐 AGY 视觉风格（圆角、轻底色、细描边、统一 regular 字重与中英文基线协调） */
+/* 行内代码胶囊：对齐 AGY 视觉风格（淡蓝灰底色、冷石板蓝字色、轻描边与圆角） */
 .ws-prose :not(pre) > code {
   display: inline;
-  border: 1px solid var(--border);
+  border: 1px solid var(--inline-code-border);
   border-radius: 5px;
-  background: color-mix(in oklab, var(--muted) 80%, transparent);
-  padding: 0.1em 0.36em;
+  background: var(--inline-code-bg);
+  padding: 0.1em 0.38em;
   font-family: var(--font-mono);
-  font-size: 0.88em;
+  font-size: 0.875em;
   font-weight: 400;
   line-height: inherit;
-  color: color-mix(in oklab, var(--foreground) 90%, transparent);
+  color: var(--inline-code-fg);
   overflow-wrap: anywhere;
 }
 .ws-prose pre code {

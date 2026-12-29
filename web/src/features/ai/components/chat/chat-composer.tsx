@@ -1,4 +1,7 @@
 import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -40,6 +43,12 @@ import {
   matchSlashTrigger,
   type SlashCommandItem,
 } from '../slash-menu'
+import {
+  COMPOSER_MAX_HEIGHT_DOCK_PX,
+  COMPOSER_MAX_HEIGHT_FULL_PX,
+  COMPOSER_MIN_HEIGHT_PX,
+  computeComposerTextareaLayout,
+} from './composer-layout'
 import { ComposerQueueBar } from './composer-queue-bar'
 import { ComposerTargetBar } from './composer-target-bar'
 import { ComposerToolbar } from './composer-toolbar'
@@ -189,11 +198,55 @@ export function ChatComposer({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileDragDepth = useRef(0)
+  const lastTextareaWidthRef = useRef(0)
 
   const [slashDismissed, setSlashDismissed] = useState(false)
   const [slashIndex, setSlashIndex] = useState(0)
   const [fileDragOver, setFileDragOver] = useState(false)
   const [mentionCategory, setMentionCategory] = useState<MentionCategory>('knowledge')
+
+  const maxTextareaHeight = isDock ? COMPOSER_MAX_HEIGHT_DOCK_PX : COMPOSER_MAX_HEIGHT_FULL_PX
+
+  const syncTextareaHeight = useCallback(() => {
+    const el = textareaRef.current
+    if (!el) return
+    const wasOverflowing = el.style.overflowY === 'auto'
+    const prevScrollTop = el.scrollTop
+    const atEnd =
+      document.activeElement === el &&
+      el.selectionStart === el.value.length &&
+      el.selectionEnd === el.value.length
+    el.style.height = '0px'
+    const layout = computeComposerTextareaLayout(
+      el.scrollHeight,
+      COMPOSER_MIN_HEIGHT_PX,
+      maxTextareaHeight,
+    )
+    el.style.height = `${layout.height}px`
+    el.style.overflowY = layout.overflowY
+    if (layout.overflowY === 'auto') {
+      el.scrollTop = !wasOverflowing || atEnd ? el.scrollHeight : prevScrollTop
+    }
+  }, [maxTextareaHeight])
+
+  useLayoutEffect(() => {
+    syncTextareaHeight()
+  }, [input, sessionId, syncTextareaHeight])
+
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    lastTextareaWidthRef.current = Math.round(el.getBoundingClientRect().width)
+    const ro = new ResizeObserver((entries) => {
+      const width = Math.round(entries[0]?.contentRect.width ?? 0)
+      if (width > 0 && width !== lastTextareaWidthRef.current) {
+        lastTextareaWidthRef.current = width
+        syncTextareaHeight()
+      }
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [syncTextareaHeight])
 
   const slashItems = useMemo(
     () => buildSlashCommands(activeSkills, { hasSessionId: Boolean(sessionId) }),
@@ -480,7 +533,7 @@ export function ChatComposer({
             </div>
           )}
 
-          <div className="flex items-start gap-2 py-2 pr-2 pl-4">
+          <div className={cn('pt-2.5 pb-1.5', isDock ? 'px-3.5' : 'px-4')}>
             <input
               ref={fileInputRef}
               type="file"
@@ -494,6 +547,7 @@ export function ChatComposer({
             <Textarea
               ref={textareaRef}
               aria-label="消息"
+              data-testid="composer-textarea"
               value={input}
               disabled={archived}
               onChange={(e) => {
@@ -568,36 +622,10 @@ export function ChatComposer({
                     ? '输入下一条消息排队发送（Alt+Enter 直接引导，或入队后点击「引导」）…'
                     : '想完成什么？输入 @ 引用知识库/项目/任务/机器，输入 / 使用命令'
               }
-              rows={1}
-              className="max-h-48 min-h-8 flex-1 resize-none rounded-none border-0 bg-transparent px-0 py-1 text-[14px] font-normal leading-[1.6] shadow-none placeholder:text-muted-foreground/70 focus-visible:ring-0 disabled:bg-transparent disabled:opacity-100 md:text-[14px] dark:bg-transparent dark:disabled:bg-transparent"
+              rows={2}
+              style={{ minHeight: COMPOSER_MIN_HEIGHT_PX, maxHeight: maxTextareaHeight }}
+              className="block w-full resize-none rounded-none border-0 bg-transparent px-0 py-1 pr-1 text-[14px] font-normal leading-[1.6] shadow-none [field-sizing:fixed] placeholder:text-muted-foreground/70 focus-visible:ring-0 disabled:bg-transparent disabled:opacity-100 md:text-[14px] dark:bg-transparent dark:disabled:bg-transparent"
             />
-            <div className="flex shrink-0 items-center gap-1.5">
-              {running && (
-                <Button
-                  type="button"
-                  size="icon"
-                  className="ws-press size-8 rounded-lg bg-foreground p-0 text-background hover:bg-foreground/85"
-                  aria-label="停止生成"
-                  title="停止生成"
-                  disabled={stopping}
-                  onClick={() => void onAbort()}
-                >
-                  <Square className="size-3 fill-current" />
-                </Button>
-              )}
-              <Button
-                type="button"
-                size="icon"
-                data-testid="composer-send-btn"
-                className="ws-press size-8 rounded-lg p-0 disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
-                aria-label={running ? '加入排队' : '发送'}
-                title={running ? '加入待发送队列（当前回复结束后自动发送，也可点「引导」立即插话）' : '发送'}
-                disabled={(!input.trim() && !pendingAttachments.length) || archived || uploading}
-                onClick={() => void onSend()}
-              >
-                <ArrowUp className="size-4" />
-              </Button>
-            </div>
           </div>
 
           <ComposerToolbar
@@ -648,6 +676,35 @@ export function ChatComposer({
             onCompact={() => void onCompact()}
             onPatchConfig={onPatchConfig}
             onRefreshBootstrap={onRefreshBootstrap}
+            trailingActions={
+              <div className="flex shrink-0 items-center gap-1.5">
+                {running && (
+                  <Button
+                    type="button"
+                    size="icon"
+                    className="ws-press size-7 rounded-full bg-foreground p-0 text-background hover:bg-foreground/85"
+                    aria-label="停止生成"
+                    title="停止生成"
+                    disabled={stopping}
+                    onClick={() => void onAbort()}
+                  >
+                    <Square className="size-2.5 fill-current" />
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="icon"
+                  data-testid="composer-send-btn"
+                  className="ws-press size-7 rounded-full p-0 disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
+                  aria-label={running ? '加入排队' : '发送'}
+                  title={running ? '加入待发送队列（当前回复结束后自动发送，也可点「引导」立即插话）' : '发送'}
+                  disabled={(!input.trim() && !pendingAttachments.length) || archived || uploading}
+                  onClick={() => void onSend()}
+                >
+                  <ArrowUp className="size-3.5" />
+                </Button>
+              </div>
+            }
           />
           </div>
         </div>

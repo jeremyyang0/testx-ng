@@ -1,4 +1,4 @@
-import { useState, type RefObject } from 'react'
+import { useState, type ReactNode, type RefObject } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import {
@@ -100,6 +100,7 @@ export function ComposerToolbar({
   onCompact,
   onPatchConfig,
   onRefreshBootstrap,
+  trailingActions,
 }: {
   isDock: boolean
   sessionId: string | null
@@ -132,6 +133,7 @@ export function ComposerToolbar({
     permission_mode?: PermissionMode
   }) => Promise<void>
   onRefreshBootstrap?: () => void
+  trailingActions?: ReactNode
 }) {
   const navigate = useNavigate()
   const qc = useQueryClient()
@@ -147,7 +149,10 @@ export function ComposerToolbar({
   const isWarning = !isDanger && ctxPercent >= 60
 
   return (
-    <div className="flex items-center gap-1.5 px-2.5 pb-2" data-testid="workspace-toolbar">
+    <div
+      className={cn('flex min-w-0 items-center pb-2', isDock ? 'gap-1 px-2' : 'gap-1.5 px-2.5')}
+      data-testid="workspace-toolbar"
+    >
       <DropdownMenu open={addMenuOpen} onOpenChange={setAddMenuOpen}>
         <DropdownMenuTrigger asChild>
           <button
@@ -280,7 +285,7 @@ export function ComposerToolbar({
         </DropdownMenuContent>
       </DropdownMenu>
 
-      <div className="flex-1" />
+      <div className="min-w-1 flex-1" />
 
       {showContextUsage && (
         <DropdownMenu>
@@ -293,7 +298,8 @@ export function ComposerToolbar({
               data-testid="context-usage-trigger"
               className={cn(
                 COMPOSER_TOOL,
-                'shrink-0 gap-1.5 font-mono tabular-nums',
+                'shrink-0 font-mono tabular-nums',
+                isDock ? 'gap-1 px-1.5' : 'gap-1.5',
                 isDanger &&
                   'border-red-500/30 bg-red-500/10 text-red-700 hover:bg-red-500/15 hover:text-red-800 dark:text-red-400 dark:hover:text-red-300',
                 isWarning &&
@@ -362,10 +368,12 @@ export function ComposerToolbar({
             size="xs"
             disabled={running || archived}
             aria-label="切换 Agent 权限模式"
+            title={PERMISSION_MODE_META[permissionMode].label}
             data-testid="permission-mode-trigger"
             className={cn(
               COMPOSER_TOOL,
               'shrink-0',
+              isDock && 'gap-1 px-1.5',
               permissionMode === 'bypass' &&
                 'bg-amber-500/12 font-medium text-amber-800 hover:bg-amber-500/20 hover:text-amber-900 dark:bg-amber-500/18 dark:text-amber-300 dark:hover:bg-amber-500/25',
             )}
@@ -375,7 +383,13 @@ export function ComposerToolbar({
             ) : (
               <ShieldCheck className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" strokeWidth={1.85} />
             )}
-            <span>{PERMISSION_MODE_META[permissionMode].label}</span>
+            <span>
+              {isDock
+                ? permissionMode === 'bypass'
+                  ? 'Bypass'
+                  : '审批'
+                : PERMISSION_MODE_META[permissionMode].label}
+            </span>
             <ChevronDown className="size-3 opacity-60" />
           </Button>
         </DropdownMenuTrigger>
@@ -422,12 +436,23 @@ export function ComposerToolbar({
             size="xs"
             disabled={running || archived}
             aria-label="切换模型与思考强度"
+            title={
+              effectiveModel?.supports_reasoning !== false
+                ? `${effectiveModelName} · ${formatThinkingShort(effectiveThinking)}`
+                : effectiveModelName
+            }
             data-testid="unified-model-thinking-trigger"
-            className={cn(COMPOSER_TOOL, 'min-w-0 gap-1.5')}
+            className={cn(
+              COMPOSER_TOOL,
+              'min-w-0 shrink overflow-hidden',
+              isDock ? 'gap-1 px-1.5' : 'gap-1.5',
+            )}
           >
             <Sparkles className={cn('size-3.5 shrink-0', providerAccent(effectiveModel?.provider))} />
-            <span className="max-w-36 truncate font-medium text-foreground">{effectiveModelName}</span>
-            {effectiveModel?.supports_reasoning !== false && (
+            <span className={cn('min-w-0 truncate font-medium text-foreground', isDock ? 'max-w-28' : 'max-w-36')}>
+              {effectiveModelName}
+            </span>
+            {!isDock && effectiveModel?.supports_reasoning !== false && (
               <span className="shrink-0 text-muted-foreground">{formatThinkingShort(effectiveThinking)}</span>
             )}
             <ChevronDown className="size-3 shrink-0 opacity-60" />
@@ -571,6 +596,8 @@ export function ComposerToolbar({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+
+      {trailingActions}
     </div>
   )
 }

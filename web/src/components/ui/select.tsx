@@ -536,7 +536,7 @@ function SelectContent({
           data-slot="select-list"
           onWheel={(e) => e.stopPropagation()}
           onTouchMove={(e) => e.stopPropagation()}
-          className="max-h-60 overflow-x-hidden overflow-y-auto p-1 [scrollbar-width:thin] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border"
+          className="max-h-60 overflow-x-hidden overflow-y-auto p-1"
         >
           {visibleItems.length === 0 ? (
             <div
