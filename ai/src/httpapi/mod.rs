@@ -154,6 +154,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let workspace_routes = Router::new()
         .route("/api/v1/ai/workspace/bootstrap", get(ws_bootstrap))
+        .route("/api/v1/ai/workspace/my-usage", get(ws_my_usage))
         .route(
             "/api/v1/ai/workspace/prefs",
             get(ws_get_prefs).put(ws_save_prefs),

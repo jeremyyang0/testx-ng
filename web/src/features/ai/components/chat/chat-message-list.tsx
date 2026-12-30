@@ -34,6 +34,7 @@ import {
   SkillLoadedMarker,
   TurnStatus,
 } from '../message-parts'
+import { PersonalUsageHeatmap } from '../usage-heatmap'
 import { CompactionSummaryCard } from './compaction-summary-card'
 import type { RenderedBlock } from './render-blocks'
 import { SubagentGroupCard } from './subagent-group'
@@ -189,15 +190,21 @@ export function ChatMessageList({
               <FollowOnSend signal={sendTick} />
               <MessageScrollerContent className={cn('mx-auto w-full gap-5', isDock ? 'max-w-none' : 'max-w-3xl')}>
                 {!blocks.length && !running && !detailLoading && (
-                  <MessageScrollerItem messageId="empty">
-                    <Empty className="border-0 py-14">
+                  <MessageScrollerItem messageId="empty" className="my-auto w-full">
+                    <Empty className={cn('border-0', isDock ? 'gap-4 px-1 py-6' : 'gap-5 px-0 py-8')}>
                       <EmptyHeader>
                         <EmptyMedia variant="icon">
                           <AiMarkIcon />
                         </EmptyMedia>
                         <EmptyTitle>今天需要处理什么？</EmptyTitle>
                       </EmptyHeader>
-                      <EmptyContent className="flex flex-wrap justify-center gap-2">
+                      {!archived && (
+                        <PersonalUsageHeatmap
+                          isDock={isDock}
+                          className={isDock ? 'max-w-full' : 'max-w-3xl'}
+                        />
+                      )}
+                      <EmptyContent className="max-w-2xl flex-row flex-wrap justify-center gap-2">
                         {!archived &&
                           (targetMachineCode
                             ? [

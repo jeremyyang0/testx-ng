@@ -211,13 +211,68 @@ export interface UsageLedgerEntry {
   created_at: string
 }
 
+export interface UsageDailyPoint {
+  date: string
+  requests: number
+  error_requests: number
+  input_tokens: number
+  output_tokens: number
+  cached_tokens: number
+  total_tokens: number
+  cost_usd: number
+  active_users: number
+  top_model?: string
+}
+
+export interface UsageMiniDay {
+  date: string
+  total_tokens: number
+  requests: number
+  cost_usd: number
+}
+
+export interface UsageUserStat {
+  user_id: string
+  username: string
+  requests: number
+  error_requests: number
+  sessions: number
+  input_tokens: number
+  output_tokens: number
+  cached_tokens: number
+  total_tokens: number
+  cost_usd: number
+  active_days: number
+  last_active_at?: string | null
+  top_model?: string
+  recent_14d: UsageMiniDay[]
+}
+
+export interface UsageModelStat {
+  model_name: string
+  provider: string
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  cached_tokens: number
+  total_tokens: number
+  cost_usd: number
+}
+
 export interface UsageSummary {
+  window_days?: number
   total_requests: number
   error_requests: number
   total_input_tokens: number
   total_output_tokens: number
   total_cached_tokens: number
   total_cost_usd: number
+  active_users?: number
+  active_days?: number
+  current_streak_days?: number
+  daily_heatmap?: UsageDailyPoint[]
+  by_user?: UsageUserStat[]
+  by_model?: UsageModelStat[]
   recent_limit?: number
   recent: UsageLedgerEntry[]
 }

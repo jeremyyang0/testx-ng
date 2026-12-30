@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { ChevronLeft, ChevronRight, Info, LoaderCircle, Plus, RefreshCw, Save, Search, Trash2, Upload, X, Zap } from 'lucide-react'
+import { Flame, LoaderCircle, Plus, RefreshCw, Save, Search, Trash2, Upload, User, Users, X, Zap } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -13,6 +13,11 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { aiApi } from '@/features/ai/api'
+import {
+  MemberMiniHeatmap,
+  UsageHeatmapGrid,
+  UsageModelShareBar,
+} from '@/features/ai/components/usage-heatmap'
 import { ALL_THINKING_LEVELS, PERMISSION_MODE_META, THINKING_LEVEL_META } from '@/features/ai/thinking'
 import type {
   AiModelRecord,
@@ -20,8 +25,19 @@ import type {
   PermissionMode,
   SkillRecord,
   UsageSummary,
+  UsageUserStat,
   WorkspaceAgentConfig,
 } from '@/features/ai/types'
+import {
+  classifyMemberActivity,
+  formatCompactTokens,
+  formatUsdCost,
+  memberInitial,
+  sortMemberStats,
+  type UsageHeatmapMetric,
+  type UsageMemberSortKey,
+} from '@/features/ai/usage-heatmap-utils'
+import { cn } from '@/lib/utils'
 import { SwitchField } from './model-card'
 
 const THINKING_OPTIONS = ALL_THINKING_LEVELS.map((value) => ({
@@ -722,92 +738,97 @@ export function McpSection({
 }
 
 const USAGE_DAY_OPTIONS = [
-  { value: '1', label: '近 24 小时' },
-  { value: '7', label: '近 7 天' },
-  { value: '14', label: '近 14 天' },
   { value: '30', label: '近 30 天' },
   { value: '90', label: '近 90 天' },
+  { value: '180', label: '近 180 天' },
 ] as const
 
-const USAGE_PAGE_SIZES = [10, 20, 50] as const
+const HEATMAP_METRIC_OPTIONS: Array<{
+  value: UsageHeatmapMetric
+  label: string
+  teamOnly?: boolean
+}> = [
+  { value: 'tokens', label: '总 Tokens' },
+  { value: 'requests', label: '请求次数' },
+  { value: 'cost', label: '估算费用' },
+  { value: 'users', label: '活跃人数', teamOnly: true },
+]
+
+const MEMBER_SORT_OPTIONS: Array<{ value: UsageMemberSortKey; label: string }> = [
+  { value: 'tokens', label: '按总 Tokens 排序' },
+  { value: 'requests', label: '按请求次数排序' },
+  { value: 'active_days', label: '按活跃天数排序' },
+  { value: 'cost', label: '按估算费用排序' },
+]
 
 export function UsageSection({
-  usage,
+  teamUsage,
+  activeUsage,
   days,
+  selectedUserId,
   refreshing = false,
   onDaysChange,
+  onSelectUserId,
   onRefresh,
 }: {
-  usage: UsageSummary | undefined
+  teamUsage: UsageSummary | undefined
+  activeUsage: UsageSummary | undefined
   days: number
+  selectedUserId: string | null
   refreshing?: boolean
   onDaysChange: (days: number) => void
+  onSelectUserId: (userId: string | null) => void
   onRefresh: () => void
 }) {
-  const recent = usage?.recent || []
-  const recentLimit = usage?.recent_limit || 100
-  const totalRequests = usage?.total_requests ?? 0
-  const isDetailCapped = totalRequests > recent.length
+  const [metric, setMetric] = useState<UsageHeatmapMetric>('tokens')
+  const [memberKeyword, setMemberKeyword] = useState('')
+  const [sortBy, setSortBy] = useState<UsageMemberSortKey>('tokens')
 
-  const [statusFilter, setStatusFilter] = useState<'all' | 'ok' | 'error'>('all')
-  const [modelFilter, setModelFilter] = useState<string>('__all__')
-  const [userFilter, setUserFilter] = useState<string>('__all__')
-  const [keyword, setKeyword] = useState('')
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState<number>(20)
-
-  const modelOptions = useMemo(
-    () => [...new Set(recent.map((r) => r.model_name).filter(Boolean))].sort(),
-    [recent],
+  const effectiveUsage = activeUsage ?? teamUsage
+  const allMembers = teamUsage?.by_user || []
+  const selectedMember: UsageUserStat | null = useMemo(
+    () => (selectedUserId ? allMembers.find((u) => u.user_id === selectedUserId) ?? null : null),
+    [allMembers, selectedUserId],
   )
-  const userOptions = useMemo(
-    () =>
-      [...new Set(recent.map((r) => (r.username || r.user_id || '').trim()).filter(Boolean))].sort(),
-    [recent],
+  const isUserScope = Boolean(selectedUserId)
+  const effectiveMetric: UsageHeatmapMetric = isUserScope && metric === 'users' ? 'tokens' : metric
+
+  const totalRequests = effectiveUsage?.total_requests ?? 0
+  const errorRequests = effectiveUsage?.error_requests ?? 0
+  const totalInput = effectiveUsage?.total_input_tokens ?? 0
+  const totalOutput = effectiveUsage?.total_output_tokens ?? 0
+  const totalCached = effectiveUsage?.total_cached_tokens ?? 0
+  const totalTokens = totalInput + totalOutput
+  const totalCost = effectiveUsage?.total_cost_usd ?? 0
+  const activeUsers = effectiveUsage?.active_users ?? 0
+  const activeDays = effectiveUsage?.active_days ?? 0
+  const streakDays = effectiveUsage?.current_streak_days ?? 0
+  const cacheHitRate = totalInput > 0 ? Math.min(100, (totalCached / totalInput) * 100) : 0
+  const errorRate = totalRequests > 0 ? (errorRequests / totalRequests) * 100 : 0
+
+  const teamTotalTokens = useMemo(
+    () => allMembers.reduce((sum, u) => sum + u.total_tokens, 0),
+    [allMembers],
   )
 
-  const statusCounts = useMemo(() => {
-    let ok = 0
-    let error = 0
-    for (const r of recent) {
-      if (r.status === 'ok') ok += 1
-      else error += 1
-    }
-    return { all: recent.length, ok, error }
-  }, [recent])
+  const filteredMembers = useMemo(() => {
+    const q = memberKeyword.trim().toLowerCase()
+    const list = q
+      ? allMembers.filter((u) => {
+          const hay = `${u.username} ${u.user_id} ${u.top_model || ''}`.toLowerCase()
+          return hay.includes(q)
+        })
+      : allMembers
+    return sortMemberStats(list, sortBy)
+  }, [allMembers, memberKeyword, sortBy])
 
-  const filtered = useMemo(() => {
-    const q = keyword.trim().toLowerCase()
-    return recent.filter((row) => {
-      if (statusFilter === 'ok' && row.status !== 'ok') return false
-      if (statusFilter === 'error' && row.status === 'ok') return false
-      if (modelFilter !== '__all__' && row.model_name !== modelFilter) return false
-      const userName = (row.username || row.user_id || '').trim()
-      if (userFilter !== '__all__' && userName !== userFilter) return false
-      if (q) {
-        const hay = `${userName} ${row.model_name} ${row.provider} ${row.status} ${row.error_message || ''} ${row.endpoint_url || ''}`.toLowerCase()
-        if (!hay.includes(q)) return false
-      }
-      return true
-    })
-  }, [recent, statusFilter, modelFilter, userFilter, keyword])
-
-  const hasFilters =
-    statusFilter !== 'all' || modelFilter !== '__all__' || userFilter !== '__all__' || keyword.trim().length > 0
-
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
-  const safePage = Math.min(page, totalPages)
-  const pageStart = (safePage - 1) * pageSize
-  const pagedRows = filtered.slice(pageStart, pageStart + pageSize)
-
-  useEffect(() => {
-    setPage(1)
-  }, [days, statusFilter, modelFilter, userFilter, keyword, pageSize])
-
-  const dayLabel = days === 1 ? '近 24 小时' : `近 ${days} 天`
+  const dayLabel = `近 ${days} 天`
+  const daily = effectiveUsage?.daily_heatmap || []
+  const byModel = effectiveUsage?.by_model || []
 
   return (
     <div className="flex flex-col gap-4 pb-16">
+      {/* 顶部时间范围切换与刷新 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <ToggleGroup
           type="single"
@@ -831,32 +852,73 @@ export function UsageSection({
         </Button>
       </div>
 
+      {/* 成员钻取状态条 */}
+      {isUserScope && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--ai-accent)]/35 bg-[var(--ai-accent-soft)] px-3 py-2 text-xs">
+          <div className="flex items-center gap-2">
+            <User className="size-3.5 text-[var(--ai-accent)]" />
+            <span>
+              当前正在查看成员{' '}
+              <strong className="text-foreground">
+                {selectedMember?.username || selectedUserId}
+              </strong>{' '}
+              的 {dayLabel} 个人热力图与模型分布
+            </span>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            className="h-6 bg-background/80 text-xs"
+            onClick={() => onSelectUserId(null)}
+          >
+            <X className="size-3" />
+            返回全部成员
+          </Button>
+        </div>
+      )}
+
+      {/* 顶部 4 格核心 KPI */}
       <div className="ai-overview">
         <Card size="sm">
           <CardContent className="flex flex-col gap-1">
-            <span className="ai-overview-label">总请求数（{dayLabel}）</span>
+            <span className="ai-overview-label">
+              {isUserScope ? `个人活跃天数（${dayLabel}）` : `活跃成员（${dayLabel}）`}
+            </span>
+            <div className="ai-overview-value">
+              <span>{isUserScope ? `${activeDays} / ${days}` : activeUsers.toLocaleString()}</span>
+              <small>
+                {isUserScope
+                  ? streakDays > 0
+                    ? `连续活跃 ${streakDays} 天`
+                    : `${selectedMember?.sessions ?? 0} 个会话`
+                  : `活跃 ${activeDays} 天`}
+              </small>
+            </div>
+          </CardContent>
+        </Card>
+        <Card size="sm">
+          <CardContent className="flex flex-col gap-1">
+            <span className="ai-overview-label">总 Tokens（{dayLabel}）</span>
+            <div className="ai-overview-value">
+              <span>{formatCompactTokens(totalTokens)}</span>
+              <small>
+                输入 {formatCompactTokens(totalInput)} · 输出 {formatCompactTokens(totalOutput)}
+                {cacheHitRate > 0 ? ` · 缓存 ${cacheHitRate.toFixed(0)}%` : ''}
+              </small>
+            </div>
+          </CardContent>
+        </Card>
+        <Card size="sm">
+          <CardContent className="flex flex-col gap-1">
+            <span className="ai-overview-label">总请求数</span>
             <div className="ai-overview-value">
               <span>{totalRequests.toLocaleString()}</span>
-              <small>异常 {(usage?.error_requests ?? 0).toLocaleString()}</small>
-            </div>
-          </CardContent>
-        </Card>
-        <Card size="sm">
-          <CardContent className="flex flex-col gap-1">
-            <span className="ai-overview-label">输入 Tokens</span>
-            <div className="ai-overview-value">
-              <span>{(usage?.total_input_tokens ?? 0).toLocaleString()}</span>
-              {(usage?.total_cached_tokens ?? 0) > 0 && (
-                <small>缓存 {(usage?.total_cached_tokens ?? 0).toLocaleString()}</small>
-              )}
-            </div>
-          </CardContent>
-        </Card>
-        <Card size="sm">
-          <CardContent className="flex flex-col gap-1">
-            <span className="ai-overview-label">输出 Tokens</span>
-            <div className="ai-overview-value">
-              <span>{(usage?.total_output_tokens ?? 0).toLocaleString()}</span>
+              <small>
+                {errorRequests > 0
+                  ? `异常 ${errorRequests.toLocaleString()} (${errorRate.toFixed(1)}%)`
+                  : '无异常请求'}
+              </small>
             </div>
           </CardContent>
         </Card>
@@ -864,224 +926,238 @@ export function UsageSection({
           <CardContent className="flex flex-col gap-1">
             <span className="ai-overview-label">估算费用</span>
             <div className="ai-overview-value">
-              <span>${(usage?.total_cost_usd ?? 0).toFixed(4)}</span>
+              <span>{formatUsdCost(totalCost)}</span>
+              <small>
+                {activeDays > 0
+                  ? `日均 ${formatUsdCost(totalCost / activeDays)}`
+                  : '按模型配置单价估算'}
+              </small>
             </div>
           </CardContent>
         </Card>
       </div>
 
-      {/* 明细范围说明横幅 */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
-        <div className="flex items-center gap-1.5">
-          <Info className="size-3.5 shrink-0 text-foreground/70" />
-          <span>
-            上方汇总指标统计 <strong className="text-foreground">{dayLabel}</strong> 全量请求；下方调用明细
-            <strong className="text-foreground">仅展示最近 {recentLimit} 条</strong>记录。
-          </span>
-        </div>
-        {isDetailCapped && (
-          <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-700 dark:text-amber-300">
-            共 {totalRequests.toLocaleString()} 条，已截断展示最近 {recent.length} 条
-          </Badge>
-        )}
-      </div>
+      {/* 主视觉区：全宽自适应热力图 + 紧凑模型消耗占比条 */}
+      <Card>
+        <CardContent className="flex flex-col gap-4 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold text-foreground">
+                {isUserScope
+                  ? `${selectedMember?.username || selectedUserId} · ${dayLabel}活跃热力图`
+                  : `团队 AI 活跃热力图（${dayLabel}）`}
+              </h3>
+              {streakDays > 0 && (
+                <Badge
+                  variant="outline"
+                  className="gap-1 border-[var(--ai-accent)]/30 bg-[var(--ai-accent-soft)] text-[11px] font-medium text-[var(--ai-accent)]"
+                >
+                  <Flame className="size-3" />
+                  连续 {streakDays} 天活跃
+                </Badge>
+              )}
+            </div>
+            <ToggleGroup
+              type="single"
+              variant="outline"
+              spacing={0}
+              aria-label="热力图指标"
+              value={effectiveMetric}
+              onValueChange={(v) => v && setMetric(v as UsageHeatmapMetric)}
+            >
+              {HEATMAP_METRIC_OPTIONS.filter((opt) => !(isUserScope && opt.teamOnly)).map((opt) => (
+                <ToggleGroupItem key={opt.value} value={opt.value} className="h-7 px-2.5 text-xs">
+                  {opt.label}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+          </div>
 
-      {/* 明细筛选栏（针对最近 100 条明细） */}
-      <div className="filters">
-        <ToggleGroup
-          type="single"
-          variant="outline"
-          spacing={0}
-          aria-label="状态筛选"
-          value={statusFilter}
-          onValueChange={(v) => v && setStatusFilter(v as 'all' | 'ok' | 'error')}
-        >
-          <ToggleGroupItem value="all" className="text-xs">
-            全部 {statusCounts.all}
-          </ToggleGroupItem>
-          <ToggleGroupItem value="ok" className="text-xs">
-            成功 {statusCounts.ok}
-          </ToggleGroupItem>
-          <ToggleGroupItem value="error" className="text-xs">
-            异常 {statusCounts.error}
-          </ToggleGroupItem>
-        </ToggleGroup>
-
-        <div className="relative w-56">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            className="h-8 pl-8 text-xs"
-            placeholder="搜索模型、用户或错误信息"
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
+          <UsageHeatmapGrid
+            daily={daily}
+            days={days}
+            metric={effectiveMetric}
+            mode={isUserScope ? 'personal' : 'team'}
           />
-        </div>
 
-        {modelOptions.length > 0 && (
-          <div className="w-44">
-            <Select value={modelFilter} onValueChange={setModelFilter}>
-              <SelectTrigger className="h-8 w-full text-xs">
-                <SelectValue placeholder="全部模型" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="__all__" className="text-xs">
-                  全部模型
-                </SelectItem>
-                {modelOptions.map((m) => (
-                  <SelectItem key={m} value={m} className="text-xs">
-                    {m}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        )}
+          <UsageModelShareBar models={byModel} />
+        </CardContent>
+      </Card>
 
-        {userOptions.length > 1 && (
-          <div className="w-36">
-            <Select value={userFilter} onValueChange={setUserFilter}>
-              <SelectTrigger className="h-8 w-full text-xs">
-                <SelectValue placeholder="全部用户" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="__all__" className="text-xs">
-                  全部用户
-                </SelectItem>
-                {userOptions.map((u) => (
-                  <SelectItem key={u} value={u} className="text-xs">
-                    {u}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        )}
-
-        {hasFilters && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-8 px-2 text-xs text-muted-foreground"
-            onClick={() => {
-              setStatusFilter('all')
-              setModelFilter('__all__')
-              setUserFilter('__all__')
-              setKeyword('')
-            }}
-          >
-            <X className="size-3.5" />
-            重置筛选
-          </Button>
-        )}
-      </div>
-
-      <div className="table-scroll">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>时间</TableHead>
-              <TableHead>用户</TableHead>
-              <TableHead>模型</TableHead>
-              <TableHead>输入 / 输出</TableHead>
-              <TableHead>耗时</TableHead>
-              <TableHead>状态</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {pagedRows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="py-10 text-center text-muted-foreground">
-                  {recent.length === 0 ? '暂无调用记录' : '没有符合当前筛选条件的明细记录'}
-                </TableCell>
-              </TableRow>
-            ) : (
-              pagedRows.map((row) => (
-                <TableRow key={row.id}>
-                  <TableCell className="whitespace-nowrap font-mono text-xs text-muted-foreground">
-                    {new Date(row.created_at).toLocaleString()}
-                  </TableCell>
-                  <TableCell className="text-xs">{row.username || row.user_id || '-'}</TableCell>
-                  <TableCell className="text-xs font-medium">{row.model_name}</TableCell>
-                  <TableCell className="font-mono text-xs tabular-nums">
-                    {row.input_tokens.toLocaleString()} / {row.output_tokens.toLocaleString()}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs tabular-nums">{row.latency_ms} ms</TableCell>
-                  <TableCell>
-                    <div className="flex flex-col items-start gap-0.5">
-                      <Badge
-                        variant={row.status === 'ok' ? 'secondary' : 'destructive'}
-                        title={row.error_message || undefined}
-                      >
-                        {row.status}
-                      </Badge>
-                      {row.status !== 'ok' && row.error_message && (
-                        <span
-                          className="max-w-52 truncate text-[11px] text-destructive"
-                          title={row.error_message}
-                        >
-                          {row.error_message}
-                        </span>
-                      )}
-                    </div>
-                  </TableCell>
-                </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-      </div>
-
-      {/* 明细分页栏 */}
-      {filtered.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span>
-            显示第 <strong className="text-foreground">{pageStart + 1}</strong>–
-            <strong className="text-foreground">{Math.min(pageStart + pageSize, filtered.length)}</strong> 条，
-            {hasFilters ? `筛选命中 ${filtered.length} 条 / ` : ''}
-            明细共 {recent.length} 条（上限最近 {recentLimit} 条）
-          </span>
-          <div className="flex items-center gap-2">
-            <Select value={String(pageSize)} onValueChange={(v) => setPageSize(Number(v))}>
-              <SelectTrigger className="h-7 w-24 text-xs">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {USAGE_PAGE_SIZES.map((sz) => (
-                  <SelectItem key={sz} value={String(sz)} className="text-xs">
-                    {sz} 条 / 页
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <div className="flex items-center gap-1">
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                disabled={safePage <= 1}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-              >
-                <ChevronLeft className="size-3.5" />
-                上一页
-              </Button>
-              <span className="px-1.5 font-mono text-xs tabular-nums text-foreground">
-                {safePage} / {totalPages}
+      {/* 成员使用统计榜单（支持搜索、排序与点击钻取个人热力图） */}
+      <Card>
+        <CardContent className="flex flex-col gap-3 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Users className="size-4 text-muted-foreground" />
+              <h3 className="text-sm font-semibold text-foreground">成员使用统计</h3>
+              <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
+                {allMembers.length} 人
+              </Badge>
+              <span className="hidden text-xs text-muted-foreground sm:inline">
+                点击任意成员可切换查看其个人热力图
               </span>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                disabled={safePage >= totalPages}
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              >
-                下一页
-                <ChevronRight className="size-3.5" />
-              </Button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-48">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  className="h-8 pl-8 text-xs"
+                  placeholder="搜索成员或主力模型"
+                  value={memberKeyword}
+                  onChange={(e) => setMemberKeyword(e.target.value)}
+                />
+              </div>
+              <Select value={sortBy} onValueChange={(v) => setSortBy(v as UsageMemberSortKey)}>
+                <SelectTrigger className="h-8 w-40 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {MEMBER_SORT_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value} className="text-xs">
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
           </div>
-        </div>
-      )}
+
+          {filteredMembers.length === 0 ? (
+            <div className="rounded-lg border border-dashed py-10 text-center text-xs text-muted-foreground">
+              {allMembers.length === 0
+                ? `${dayLabel}内暂无成员调用记录`
+                : '没有匹配的成员，请调整搜索关键词'}
+            </div>
+          ) : (
+            <div className="divide-y divide-border/70 overflow-hidden rounded-lg border border-border/80">
+              {filteredMembers.map((member, idx) => {
+                const selected = selectedUserId === member.user_id
+                const sharePct =
+                  teamTotalTokens > 0 ? (member.total_tokens / teamTotalTokens) * 100 : 0
+                const activity = classifyMemberActivity(member.last_active_at)
+                const memberCacheRate =
+                  member.input_tokens > 0
+                    ? Math.min(100, (member.cached_tokens / member.input_tokens) * 100)
+                    : 0
+
+                return (
+                  <button
+                    key={member.user_id}
+                    type="button"
+                    onClick={() => onSelectUserId(selected ? null : member.user_id)}
+                    className={cn(
+                      'flex w-full flex-wrap items-center gap-x-4 gap-y-2 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/45 md:flex-nowrap',
+                      selected && 'bg-[var(--ai-accent-soft)]/70 hover:bg-[var(--ai-accent-soft)]',
+                    )}
+                  >
+                    {/* 排名 + 头像 + 成员名与活跃状态 */}
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <span
+                        className={cn(
+                          'w-5 shrink-0 text-center font-mono text-xs font-semibold tabular-nums',
+                          idx < 3 ? 'text-[var(--ai-accent)]' : 'text-muted-foreground',
+                        )}
+                      >
+                        {idx + 1}
+                      </span>
+                      <div className="relative flex size-8 shrink-0 items-center justify-center rounded-full border border-border bg-secondary text-xs font-semibold text-foreground">
+                        {memberInitial(member.username || member.user_id)}
+                        <span
+                          className={cn(
+                            'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full border-2 border-card',
+                            activity.isToday
+                              ? 'bg-emerald-500'
+                              : activity.isRecent
+                                ? 'bg-amber-400'
+                                : 'bg-muted-foreground/40',
+                          )}
+                          title={activity.label}
+                        />
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {member.username || member.user_id}
+                          </span>
+                          {selected && (
+                            <Badge
+                              variant="outline"
+                              className="h-4 border-[var(--ai-accent)]/40 bg-background/80 px-1.5 text-[10px] text-[var(--ai-accent)]"
+                            >
+                              查看中
+                            </Badge>
+                          )}
+                          <span className="text-[11px] text-muted-foreground">{activity.label}</span>
+                          {member.top_model && (
+                            <Badge variant="outline" className="h-4 max-w-36 truncate px-1.5 text-[10px] font-normal">
+                              {member.top_model}
+                            </Badge>
+                          )}
+                        </div>
+                        {/* 团队消耗占比条 + 会话与缓存摘要 */}
+                        <div className="mt-1 flex items-center gap-2">
+                          <div className="h-1.5 w-24 shrink-0 overflow-hidden rounded-full bg-muted sm:w-32">
+                            <div
+                              className="h-full rounded-full bg-[var(--ai-accent)]"
+                              style={{ width: `${Math.max(sharePct > 0 ? 3 : 0, sharePct)}%` }}
+                            />
+                          </div>
+                          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                            占比 {sharePct.toFixed(1)}%
+                          </span>
+                          <span className="hidden text-[11px] text-muted-foreground sm:inline">
+                            · {member.sessions} 会话
+                            {memberCacheRate > 0 ? ` · 缓存 ${memberCacheRate.toFixed(0)}%` : ''}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 近 14 天微型热力条 */}
+                    <div className="hidden flex-col items-end gap-0.5 lg:flex">
+                      <MemberMiniHeatmap days={member.recent_14d || []} />
+                      <span className="text-[10px] text-muted-foreground">近 14 天节奏</span>
+                    </div>
+
+                    {/* 右侧定量指标：总 Tokens / 请求与活跃天 / 费用 */}
+                    <div className="ml-auto flex shrink-0 items-center gap-4 text-right sm:gap-6">
+                      <div className="w-20">
+                        <div className="font-mono text-sm font-semibold text-foreground tabular-nums">
+                          {formatCompactTokens(member.total_tokens)}
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">总 Tokens</div>
+                      </div>
+                      <div className="w-20">
+                        <div className="font-mono text-xs font-medium text-foreground tabular-nums">
+                          {member.requests.toLocaleString()} 次
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">
+                          活跃 {member.active_days} 天
+                        </div>
+                      </div>
+                      <div className="w-16">
+                        <div className="font-mono text-xs font-medium text-foreground tabular-nums">
+                          {formatUsdCost(member.cost_usd)}
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">
+                          {member.error_requests > 0 ? (
+                            <span className="text-destructive">{member.error_requests} 异常</span>
+                          ) : (
+                            '估算费用'
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </CardContent>
+      </Card>
     </div>
   )
 }

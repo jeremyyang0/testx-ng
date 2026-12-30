@@ -29,6 +29,33 @@ use super::{err_resp, map_store_err, map_workspace_err, ApiResult, AppState};
 
 // ---------------- Workspace APIs (/api/v1/ai/workspace/*) ----------------
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct MyUsageQuery {
+    #[serde(default)]
+    days: Option<i64>,
+}
+
+/// 当前登录用户自己的 AI 使用热力图与用量汇总（严格按 `ident.user_id` 隔离，供新建对话空白态展示）。
+pub(super) async fn ws_my_usage(
+    State(state): State<AppState>,
+    Extension(ident): Extension<RequestIdentity>,
+    Query(q): Query<MyUsageQuery>,
+) -> ApiResult<Json<UsageSummaryResponse>> {
+    let scope_uid = if !ident.user_id.trim().is_empty() {
+        ident.user_id.trim()
+    } else if !ident.username.trim().is_empty() {
+        ident.username.trim()
+    } else {
+        "system"
+    };
+    let out = state
+        .store
+        .query_usage_summary(q.days.unwrap_or(90).clamp(1, 365), Some(scope_uid), 0)
+        .await
+        .map_err(map_store_err)?;
+    Ok(Json(out))
+}
+
 pub(super) async fn ws_bootstrap(
     State(state): State<AppState>,
     Extension(ident): Extension<RequestIdentity>,

@@ -2986,3 +2986,265 @@ async fn workspace_skills_temp_registration_isolation_preview_and_prompt_e2e() {
     assert_eq!(ws_b2["scanned"], false);
     assert_eq!(ws_b2["skills"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn usage_heatmap_admin_and_personal_isolation() {
+    use chrono::{Duration as ChronoDuration, Utc};
+    use testx_ai::domain::UsageLedgerEntry;
+
+    let store: Arc<dyn AiStore> = Arc::new(MemoryAiStore::new());
+    let now = Utc::now();
+    let entries = vec![
+        // Alice: 今日 2 条 + 昨日 1 条（连续 2 天，2 个会话，2 个模型）
+        UsageLedgerEntry {
+            user_id: "u-alice".into(),
+            username: "alice".into(),
+            session_id: "s-a1".into(),
+            model_name: "Claude Sonnet".into(),
+            provider: "anthropic".into(),
+            input_tokens: 1000,
+            output_tokens: 400,
+            cached_tokens: 300,
+            estimated_cost_usd: 0.025,
+            status: "ok".into(),
+            created_at: now - ChronoDuration::minutes(10),
+            ..Default::default()
+        },
+        UsageLedgerEntry {
+            user_id: "u-alice".into(),
+            username: "alice".into(),
+            session_id: "s-a2".into(),
+            model_name: "DeepSeek V3".into(),
+            provider: "deepseek".into(),
+            input_tokens: 500,
+            output_tokens: 200,
+            cached_tokens: 0,
+            estimated_cost_usd: 0.005,
+            status: "error".into(),
+            error_message: "upstream timeout".into(),
+            created_at: now - ChronoDuration::minutes(5),
+            ..Default::default()
+        },
+        UsageLedgerEntry {
+            user_id: "u-alice".into(),
+            username: "alice".into(),
+            session_id: "s-a1".into(),
+            model_name: "Claude Sonnet".into(),
+            provider: "anthropic".into(),
+            input_tokens: 800,
+            output_tokens: 200,
+            cached_tokens: 200,
+            estimated_cost_usd: 0.015,
+            status: "ok".into(),
+            created_at: now - ChronoDuration::days(1),
+            ..Default::default()
+        },
+        // Bob: 2 天前 1 条
+        UsageLedgerEntry {
+            user_id: "u-bob".into(),
+            username: "bob".into(),
+            session_id: "s-b1".into(),
+            model_name: "DeepSeek V3".into(),
+            provider: "deepseek".into(),
+            input_tokens: 2000,
+            output_tokens: 1000,
+            cached_tokens: 400,
+            estimated_cost_usd: 0.010,
+            status: "ok".into(),
+            created_at: now - ChronoDuration::days(2),
+            ..Default::default()
+        },
+        // 超出 30 天窗口的历史记录，不应计入 days=30
+        UsageLedgerEntry {
+            user_id: "u-alice".into(),
+            username: "alice".into(),
+            session_id: "s-old".into(),
+            model_name: "Claude Sonnet".into(),
+            provider: "anthropic".into(),
+            input_tokens: 99_999,
+            output_tokens: 1,
+            estimated_cost_usd: 1.0,
+            status: "ok".into(),
+            created_at: now - ChronoDuration::days(45),
+            ..Default::default()
+        },
+    ];
+    for e in entries {
+        store.record_usage(e).await.unwrap();
+    }
+
+    let secret_key = "usage-test-secret".to_string();
+    let internal_token = "usage-internal-tok".to_string();
+    let gateway = Arc::new(ModelGateway::new(Arc::clone(&store), secret_key.clone()));
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let attachments = Arc::new(AttachmentService::new(
+        Arc::clone(&store),
+        tmp_dir.path().to_path_buf(),
+        24,
+        String::new(),
+        String::new(),
+    ));
+    let kb_store: Arc<dyn KbStore> = Arc::new(MemoryKbStore::new());
+    let bm25 = Arc::new(TantivyBm25Index::open_in_ram().unwrap());
+    let knowledge = Arc::new(KnowledgeService::new(
+        kb_store,
+        Arc::clone(&gateway),
+        bm25,
+        tmp_dir.path().join("kb"),
+        secret_key.clone(),
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_addr = listener.local_addr().unwrap();
+    let ai_base = format!("http://{ai_addr}");
+    let core_client = TestXCoreClient::new("http://127.0.0.1:1");
+    let orchestrator = Arc::new(WorkspaceOrchestrator::new(
+        Arc::clone(&store),
+        Arc::clone(&gateway),
+        core_client.clone(),
+        Arc::clone(&attachments),
+        Arc::clone(&knowledge),
+        format!("{ai_base}/v1"),
+        internal_token.clone(),
+    ));
+    let state = AppState {
+        store: Arc::clone(&store),
+        gateway,
+        orchestrator,
+        attachments,
+        knowledge,
+        core_client,
+        mcp_client: RemoteMcpClient::new(),
+        internal_token: internal_token.clone(),
+        secret_key,
+    };
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let as_user = |rb: reqwest::RequestBuilder, uid: &str, uname: &str, admin: bool| {
+        rb.header("x-testx-internal-token", &internal_token)
+            .header("x-testx-user-id", uid)
+            .header("x-testx-username", uname)
+            .header("x-testx-is-superuser", if admin { "true" } else { "false" })
+    };
+
+    // 1) 管理员查询全员近 30 天用量（默认 limit=0 不拉明细表）
+    let admin_all: Value = as_user(
+        client.get(format!("{ai_base}/api/v1/ai/admin/usage?days=30")),
+        "u-admin",
+        "admin",
+        true,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+
+    assert_eq!(admin_all["window_days"], 30);
+    assert_eq!(admin_all["total_requests"], 4);
+    assert_eq!(admin_all["error_requests"], 1);
+    assert_eq!(admin_all["total_input_tokens"], 4300);
+    assert_eq!(admin_all["total_output_tokens"], 1800);
+    assert_eq!(admin_all["total_cached_tokens"], 900);
+    assert_eq!(admin_all["active_users"], 2);
+    assert_eq!(admin_all["active_days"], 3);
+    assert_eq!(admin_all["current_streak_days"], 3);
+    assert_eq!(admin_all["daily_heatmap"].as_array().unwrap().len(), 30);
+    assert_eq!(admin_all["recent"].as_array().unwrap().len(), 0);
+
+    let by_user = admin_all["by_user"].as_array().unwrap();
+    assert_eq!(by_user.len(), 2);
+    // Alice 总 tokens 3100 > Bob 3000
+    assert_eq!(by_user[0]["user_id"], "u-alice");
+    assert_eq!(by_user[0]["total_tokens"], 3100);
+    assert_eq!(by_user[0]["sessions"], 2);
+    assert_eq!(by_user[0]["active_days"], 2);
+    assert_eq!(by_user[0]["top_model"], "Claude Sonnet");
+    assert_eq!(by_user[0]["recent_14d"].as_array().unwrap().len(), 14);
+    assert_eq!(by_user[1]["user_id"], "u-bob");
+    assert_eq!(by_user[1]["total_tokens"], 3000);
+
+    let by_model = admin_all["by_model"].as_array().unwrap();
+    assert_eq!(by_model.len(), 2);
+    assert_eq!(by_model[0]["model_name"], "DeepSeek V3");
+    assert_eq!(by_model[0]["total_tokens"], 3700);
+    assert_eq!(by_model[1]["model_name"], "Claude Sonnet");
+    assert_eq!(by_model[1]["total_tokens"], 2400);
+
+    // 2) 管理员按 user_id 钻取 Bob
+    let admin_bob: Value = as_user(
+        client.get(format!("{ai_base}/api/v1/ai/admin/usage?days=30&user_id=u-bob")),
+        "u-admin",
+        "admin",
+        true,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(admin_bob["total_requests"], 1);
+    assert_eq!(admin_bob["active_users"], 1);
+    assert_eq!(admin_bob["by_user"].as_array().unwrap().len(), 1);
+    assert_eq!(admin_bob["by_user"][0]["user_id"], "u-bob");
+
+    // 3) 非管理员访问 /admin/usage 必须被拒绝
+    let forbidden = as_user(
+        client.get(format!("{ai_base}/api/v1/ai/admin/usage?days=30")),
+        "u-alice",
+        "alice",
+        false,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 4) 普通用户调用 /workspace/my-usage 只能看到自己的热力图与用量
+    let my_alice: Value = as_user(
+        client.get(format!("{ai_base}/api/v1/ai/workspace/my-usage?days=30")),
+        "u-alice",
+        "alice",
+        false,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(my_alice["window_days"], 30);
+    assert_eq!(my_alice["total_requests"], 3);
+    assert_eq!(my_alice["total_input_tokens"], 2300);
+    assert_eq!(my_alice["total_output_tokens"], 800);
+    assert_eq!(my_alice["active_days"], 2);
+    assert_eq!(my_alice["current_streak_days"], 2);
+    assert_eq!(my_alice["daily_heatmap"].as_array().unwrap().len(), 30);
+    assert_eq!(my_alice["by_user"].as_array().unwrap().len(), 1);
+    assert_eq!(my_alice["by_user"][0]["user_id"], "u-alice");
+
+    // 5) 无使用记录的新用户返回全 0 连续日期，不泄漏他人数据
+    let my_charlie: Value = as_user(
+        client.get(format!("{ai_base}/api/v1/ai/workspace/my-usage?days=90")),
+        "u-charlie",
+        "charlie",
+        false,
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(my_charlie["window_days"], 90);
+    assert_eq!(my_charlie["total_requests"], 0);
+    assert_eq!(my_charlie["active_days"], 0);
+    assert_eq!(my_charlie["current_streak_days"], 0);
+    assert_eq!(my_charlie["daily_heatmap"].as_array().unwrap().len(), 90);
+    assert_eq!(my_charlie["by_user"].as_array().unwrap().len(), 0);
+}

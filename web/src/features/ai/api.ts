@@ -332,8 +332,18 @@ export const aiApi = {
   deleteGlobalMcp: (id: string) =>
     request<{ ok: boolean }>(`/api/v1/ai/admin/mcp/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  usageSummary: (days = 14, limit = 100) =>
-    request<UsageSummary>(`/api/v1/ai/admin/usage?days=${days}&limit=${limit}`),
+  usageSummary: (days = 90, options?: { userId?: string | null; limit?: number }) => {
+    const sp = new URLSearchParams({ days: String(days) })
+    if (options?.userId && options.userId.trim()) {
+      sp.set('user_id', options.userId.trim())
+    }
+    if (typeof options?.limit === 'number') {
+      sp.set('limit', String(options.limit))
+    }
+    return request<UsageSummary>(`/api/v1/ai/admin/usage?${sp.toString()}`)
+  },
+  myUsage: (days = 90) =>
+    request<UsageSummary>(`/api/v1/ai/workspace/my-usage?days=${encodeURIComponent(String(days))}`),
 }
 
 export interface SubscribeSessionEventsOptions {

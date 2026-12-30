@@ -63,7 +63,7 @@ const DebugOutputPane = memo(function DebugOutputPane({ output }: { output: stri
           followRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
         }
       }}
-      className="h-60 overflow-auto border-t bg-zinc-950 p-2.5 font-mono text-[11px] leading-relaxed text-zinc-100"
+      className="max-h-60 overflow-auto border-t bg-zinc-950 p-2.5 font-mono text-[11px] leading-relaxed text-zinc-100"
     >
       {output ? <AnsiLog content={output} /> : <span className="text-zinc-500">暂无输出</span>}
     </div>

@@ -3156,3 +3156,87 @@ a.bars-row:hover .bars-label b {
     animation: none;
   }
 }
+
+/* AI 用量热力图（全宽自适应 + 亮/暗双模式色阶，主色与 --ai-accent 暖陶红一致） */
+:root {
+  --heat-0: #efefec;
+  --heat-0-border: rgba(28, 27, 25, 0.05);
+  --heat-tokens-1: #f8ddd3;
+  --heat-tokens-2: #efb19a;
+  --heat-tokens-3: #e08261;
+  --heat-tokens-4: #c65836;
+  --heat-requests-1: #d4f1e4;
+  --heat-requests-2: #86d8b5;
+  --heat-requests-3: #36b381;
+  --heat-requests-4: #137f56;
+  --heat-cost-1: #fce8be;
+  --heat-cost-2: #f6c669;
+  --heat-cost-3: #e49724;
+  --heat-cost-4: #b56609;
+  --heat-users-1: #d8e8fc;
+  --heat-users-2: #9bc3f6;
+  --heat-users-3: #4d8ee6;
+  --heat-users-4: #2461bf;
+}
+
+.dark {
+  --heat-0: rgba(255, 252, 245, 0.06);
+  --heat-0-border: rgba(255, 252, 245, 0.05);
+  --heat-tokens-1: rgba(226, 132, 100, 0.24);
+  --heat-tokens-2: rgba(226, 132, 100, 0.46);
+  --heat-tokens-3: rgba(226, 132, 100, 0.72);
+  --heat-tokens-4: #ea8866;
+  --heat-requests-1: rgba(52, 211, 153, 0.22);
+  --heat-requests-2: rgba(52, 211, 153, 0.44);
+  --heat-requests-3: rgba(52, 211, 153, 0.7);
+  --heat-requests-4: #34d399;
+  --heat-cost-1: rgba(251, 191, 36, 0.22);
+  --heat-cost-2: rgba(251, 191, 36, 0.45);
+  --heat-cost-3: rgba(251, 191, 36, 0.72);
+  --heat-cost-4: #fbbf24;
+  --heat-users-1: rgba(96, 165, 250, 0.22);
+  --heat-users-2: rgba(96, 165, 250, 0.45);
+  --heat-users-3: rgba(96, 165, 250, 0.72);
+  --heat-users-4: #60a5fa;
+}
+
+.usage-heat-0 {
+  background-color: var(--heat-0);
+  box-shadow: inset 0 0 0 1px var(--heat-0-border);
+}
+.usage-heat-tokens-1 { background-color: var(--heat-tokens-1); }
+.usage-heat-tokens-2 { background-color: var(--heat-tokens-2); }
+.usage-heat-tokens-3 { background-color: var(--heat-tokens-3); }
+.usage-heat-tokens-4 { background-color: var(--heat-tokens-4); }
+
+.usage-heat-requests-1 { background-color: var(--heat-requests-1); }
+.usage-heat-requests-2 { background-color: var(--heat-requests-2); }
+.usage-heat-requests-3 { background-color: var(--heat-requests-3); }
+.usage-heat-requests-4 { background-color: var(--heat-requests-4); }
+
+.usage-heat-cost-1 { background-color: var(--heat-cost-1); }
+.usage-heat-cost-2 { background-color: var(--heat-cost-2); }
+.usage-heat-cost-3 { background-color: var(--heat-cost-3); }
+.usage-heat-cost-4 { background-color: var(--heat-cost-4); }
+
+.usage-heat-users-1 { background-color: var(--heat-users-1); }
+.usage-heat-users-2 { background-color: var(--heat-users-2); }
+.usage-heat-users-3 { background-color: var(--heat-users-3); }
+.usage-heat-users-4 { background-color: var(--heat-users-4); }
+
+.usage-heat-cell {
+  transition: transform 0.12s var(--ws-ease), box-shadow 0.12s var(--ws-ease);
+}
+.usage-heat-cell:hover {
+  transform: scale(1.1);
+  box-shadow: 0 0 0 1.5px var(--foreground);
+  z-index: 2;
+}
+.usage-heat-tile-30 {
+  transition: transform 0.12s var(--ws-ease), box-shadow 0.12s var(--ws-ease);
+}
+.usage-heat-tile-30:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 0 0 1.5px var(--foreground);
+  z-index: 2;
+}

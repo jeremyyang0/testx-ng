@@ -1,4 +1,4 @@
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use sqlx::types::Json;
 use sqlx::Row;
 use uuid::Uuid;
@@ -296,100 +296,353 @@ impl PostgresAiStore {
         user_id: Option<&str>,
         limit: usize,
     ) -> StoreResult<UsageSummaryResponse> {
-        let cutoff = Utc::now() - Duration::days(days.clamp(1, 365));
-        let agg = if let Some(uid) = user_id {
-            sqlx::query(
-                r#"
+        use std::collections::HashMap;
+
+        let now = Utc::now();
+        let (window_days, cutoff, ordered_dates) = usage_window_bounds(now, days);
+        let (_, mini_cutoff, mini_dates) = usage_window_bounds(now, 14);
+        let filter_uid = user_id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+
+        // 1. 总体汇总
+        let agg = sqlx::query(
+            r#"
+            WITH scoped AS (
                 SELECT
-                    COUNT(*)::bigint AS total_requests,
-                    COUNT(*) FILTER (WHERE status <> 'ok')::bigint AS error_requests,
-                    COALESCE(SUM(input_tokens), 0)::bigint AS total_input_tokens,
-                    COALESCE(SUM(output_tokens), 0)::bigint AS total_output_tokens,
-                    COALESCE(SUM(cached_tokens), 0)::bigint AS total_cached_tokens,
-                    COALESCE(SUM(estimated_cost_usd), 0)::double precision AS total_cost_usd
-                FROM ai.usage_ledger
-                WHERE created_at >= $1 AND user_id = $2
-                "#,
-            )
-            .bind(cutoff)
-            .bind(uid)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(map_pg_err)?
-        } else {
-            sqlx::query(
-                r#"
-                SELECT
-                    COUNT(*)::bigint AS total_requests,
-                    COUNT(*) FILTER (WHERE status <> 'ok')::bigint AS error_requests,
-                    COALESCE(SUM(input_tokens), 0)::bigint AS total_input_tokens,
-                    COALESCE(SUM(output_tokens), 0)::bigint AS total_output_tokens,
-                    COALESCE(SUM(cached_tokens), 0)::bigint AS total_cached_tokens,
-                    COALESCE(SUM(estimated_cost_usd), 0)::double precision AS total_cost_usd
+                    COALESCE(NULLIF(TRIM(user_id), ''), NULLIF(TRIM(username), ''), 'system') AS ukey,
+                    status, input_tokens, output_tokens, cached_tokens, estimated_cost_usd
                 FROM ai.usage_ledger
                 WHERE created_at >= $1
-                "#,
+                  AND ($2 = '' OR COALESCE(NULLIF(TRIM(user_id), ''), NULLIF(TRIM(username), ''), 'system') = $2)
             )
-            .bind(cutoff)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(map_pg_err)?
-        };
+            SELECT
+                COUNT(*)::bigint AS total_requests,
+                COUNT(*) FILTER (WHERE status <> 'ok')::bigint AS error_requests,
+                COALESCE(SUM(input_tokens), 0)::bigint AS total_input_tokens,
+                COALESCE(SUM(output_tokens), 0)::bigint AS total_output_tokens,
+                COALESCE(SUM(cached_tokens), 0)::bigint AS total_cached_tokens,
+                COALESCE(SUM(estimated_cost_usd), 0)::double precision AS total_cost_usd,
+                COUNT(DISTINCT ukey)::bigint AS active_users
+            FROM scoped
+            "#,
+        )
+        .bind(cutoff)
+        .bind(filter_uid)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
 
-        let effective_limit = limit.clamp(1, 100);
-        let recent_rows = if let Some(uid) = user_id {
-            sqlx::query(
-                "SELECT * FROM ai.usage_ledger WHERE created_at >= $1 AND user_id = $2 ORDER BY created_at DESC LIMIT $3",
+        // 2. 每日热力图（含当日主力模型）
+        let daily_rows = sqlx::query(
+            r#"
+            WITH scoped AS (
+                SELECT
+                    TO_CHAR(created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') AS day_key,
+                    COALESCE(NULLIF(TRIM(user_id), ''), NULLIF(TRIM(username), ''), 'system') AS ukey,
+                    model_name, status, input_tokens, output_tokens, cached_tokens, estimated_cost_usd
+                FROM ai.usage_ledger
+                WHERE created_at >= $1
+                  AND ($2 = '' OR COALESCE(NULLIF(TRIM(user_id), ''), NULLIF(TRIM(username), ''), 'system') = $2)
+            ),
+            daily_agg AS (
+                SELECT
+                    day_key,
+                    COUNT(*)::bigint AS requests,
+                    COUNT(*) FILTER (WHERE status <> 'ok')::bigint AS error_requests,
+                    COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                    COALESCE(SUM(cached_tokens), 0)::bigint AS cached_tokens,
+                    COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS total_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0)::double precision AS cost_usd,
+                    COUNT(DISTINCT ukey)::bigint AS active_users
+                FROM scoped
+                GROUP BY day_key
+            ),
+            daily_top AS (
+                SELECT day_key, model_name,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY day_key
+                           ORDER BY SUM(GREATEST(input_tokens + output_tokens, 1)) DESC, COUNT(*) DESC
+                       ) AS rn
+                FROM scoped
+                WHERE TRIM(model_name) <> ''
+                GROUP BY day_key, model_name
             )
-            .bind(cutoff)
-            .bind(uid)
-            .bind(effective_limit as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_pg_err)?
-        } else {
-            sqlx::query(
-                "SELECT * FROM ai.usage_ledger WHERE created_at >= $1 ORDER BY created_at DESC LIMIT $2",
-            )
-            .bind(cutoff)
-            .bind(effective_limit as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_pg_err)?
-        };
+            SELECT d.day_key, d.requests, d.error_requests, d.input_tokens, d.output_tokens,
+                   d.cached_tokens, d.total_tokens, d.cost_usd, d.active_users,
+                   COALESCE(t.model_name, '') AS top_model
+            FROM daily_agg d
+            LEFT JOIN daily_top t ON t.day_key = d.day_key AND t.rn = 1
+            "#,
+        )
+        .bind(cutoff)
+        .bind(filter_uid)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
 
-        let recent = recent_rows
-            .iter()
-            .map(|r| {
-                Ok(UsageLedgerEntry {
-                    id: r.try_get("id").map_err(map_pg_err)?,
-                    user_id: r.try_get("user_id").map_err(map_pg_err)?,
-                    username: r.try_get("username").map_err(map_pg_err)?,
-                    session_id: r.try_get("session_id").map_err(map_pg_err)?,
-                    project_id: r.try_get("project_id").map_err(map_pg_err)?,
-                    model_id: r.try_get("model_id").map_err(map_pg_err)?,
-                    model_name: r.try_get("model_name").map_err(map_pg_err)?,
-                    provider: r.try_get("provider").map_err(map_pg_err)?,
-                    endpoint_url: r.try_get("endpoint_url").map_err(map_pg_err)?,
+        let mut daily_by_key: HashMap<String, UsageDailyPoint> = HashMap::with_capacity(daily_rows.len());
+        for r in &daily_rows {
+            let date: String = r.try_get("day_key").map_err(map_pg_err)?;
+            daily_by_key.insert(
+                date.clone(),
+                UsageDailyPoint {
+                    date,
+                    requests: r.try_get("requests").map_err(map_pg_err)?,
+                    error_requests: r.try_get("error_requests").map_err(map_pg_err)?,
                     input_tokens: r.try_get("input_tokens").map_err(map_pg_err)?,
                     output_tokens: r.try_get("output_tokens").map_err(map_pg_err)?,
                     cached_tokens: r.try_get("cached_tokens").map_err(map_pg_err)?,
-                    estimated_cost_usd: r.try_get("estimated_cost_usd").map_err(map_pg_err)?,
-                    latency_ms: r.try_get("latency_ms").map_err(map_pg_err)?,
-                    status: r.try_get("status").map_err(map_pg_err)?,
-                    error_message: r.try_get("error_message").map_err(map_pg_err)?,
-                    created_at: r.try_get("created_at").map_err(map_pg_err)?,
+                    total_tokens: r.try_get("total_tokens").map_err(map_pg_err)?,
+                    cost_usd: r.try_get("cost_usd").map_err(map_pg_err)?,
+                    active_users: r.try_get("active_users").map_err(map_pg_err)?,
+                    top_model: r.try_get("top_model").map_err(map_pg_err)?,
+                },
+            );
+        }
+        let mut active_days = 0i64;
+        let mut daily_heatmap = Vec::with_capacity(ordered_dates.len());
+        for d in ordered_dates {
+            let pt = daily_by_key.remove(&d).unwrap_or(UsageDailyPoint {
+                date: d,
+                ..Default::default()
+            });
+            if pt.requests > 0 {
+                active_days += 1;
+            }
+            daily_heatmap.push(pt);
+        }
+        let current_streak_days = compute_usage_streak(&daily_heatmap);
+
+        // 3. 模型分布
+        let model_rows = sqlx::query(
+            r#"
+            SELECT
+                model_name,
+                provider,
+                COUNT(*)::bigint AS requests,
+                COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+                COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                COALESCE(SUM(cached_tokens), 0)::bigint AS cached_tokens,
+                COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS total_tokens,
+                COALESCE(SUM(estimated_cost_usd), 0)::double precision AS cost_usd
+            FROM ai.usage_ledger
+            WHERE created_at >= $1
+              AND ($2 = '' OR COALESCE(NULLIF(TRIM(user_id), ''), NULLIF(TRIM(username), ''), 'system') = $2)
+            GROUP BY model_name, provider
+            ORDER BY total_tokens DESC, requests DESC
+            "#,
+        )
+        .bind(cutoff)
+        .bind(filter_uid)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+
+        let by_model = model_rows
+            .iter()
+            .map(|r| {
+                Ok(UsageModelStat {
+                    model_name: r.try_get("model_name").map_err(map_pg_err)?,
+                    provider: r.try_get("provider").map_err(map_pg_err)?,
+                    requests: r.try_get("requests").map_err(map_pg_err)?,
+                    input_tokens: r.try_get("input_tokens").map_err(map_pg_err)?,
+                    output_tokens: r.try_get("output_tokens").map_err(map_pg_err)?,
+                    cached_tokens: r.try_get("cached_tokens").map_err(map_pg_err)?,
+                    total_tokens: r.try_get("total_tokens").map_err(map_pg_err)?,
+                    cost_usd: r.try_get("cost_usd").map_err(map_pg_err)?,
                 })
             })
             .collect::<StoreResult<Vec<_>>>()?;
 
+        // 4. 成员统计（含主力模型与近 14 天微热力条）
+        let user_rows = sqlx::query(
+            r#"
+            WITH scoped AS (
+                SELECT
+                    COALESCE(NULLIF(TRIM(user_id), ''), NULLIF(TRIM(username), ''), 'system') AS ukey,
+                    NULLIF(TRIM(username), '') AS uname,
+                    NULLIF(TRIM(session_id), '') AS sid,
+                    TO_CHAR(created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') AS day_key,
+                    model_name, status, input_tokens, output_tokens, cached_tokens, estimated_cost_usd, created_at
+                FROM ai.usage_ledger
+                WHERE created_at >= $1
+                  AND ($2 = '' OR COALESCE(NULLIF(TRIM(user_id), ''), NULLIF(TRIM(username), ''), 'system') = $2)
+            ),
+            uagg AS (
+                SELECT
+                    ukey,
+                    COALESCE(
+                        (ARRAY_AGG(uname ORDER BY created_at DESC) FILTER (WHERE uname IS NOT NULL))[1],
+                        CASE WHEN ukey = 'system' THEN '系统任务' ELSE ukey END
+                    ) AS display_name,
+                    COUNT(*)::bigint AS requests,
+                    COUNT(*) FILTER (WHERE status <> 'ok')::bigint AS error_requests,
+                    COUNT(DISTINCT sid)::bigint AS sessions,
+                    COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                    COALESCE(SUM(cached_tokens), 0)::bigint AS cached_tokens,
+                    COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS total_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0)::double precision AS cost_usd,
+                    COUNT(DISTINCT day_key)::bigint AS active_days,
+                    MAX(created_at) AS last_active_at
+                FROM scoped
+                GROUP BY ukey
+            ),
+            utop AS (
+                SELECT ukey, model_name,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY ukey
+                           ORDER BY SUM(GREATEST(input_tokens + output_tokens, 1)) DESC, COUNT(*) DESC
+                       ) AS rn
+                FROM scoped
+                WHERE TRIM(model_name) <> ''
+                GROUP BY ukey, model_name
+            )
+            SELECT u.ukey, u.display_name, u.requests, u.error_requests, u.sessions,
+                   u.input_tokens, u.output_tokens, u.cached_tokens, u.total_tokens,
+                   u.cost_usd, u.active_days, u.last_active_at,
+                   COALESCE(t.model_name, '') AS top_model
+            FROM uagg u
+            LEFT JOIN utop t ON t.ukey = u.ukey AND t.rn = 1
+            ORDER BY u.total_tokens DESC, u.requests DESC, u.display_name ASC
+            "#,
+        )
+        .bind(cutoff)
+        .bind(filter_uid)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+
+        let mini_rows = sqlx::query(
+            r#"
+            SELECT
+                COALESCE(NULLIF(TRIM(user_id), ''), NULLIF(TRIM(username), ''), 'system') AS ukey,
+                TO_CHAR(created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') AS day_key,
+                COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS total_tokens,
+                COUNT(*)::bigint AS requests,
+                COALESCE(SUM(estimated_cost_usd), 0)::double precision AS cost_usd
+            FROM ai.usage_ledger
+            WHERE created_at >= $1
+              AND ($2 = '' OR COALESCE(NULLIF(TRIM(user_id), ''), NULLIF(TRIM(username), ''), 'system') = $2)
+            GROUP BY ukey, day_key
+            "#,
+        )
+        .bind(mini_cutoff)
+        .bind(filter_uid)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+
+        let mut mini_map: HashMap<(String, String), (i64, i64, f64)> =
+            HashMap::with_capacity(mini_rows.len());
+        for r in &mini_rows {
+            let ukey: String = r.try_get("ukey").map_err(map_pg_err)?;
+            let day_key: String = r.try_get("day_key").map_err(map_pg_err)?;
+            let tok: i64 = r.try_get("total_tokens").map_err(map_pg_err)?;
+            let req: i64 = r.try_get("requests").map_err(map_pg_err)?;
+            let cost: f64 = r.try_get("cost_usd").map_err(map_pg_err)?;
+            mini_map.insert((ukey, day_key), (tok, req, cost));
+        }
+
+        let by_user = user_rows
+            .iter()
+            .map(|r| {
+                let ukey: String = r.try_get("ukey").map_err(map_pg_err)?;
+                let recent_14d = mini_dates
+                    .iter()
+                    .map(|d| {
+                        let (tok, req, cost) = mini_map
+                            .get(&(ukey.clone(), d.clone()))
+                            .copied()
+                            .unwrap_or((0, 0, 0.0));
+                        UsageMiniDay {
+                            date: d.clone(),
+                            total_tokens: tok,
+                            requests: req,
+                            cost_usd: cost,
+                        }
+                    })
+                    .collect();
+                Ok(UsageUserStat {
+                    user_id: ukey,
+                    username: r.try_get("display_name").map_err(map_pg_err)?,
+                    requests: r.try_get("requests").map_err(map_pg_err)?,
+                    error_requests: r.try_get("error_requests").map_err(map_pg_err)?,
+                    sessions: r.try_get("sessions").map_err(map_pg_err)?,
+                    input_tokens: r.try_get("input_tokens").map_err(map_pg_err)?,
+                    output_tokens: r.try_get("output_tokens").map_err(map_pg_err)?,
+                    cached_tokens: r.try_get("cached_tokens").map_err(map_pg_err)?,
+                    total_tokens: r.try_get("total_tokens").map_err(map_pg_err)?,
+                    cost_usd: r.try_get("cost_usd").map_err(map_pg_err)?,
+                    active_days: r.try_get("active_days").map_err(map_pg_err)?,
+                    last_active_at: r.try_get("last_active_at").map_err(map_pg_err)?,
+                    top_model: r.try_get("top_model").map_err(map_pg_err)?,
+                    recent_14d,
+                })
+            })
+            .collect::<StoreResult<Vec<_>>>()?;
+
+        // 5. 兼容历史调用方的最近流水（前端传 limit=0 时跳过查询）
+        let effective_limit = limit.min(100);
+        let recent = if effective_limit > 0 {
+            let recent_rows = sqlx::query(
+                r#"
+                SELECT * FROM ai.usage_ledger
+                WHERE created_at >= $1
+                  AND ($2 = '' OR COALESCE(NULLIF(TRIM(user_id), ''), NULLIF(TRIM(username), ''), 'system') = $2)
+                ORDER BY created_at DESC
+                LIMIT $3
+                "#,
+            )
+            .bind(cutoff)
+            .bind(filter_uid)
+            .bind(effective_limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
+
+            recent_rows
+                .iter()
+                .map(|r| {
+                    Ok(UsageLedgerEntry {
+                        id: r.try_get("id").map_err(map_pg_err)?,
+                        user_id: r.try_get("user_id").map_err(map_pg_err)?,
+                        username: r.try_get("username").map_err(map_pg_err)?,
+                        session_id: r.try_get("session_id").map_err(map_pg_err)?,
+                        project_id: r.try_get("project_id").map_err(map_pg_err)?,
+                        model_id: r.try_get("model_id").map_err(map_pg_err)?,
+                        model_name: r.try_get("model_name").map_err(map_pg_err)?,
+                        provider: r.try_get("provider").map_err(map_pg_err)?,
+                        endpoint_url: r.try_get("endpoint_url").map_err(map_pg_err)?,
+                        input_tokens: r.try_get("input_tokens").map_err(map_pg_err)?,
+                        output_tokens: r.try_get("output_tokens").map_err(map_pg_err)?,
+                        cached_tokens: r.try_get("cached_tokens").map_err(map_pg_err)?,
+                        estimated_cost_usd: r.try_get("estimated_cost_usd").map_err(map_pg_err)?,
+                        latency_ms: r.try_get("latency_ms").map_err(map_pg_err)?,
+                        status: r.try_get("status").map_err(map_pg_err)?,
+                        error_message: r.try_get("error_message").map_err(map_pg_err)?,
+                        created_at: r.try_get("created_at").map_err(map_pg_err)?,
+                    })
+                })
+                .collect::<StoreResult<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+
         Ok(UsageSummaryResponse {
+            window_days,
             total_requests: agg.try_get("total_requests").map_err(map_pg_err)?,
             error_requests: agg.try_get("error_requests").map_err(map_pg_err)?,
             total_input_tokens: agg.try_get("total_input_tokens").map_err(map_pg_err)?,
             total_output_tokens: agg.try_get("total_output_tokens").map_err(map_pg_err)?,
             total_cached_tokens: agg.try_get("total_cached_tokens").map_err(map_pg_err)?,
             total_cost_usd: agg.try_get("total_cost_usd").map_err(map_pg_err)?,
+            active_users: agg.try_get("active_users").map_err(map_pg_err)?,
+            active_days,
+            current_streak_days,
+            daily_heatmap,
+            by_user,
+            by_model,
             recent_limit: effective_limit,
             recent,
         })

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, FixedOffset, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -370,8 +370,70 @@ pub struct UsageLedgerEntry {
     pub created_at: DateTime<Utc>,
 }
 
+/// 按自然日（Asia/Shanghai）聚合的每日用量热力图点。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageDailyPoint {
+    pub date: String,
+    pub requests: i64,
+    pub error_requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+    pub active_users: i64,
+    #[serde(default)]
+    pub top_model: String,
+}
+
+/// 成员行内近 14 天微型热力条的单个日期格。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageMiniDay {
+    pub date: String,
+    pub total_tokens: i64,
+    pub requests: i64,
+    pub cost_usd: f64,
+}
+
+/// 按成员聚合的 AI 使用统计。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageUserStat {
+    pub user_id: String,
+    pub username: String,
+    pub requests: i64,
+    pub error_requests: i64,
+    pub sessions: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+    pub active_days: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub top_model: String,
+    #[serde(default)]
+    pub recent_14d: Vec<UsageMiniDay>,
+}
+
+/// 按模型聚合的用量统计。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageModelStat {
+    pub model_name: String,
+    pub provider: String,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageSummaryResponse {
+    #[serde(default)]
+    pub window_days: i64,
     pub total_requests: i64,
     pub error_requests: i64,
     pub total_input_tokens: i64,
@@ -379,6 +441,143 @@ pub struct UsageSummaryResponse {
     pub total_cached_tokens: i64,
     pub total_cost_usd: f64,
     #[serde(default)]
+    pub active_users: i64,
+    #[serde(default)]
+    pub active_days: i64,
+    #[serde(default)]
+    pub current_streak_days: i64,
+    #[serde(default)]
+    pub daily_heatmap: Vec<UsageDailyPoint>,
+    #[serde(default)]
+    pub by_user: Vec<UsageUserStat>,
+    #[serde(default)]
+    pub by_model: Vec<UsageModelStat>,
+    #[serde(default)]
     pub recent_limit: usize,
+    #[serde(default)]
     pub recent: Vec<UsageLedgerEntry>,
+}
+
+/// 东八区（Asia/Shanghai）固定偏移，用于热力图自然日对齐。
+pub fn shanghai_offset() -> FixedOffset {
+    FixedOffset::east_opt(8 * 3600).expect("valid UTC+8 offset")
+}
+
+/// 计算统计窗口对应的 UTC 起始时间（东八区起始日 00:00:00）以及连续 `YYYY-MM-DD` 日期序列。
+pub fn usage_window_bounds(now: DateTime<Utc>, days: i64) -> (i64, DateTime<Utc>, Vec<String>) {
+    let clamped = days.clamp(1, 365);
+    let tz = shanghai_offset();
+    let today = now.with_timezone(&tz).date_naive();
+    let start_date = today - Duration::days(clamped - 1);
+    let start_naive = start_date
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight naive datetime");
+    let cutoff_utc = tz
+        .from_local_datetime(&start_naive)
+        .single()
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| now - Duration::days(clamped));
+    let mut dates = Vec::with_capacity(clamped as usize);
+    for i in 0..clamped {
+        dates.push((start_date + Duration::days(i)).format("%Y-%m-%d").to_string());
+    }
+    (clamped, cutoff_utc, dates)
+}
+
+/// 计算当前连续活跃天数（若今日尚无调用，允许从昨日起向前连续计入）。
+pub fn compute_usage_streak(daily: &[UsageDailyPoint]) -> i64 {
+    if daily.is_empty() {
+        return 0;
+    }
+    let mut idx = daily.len() - 1;
+    if daily[idx].requests == 0 {
+        if idx == 0 {
+            return 0;
+        }
+        idx -= 1;
+    }
+    let mut streak = 0i64;
+    loop {
+        if daily[idx].requests > 0 {
+            streak += 1;
+            if idx == 0 {
+                break;
+            }
+            idx -= 1;
+        } else {
+            break;
+        }
+    }
+    streak
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn usage_window_bounds_clamps_and_aligns_to_shanghai_midnight() {
+        // 2026-06-15 02:30 UTC == 2026-06-15 10:30 Asia/Shanghai
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 2, 30, 0).unwrap();
+        let (days, cutoff, dates) = usage_window_bounds(now, 30);
+        assert_eq!(days, 30);
+        assert_eq!(dates.len(), 30);
+        assert_eq!(dates.first().unwrap(), "2026-05-17");
+        assert_eq!(dates.last().unwrap(), "2026-06-15");
+        // 2026-05-17 00:00:00 +08:00 == 2026-05-16 16:00:00 UTC
+        assert_eq!(
+            cutoff,
+            Utc.with_ymd_and_hms(2026, 5, 16, 16, 0, 0).unwrap()
+        );
+
+        let (min_days, _, min_dates) = usage_window_bounds(now, 0);
+        assert_eq!(min_days, 1);
+        assert_eq!(min_dates, vec!["2026-06-15".to_string()]);
+
+        let (max_days, _, max_dates) = usage_window_bounds(now, 999);
+        assert_eq!(max_days, 365);
+        assert_eq!(max_dates.len(), 365);
+    }
+
+    #[test]
+    fn compute_usage_streak_counts_through_today_or_yesterday() {
+        let pt = |date: &str, requests: i64| UsageDailyPoint {
+            date: date.to_string(),
+            requests,
+            ..Default::default()
+        };
+
+        assert_eq!(compute_usage_streak(&[]), 0);
+        assert_eq!(compute_usage_streak(&[pt("2026-06-15", 0)]), 0);
+        // 今日有调用：连续 3 天
+        assert_eq!(
+            compute_usage_streak(&[
+                pt("2026-06-12", 2),
+                pt("2026-06-13", 0),
+                pt("2026-06-14", 1),
+                pt("2026-06-15", 4),
+            ]),
+            2
+        );
+        // 今日尚未调用，但昨日和前日连续活跃 -> 仍计为 2 天
+        assert_eq!(
+            compute_usage_streak(&[
+                pt("2026-06-12", 0),
+                pt("2026-06-13", 3),
+                pt("2026-06-14", 1),
+                pt("2026-06-15", 0),
+            ]),
+            2
+        );
+        // 今日与昨日都为 0 -> 连续中断
+        assert_eq!(
+            compute_usage_streak(&[
+                pt("2026-06-13", 3),
+                pt("2026-06-14", 0),
+                pt("2026-06-15", 0),
+            ]),
+            0
+        );
+    }
 }

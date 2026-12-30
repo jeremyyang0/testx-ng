@@ -210,7 +210,7 @@ export function CodexTerminalCard({
         </div>
       </div>
 
-      {/* 主体：上下独立固定高度滚动区（上方命令区可一键复制，下方输出区独立滚动） */}
+      {/* 主体：上下独立自适应高度滚动区（短内容贴合显示，超限后独立滚动；上方命令区可一键复制） */}
       {showJson ? (
         <div className="flex flex-col gap-2 px-3.5 pt-1 pb-3">
           {parsedArgs.rawText && (
@@ -237,7 +237,7 @@ export function CodexTerminalCard({
             <div className="flex items-start border-b border-border/55 dark:border-white/[0.07]">
               <div
                 data-testid="terminal-command-scroll"
-                className="h-[4.75rem] min-w-0 flex-1 overflow-y-auto py-2 pl-3.5 pr-2 font-mono text-[12.5px] leading-[1.6]"
+                className="max-h-[4.75rem] min-w-0 flex-1 overflow-y-auto py-2 pl-3.5 pr-2 font-mono text-[12.5px] leading-[1.6]"
               >
                 <div className="flex items-start gap-2 text-foreground/95">
                   <span className="select-none text-muted-foreground/70">$</span>
@@ -267,7 +267,7 @@ export function CodexTerminalCard({
 
           <div
             data-testid="terminal-output-scroll"
-            className="h-56 overflow-y-auto px-3.5 py-2.5 font-mono text-[12.5px] leading-[1.65]"
+            className="max-h-56 overflow-y-auto px-3.5 py-2.5 font-mono text-[12.5px] leading-[1.65]"
           >
             {stdout.length > 0 && (
               <pre className="whitespace-pre-wrap text-foreground/82 [overflow-wrap:anywhere]">

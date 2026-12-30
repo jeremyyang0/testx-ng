@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -728,17 +728,98 @@ impl AiStore for MemoryAiStore {
         user_id: Option<&str>,
         limit: usize,
     ) -> StoreResult<UsageSummaryResponse> {
-        let cutoff = Utc::now() - Duration::days(days.clamp(1, 365));
+        use std::collections::{HashMap, HashSet};
+
+        let now = Utc::now();
+        let tz = shanghai_offset();
+        let (window_days, cutoff, ordered_dates) = usage_window_bounds(now, days);
+        let (_, _, mini_dates) = usage_window_bounds(now, 14);
+        let filter_uid = user_id.map(str::trim).filter(|s| !s.is_empty());
+
         let g = self.inner.read().unwrap();
         let mut matched: Vec<UsageLedgerEntry> = g
             .usage
             .iter()
-            .filter(|e| e.created_at >= cutoff && user_id.map(|u| e.user_id == u).unwrap_or(true))
+            .filter(|e| {
+                if e.created_at < cutoff {
+                    return false;
+                }
+                match filter_uid {
+                    None => true,
+                    Some("system") => {
+                        e.user_id.trim() == "system"
+                            || (e.user_id.trim().is_empty() && e.username.trim().is_empty())
+                    }
+                    Some(uid) => {
+                        let key = if !e.user_id.trim().is_empty() {
+                            e.user_id.trim()
+                        } else if !e.username.trim().is_empty() {
+                            e.username.trim()
+                        } else {
+                            "system"
+                        };
+                        key == uid
+                    }
+                }
+            })
             .cloned()
             .collect();
         matched.sort_by_key(|a| std::cmp::Reverse(a.created_at));
-        let mut out = UsageSummaryResponse::default();
+
+        struct DailyAcc {
+            point: UsageDailyPoint,
+            users: HashSet<String>,
+            model_tokens: HashMap<String, i64>,
+        }
+        let mut daily_map: HashMap<String, DailyAcc> = HashMap::with_capacity(ordered_dates.len());
+        for d in &ordered_dates {
+            daily_map.insert(
+                d.clone(),
+                DailyAcc {
+                    point: UsageDailyPoint {
+                        date: d.clone(),
+                        ..Default::default()
+                    },
+                    users: HashSet::new(),
+                    model_tokens: HashMap::new(),
+                },
+            );
+        }
+
+        struct UserAcc {
+            stat: UsageUserStat,
+            sessions: HashSet<String>,
+            days: HashSet<String>,
+            model_tokens: HashMap<String, i64>,
+            mini: HashMap<String, (i64, i64, f64)>,
+        }
+        let mut user_map: HashMap<String, UserAcc> = HashMap::new();
+        let mut model_map: HashMap<(String, String), UsageModelStat> = HashMap::new();
+        let mut active_user_set: HashSet<String> = HashSet::new();
+
+        let mut out = UsageSummaryResponse {
+            window_days,
+            ..Default::default()
+        };
+
         for e in &matched {
+            let total_tok = e.input_tokens + e.output_tokens;
+            let day_key = e.created_at.with_timezone(&tz).format("%Y-%m-%d").to_string();
+            let ukey = if !e.user_id.trim().is_empty() {
+                e.user_id.trim().to_string()
+            } else if !e.username.trim().is_empty() {
+                e.username.trim().to_string()
+            } else {
+                "system".to_string()
+            };
+            let uname = if !e.username.trim().is_empty() {
+                e.username.trim().to_string()
+            } else if ukey == "system" {
+                "系统任务".to_string()
+            } else {
+                ukey.clone()
+            };
+
             out.total_requests += 1;
             if e.status != "ok" {
                 out.error_requests += 1;
@@ -747,11 +828,138 @@ impl AiStore for MemoryAiStore {
             out.total_output_tokens += e.output_tokens;
             out.total_cached_tokens += e.cached_tokens;
             out.total_cost_usd += e.estimated_cost_usd;
+            active_user_set.insert(ukey.clone());
+
+            if let Some(dacc) = daily_map.get_mut(&day_key) {
+                dacc.point.requests += 1;
+                if e.status != "ok" {
+                    dacc.point.error_requests += 1;
+                }
+                dacc.point.input_tokens += e.input_tokens;
+                dacc.point.output_tokens += e.output_tokens;
+                dacc.point.cached_tokens += e.cached_tokens;
+                dacc.point.total_tokens += total_tok;
+                dacc.point.cost_usd += e.estimated_cost_usd;
+                dacc.users.insert(ukey.clone());
+                if !e.model_name.trim().is_empty() {
+                    *dacc.model_tokens.entry(e.model_name.clone()).or_insert(0) += total_tok.max(1);
+                }
+            }
+
+            let uacc = user_map.entry(ukey.clone()).or_insert_with(|| UserAcc {
+                stat: UsageUserStat {
+                    user_id: ukey.clone(),
+                    username: uname.clone(),
+                    ..Default::default()
+                },
+                sessions: HashSet::new(),
+                days: HashSet::new(),
+                model_tokens: HashMap::new(),
+                mini: HashMap::new(),
+            });
+            if uacc.stat.username.is_empty() || uacc.stat.username == uacc.stat.user_id {
+                uacc.stat.username = uname;
+            }
+            uacc.stat.requests += 1;
+            if e.status != "ok" {
+                uacc.stat.error_requests += 1;
+            }
+            uacc.stat.input_tokens += e.input_tokens;
+            uacc.stat.output_tokens += e.output_tokens;
+            uacc.stat.cached_tokens += e.cached_tokens;
+            uacc.stat.total_tokens += total_tok;
+            uacc.stat.cost_usd += e.estimated_cost_usd;
+            if !e.session_id.trim().is_empty() {
+                uacc.sessions.insert(e.session_id.trim().to_string());
+            }
+            uacc.days.insert(day_key.clone());
+            if uacc.stat.last_active_at.is_none_or(|prev| e.created_at > prev) {
+                uacc.stat.last_active_at = Some(e.created_at);
+            }
+            if !e.model_name.trim().is_empty() {
+                *uacc.model_tokens.entry(e.model_name.clone()).or_insert(0) += total_tok.max(1);
+            }
+            let m_ent = uacc.mini.entry(day_key).or_insert((0, 0, 0.0));
+            m_ent.0 += total_tok;
+            m_ent.1 += 1;
+            m_ent.2 += e.estimated_cost_usd;
+
+            let mkey = (e.model_name.clone(), e.provider.clone());
+            let mstat = model_map.entry(mkey).or_insert_with(|| UsageModelStat {
+                model_name: e.model_name.clone(),
+                provider: e.provider.clone(),
+                ..Default::default()
+            });
+            mstat.requests += 1;
+            mstat.input_tokens += e.input_tokens;
+            mstat.output_tokens += e.output_tokens;
+            mstat.cached_tokens += e.cached_tokens;
+            mstat.total_tokens += total_tok;
+            mstat.cost_usd += e.estimated_cost_usd;
         }
-        let effective_limit = limit.clamp(1, 100);
-        matched.truncate(effective_limit);
+
+        let mut daily_heatmap = Vec::with_capacity(ordered_dates.len());
+        for d in ordered_dates {
+            if let Some(mut dacc) = daily_map.remove(&d) {
+                dacc.point.active_users = dacc.users.len() as i64;
+                if let Some((top_m, _)) = dacc.model_tokens.into_iter().max_by_key(|(_, v)| *v) {
+                    dacc.point.top_model = top_m;
+                }
+                if dacc.point.requests > 0 {
+                    out.active_days += 1;
+                }
+                daily_heatmap.push(dacc.point);
+            }
+        }
+        out.current_streak_days = compute_usage_streak(&daily_heatmap);
+        out.daily_heatmap = daily_heatmap;
+        out.active_users = active_user_set.len() as i64;
+
+        let mut by_user: Vec<UsageUserStat> = user_map
+            .into_values()
+            .map(|mut uacc| {
+                uacc.stat.sessions = uacc.sessions.len() as i64;
+                uacc.stat.active_days = uacc.days.len() as i64;
+                if let Some((top_m, _)) = uacc.model_tokens.into_iter().max_by_key(|(_, v)| *v) {
+                    uacc.stat.top_model = top_m;
+                }
+                uacc.stat.recent_14d = mini_dates
+                    .iter()
+                    .map(|d| {
+                        let (tok, req, cost) = uacc.mini.get(d).copied().unwrap_or((0, 0, 0.0));
+                        UsageMiniDay {
+                            date: d.clone(),
+                            total_tokens: tok,
+                            requests: req,
+                            cost_usd: cost,
+                        }
+                    })
+                    .collect();
+                uacc.stat
+            })
+            .collect();
+        by_user.sort_by(|a, b| {
+            b.total_tokens
+                .cmp(&a.total_tokens)
+                .then_with(|| b.requests.cmp(&a.requests))
+                .then_with(|| a.username.cmp(&b.username))
+        });
+        out.by_user = by_user;
+
+        let mut by_model: Vec<UsageModelStat> = model_map.into_values().collect();
+        by_model.sort_by(|a, b| {
+            b.total_tokens
+                .cmp(&a.total_tokens)
+                .then_with(|| b.requests.cmp(&a.requests))
+        });
+        out.by_model = by_model;
+
+        let effective_limit = limit.min(100);
         out.recent_limit = effective_limit;
-        out.recent = matched;
+        if effective_limit > 0 {
+            matched.truncate(effective_limit);
+            out.recent = matched;
+        }
         Ok(out)
     }
 }

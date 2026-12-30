@@ -54,7 +54,7 @@ const SECTION_HINTS: Record<SectionKey, string> = {
   knowledge: '原生 Rust RAG 知识库平台默认配置：模型角色绑定、父子分块/检索参数与可选外部 OCR 服务。',
   skills: '平台共享 Markdown 技能目录，内置技能对所有用户默认开启。',
   mcp: '平台共享远程 Streamable HTTP MCP 工具服务，凭据头只写不读。',
-  usage: '经由内置 Rust Model Gateway 的请求台账、Token 统计与费用估算。',
+  usage: '经由内置 Rust Model Gateway 的全宽活跃热力图、模型分布与成员使用统计。',
 }
 
 function isSection(val: string | null): val is SectionKey {
@@ -73,7 +73,8 @@ export default function AiConfigPage() {
   const [params, setParams] = useSearchParams()
   const active: SectionKey = isSection(params.get('section')) ? (params.get('section') as SectionKey) : 'models'
 
-  const [usageDays, setUsageDays] = useState<number>(14)
+  const [usageDays, setUsageDays] = useState<number>(90)
+  const [selectedUsageUserId, setSelectedUsageUserId] = useState<string | null>(null)
 
   const presetsQ = useQuery({ queryKey: ['ai-admin-presets'], queryFn: aiApi.listProviderPresets })
   const modelsQ = useQuery({ queryKey: ['ai-admin-models'], queryFn: aiApi.listModels })
@@ -81,8 +82,13 @@ export default function AiConfigPage() {
   const skillsQ = useQuery({ queryKey: ['ai-admin-skills'], queryFn: aiApi.listGlobalSkills })
   const mcpQ = useQuery({ queryKey: ['ai-admin-mcp'], queryFn: aiApi.listGlobalMcp })
   const usageQ = useQuery({
-    queryKey: ['ai-admin-usage', usageDays],
-    queryFn: () => aiApi.usageSummary(usageDays, 100),
+    queryKey: ['ai-admin-usage', usageDays, 'all'],
+    queryFn: () => aiApi.usageSummary(usageDays, { limit: 0 }),
+  })
+  const userUsageQ = useQuery({
+    queryKey: ['ai-admin-usage', usageDays, selectedUsageUserId],
+    queryFn: () => aiApi.usageSummary(usageDays, { userId: selectedUsageUserId, limit: 0 }),
+    enabled: Boolean(selectedUsageUserId),
   })
 
   const presets = presetsQ.data || []
@@ -455,11 +461,14 @@ export default function AiConfigPage() {
 
           {active === 'usage' && (
             <UsageSection
-              usage={usageQ.data}
+              teamUsage={usageQ.data}
+              activeUsage={selectedUsageUserId ? userUsageQ.data : usageQ.data}
               days={usageDays}
-              refreshing={usageQ.isFetching}
-              onDaysChange={setUsageDays}
-              onRefresh={() => void qc.invalidateQueries({ queryKey: ['ai-admin-usage', usageDays] })}
+              selectedUserId={selectedUsageUserId}
+              refreshing={usageQ.isFetching || userUsageQ.isFetching}
+              onDaysChange={(nextDays) => setUsageDays(nextDays)}
+              onSelectUserId={setSelectedUsageUserId}
+              onRefresh={() => void qc.invalidateQueries({ queryKey: ['ai-admin-usage'] })}
             />
           )}
         </section>

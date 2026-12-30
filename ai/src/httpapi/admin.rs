@@ -652,9 +652,9 @@ pub(super) async fn admin_usage_summary(
     let out = state
         .store
         .query_usage_summary(
-            q.days.unwrap_or(14),
+            q.days.unwrap_or(90),
             q.user_id.as_deref().filter(|s| !s.trim().is_empty()),
-            q.limit.unwrap_or(100).clamp(1, 100),
+            q.limit.unwrap_or(0).min(100),
         )
         .await
         .map_err(map_store_err)?;
