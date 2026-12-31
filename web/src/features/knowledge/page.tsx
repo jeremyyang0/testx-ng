@@ -20,6 +20,7 @@ import {
   ChevronsLeft,
   ChevronsRight,
   Clock,
+  Code2,
   Database,
   Eye,
   FileText,
@@ -69,6 +70,7 @@ import { aiApi } from '@/features/ai/api'
 import { cn } from '@/lib/utils'
 import { knowledgeApi } from './api'
 import { CHUNK_STRATEGIES, ChunkStrategyFields, DEFAULT_SEPARATORS } from './chunk-strategy-fields'
+import { CodeKbPanel, type CodeJumpTarget } from './code-kb-panel'
 import { VirtualizedDocumentTable, type DocTableTreeRow, type TableFolderMeta } from './doc-table'
 import { KnowledgeExplorerTree, type ExplorerSelection } from './explorer-tree'
 import { FileIcon } from './file-icon'
@@ -87,6 +89,7 @@ import type {
   KbBaseConfig,
   KbBaseView,
   KbDocumentRecord,
+  KbKind,
   KbSearchResponse,
   KbSpaceRetrievalConfig,
   KbSpaceView,
@@ -198,6 +201,7 @@ export default function KnowledgePage() {
   const [treeFilter, setTreeFilter] = useState('')
   const [viewerTarget, setViewerTarget] = useState<DocumentViewerTarget | null>(null)
   const [inlineDocTarget, setInlineDocTarget] = useState<DocumentViewerTarget | null>(null)
+  const [codeJumpTarget, setCodeJumpTarget] = useState<CodeJumpTarget | null>(null)
 
   const expandKeys = useCallback((...keys: string[]) => {
     setExpandedKeys((prev) => {
@@ -223,11 +227,34 @@ export default function KnowledgePage() {
   const [creatingSpace, setCreatingSpace] = useState(false)
 
   const [createBaseSpaceId, setCreateBaseSpaceId] = useState<string | null>(null)
+  const [newBaseKind, setNewBaseKind] = useState<KbKind>('document')
   const [newBaseName, setNewBaseName] = useState('')
   const [newBaseDesc, setNewBaseDesc] = useState('')
   const [newBaseEmbModel, setNewBaseEmbModel] = useState<string>('__default__')
   const [newBaseStrategy, setNewBaseStrategy] = useState<string>('__default__')
+  const [newCodeRepoUrl, setNewCodeRepoUrl] = useState('')
+  const [newCodeBranch, setNewCodeBranch] = useState('main')
+  const [newCodeCredId, setNewCodeCredId] = useState<string>(NONE_VAL)
+  const [newCodeProjectId, setNewCodeProjectId] = useState<string>(NONE_VAL)
+  const [newCodeSubpath, setNewCodeSubpath] = useState('')
+  const [newCodeExcludes, setNewCodeExcludes] = useState('')
+  const [newCodeSyncNow, setNewCodeSyncNow] = useState(true)
+  const [newCodeBranches, setNewCodeBranches] = useState<string[]>([])
+  const [fetchingNewBranches, setFetchingNewBranches] = useState(false)
   const [creatingBase, setCreatingBase] = useState(false)
+
+  const codeProjectsQ = useQuery({
+    queryKey: ['kb-code-projects'],
+    queryFn: knowledgeApi.codeListProjects,
+    enabled: Boolean(createBaseSpaceId) && newBaseKind === 'code_repo',
+    staleTime: 60_000,
+  })
+  const codeCredsQ = useQuery({
+    queryKey: ['kb-code-creds'],
+    queryFn: knowledgeApi.codeListGitCredentials,
+    enabled: Boolean(createBaseSpaceId) && newBaseKind === 'code_repo',
+    staleTime: 60_000,
+  })
 
   const treeQ = useQuery({
     queryKey: ['kb-tree'],
@@ -314,30 +341,128 @@ export default function KnowledgePage() {
     }
   }
 
+  const resetCreateBaseModal = () => {
+    setCreateBaseSpaceId(null)
+    setNewBaseKind('document')
+    setNewBaseName('')
+    setNewBaseDesc('')
+    setNewBaseEmbModel('__default__')
+    setNewBaseStrategy('__default__')
+    setNewCodeRepoUrl('')
+    setNewCodeBranch('main')
+    setNewCodeCredId(NONE_VAL)
+    setNewCodeProjectId(NONE_VAL)
+    setNewCodeSubpath('')
+    setNewCodeExcludes('')
+    setNewCodeSyncNow(true)
+    setNewCodeBranches([])
+  }
+
+  const handleFetchNewCodeBranches = async () => {
+    if (!newCodeRepoUrl.trim()) {
+      toast.warning('请先填写 Git 仓库地址')
+      return
+    }
+    setFetchingNewBranches(true)
+    try {
+      const res = await knowledgeApi.codeQueryBranches({
+        repo_url: newCodeRepoUrl.trim(),
+        git_credential_id: newCodeCredId === NONE_VAL ? '' : newCodeCredId,
+        project_id: newCodeProjectId === NONE_VAL ? '' : newCodeProjectId,
+      })
+      const list = res.branches || []
+      setNewCodeBranches(list)
+      if (list.length > 0 && !list.includes(newCodeBranch)) {
+        setNewCodeBranch(
+          res.default_branch && list.includes(res.default_branch) ? res.default_branch : list[0],
+        )
+      }
+      toast.success(`已获取 ${list.length} 个远端分支`)
+    } catch (err) {
+      toast.error((err as Error).message)
+    } finally {
+      setFetchingNewBranches(false)
+    }
+  }
+
   const handleCreateBase = async (e: FormEvent) => {
     e.preventDefault()
     if (!createBaseSpaceId || !newBaseName.trim()) return
+    if (newBaseKind === 'code_repo' && !newCodeRepoUrl.trim()) {
+      toast.warning('请填写代码仓库地址')
+      return
+    }
     setCreatingBase(true)
     try {
+      const codeProjects = codeProjectsQ.data || []
+      const linkedProj = codeProjects.find((p) => p.id === newCodeProjectId)
       const created = await knowledgeApi.createBase({
         space_id: createBaseSpaceId,
         name: newBaseName.trim(),
         description: newBaseDesc.trim(),
-        ...(newBaseEmbModel === '__default__'
-          ? {}
-          : { embedding_model_id: newBaseEmbModel === NONE_VAL ? '' : newBaseEmbModel }),
-        ...(newBaseStrategy === '__default__'
-          ? {}
-          : { config: { chunk_strategy: newBaseStrategy } }),
+        kb_kind: newBaseKind,
+        ...(newBaseKind === 'code_repo'
+          ? {
+              code_repo: {
+                repo_url: newCodeRepoUrl.trim(),
+                branch: newCodeBranch.trim() || 'main',
+                git_credential_id: newCodeCredId === NONE_VAL ? '' : newCodeCredId,
+                linked_project_id: newCodeProjectId === NONE_VAL ? '' : newCodeProjectId,
+                linked_project_name: linkedProj?.name || '',
+                subpath: newCodeSubpath.trim(),
+                exclude_globs: newCodeExcludes
+                  .split(/[\n,]/)
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              },
+            }
+          : {
+              ...(newBaseEmbModel === '__default__'
+                ? {}
+                : { embedding_model_id: newBaseEmbModel === NONE_VAL ? '' : newBaseEmbModel }),
+              ...(newBaseStrategy === '__default__'
+                ? {}
+                : { config: { chunk_strategy: newBaseStrategy } }),
+            }),
       })
-      toast.success(`知识库「${created.name}」已创建`)
+      if (newBaseKind === 'code_repo' && newCodeSyncNow) {
+        try {
+          await knowledgeApi.codeSync(created.id)
+          toast.success(`代码知识库「${created.name}」已创建，正在后台同步与索引`)
+        } catch {
+          toast.success(`代码知识库「${created.name}」已创建`)
+        }
+      } else {
+        toast.success(`知识库「${created.name}」已创建`)
+      }
+      qc.setQueryData(['kb-tree'], (old: typeof tree | undefined) =>
+        (old || []).map((sp) =>
+          sp.id === createBaseSpaceId
+            ? {
+                ...sp,
+                bases: [
+                  ...sp.bases,
+                  {
+                    id: created.id,
+                    space_id: created.space_id,
+                    name: created.name,
+                    description: created.description,
+                    kb_kind: created.kb_kind ?? newBaseKind,
+                    code_repo: created.code_repo ?? null,
+                    effective_role: created.effective_role,
+                    embedding_model_id: created.embedding_model_id,
+                    embedding_dim: created.embedding_dim,
+                    doc_count: created.doc_count,
+                    chunk_count: created.chunk_count,
+                  },
+                ],
+              }
+            : sp,
+        ),
+      )
       expandKeys(`space:${createBaseSpaceId}`, `kb:${created.id}`)
       setSelected({ kind: 'kb', id: created.id, spaceId: createBaseSpaceId })
-      setCreateBaseSpaceId(null)
-      setNewBaseName('')
-      setNewBaseDesc('')
-      setNewBaseEmbModel('__default__')
-      setNewBaseStrategy('__default__')
+      resetCreateBaseModal()
       refreshTree()
     } catch (err) {
       toast.error((err as Error).message)
@@ -348,6 +473,14 @@ export default function KnowledgePage() {
 
   const selectedSpace =
     selected?.kind === 'space' ? spaces.find((s) => s.id === selected.id) || null : null
+  const selectedTreeBase = useMemo(() => {
+    if (selected?.kind !== 'kb') return null
+    for (const sp of tree) {
+      const found = sp.bases.find((b) => b.id === selected.id)
+      if (found) return found
+    }
+    return null
+  }, [selected, tree])
 
   const explorerContent = (isSheet: boolean) => (
     <div className="flex h-full flex-col overflow-hidden">
@@ -425,6 +558,11 @@ export default function KnowledgePage() {
           filter={treeFilter}
           expanded={expandedKeys}
           selected={selected}
+          selectedCodeKey={
+            selected?.kind === 'kb' && codeJumpTarget?.path
+              ? `code-file:${selected.id}:${codeJumpTarget.path}`
+              : null
+          }
           onToggleKey={toggleTreeKey}
           onSelectSpace={(spaceId) => {
             expandKeys(`space:${spaceId}`)
@@ -433,6 +571,7 @@ export default function KnowledgePage() {
           }}
           onSelectBase={(kbId, spaceId) => {
             expandKeys(`space:${spaceId}`, `kb:${kbId}`)
+            setCodeJumpTarget(null)
             setSelected({ kind: 'kb', id: kbId, spaceId })
             if (isSheet) setOpenMobile(false)
           }}
@@ -443,6 +582,12 @@ export default function KnowledgePage() {
               spaceId,
               doc.relative_path,
             )
+            if (isSheet) setOpenMobile(false)
+          }}
+          onSelectCodeFile={(kbId, spaceId, filePath) => {
+            expandKeys(`space:${spaceId}`, `kb:${kbId}`)
+            setSelected({ kind: 'kb', id: kbId, spaceId })
+            setCodeJumpTarget({ path: filePath, seq: Date.now() })
             if (isSheet) setOpenMobile(false)
           }}
           onCreateBase={(spaceId) => setCreateBaseSpaceId(spaceId)}
@@ -565,6 +710,24 @@ export default function KnowledgePage() {
               </Button>
             }
           />
+        ) : selected.kind === 'kb' && selectedTreeBase?.kb_kind === 'code_repo' ? (
+          <CodeBaseDetailLoader
+            kbId={selected.id}
+            spaces={spaces}
+            models={models}
+            jumpTarget={codeJumpTarget}
+            onDeleted={() => {
+              const delKbId = selected.id
+              qc.setQueryData(['kb-tree'], (old: typeof tree | undefined) =>
+                (old || []).map((s) => ({ ...s, bases: s.bases.filter((b) => b.id !== delKbId) })),
+              )
+              qc.removeQueries({ queryKey: ['kb-base-detail', delKbId] })
+              qc.removeQueries({ queryKey: ['kb-code-overview', delKbId] })
+              setSelected({ kind: 'space', id: selected.spaceId })
+              refreshTree()
+            }}
+            onUpdated={refreshTree}
+          />
         ) : selected.kind === 'kb' ? (
           <BaseDetailPane
             kbId={selected.id}
@@ -646,14 +809,75 @@ export default function KnowledgePage() {
         </DialogContent>
       </Dialog>
 
-      {/* 新建知识库弹窗 */}
-      <Dialog open={Boolean(createBaseSpaceId)} onOpenChange={(o) => !o && setCreateBaseSpaceId(null)}>
-        <DialogContent className="sm:max-w-md">
+      {/* 新建知识库弹窗（支持文档知识库 / 代码知识库） */}
+      <Dialog open={Boolean(createBaseSpaceId)} onOpenChange={(o) => !o && resetCreateBaseModal()}>
+        <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>新建知识库</DialogTitle>
-            <DialogDescription>可绑定嵌入模型开启混合检索，或留空以纯中文 BM25 模式快速启用。</DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreateBase} className="flex flex-col gap-4">
+            <div className="grid grid-cols-2 gap-1.5 rounded-lg border bg-muted/40 p-1">
+              <button
+                type="button"
+                data-testid="kb-create-kind-document"
+                onClick={() => setNewBaseKind('document')}
+                className={cn(
+                  'flex items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium transition-colors',
+                  newBaseKind === 'document'
+                    ? 'bg-background text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                <Database className="size-3.5" /> 文档知识库
+              </button>
+              <button
+                type="button"
+                data-testid="kb-create-kind-code"
+                onClick={() => setNewBaseKind('code_repo')}
+                className={cn(
+                  'flex items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium transition-colors',
+                  newBaseKind === 'code_repo'
+                    ? 'bg-background text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                <Code2 className="size-3.5 text-emerald-600 dark:text-emerald-400" /> 代码知识库
+              </button>
+            </div>
+
+            {newBaseKind === 'code_repo' && (codeProjectsQ.data?.length ?? 0) > 0 && (
+              <Field>
+                <FieldLabel>从已有测试项目快捷导入（可选）</FieldLabel>
+                <Select
+                  value={newCodeProjectId}
+                  onValueChange={(pid) => {
+                    setNewCodeProjectId(pid)
+                    const proj = (codeProjectsQ.data || []).find((p) => p.id === pid)
+                    if (proj) {
+                      if (!newBaseName.trim()) setNewBaseName(`${proj.name} 代码库`)
+                      if (proj.repository) setNewCodeRepoUrl(proj.repository)
+                      if (proj.default_branch) setNewCodeBranch(proj.default_branch)
+                      if (proj.git_credential_id) setNewCodeCredId(proj.git_credential_id)
+                      setNewCodeBranches([])
+                    }
+                  }}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue placeholder="选择已有项目自动填充仓库信息" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={NONE_VAL}>手动填写仓库地址</SelectItem>
+                    {(codeProjectsQ.data || []).map((p) => (
+                      <SelectItem key={p.id} value={p.id}>
+                        {p.name}
+                        {p.framework_name ? ` (${p.framework_name})` : ''}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+            )}
+
             <Field>
               <FieldLabel>知识库名称</FieldLabel>
               <Input
@@ -661,7 +885,7 @@ export default function KnowledgePage() {
                 required
                 value={newBaseName}
                 onChange={(e) => setNewBaseName(e.target.value)}
-                placeholder="例如：排障手册与 FAQ"
+                placeholder={newBaseKind === 'code_repo' ? '例如：桌面端主工程源码' : '例如：排障手册与 FAQ'}
               />
             </Field>
             <Field>
@@ -670,51 +894,163 @@ export default function KnowledgePage() {
                 rows={2}
                 value={newBaseDesc}
                 onChange={(e) => setNewBaseDesc(e.target.value)}
-                placeholder="说明该知识库包含的文档类型与使用场景…"
+                placeholder={
+                  newBaseKind === 'code_repo'
+                    ? '简要说明该仓库负责的业务模块与技术栈…'
+                    : '说明该知识库包含的文档类型与使用场景…'
+                }
               />
             </Field>
-            <Field>
-              <FieldLabel>嵌入模型（Embedding）</FieldLabel>
-              <Select value={newBaseEmbModel} onValueChange={setNewBaseEmbModel}>
-                <SelectTrigger className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__default__">继承平台默认嵌入模型</SelectItem>
-                  <SelectItem value={NONE_VAL}>不绑定（纯 BM25 关键词检索）</SelectItem>
-                  {models
-                    .filter((m) => m.is_enabled && m.model_type === 'embedding')
-                    .map((m) => (
-                      <SelectItem key={m.id} value={m.id}>
-                        {m.name} ({m.model_id})
-                      </SelectItem>
-                    ))}
-                </SelectContent>
-              </Select>
-            </Field>
-            <Field>
-              <FieldLabel>分块策略</FieldLabel>
-              <Select value={newBaseStrategy} onValueChange={setNewBaseStrategy}>
-                <SelectTrigger className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__default__">继承平台默认策略</SelectItem>
-                  {CHUNK_STRATEGIES.map((s) => (
-                    <SelectItem key={s.value} value={s.value}>
-                      {s.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
+
+            {newBaseKind === 'code_repo' ? (
+              <>
+                <Field>
+                  <FieldLabel>Git 仓库地址</FieldLabel>
+                  <Input
+                    required
+                    value={newCodeRepoUrl}
+                    onChange={(e) => setNewCodeRepoUrl(e.target.value)}
+                    placeholder="https://git.example.com/group/repo.git"
+                    className="font-mono text-xs"
+                  />
+                </Field>
+                <FieldGroup className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel>Git 凭据</FieldLabel>
+                    <Select value={newCodeCredId} onValueChange={setNewCodeCredId}>
+                      <SelectTrigger className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={NONE_VAL}>自动匹配 / 公开仓库</SelectItem>
+                        {(codeCredsQ.data || []).map((c) => (
+                          <SelectItem key={c.id} value={c.id}>
+                            {c.name}
+                            {c.host_pattern || c.auth_type ? ` (${c.host_pattern || c.auth_type})` : ''}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                  <Field>
+                    <FieldLabel>跟踪分支</FieldLabel>
+                    <div className="flex gap-1.5">
+                      {newCodeBranches.length > 0 ? (
+                        <Select value={newCodeBranch} onValueChange={setNewCodeBranch}>
+                          <SelectTrigger className="flex-1 font-mono text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {newCodeBranches.map((b) => (
+                              <SelectItem key={b} value={b}>
+                                {b}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      ) : (
+                        <Input
+                          value={newCodeBranch}
+                          onChange={(e) => setNewCodeBranch(e.target.value)}
+                          placeholder="main"
+                          className="flex-1 font-mono text-xs"
+                        />
+                      )}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={handleFetchNewCodeBranches}
+                        disabled={fetchingNewBranches}
+                      >
+                        {fetchingNewBranches ? (
+                          <LoaderCircle className="size-3.5 animate-spin" />
+                        ) : (
+                          '获取分支'
+                        )}
+                      </Button>
+                    </div>
+                  </Field>
+                </FieldGroup>
+                <FieldGroup className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel>子目录限定（可选）</FieldLabel>
+                    <Input
+                      value={newCodeSubpath}
+                      onChange={(e) => setNewCodeSubpath(e.target.value)}
+                      placeholder="大仓可填如 packages/core"
+                      className="font-mono text-xs"
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel>排除 Glob（逗号分隔，可选）</FieldLabel>
+                    <Input
+                      value={newCodeExcludes}
+                      onChange={(e) => setNewCodeExcludes(e.target.value)}
+                      placeholder="third_party/**, generated/**"
+                      className="font-mono text-xs"
+                    />
+                  </Field>
+                </FieldGroup>
+                <div className="flex items-center justify-between rounded-lg border px-3 py-2 text-xs">
+                  <span>创建后立即同步代码并构建索引</span>
+                  <Switch checked={newCodeSyncNow} onCheckedChange={setNewCodeSyncNow} />
+                </div>
+              </>
+            ) : (
+              <>
+                <Field>
+                  <FieldLabel>嵌入模型（Embedding）</FieldLabel>
+                  <Select value={newBaseEmbModel} onValueChange={setNewBaseEmbModel}>
+                    <SelectTrigger className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__default__">继承平台默认嵌入模型</SelectItem>
+                      <SelectItem value={NONE_VAL}>不绑定（纯 BM25 关键词检索）</SelectItem>
+                      {models
+                        .filter((m) => m.is_enabled && m.model_type === 'embedding')
+                        .map((m) => (
+                          <SelectItem key={m.id} value={m.id}>
+                            {m.name} ({m.model_id})
+                          </SelectItem>
+                        ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Field>
+                  <FieldLabel>分块策略</FieldLabel>
+                  <Select value={newBaseStrategy} onValueChange={setNewBaseStrategy}>
+                    <SelectTrigger className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__default__">继承平台默认策略</SelectItem>
+                      {CHUNK_STRATEGIES.map((s) => (
+                        <SelectItem key={s.value} value={s.value}>
+                          {s.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+              </>
+            )}
+
             <div className="flex justify-end gap-2">
-              <Button type="button" variant="outline" onClick={() => setCreateBaseSpaceId(null)}>
+              <Button type="button" variant="outline" onClick={resetCreateBaseModal}>
                 取消
               </Button>
-              <Button type="submit" disabled={creatingBase || !newBaseName.trim()}>
+              <Button
+                type="submit"
+                disabled={
+                  creatingBase ||
+                  !newBaseName.trim() ||
+                  (newBaseKind === 'code_repo' && !newCodeRepoUrl.trim())
+                }
+              >
                 {creatingBase && <LoaderCircle className="size-3.5 animate-spin" />}
-                创建知识库
+                {newBaseKind === 'code_repo' ? '创建代码知识库' : '创建知识库'}
               </Button>
             </div>
           </form>
@@ -961,6 +1297,63 @@ function SpaceDetailPane({
 }
 
 // ============================================================================
+// Code Base Detail Loader (delegates to CodeKbPanel)
+// ============================================================================
+
+function CodeBaseDetailLoader({
+  kbId,
+  spaces,
+  models,
+  jumpTarget,
+  onDeleted,
+  onUpdated,
+}: {
+  kbId: string
+  spaces: KbSpaceView[]
+  models: Array<{
+    id: string
+    name: string
+    model_id: string
+    model_type: string
+    is_enabled: boolean
+  }>
+  jumpTarget?: CodeJumpTarget | null
+  onDeleted: () => void
+  onUpdated: () => void
+}) {
+  const baseQ = useQuery({
+    queryKey: ['kb-base-detail', kbId],
+    queryFn: () => knowledgeApi.getBase(kbId),
+  })
+  if (baseQ.isPending) {
+    return (
+      <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
+        <LoaderCircle className="size-4 animate-spin" /> 加载代码知识库…
+      </div>
+    )
+  }
+  if (baseQ.isError || !baseQ.data) {
+    return (
+      <div className="flex flex-1 items-center justify-center text-xs text-destructive">
+        {(baseQ.error as Error)?.message || '加载代码知识库失败'}
+      </div>
+    )
+  }
+  return (
+    <CodeKbPanel
+      key={kbId}
+      kbId={kbId}
+      base={baseQ.data}
+      spaces={spaces}
+      models={models}
+      jumpTarget={jumpTarget}
+      onDeleted={onDeleted}
+      onUpdated={onUpdated}
+    />
+  )
+}
+
+// ============================================================================
 // Base Detail Pane (Documents + Config + Members)
 // ============================================================================
 
@@ -978,7 +1371,11 @@ function BaseDetailPane({
   kbId: string
   spaceId: string
   spaces: KbSpaceView[]
-  tree: Array<{ id: string; name: string; bases: Array<{ id: string; name: string; space_id: string }> }>
+  tree: Array<{
+    id: string
+    name: string
+    bases: Array<{ id: string; name: string; space_id: string; kb_kind?: KbKind }>
+  }>
   models: Array<{
     id: string
     name: string
@@ -1477,7 +1874,7 @@ function BaseDetailPane({
     () =>
       tree.flatMap((sp) =>
         sp.bases
-          .filter((b) => b.id !== kbId)
+          .filter((b) => b.id !== kbId && b.kb_kind !== 'code_repo')
           .map((b) => ({ id: b.id, label: `${sp.name} / ${b.name}` })),
       ),
     [tree, kbId],
@@ -2385,7 +2782,11 @@ function SearchDebugPane({
   tree,
   onOpenViewer,
 }: {
-  tree: Array<{ id: string; name: string; bases: Array<{ id: string; name: string }> }>
+  tree: Array<{
+    id: string
+    name: string
+    bases: Array<{ id: string; name: string; kb_kind?: KbKind }>
+  }>
   onOpenViewer: (t: DocumentViewerTarget) => void
 }) {
   const [query, setQuery] = useState('')
@@ -2396,7 +2797,11 @@ function SearchDebugPane({
   const [searching, setSearching] = useState(false)
   const [result, setResult] = useState<KbSearchResponse | null>(null)
 
-  const allBases = tree.flatMap((sp) => sp.bases.map((b) => ({ id: b.id, label: `${sp.name} / ${b.name}` })))
+  const allBases = tree.flatMap((sp) =>
+    sp.bases
+      .filter((b) => b.kb_kind !== 'code_repo')
+      .map((b) => ({ id: b.id, label: `${sp.name} / ${b.name}` })),
+  )
 
   const handleSearch = async (e: FormEvent) => {
     e.preventDefault()

@@ -30,6 +30,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { knowledgeApi } from '@/features/knowledge/api'
 import { FileIcon } from '@/features/knowledge/file-icon'
 import { KnowledgeMarkdown } from '@/features/knowledge/viewer/knowledge-markdown'
 import {
@@ -574,6 +575,7 @@ export function FileViewerPane({
   const effectivePath = slice?.effectivePath || target.path
 
   const directRawUrl = useMemo(() => {
+    if (target.source === 'code_kb') return ''
     if (target.source === 'attachment') {
       const base =
         target.contentUrl ||
@@ -587,6 +589,7 @@ export function FileViewerPane({
   }, [target, effectivePath, resolveAttachmentUrl])
 
   const directDownloadUrl = useMemo(() => {
+    if (target.source === 'code_kb') return ''
     if (target.source === 'attachment') {
       const base =
         target.downloadUrl ||
@@ -655,6 +658,32 @@ export function FileViewerPane({
             truncated: false,
             isBinary: false,
             effectivePath: target.path,
+          })
+          return
+        }
+
+        if (target.source === 'code_kb') {
+          const kbId = target.kbId
+          if (!kbId) throw new Error('缺少代码知识库标识')
+          const initialOffset =
+            target.lineStart && target.lineStart > REMOTE_PAGE_LINES - 80
+              ? Math.max(1, target.lineStart - 100)
+              : 1
+          const res = await knowledgeApi.codeReadFile(kbId, target.path, {
+            startLine: initialOffset,
+            endLine: initialOffset + REMOTE_PAGE_LINES - 1,
+            maxLines: REMOTE_PAGE_LINES,
+          })
+          if (cancelled) return
+          setSlice({
+            content: res.content ?? '',
+            startLine: res.start_line || initialOffset,
+            endLine: res.end_line || initialOffset,
+            totalLines: res.total_lines || 0,
+            encoding: res.encoding,
+            truncated: Boolean(res.truncated),
+            isBinary: false,
+            effectivePath: res.path || target.path,
           })
           return
         }
@@ -762,6 +791,7 @@ export function FileViewerPane({
     target.id,
     target.source,
     target.machineCode,
+    target.kbId,
     target.path,
     target.lineStart,
     target.initialPreview,
@@ -773,7 +803,57 @@ export function FileViewerPane({
   ])
 
   const handleLoadAdjacentLines = async (direction: 'prev' | 'next') => {
-    if (!slice || target.source !== 'remote' || !target.machineCode || loadingMore) return
+    if (!slice || loadingMore) return
+    if (target.source === 'code_kb') {
+      if (!target.kbId) return
+      setLoadingMore(true)
+      try {
+        if (direction === 'next') {
+          const nextStart = slice.endLine + 1
+          const res = await knowledgeApi.codeReadFile(target.kbId, slice.effectivePath, {
+            startLine: nextStart,
+            endLine: nextStart + REMOTE_PAGE_LINES - 1,
+            maxLines: REMOTE_PAGE_LINES,
+          })
+          setSlice((prev) => {
+            if (!prev) return prev
+            const joined = prev.content && res.content ? `${prev.content}\n${res.content}` : prev.content || res.content
+            return {
+              ...prev,
+              content: joined,
+              endLine: res.end_line || prev.endLine,
+              totalLines: res.total_lines || prev.totalLines,
+              truncated: Boolean(res.truncated),
+            }
+          })
+        } else {
+          const prevStart = Math.max(1, slice.startLine - REMOTE_PAGE_LINES)
+          const prevEnd = slice.startLine - 1
+          if (prevEnd < prevStart) return
+          const res = await knowledgeApi.codeReadFile(target.kbId, slice.effectivePath, {
+            startLine: prevStart,
+            endLine: prevEnd,
+            maxLines: prevEnd - prevStart + 1,
+          })
+          setSlice((prev) => {
+            if (!prev) return prev
+            const joined = res.content && prev.content ? `${res.content}\n${prev.content}` : res.content || prev.content
+            return {
+              ...prev,
+              content: joined,
+              startLine: res.start_line || prevStart,
+              totalLines: res.total_lines || prev.totalLines,
+            }
+          })
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : '加载更多代码失败')
+      } finally {
+        setLoadingMore(false)
+      }
+      return
+    }
+    if (target.source !== 'remote' || !target.machineCode) return
     setLoadingMore(true)
     try {
       if (direction === 'next') {
@@ -863,12 +943,13 @@ export function FileViewerPane({
     const full = splitPathBreadcrumbs({
       source: target.source,
       machineCode: target.machineCode,
+      kbName: target.kbName,
       path: effectivePath,
       filename: target.filename,
     })
     if (full.length <= 5) return full
     return [full[0], '…', ...full.slice(-3)]
-  }, [target.source, target.machineCode, effectivePath, target.filename])
+  }, [target.source, target.machineCode, target.kbName, effectivePath, target.filename])
 
   const highlightLang = useMemo(() => {
     if (kind === 'html') return 'xml'
@@ -879,9 +960,11 @@ export function FileViewerPane({
   const hasToggle = kind === 'html' || kind === 'markdown' || isDelimitedTable
   const sizeLabel = formatFileSizeShort(slice?.sizeBytes ?? target.sizeBytes)
   const hasMoreAfter =
-    target.source === 'remote' &&
+    (target.source === 'remote' || target.source === 'code_kb') &&
     Boolean(slice && !slice.isBinary && (slice.truncated || (slice.totalLines > 0 && slice.endLine < slice.totalLines)))
-  const hasMoreBefore = target.source === 'remote' && Boolean(slice && !slice.isBinary && slice.startLine > 1)
+  const hasMoreBefore =
+    (target.source === 'remote' || target.source === 'code_kb') &&
+    Boolean(slice && !slice.isBinary && slice.startLine > 1)
 
   return (
     <div
@@ -903,11 +986,17 @@ export function FileViewerPane({
         >
           {breadcrumbs.map((seg, idx) => {
             const isFirstRemote = idx === 0 && target.source === 'remote' && target.machineCode
+            const isFirstCodeKb = idx === 0 && target.source === 'code_kb'
             const isLast = idx === breadcrumbs.length - 1
             return (
               <span key={`${seg}-${idx}`} className="inline-flex shrink-0 items-center gap-1">
                 {idx > 0 && <ChevronRight className="size-3 shrink-0 opacity-45" />}
-                {isFirstRemote ? (
+                {isFirstCodeKb ? (
+                  <span className="inline-flex items-center gap-1 rounded bg-muted/60 px-1.5 py-0.5 text-[11px] font-medium text-foreground/85">
+                    <Code2 className="size-3 shrink-0 text-primary" />
+                    <span>{seg}</span>
+                  </span>
+                ) : isFirstRemote ? (
                   onOpenMachine ? (
                     <button
                       type="button"

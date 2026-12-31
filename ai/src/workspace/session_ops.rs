@@ -146,6 +146,7 @@ impl WorkspaceOrchestrator {
     ) -> Value {
         let mut map = serde_json::Map::new();
         let mut referenced_kb: Vec<(String, i32)> = Vec::new();
+        let mut referenced_code: Vec<(String, String, usize, usize)> = Vec::new();
 
         // 1. 收集主会话工具结果中的证据与正文引用
         for m in messages {
@@ -166,6 +167,7 @@ impl WorkspaceOrchestrator {
             }
             if let Some(txt) = m.get("text").and_then(Value::as_str) {
                 extract_kb_evidence_refs(txt, &mut referenced_kb);
+                extract_code_evidence_refs(txt, &mut referenced_code);
             }
             if let Some(msg) = m
                 .get("data")
@@ -173,6 +175,7 @@ impl WorkspaceOrchestrator {
                 .and_then(Value::as_str)
             {
                 extract_kb_evidence_refs(msg, &mut referenced_kb);
+                extract_code_evidence_refs(msg, &mut referenced_code);
             }
         }
 
@@ -192,11 +195,13 @@ impl WorkspaceOrchestrator {
                     for blk in blocks {
                         if let Some(txt) = blk.get("text").and_then(Value::as_str) {
                             extract_kb_evidence_refs(txt, &mut referenced_kb);
+                            extract_code_evidence_refs(txt, &mut referenced_code);
                         }
                     }
                 }
                 if let Some(fb) = run.get("fallback_text").and_then(Value::as_str) {
                     extract_kb_evidence_refs(fb, &mut referenced_kb);
+                    extract_code_evidence_refs(fb, &mut referenced_code);
                 }
             }
         }
@@ -211,6 +216,24 @@ impl WorkspaceOrchestrator {
             .collect();
         if !missing.is_empty() {
             let hydrated = self.knowledge.resolve_evidence_refs(ident, &missing).await;
+            for (k, v) in hydrated {
+                map.entry(k).or_insert(v);
+            }
+        }
+
+        // 4. 对仍缺席的 `code:<kb_id>:<path>#L<start>-L<end>` 代码证据按权限与子目录边界校验并补全
+        let missing_code: Vec<(String, String, usize, usize)> = referenced_code
+            .into_iter()
+            .filter(|(kb_id, path, ls, le)| {
+                let key = crate::knowledge::domain::make_code_evidence_ref(kb_id, path, *ls, *le);
+                !map.contains_key(&key)
+            })
+            .collect();
+        if !missing_code.is_empty() {
+            let hydrated = self
+                .knowledge
+                .resolve_code_evidence_refs(ident, &missing_code)
+                .await;
             for (k, v) in hydrated {
                 map.entry(k).or_insert(v);
             }
@@ -735,6 +758,37 @@ pub(super) fn extract_kb_evidence_refs(text: &str, out: &mut Vec<(String, i32)>)
             if cidx > 0 && !out.iter().any(|(d, i)| *i == cidx && d == &doc_id) {
                 out.push((doc_id, cidx));
             }
+        }
+    }
+}
+
+/// 从 Markdown 正文中提取 `#evidence:code:<kb_id>:<path>#L<start>-L<end>` 代码知识库源码证据引用（保序去重）。
+pub(super) fn extract_code_evidence_refs(
+    text: &str,
+    out: &mut Vec<(String, String, usize, usize)>,
+) {
+    if !text.contains("#evidence:code:") {
+        return;
+    }
+    static RE_CODE_EVIDENCE: OnceLock<Regex> = OnceLock::new();
+    let re = RE_CODE_EVIDENCE.get_or_init(|| {
+        Regex::new(r"#evidence:code:([0-9a-fA-F-]+):([^)\s#]+)#L(\d+)(?:-L?(\d+))?")
+            .expect("valid code evidence regex")
+    });
+    for caps in re.captures_iter(text) {
+        let kb_id = caps[1].to_string();
+        let path = caps[2].to_string();
+        let ls = caps[3].parse::<usize>().unwrap_or(1).max(1);
+        let le = caps
+            .get(4)
+            .and_then(|m| m.as_str().parse::<usize>().ok())
+            .unwrap_or(ls)
+            .max(ls);
+        if !out
+            .iter()
+            .any(|(k, p, s, e)| k == &kb_id && p == &path && *s == ls && *e == le)
+        {
+            out.push((kb_id, path, ls, le));
         }
     }
 }

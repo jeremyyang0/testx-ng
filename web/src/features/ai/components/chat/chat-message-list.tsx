@@ -20,7 +20,7 @@ import { AiMarkIcon } from '@/shared/ai-icons'
 import type { KbEvidenceItem } from '@/features/knowledge/types'
 import type { DocumentViewerTarget } from '@/features/knowledge/viewer-dialog'
 import { authBlobUrl } from '../../api'
-import type { FileViewerTarget } from '../../file-viewer-utils'
+import { makeCodeKbFileTarget, parseCodeEvidenceRef, type FileViewerTarget } from '../../file-viewer-utils'
 import type { ActionCardPayload, GeneratedFileCardPayload } from '../../types'
 import { ActionApprovalCard } from '../action-approval-card'
 import { UserMessageContextTags } from '../context-mention-picker'
@@ -146,7 +146,21 @@ export function ChatMessageList({
   useEffect(() => () => cancelAnimationFrame(holdFrame.current), [])
 
   const handleEvidenceClick = useCallback(
-    (ev: KbEvidenceItem, ctx?: { claimText?: string; messageHint?: string }) =>
+    (ev: KbEvidenceItem, ctx?: { claimText?: string; messageHint?: string }) => {
+      const codeParsed = parseCodeEvidenceRef(ev.ref)
+      if ((codeParsed || ev.doc_id.startsWith('code:')) && onOpenFile) {
+        onOpenFile(
+          makeCodeKbFileTarget({
+            kbId: codeParsed?.kbId || ev.kb_id,
+            kbName: ev.kb_name,
+            path: codeParsed?.path || ev.relative_path || ev.file_name,
+            filename: ev.file_name,
+            lineStart: codeParsed?.lineStart ?? (ev.chunk_index > 0 ? ev.chunk_index : undefined),
+            lineEnd: codeParsed?.lineEnd ?? (ev.page_no && ev.page_no > 0 ? ev.page_no : undefined),
+          }),
+        )
+        return
+      }
       onOpenKnowledgePreview({
         docId: ev.doc_id,
         chunkIndex: ev.chunk_index,
@@ -160,8 +174,9 @@ export function ChatMessageList({
         evidenceRef: ev.ref,
         initialTab: 'preview',
         title: ev.file_name,
-      }),
-    [onOpenKnowledgePreview],
+      })
+    },
+    [onOpenKnowledgePreview, onOpenFile],
   )
 
   const displayRows = useMemo(() => groupBlocksForDisplay(blocks), [blocks])

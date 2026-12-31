@@ -66,13 +66,23 @@ async fn main() {
             Arc::new(TantivyBm25Index::open_in_ram().expect("open in-ram tantivy"))
         }
     };
-    let knowledge = Arc::new(KnowledgeService::new(
-        kb_store,
-        Arc::clone(&gateway),
-        bm25,
-        &cfg.kb_dir,
-        &cfg.secret_key,
-    ));
+    let core_client = TestXCoreClient::new(&cfg.testx_core_url);
+    let knowledge = Arc::new(
+        KnowledgeService::new(
+            kb_store,
+            Arc::clone(&gateway),
+            bm25,
+            &cfg.kb_dir,
+            &cfg.secret_key,
+        )
+        .with_code_repo_runtime(
+            &cfg.kb_repo_dir,
+            core_client.clone(),
+            &cfg.internal_token,
+            Arc::clone(&store),
+            &cfg.gateway_base_url,
+        ),
+    );
     {
         let kb_bg = Arc::clone(&knowledge);
         tokio::spawn(async move {
@@ -87,7 +97,6 @@ async fn main() {
         cfg.doc_parser_url.clone(),
         cfg.doc_parser_token.clone(),
     ));
-    let core_client = TestXCoreClient::new(&cfg.testx_core_url);
     let orchestrator = Arc::new(WorkspaceOrchestrator::new(
         Arc::clone(&store),
         Arc::clone(&gateway),

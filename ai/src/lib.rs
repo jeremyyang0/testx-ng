@@ -8,6 +8,7 @@ pub mod knowledge;
 pub mod mcp_client;
 pub mod session_store;
 pub mod skills;
+mod skills_code_kb;
 pub mod store;
 pub mod testx_client;
 pub mod workspace;

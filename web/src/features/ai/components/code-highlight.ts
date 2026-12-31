@@ -26,6 +26,8 @@ async function loadHighlighter(): Promise<HLJSApi> {
         java,
         c,
         cpp,
+        csharp,
+        cmake,
         diff,
         markdown,
         ini,
@@ -49,6 +51,8 @@ async function loadHighlighter(): Promise<HLJSApi> {
         import('highlight.js/lib/languages/java'),
         import('highlight.js/lib/languages/c'),
         import('highlight.js/lib/languages/cpp'),
+        import('highlight.js/lib/languages/csharp'),
+        import('highlight.js/lib/languages/cmake'),
         import('highlight.js/lib/languages/diff'),
         import('highlight.js/lib/languages/markdown'),
         import('highlight.js/lib/languages/ini'),
@@ -71,6 +75,8 @@ async function loadHighlighter(): Promise<HLJSApi> {
       hljs.registerLanguage('java', java.default)
       hljs.registerLanguage('c', c.default)
       hljs.registerLanguage('cpp', cpp.default)
+      hljs.registerLanguage('csharp', csharp.default)
+      hljs.registerLanguage('cmake', cmake.default)
       hljs.registerLanguage('diff', diff.default)
       hljs.registerLanguage('markdown', markdown.default)
       hljs.registerLanguage('ini', ini.default)

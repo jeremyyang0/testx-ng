@@ -1,4 +1,4 @@
-export type FileViewerSource = 'attachment' | 'remote'
+export type FileViewerSource = 'attachment' | 'remote' | 'code_kb'
 
 export type FilePreviewKind =
   | 'html'
@@ -14,12 +14,14 @@ export type FilePreviewKind =
   | 'text'
 
 export interface FileViewerTarget {
-  /** 稳定标签标识：attachment:<id> 或 remote:<machineCode>:<normalizedPath> */
+  /** 稳定标签标识：attachment:<id>、remote:<machineCode>:<normalizedPath> 或 code_kb:<kbId>:<path> */
   id: string
   source: FileViewerSource
   filename: string
   path: string
   machineCode?: string
+  kbId?: string
+  kbName?: string
   attachmentId?: string
   contentUrl?: string
   downloadUrl?: string
@@ -125,6 +127,14 @@ const EXT_TO_HLJS_LANG: Record<string, string> = {
   cxx: 'cpp',
   hpp: 'cpp',
   hh: 'cpp',
+  hxx: 'cpp',
+  inl: 'cpp',
+  cs: 'csharp',
+  qml: 'javascript',
+  ui: 'xml',
+  ts_qt: 'xml',
+  qrc: 'xml',
+  cmake: 'cmake',
   diff: 'diff',
   patch: 'diff',
   md: 'markdown',
@@ -356,8 +366,48 @@ export function makeAttachmentFileTarget(
   }
 }
 
+export function makeCodeKbFileTarget(params: {
+  kbId: string
+  kbName?: string
+  path: string
+  filename?: string
+  lineStart?: number
+  lineEnd?: number
+}): FileViewerTarget {
+  const cleanKb = params.kbId.trim()
+  const normPath = params.path.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+  return {
+    id: `code_kb:${cleanKb}:${normPath}`,
+    source: 'code_kb',
+    kbId: cleanKb,
+    kbName: params.kbName?.trim() || undefined,
+    path: normPath,
+    filename: params.filename?.trim() || basenameFromPath(normPath),
+    lineStart: params.lineStart,
+    lineEnd: params.lineEnd ?? params.lineStart,
+  }
+}
+
+/** 解析 `#evidence:code:<kb_id>:<path>#L<start>-L<end>` 中的代码定位信息。 */
+export function parseCodeEvidenceRef(
+  refId: string,
+): { kbId: string; path: string; lineStart?: number; lineEnd?: number } | null {
+  if (!refId || !refId.startsWith('code:')) return null
+  const body = refId.slice('code:'.length)
+  const colonIdx = body.indexOf(':')
+  if (colonIdx <= 0) return null
+  const kbId = body.slice(0, colonIdx).trim()
+  const rest = body.slice(colonIdx + 1)
+  const hashIdx = rest.indexOf('#')
+  const rawPath = (hashIdx >= 0 ? rest.slice(0, hashIdx) : rest).trim().replace(/^\/+/, '')
+  if (!kbId || !rawPath) return null
+  const hash = hashIdx >= 0 ? rest.slice(hashIdx + 1) : ''
+  const { lineStart, lineEnd } = parseLineHash(hash)
+  return { kbId, path: rawPath, lineStart, lineEnd }
+}
+
 export function splitPathBreadcrumbs(
-  target: Pick<FileViewerTarget, 'source' | 'machineCode' | 'path' | 'filename'>,
+  target: Pick<FileViewerTarget, 'source' | 'machineCode' | 'kbName' | 'path' | 'filename'>,
 ): string[] {
   if (target.source === 'attachment') {
     return ['平台文件', target.filename]
@@ -366,7 +416,12 @@ export function splitPathBreadcrumbs(
     .replace(/\\/g, '/')
     .split('/')
     .filter((s) => s.length > 0)
-  const prefix = target.machineCode ? [target.machineCode] : []
+  const prefix =
+    target.source === 'code_kb'
+      ? [target.kbName || '代码知识库']
+      : target.machineCode
+        ? [target.machineCode]
+        : []
   if (segments.length === 0) return [...prefix, target.filename]
   return [...prefix, ...segments]
 }

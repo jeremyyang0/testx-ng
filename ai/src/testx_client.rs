@@ -550,4 +550,80 @@ impl TestXCoreClient {
             .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;
         Self::decode_response(resp).await
     }
+
+    /// 调用 `testx-ng` 内部受控接口解析 Git 凭据（仅限 `X-TestX-Internal-Token`，不经浏览器暴露）。
+    pub async fn resolve_git_credential(
+        &self,
+        internal_token: &str,
+        repo_url: &str,
+        git_credential_id: &str,
+        project_id: &str,
+    ) -> Result<Value, (u16, String)> {
+        let url = format!("{}/internal/ai/git/resolve-credential", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .header("X-TestX-Internal-Token", internal_token)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&json!({
+                "repo_url": repo_url,
+                "git_credential_id": git_credential_id,
+                "project_id": project_id,
+            }))
+            .send()
+            .await
+            .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;
+        Self::decode_response(resp).await
+    }
+
+    /// 调用 `testx-ng` 内部接口查询任意仓库远端分支列表（自动复用平台 Git 凭据）。
+    pub async fn query_git_branches(
+        &self,
+        internal_token: &str,
+        repo_url: &str,
+        git_credential_id: &str,
+        project_id: &str,
+    ) -> Result<Value, (u16, String)> {
+        let url = format!("{}/internal/ai/git/branches", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .header("X-TestX-Internal-Token", internal_token)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&json!({
+                "repo_url": repo_url,
+                "git_credential_id": git_credential_id,
+                "project_id": project_id,
+            }))
+            .send()
+            .await
+            .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;
+        Self::decode_response(resp).await
+    }
+
+    /// 获取已配置代码仓库的 TestX 项目列表（供代码知识库一键导入）。
+    pub async fn list_git_projects(&self, internal_token: &str) -> Result<Value, (u16, String)> {
+        let url = format!("{}/internal/ai/git/projects", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .header("X-TestX-Internal-Token", internal_token)
+            .send()
+            .await
+            .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;
+        Self::decode_response(resp).await
+    }
+
+    /// 获取平台 Git 凭据元信息列表（不含密钥，供代码知识库绑定选择）。
+    pub async fn list_git_credentials(&self, internal_token: &str) -> Result<Value, (u16, String)> {
+        let url = format!("{}/internal/ai/git/credentials", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .header("X-TestX-Internal-Token", internal_token)
+            .send()
+            .await
+            .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;
+        Self::decode_response(resp).await
+    }
 }

@@ -1,4 +1,5 @@
 mod chunks;
+mod code_repos;
 mod documents;
 mod spaces_bases;
 
@@ -65,11 +66,15 @@ pub(super) fn scan_base(row: &PgRow) -> StoreResult<KbBaseRecord> {
     let cfg: Json<KbBaseConfig> = row
         .try_get("config")
         .unwrap_or_else(|_| Json(KbBaseConfig::default()));
+    let kind_str: String = row
+        .try_get("kb_kind")
+        .unwrap_or_else(|_| "document".to_string());
     Ok(KbBaseRecord {
         id: row.try_get("id").map_err(map_pg)?,
         space_id: row.try_get("space_id").map_err(map_pg)?,
         name: row.try_get("name").map_err(map_pg)?,
         description: row.try_get("description").map_err(map_pg)?,
+        kb_kind: KbKind::parse(&kind_str),
         embedding_model_id: row.try_get("embedding_model_id").map_err(map_pg)?,
         embedding_dim: row.try_get("embedding_dim").map_err(map_pg)?,
         vlm_model_id: row.try_get("vlm_model_id").map_err(map_pg)?,
@@ -556,5 +561,41 @@ impl KbStore for PostgresKbStore {
 
     async fn count_members_by_kb(&self) -> StoreResult<HashMap<String, i64>> {
         self.pg_count_members_by_kb().await
+    }
+
+    async fn get_code_repo(&self, kb_id: &str) -> StoreResult<KbCodeRepoRecord> {
+        self.pg_get_code_repo(kb_id).await
+    }
+
+    async fn list_code_repos(&self) -> StoreResult<Vec<KbCodeRepoRecord>> {
+        self.pg_list_code_repos().await
+    }
+
+    async fn upsert_code_repo(&self, rec: KbCodeRepoRecord) -> StoreResult<KbCodeRepoRecord> {
+        self.pg_upsert_code_repo(rec).await
+    }
+
+    async fn delete_code_repo(&self, kb_id: &str) -> StoreResult<()> {
+        self.pg_delete_code_repo(kb_id).await
+    }
+
+    async fn list_code_guides(&self, kb_id: &str) -> StoreResult<Vec<KbCodeGuideRecord>> {
+        self.pg_list_code_guides(kb_id).await
+    }
+
+    async fn get_code_guide(&self, kb_id: &str, slug: &str) -> StoreResult<KbCodeGuideRecord> {
+        self.pg_get_code_guide(kb_id, slug).await
+    }
+
+    async fn upsert_code_guide(&self, guide: KbCodeGuideRecord) -> StoreResult<KbCodeGuideRecord> {
+        self.pg_upsert_code_guide(guide).await
+    }
+
+    async fn delete_code_guide(&self, kb_id: &str, slug: &str) -> StoreResult<()> {
+        self.pg_delete_code_guide(kb_id, slug).await
+    }
+
+    async fn delete_auto_code_guides(&self, kb_id: &str) -> StoreResult<()> {
+        self.pg_delete_auto_code_guides(kb_id).await
     }
 }

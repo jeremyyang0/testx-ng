@@ -290,8 +290,26 @@ impl KnowledgeService {
             .filter(|s| !s.is_empty())
             .collect();
 
+        let matched_code_repos: Vec<String> = visible_bases
+            .iter()
+            .filter(|b| b.base.kb_kind.is_code_repo())
+            .filter(|b| {
+                let space_ok =
+                    space_filter.is_empty() || space_filter.contains(b.base.space_id.as_str());
+                let kb_ok = kb_filter.is_empty() || kb_filter.contains(b.base.id.as_str());
+                if !space_filter.is_empty() && !kb_filter.is_empty() {
+                    space_filter.contains(b.base.space_id.as_str())
+                        || kb_filter.contains(b.base.id.as_str())
+                } else {
+                    space_ok && kb_ok
+                }
+            })
+            .map(|b| format!("{} (`{}`)", b.base.name, b.base.id))
+            .collect();
+
         let scoped_bases: Vec<KbBaseView> = visible_bases
             .into_iter()
+            .filter(|b| !b.base.kb_kind.is_code_repo())
             .filter(|b| {
                 let space_ok =
                     space_filter.is_empty() || space_filter.contains(b.base.space_id.as_str());
@@ -307,10 +325,18 @@ impl KnowledgeService {
             .collect();
 
         if scoped_bases.is_empty() {
+            let reason = if !matched_code_repos.is_empty() {
+                format!(
+                    "指定范围内仅包含代码知识库（{}），请改用 `code_enter(kb_id=...)` 与 `code_search`/`code_symbol`/`code_ui`/`code_read` 检索源码",
+                    matched_code_repos.join("、")
+                )
+            } else {
+                "指定检索范围内没有授权可访问的文档知识库".to_string()
+            };
             return Ok(KbSearchResponse {
                 query: query.to_string(),
                 mode_used: "keyword".to_string(),
-                degraded_reason: "指定检索范围内没有授权可访问的知识库".to_string(),
+                degraded_reason: reason,
                 rerank_used: false,
                 total_candidates: 0,
                 hits: Vec::new(),

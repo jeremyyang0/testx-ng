@@ -181,6 +181,18 @@ pub trait KbStore: Send + Sync {
     async fn count_docs_and_chunks_by_kb(&self) -> StoreResult<HashMap<String, (i64, i64)>>;
     async fn count_members_by_space(&self) -> StoreResult<HashMap<String, i64>>;
     async fn count_members_by_kb(&self) -> StoreResult<HashMap<String, i64>>;
+
+    // --- Code Knowledge Base Repos & Progressive Guides ---
+    async fn get_code_repo(&self, kb_id: &str) -> StoreResult<KbCodeRepoRecord>;
+    async fn list_code_repos(&self) -> StoreResult<Vec<KbCodeRepoRecord>>;
+    async fn upsert_code_repo(&self, rec: KbCodeRepoRecord) -> StoreResult<KbCodeRepoRecord>;
+    async fn delete_code_repo(&self, kb_id: &str) -> StoreResult<()>;
+
+    async fn list_code_guides(&self, kb_id: &str) -> StoreResult<Vec<KbCodeGuideRecord>>;
+    async fn get_code_guide(&self, kb_id: &str, slug: &str) -> StoreResult<KbCodeGuideRecord>;
+    async fn upsert_code_guide(&self, guide: KbCodeGuideRecord) -> StoreResult<KbCodeGuideRecord>;
+    async fn delete_code_guide(&self, kb_id: &str, slug: &str) -> StoreResult<()>;
+    async fn delete_auto_code_guides(&self, kb_id: &str) -> StoreResult<()>;
 }
 
 pub fn is_active_parse_status(status: &str) -> bool {

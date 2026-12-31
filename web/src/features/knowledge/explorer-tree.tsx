@@ -3,6 +3,7 @@ import { useQueries } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   ChevronRight,
+  Code2,
   Database,
   FolderKanban,
   LoaderCircle,
@@ -20,7 +21,14 @@ import {
   useFolderDocsMap,
   type LazyFolderTreeNode,
 } from './use-kb-docs'
-import type { KbDocumentRecord, KbFolderSummary, KbTreeBaseNode, KbTreeSpaceNode } from './types'
+import type {
+  CodeFileSummary,
+  CodeTreeEntry,
+  KbDocumentRecord,
+  KbFolderSummary,
+  KbTreeBaseNode,
+  KbTreeSpaceNode,
+} from './types'
 
 export type ExplorerSelection =
   | { kind: 'space'; id: string }
@@ -47,6 +55,24 @@ type ExplorerRow =
       space: KbTreeSpaceNode
       kb: KbTreeBaseNode
       doc: KbDocumentRecord
+    }
+  | {
+      kind: 'code-dir'
+      key: string
+      depth: number
+      kb: KbTreeBaseNode
+      dirPath: string
+      dirName: string
+      fileCount: number
+    }
+  | {
+      kind: 'code-file'
+      key: string
+      depth: number
+      space: KbTreeSpaceNode
+      kb: KbTreeBaseNode
+      filePath: string
+      fileName: string
     }
   | {
       kind: 'load-more'
@@ -80,20 +106,24 @@ export function KnowledgeExplorerTree({
   filter,
   expanded,
   selected,
+  selectedCodeKey,
   onToggleKey,
   onSelectSpace,
   onSelectBase,
   onSelectDoc,
+  onSelectCodeFile,
   onCreateBase,
 }: {
   tree: KbTreeSpaceNode[]
   filter: string
   expanded: ReadonlySet<string>
   selected: ExplorerSelection | null
+  selectedCodeKey?: string | null
   onToggleKey: (key: string) => void
   onSelectSpace: (spaceId: string) => void
   onSelectBase: (kbId: string, spaceId: string) => void
   onSelectDoc: (doc: KbDocumentRecord, kbId: string, spaceId: string) => void
+  onSelectCodeFile?: (kbId: string, spaceId: string, filePath: string) => void
   onCreateBase: (spaceId: string) => void
 }) {
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -102,7 +132,7 @@ export function KnowledgeExplorerTree({
   const trimmedFilter = deferredFilter.trim()
   const lowerFilter = trimmedFilter.toLowerCase()
 
-  // 非搜索态：仅对已展开的知识库拉取轻量目录汇总
+  // 非搜索态：仅对已展开的知识库按类型懒加载（文档库拉目录汇总，代码库拉代码目录树）
   const expandedBases = useMemo(
     () =>
       trimmedFilter
@@ -114,9 +144,17 @@ export function KnowledgeExplorerTree({
           ),
     [tree, expanded, trimmedFilter],
   )
+  const expandedDocBases = useMemo(
+    () => expandedBases.filter((kb) => kb.kb_kind !== 'code_repo'),
+    [expandedBases],
+  )
+  const expandedCodeBases = useMemo(
+    () => expandedBases.filter((kb) => kb.kb_kind === 'code_repo'),
+    [expandedBases],
+  )
 
   const folderSummaryQueries = useQueries({
-    queries: expandedBases.map((kb) => ({
+    queries: expandedDocBases.map((kb) => ({
       queryKey: ['kb-base-docs', kb.id, 'folders'],
       queryFn: () => knowledgeApi.listDocumentFolders(kb.id),
       staleTime: 15_000,
@@ -128,7 +166,7 @@ export function KnowledgeExplorerTree({
       string,
       { summary?: KbFolderSummary; isPending: boolean; isError: boolean; errorMsg?: string }
     >()
-    expandedBases.forEach((kb, idx) => {
+    expandedDocBases.forEach((kb, idx) => {
       const q = folderSummaryQueries[idx]
       map.set(kb.id, {
         summary: q?.data,
@@ -138,13 +176,55 @@ export function KnowledgeExplorerTree({
       })
     })
     return map
-  }, [expandedBases, folderSummaryQueries])
+  }, [expandedDocBases, folderSummaryQueries])
+
+  // 代码库懒加载目录请求（根 "" + 已展开的子目录）
+  const codeDirRequests = useMemo(() => {
+    if (trimmedFilter) return []
+    const reqs: Array<{ kbId: string; dir: string }> = []
+    for (const kb of expandedCodeBases) {
+      reqs.push({ kbId: kb.id, dir: '' })
+      const prefix = `code-dir:${kb.id}:`
+      const dirs: string[] = []
+      for (const k of expanded) {
+        if (k.startsWith(prefix)) dirs.push(k.slice(prefix.length))
+      }
+      dirs.sort()
+      for (const d of dirs) reqs.push({ kbId: kb.id, dir: d })
+    }
+    return reqs
+  }, [trimmedFilter, expandedCodeBases, expanded])
+
+  const codeDirQueries = useQueries({
+    queries: codeDirRequests.map((req) => ({
+      queryKey: ['kb-code-tree', req.kbId, req.dir],
+      queryFn: () => knowledgeApi.codeTree(req.kbId, req.dir),
+      staleTime: 20_000,
+    })),
+  })
+
+  const codeDirByKey = useMemo(() => {
+    const map = new Map<
+      string,
+      { items?: CodeTreeEntry[]; isPending: boolean; isError: boolean; errorMsg?: string }
+    >()
+    codeDirRequests.forEach((req, idx) => {
+      const q = codeDirQueries[idx]
+      map.set(`${req.kbId}:${req.dir}`, {
+        items: q?.data,
+        isPending: Boolean(q?.isPending),
+        isError: Boolean(q?.isError),
+        errorMsg: q?.error instanceof Error ? q.error.message : undefined,
+      })
+    })
+    return map
+  }, [codeDirRequests, codeDirQueries])
 
   // 收集已展开且含直接文件的目录请求
   const folderRequests = useMemo(() => {
     if (trimmedFilter) return []
     const reqs: Array<{ kbId: string; folderPath: string }> = []
-    for (const kb of expandedBases) {
+    for (const kb of expandedDocBases) {
       const st = summaryByKb.get(kb.id)
       const summary = st?.summary
       if (!summary) continue
@@ -165,12 +245,12 @@ export function KnowledgeExplorerTree({
       for (const p of openPaths) reqs.push({ kbId: kb.id, folderPath: p })
     }
     return reqs
-  }, [trimmedFilter, expandedBases, summaryByKb, expanded])
+  }, [trimmedFilter, expandedDocBases, summaryByKb, expanded])
 
   const activePollTargets = useMemo(() => {
     if (!folderRequests.length) return []
     const activeByKb = new Map<string, Set<string>>()
-    for (const kb of expandedBases) {
+    for (const kb of expandedDocBases) {
       const sum = summaryByKb.get(kb.id)?.summary
       if (sum && sum.active_count > 0) {
         activeByKb.set(kb.id, new Set(getActiveFolderPaths(sum)))
@@ -178,16 +258,30 @@ export function KnowledgeExplorerTree({
     }
     if (!activeByKb.size) return []
     return folderRequests.filter((r) => activeByKb.get(r.kbId)?.has(r.folderPath))
-  }, [folderRequests, expandedBases, summaryByKb])
+  }, [folderRequests, expandedDocBases, summaryByKb])
 
   const folderLoader = useFolderDocsMap(folderRequests, KB_DOC_PAGE_SIZE, activePollTargets)
 
-  // 搜索态：向后端按关键词查询（每库最多首 100 篇命中）
-  const allBases = useMemo(() => (trimmedFilter ? tree.flatMap((sp) => sp.bases) : []), [tree, trimmedFilter])
+  // 搜索态：文档库走 listDocumentsPage，代码库走 codeFiles
+  const allDocBases = useMemo(
+    () => (trimmedFilter ? tree.flatMap((sp) => sp.bases.filter((b) => b.kb_kind !== 'code_repo')) : []),
+    [tree, trimmedFilter],
+  )
+  const allCodeBases = useMemo(
+    () => (trimmedFilter ? tree.flatMap((sp) => sp.bases.filter((b) => b.kb_kind === 'code_repo')) : []),
+    [tree, trimmedFilter],
+  )
   const searchQueries = useQueries({
-    queries: allBases.map((kb) => ({
+    queries: allDocBases.map((kb) => ({
       queryKey: ['kb-base-docs', kb.id, 'explorer-search', trimmedFilter],
       queryFn: () => knowledgeApi.listDocumentsPage(kb.id, { q: trimmedFilter, page: 1, pageSize: 100 }),
+      staleTime: 15_000,
+    })),
+  })
+  const codeSearchQueries = useQueries({
+    queries: allCodeBases.map((kb) => ({
+      queryKey: ['kb-code-files', kb.id, 'explorer-search', trimmedFilter],
+      queryFn: () => knowledgeApi.codeFiles(kb.id, { q: trimmedFilter, limit: 100 }),
       staleTime: 15_000,
     })),
   })
@@ -197,7 +291,7 @@ export function KnowledgeExplorerTree({
       string,
       { docs: KbDocumentRecord[]; total: number; isPending: boolean; isError: boolean; errorMsg?: string }
     >()
-    allBases.forEach((kb, idx) => {
+    allDocBases.forEach((kb, idx) => {
       const q = searchQueries[idx]
       map.set(kb.id, {
         docs: q?.data?.items ?? [],
@@ -208,7 +302,25 @@ export function KnowledgeExplorerTree({
       })
     })
     return map
-  }, [allBases, searchQueries])
+  }, [allDocBases, searchQueries])
+
+  const codeSearchResultByKb = useMemo(() => {
+    const map = new Map<
+      string,
+      { files: CodeFileSummary[]; total: number; isPending: boolean; isError: boolean; errorMsg?: string }
+    >()
+    allCodeBases.forEach((kb, idx) => {
+      const q = codeSearchQueries[idx]
+      map.set(kb.id, {
+        files: q?.data?.items ?? [],
+        total: q?.data?.total ?? 0,
+        isPending: Boolean(q?.isPending),
+        isError: Boolean(q?.isError),
+        errorMsg: q?.error instanceof Error ? q.error.message : undefined,
+      })
+    })
+    return map
+  }, [allCodeBases, codeSearchQueries])
 
   const rows = useMemo<ExplorerRow[]>(() => {
     const out: ExplorerRow[] = []
@@ -308,6 +420,72 @@ export function KnowledgeExplorerTree({
       }
     }
 
+    const appendCodeDir = (
+      space: KbTreeSpaceNode,
+      kb: KbTreeBaseNode,
+      dir: string,
+      depth: number,
+    ) => {
+      const st = codeDirByKey.get(`${kb.id}:${dir}`)
+      if (!st || st.isPending) {
+        out.push({
+          kind: 'message',
+          key: `code-msg:${kb.id}:${dir}:loading`,
+          depth,
+          text: '加载代码目录…',
+          loading: true,
+        })
+        return
+      }
+      if (st.isError) {
+        out.push({
+          kind: 'message',
+          key: `code-msg:${kb.id}:${dir}:error`,
+          depth,
+          text: st.errorMsg || '加载失败',
+          error: true,
+        })
+        return
+      }
+      const items = st.items || []
+      if (dir === '' && items.length === 0) {
+        out.push({
+          kind: 'message',
+          key: `code-msg:${kb.id}:empty`,
+          depth,
+          text: '尚未同步代码',
+        })
+        return
+      }
+      for (const item of items) {
+        if (item.kind === 'dir') {
+          const key = `code-dir:${kb.id}:${item.path}`
+          out.push({
+            kind: 'code-dir',
+            key,
+            depth,
+            kb,
+            dirPath: item.path,
+            dirName: item.name,
+            fileCount: item.file_count,
+          })
+          if (expanded.has(key)) {
+            appendCodeDir(space, kb, item.path, depth + 1)
+          }
+        } else {
+          out.push({
+            kind: 'code-file',
+            key: `code-file:${kb.id}:${item.path}`,
+            depth,
+            space,
+            kb,
+            filePath: item.path,
+            fileName: item.name,
+          })
+        }
+      }
+    }
+
     for (const sp of tree) {
       const spKey = `space:${sp.id}`
       const spHit = !lowerFilter || sp.name.toLowerCase().includes(lowerFilter)
@@ -316,12 +494,20 @@ export function KnowledgeExplorerTree({
         const visibleBases: Array<{
           kb: KbTreeBaseNode
           sState: ReturnType<typeof searchResultByKb.get>
+          cState: ReturnType<typeof codeSearchResultByKb.get>
         }> = []
         for (const kb of sp.bases) {
           const kbHit = spHit || kb.name.toLowerCase().includes(lowerFilter)
-          const sState = searchResultByKb.get(kb.id)
-          if (kbHit || (sState && sState.docs.length > 0)) {
-            visibleBases.push({ kb, sState })
+          if (kb.kb_kind === 'code_repo') {
+            const cState = codeSearchResultByKb.get(kb.id)
+            if (kbHit || (cState && cState.files.length > 0)) {
+              visibleBases.push({ kb, sState: undefined, cState })
+            }
+          } else {
+            const sState = searchResultByKb.get(kb.id)
+            if (kbHit || (sState && sState.docs.length > 0)) {
+              visibleBases.push({ kb, sState, cState: undefined })
+            }
           }
         }
         if (!spHit && visibleBases.length === 0) continue
@@ -330,9 +516,29 @@ export function KnowledgeExplorerTree({
           out.push({ kind: 'message', key: `${spKey}:empty`, depth: 1, text: '暂无匹配知识库' })
           continue
         }
-        for (const { kb, sState } of visibleBases) {
+        for (const { kb, sState, cState } of visibleBases) {
           out.push({ kind: 'kb', key: `kb:${kb.id}`, depth: 1, space: sp, kb })
-          if (!sState || sState.isPending) {
+          if (kb.kb_kind === 'code_repo') {
+            if (!cState || cState.isPending) {
+              out.push({ kind: 'message', key: `kb:${kb.id}:loading`, depth: 2, text: '搜索源码…', loading: true })
+            } else if (cState.isError) {
+              out.push({ kind: 'message', key: `kb:${kb.id}:error`, depth: 2, text: cState.errorMsg || '搜索失败', error: true })
+            } else if (!cState.files.length) {
+              out.push({ kind: 'message', key: `kb:${kb.id}:empty`, depth: 2, text: '无匹配源码' })
+            } else {
+              for (const f of cState.files) {
+                out.push({
+                  kind: 'code-file',
+                  key: `code-file:${kb.id}:${f.path}`,
+                  depth: 2,
+                  space: sp,
+                  kb,
+                  filePath: f.path,
+                  fileName: f.path,
+                })
+              }
+            }
+          } else if (!sState || sState.isPending) {
             out.push({ kind: 'message', key: `kb:${kb.id}:loading`, depth: 2, text: '搜索中…', loading: true })
           } else if (sState.isError) {
             out.push({ kind: 'message', key: `kb:${kb.id}:error`, depth: 2, text: sState.errorMsg || '搜索失败', error: true })
@@ -366,6 +572,11 @@ export function KnowledgeExplorerTree({
         out.push({ kind: 'kb', key: kbKey, depth: 1, space: sp, kb })
         if (!expanded.has(kbKey)) continue
 
+        if (kb.kb_kind === 'code_repo') {
+          appendCodeDir(sp, kb, '', 2)
+          continue
+        }
+
         const st = summaryByKb.get(kb.id)
         if (!st || st.isPending) {
           out.push({ kind: 'message', key: `${kbKey}:loading`, depth: 2, text: '加载目录…', loading: true })
@@ -388,7 +599,7 @@ export function KnowledgeExplorerTree({
       }
     }
     return out
-  }, [tree, expanded, summaryByKb, folderLoader, searchResultByKb, trimmedFilter, lowerFilter])
+  }, [tree, expanded, summaryByKb, codeDirByKey, folderLoader, searchResultByKb, codeSearchResultByKb, trimmedFilter, lowerFilter])
 
   const getItemKey = useCallback((idx: number) => rows[idx].key, [rows])
   const virtualizer = useVirtualizer({
@@ -460,11 +671,16 @@ export function KnowledgeExplorerTree({
               <ExplorerRowItem
                 row={row}
                 isOpen={isOpen}
-                isSelected={selectedKey === row.key}
+                isSelected={
+                  row.kind === 'code-file'
+                    ? selectedCodeKey === row.key
+                    : selectedKey === row.key
+                }
                 onToggleKey={onToggleKey}
                 onSelectSpace={onSelectSpace}
                 onSelectBase={onSelectBase}
                 onSelectDoc={onSelectDoc}
+                onSelectCodeFile={onSelectCodeFile}
                 onCreateBase={onCreateBase}
                 onLoadMore={handleLoadMore}
               />
@@ -484,6 +700,7 @@ const ExplorerRowItem = memo(function ExplorerRowItem({
   onSelectSpace,
   onSelectBase,
   onSelectDoc,
+  onSelectCodeFile,
   onCreateBase,
   onLoadMore,
 }: {
@@ -494,6 +711,7 @@ const ExplorerRowItem = memo(function ExplorerRowItem({
   onSelectSpace: (spaceId: string) => void
   onSelectBase: (kbId: string, spaceId: string) => void
   onSelectDoc: (doc: KbDocumentRecord, kbId: string, spaceId: string) => void
+  onSelectCodeFile?: (kbId: string, spaceId: string, filePath: string) => void
   onCreateBase: (spaceId: string) => void
   onLoadMore: (kbId: string, folderPath: string) => void
 }) {
@@ -552,6 +770,8 @@ const ExplorerRowItem = memo(function ExplorerRowItem({
     )
   }
   if (row.kind === 'kb') {
+    const isCode = row.kb.kb_kind === 'code_repo'
+    const branch = isCode ? row.kb.code_repo?.branch : ''
     return (
       <div
         role="treeitem"
@@ -579,15 +799,71 @@ const ExplorerRowItem = memo(function ExplorerRowItem({
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
           onClick={() => onSelectBase(row.kb.id, row.space.id)}
         >
-          <Database className="size-3.5 shrink-0 text-primary/80" />
-          <span className="min-w-0 flex-1 truncate" title={row.kb.name}>
+          {isCode ? (
+            <Code2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          ) : (
+            <Database className="size-3.5 shrink-0 text-primary/80" />
+          )}
+          <span
+            className="min-w-0 flex-1 truncate"
+            title={branch ? `${row.kb.name} (@${branch})` : row.kb.name}
+          >
             {row.kb.name}
           </span>
         </button>
-        <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
-          {row.kb.doc_count}
-        </span>
+        {branch ? (
+          <span className="max-w-16 shrink-0 truncate font-mono text-[10px] text-muted-foreground" title={branch}>
+            @{branch}
+          </span>
+        ) : (
+          <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+            {row.kb.doc_count}
+          </span>
+        )}
       </div>
+    )
+  }
+  if (row.kind === 'code-dir') {
+    return (
+      <button
+        type="button"
+        role="treeitem"
+        aria-expanded={isOpen}
+        style={{ paddingLeft: padLeft }}
+        onClick={() => onToggleKey(row.key)}
+        className="flex h-[30px] w-full items-center gap-1.5 rounded-md pr-2 text-left text-xs text-foreground/90 transition-colors hover:bg-muted/70"
+      >
+        <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
+          <ChevronRight className={cn('size-3.5 transition-transform', isOpen && 'rotate-90')} />
+        </span>
+        <FolderIcon name={row.dirName} open={isOpen} className="size-4 shrink-0" />
+        <span className="min-w-0 flex-1 truncate font-medium" title={row.dirPath}>
+          {row.dirName}
+        </span>
+        <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+          {row.fileCount}
+        </span>
+      </button>
+    )
+  }
+  if (row.kind === 'code-file') {
+    return (
+      <button
+        type="button"
+        role="treeitem"
+        aria-selected={isSelected}
+        style={{ paddingLeft: padLeft + 16 }}
+        onClick={() => onSelectCodeFile?.(row.kb.id, row.space.id, row.filePath)}
+        className={cn(
+          'flex h-[30px] w-full items-center gap-1.5 rounded-md pr-2 text-left text-xs transition-colors hover:bg-muted/70',
+          isSelected && 'bg-primary/10 font-medium text-primary',
+        )}
+      >
+        <FileIcon fileName={row.fileName.split('/').pop() || row.fileName} className="size-4 shrink-0" />
+        <span className="min-w-0 flex-1 truncate" title={row.filePath}>
+          {row.fileName}
+        </span>
+      </button>
     )
   }
   if (row.kind === 'folder') {

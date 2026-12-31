@@ -8,17 +8,18 @@
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{self, HeaderName, HeaderValue};
-use axum::http::{Response, StatusCode};
+use axum::http::{HeaderMap, Response, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{any, get};
+use axum::routing::{any, get, post};
 use axum::{Extension, Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::httpapi::{current_user_from_ext, AppState, CurrentUser};
+use crate::service::query_remote_branches_uncached;
 
 /// testx 与 testx-ai 同仓同版发布，因此期望的 testx-ai 版本就是 testx 自身版本。
 const EXPECTED_AI_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -263,10 +264,216 @@ async fn proxy_ai_request(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn verify_internal_ai_token(state: &AppState, headers: &HeaderMap) -> Result<(), Response<Body>> {
+    let expected = state.ai_internal_token.trim();
+    if expected.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "detail": "未配置内部通信令牌" })),
+        )
+            .into_response());
+    }
+    let got = headers
+        .get("X-TestX-Internal-Token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if got != expected {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "detail": "内部通信令牌无效" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct InternalGitResolveReq {
+    #[serde(default)]
+    repo_url: String,
+    #[serde(default)]
+    git_credential_id: String,
+    #[serde(default)]
+    project_id: String,
+}
+
+async fn internal_git_resolve_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<InternalGitResolveReq>,
+) -> Response<Body> {
+    if let Err(resp) = verify_internal_ai_token(&state, &headers) {
+        return resp;
+    }
+    let mut repo_url = body.repo_url.trim().to_string();
+    let mut cred_id = body.git_credential_id.trim().to_string();
+    let mut project_name = String::new();
+
+    if !body.project_id.trim().is_empty() {
+        if let Some(ref bridge) = state.bridge {
+            if let Ok(proj) = bridge.get_project(body.project_id.trim()).await {
+                if repo_url.is_empty() {
+                    repo_url = proj.repository.clone();
+                }
+                if cred_id.is_empty() {
+                    cred_id = proj.git_credential_id.clone();
+                }
+                project_name = proj.name;
+            }
+        }
+    }
+
+    let resolved = match state.credentials.as_ref() {
+        Some(svc) => svc.resolve_for_repository(&repo_url, &cred_id).await,
+        None => None,
+    };
+
+    match resolved {
+        Some((username, secret, credential_name)) => Json(json!({
+            "ok": true,
+            "found": true,
+            "username": username,
+            "secret": secret,
+            "credential_name": credential_name,
+            "resolved_repo_url": repo_url,
+            "project_name": project_name,
+        }))
+        .into_response(),
+        None => Json(json!({
+            "ok": true,
+            "found": false,
+            "username": "",
+            "secret": "",
+            "credential_name": "",
+            "resolved_repo_url": repo_url,
+            "project_name": project_name,
+        }))
+        .into_response(),
+    }
+}
+
+async fn internal_git_branches(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<InternalGitResolveReq>,
+) -> Response<Body> {
+    if let Err(resp) = verify_internal_ai_token(&state, &headers) {
+        return resp;
+    }
+    let mut repo_url = body.repo_url.trim().to_string();
+    let mut cred_id = body.git_credential_id.trim().to_string();
+    if !body.project_id.trim().is_empty() {
+        if let Some(ref bridge) = state.bridge {
+            if let Ok(proj) = bridge.get_project(body.project_id.trim()).await {
+                if repo_url.is_empty() {
+                    repo_url = proj.repository;
+                }
+                if cred_id.is_empty() {
+                    cred_id = proj.git_credential_id;
+                }
+            }
+        }
+    }
+    if repo_url.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "detail": "请填写代码仓库地址" })),
+        )
+            .into_response();
+    }
+    let (cred_pair, cred_name) = match state.credentials.as_ref() {
+        Some(svc) => match svc.resolve_for_repository(&repo_url, &cred_id).await {
+            Some((u, s, n)) => (Some((u, s)), n),
+            None => (None, String::new()),
+        },
+        None => (None, String::new()),
+    };
+    match query_remote_branches_uncached(repo_url, cred_pair).await {
+        Ok((branches, default_branch)) => Json(json!({
+            "ok": true,
+            "branches": branches,
+            "default_branch": default_branch,
+            "credential_name": cred_name,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "detail": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn internal_git_projects(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if let Err(resp) = verify_internal_ai_token(&state, &headers) {
+        return resp;
+    }
+    let items: Vec<Value> = match state.bridge.as_ref() {
+        Some(bridge) => bridge
+            .list_projects()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !p.repository.trim().is_empty())
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "description": p.description,
+                    "repository": p.repository,
+                    "git_credential_id": p.git_credential_id,
+                    "framework_name": p.framework_name,
+                })
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    Json(json!({ "ok": true, "items": items })).into_response()
+}
+
+async fn internal_git_credentials(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if let Err(resp) = verify_internal_ai_token(&state, &headers) {
+        return resp;
+    }
+    let items: Vec<Value> = match state.credentials.as_ref() {
+        Some(svc) => svc
+            .list()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "name": c.name,
+                    "host_pattern": c.host_pattern,
+                    "auth_type": c.auth_type,
+                    "username": c.username,
+                })
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    Json(json!({ "ok": true, "items": items })).into_response()
+}
+
 pub fn raw_ai_proxy_routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/ai/status", get(ai_status))
         .route("/api/v1/ai/{*rest}", any(proxy_ai_request))
         .route("/api/v1/knowledge/{*rest}", any(proxy_ai_request))
+        .route(
+            "/internal/ai/git/resolve-credential",
+            post(internal_git_resolve_credential),
+        )
+        .route("/internal/ai/git/branches", post(internal_git_branches))
+        .route("/internal/ai/git/projects", get(internal_git_projects))
+        .route("/internal/ai/git/credentials", get(internal_git_credentials))
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
 }

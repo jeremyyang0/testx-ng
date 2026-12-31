@@ -260,15 +260,16 @@ impl PostgresKbStore {
         sqlx::query(
             r#"
             INSERT INTO ai.kb_bases (
-                id, space_id, name, description, embedding_model_id, embedding_dim,
+                id, space_id, name, description, kb_kind, embedding_model_id, embedding_dim,
                 vlm_model_id, summary_model_id, config, created_by, created_by_name, created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             "#,
         )
         .bind(&base.id)
         .bind(&base.space_id)
         .bind(&base.name)
         .bind(&base.description)
+        .bind(base.kb_kind.as_str())
         .bind(&base.embedding_model_id)
         .bind(base.embedding_dim)
         .bind(&base.vlm_model_id)

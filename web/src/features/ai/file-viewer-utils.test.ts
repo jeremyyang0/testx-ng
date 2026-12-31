@@ -5,7 +5,9 @@ import {
   classifyPreviewKind,
   joinRemotePath,
   makeAttachmentFileTarget,
+  makeCodeKbFileTarget,
   makeRemoteFileTarget,
+  parseCodeEvidenceRef,
   parseDelimitedTable,
   parseMachineFileHref,
   resolveHighlightLanguage,
@@ -201,5 +203,35 @@ test('splitHighlightedHtmlByLine rebalances multiline span tags across line brea
     '<span class="hljs-comment">line 2</span>',
     '<span class="hljs-comment">line 3 */</span>',
     '<span class="hljs-keyword">fn</span> main()',
+  ])
+})
+
+test('parseCodeEvidenceRef and makeCodeKbFileTarget build code KB targets and breadcrumbs', () => {
+  assert.deepEqual(
+    parseCodeEvidenceRef('code:kb-123:src/mesh/MeshDialog.cpp#L10-L42'),
+    {
+      kbId: 'kb-123',
+      path: 'src/mesh/MeshDialog.cpp',
+      lineStart: 10,
+      lineEnd: 42,
+    },
+  )
+  assert.equal(parseCodeEvidenceRef('kb:doc-1:3'), null)
+
+  const target = makeCodeKbFileTarget({
+    kbId: 'kb-123',
+    kbName: '主工程代码库',
+    path: '/src/mesh/MeshDialog.cpp',
+    lineStart: 10,
+    lineEnd: 42,
+  })
+  assert.equal(target.id, 'code_kb:kb-123:src/mesh/MeshDialog.cpp')
+  assert.equal(target.source, 'code_kb')
+  assert.equal(target.filename, 'MeshDialog.cpp')
+  assert.deepEqual(splitPathBreadcrumbs(target), [
+    '主工程代码库',
+    'src',
+    'mesh',
+    'MeshDialog.cpp',
   ])
 })

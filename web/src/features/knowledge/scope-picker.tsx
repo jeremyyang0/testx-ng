@@ -1,7 +1,7 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery, useQueries, useQuery } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { BookOpen, ChevronRight, Eye, FolderKanban, LoaderCircle, Search, X } from 'lucide-react'
+import { BookOpen, ChevronRight, Code2, Eye, FolderKanban, LoaderCircle, Search, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -19,24 +19,33 @@ import {
   useKbFolderSummary,
   type LazyFolderTreeNode,
 } from './use-kb-docs'
-import type { KbDocumentRecord, KbScopeChip, KbTreeBaseNode, KbTreeSpaceNode } from './types'
+import type {
+  CodeTreeEntry,
+  KbDocumentRecord,
+  KbScopeChip,
+  KbTreeBaseNode,
+  KbTreeSpaceNode,
+} from './types'
 
 const SCOPE_LIMITS: Record<KbScopeChip['kind'], number> = {
   space: 20,
   kb: 20,
   doc: 50,
+  code_path: 50,
 }
 
 const SCOPE_LIMIT_LABEL: Record<KbScopeChip['kind'], string> = {
   space: '空间',
   kb: '知识库',
   doc: '文件',
+  code_path: '代码路径',
 }
 
 const SCOPE_PREFIX: Record<KbScopeChip['kind'], string> = {
   space: '空间',
   kb: '知识库',
   doc: '文件',
+  code_path: '代码',
 }
 
 const ROW_HEIGHT = 34
@@ -46,10 +55,14 @@ export function buildKnowledgeScopePayload(chips: KbScopeChip[]): Record<string,
   const space_ids = chips.filter((c) => c.kind === 'space').map((c) => c.id)
   const kb_ids = chips.filter((c) => c.kind === 'kb').map((c) => c.id)
   const doc_ids = chips.filter((c) => c.kind === 'doc').map((c) => c.id)
+  const code_paths = chips
+    .filter((c) => c.kind === 'code_path' && c.kbId && c.path)
+    .map((c) => ({ kb_id: c.kbId!, path: c.path!, is_dir: Boolean(c.isDir) }))
   return {
     ...(space_ids.length ? { space_ids } : {}),
     ...(kb_ids.length ? { kb_ids } : {}),
     ...(doc_ids.length ? { doc_ids } : {}),
+    ...(code_paths.length ? { code_paths } : {}),
     labels: chips.map((c) => `${SCOPE_PREFIX[c.kind]}：${c.label}`),
   }
 }
@@ -534,6 +547,224 @@ function FilePanel({
   )
 }
 
+type CodePickerRow =
+  | { kind: 'dir'; key: string; depth: number; entry: CodeTreeEntry }
+  | { kind: 'file'; key: string; depth: number; path: string; name: string; lang?: string; lines?: number }
+  | { kind: 'message'; key: string; depth: number; text: string; loading?: boolean; error?: boolean }
+
+function CodePathPanel({
+  kb,
+  selectedCodePathIds,
+  onToggleCodePath,
+  onClose,
+}: {
+  kb: KbTreeBaseNode
+  selectedCodePathIds: ReadonlySet<string>
+  onToggleCodePath: (path: string, isDir: boolean, label: string) => void
+  onClose: () => void
+}) {
+  const [search, setSearch] = useState('')
+  const deferredSearch = useDeferredValue(search)
+  const trimmedSearch = deferredSearch.trim()
+  const [expandedDirs, setExpandedDirs] = useState<string[]>([])
+
+  const dirsToLoad = useMemo(
+    () => (trimmedSearch ? [] : ['', ...expandedDirs]),
+    [trimmedSearch, expandedDirs],
+  )
+  const treeQueries = useQueries({
+    queries: dirsToLoad.map((dir) => ({
+      queryKey: ['kb-code-tree', kb.id, dir],
+      queryFn: () => knowledgeApi.codeTree(kb.id, dir),
+      staleTime: 20_000,
+    })),
+  })
+
+  const entriesByDir = useMemo(() => {
+    const map = new Map<string, { items?: CodeTreeEntry[]; loading: boolean; error?: string }>()
+    dirsToLoad.forEach((dir, idx) => {
+      const q = treeQueries[idx]
+      map.set(dir, {
+        items: q?.data,
+        loading: Boolean(q?.isPending),
+        error: q?.error instanceof Error ? q.error.message : undefined,
+      })
+    })
+    return map
+  }, [dirsToLoad, treeQueries])
+
+  const searchFilesQ = useQuery({
+    queryKey: ['kb-code-files-picker', kb.id, trimmedSearch],
+    queryFn: () => knowledgeApi.codeFiles(kb.id, { q: trimmedSearch, limit: 100 }),
+    enabled: Boolean(trimmedSearch),
+    staleTime: 15_000,
+  })
+
+  const expandedSet = useMemo(() => new Set(expandedDirs), [expandedDirs])
+  const toggleDir = (path: string) => {
+    setExpandedDirs((prev) =>
+      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path],
+    )
+  }
+
+  const rows = useMemo<CodePickerRow[]>(() => {
+    if (trimmedSearch) {
+      return (searchFilesQ.data?.items || []).map((f) => ({
+        kind: 'file',
+        key: `file:${f.path}`,
+        depth: 0,
+        path: f.path,
+        name: f.path.split('/').pop() || f.path,
+        lang: f.lang,
+        lines: f.lines,
+      }))
+    }
+    const out: CodePickerRow[] = []
+    const walk = (dir: string, depth: number) => {
+      const st = entriesByDir.get(dir)
+      if (!st || st.loading) {
+        if (depth > 0) {
+          out.push({ kind: 'message', key: `msg:${dir}:loading`, depth, text: '加载目录…', loading: true })
+        }
+        return
+      }
+      if (st.error) {
+        out.push({ kind: 'message', key: `msg:${dir}:err`, depth, text: st.error, error: true })
+        return
+      }
+      for (const item of st.items || []) {
+        if (item.kind === 'dir') {
+          out.push({ kind: 'dir', key: `dir:${item.path}`, depth, entry: item })
+          if (expandedSet.has(item.path)) {
+            walk(item.path, depth + 1)
+          }
+        } else {
+          out.push({
+            kind: 'file',
+            key: `file:${item.path}`,
+            depth,
+            path: item.path,
+            name: item.name,
+            lang: item.lang,
+            lines: item.lines,
+          })
+        }
+      }
+    }
+    walk('', 0)
+    return out
+  }, [trimmedSearch, searchFilesQ.data, entriesByDir, expandedSet])
+
+  const rootState = entriesByDir.get('')
+  const isPending = trimmedSearch ? searchFilesQ.isPending : Boolean(rootState?.loading)
+  const errorMsg = trimmedSearch
+    ? (searchFilesQ.error as Error)?.message
+    : rootState?.error
+
+  return (
+    <ScopePanel
+      title={`${kb.name} · 代码目录`}
+      search={search}
+      onSearch={setSearch}
+      placeholder="搜索源码路径或文件名"
+      onClose={onClose}
+      className="w-80"
+      testId="knowledge-scope-code-panel"
+    >
+      {isPending ? (
+        <div className="flex h-full items-center justify-center gap-1.5 text-xs text-muted-foreground">
+          <LoaderCircle className="size-3.5 animate-spin" />
+          加载代码目录…
+        </div>
+      ) : errorMsg ? (
+        <p className="px-3 py-8 text-center text-xs text-destructive">{errorMsg}</p>
+      ) : (
+        <ScopeList
+          items={rows}
+          itemKey={(row) => row.key}
+          empty={trimmedSearch ? '没有匹配的源码文件' : '尚未同步代码'}
+          render={(row) => {
+            if (row.kind === 'message') {
+              return (
+                <div
+                  className={cn(
+                    'flex h-8 items-center gap-1.5 pr-2 text-[11px] text-muted-foreground',
+                    row.error && 'text-destructive',
+                  )}
+                  style={{ paddingLeft: 18 + row.depth * 14 }}
+                >
+                  {row.loading && <LoaderCircle className="size-3 shrink-0 animate-spin" />}
+                  <span className="truncate">{row.text}</span>
+                </div>
+              )
+            }
+            if (row.kind === 'dir') {
+              const isOpen = expandedSet.has(row.entry.path)
+              const chipId = `${kb.id}:${row.entry.path}`
+              const checked = selectedCodePathIds.has(chipId)
+              return (
+                <div
+                  className="flex h-8 items-center gap-1 rounded-md pr-2 text-xs hover:bg-accent"
+                  style={{ paddingLeft: 6 + row.depth * 14 }}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    aria-label={isOpen ? `收起 ${row.entry.name}` : `展开 ${row.entry.name}`}
+                    className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+                    onClick={() => toggleDir(row.entry.path)}
+                  >
+                    <ChevronRight className={cn('size-3.5 transition-transform', isOpen && 'rotate-90')} />
+                  </button>
+                  <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 py-1">
+                    <Checkbox
+                      checked={checked}
+                      onCheckedChange={() => onToggleCodePath(row.entry.path, true, `${kb.name}/${row.entry.path}`)}
+                      aria-label={row.entry.path}
+                    />
+                    <FolderIcon name={row.entry.name} open={isOpen} className="size-4 shrink-0" />
+                    <span className="min-w-0 flex-1 truncate" title={row.entry.path}>
+                      {row.entry.name}
+                    </span>
+                  </label>
+                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+                    {row.entry.file_count}
+                  </span>
+                </div>
+              )
+            }
+            const chipId = `${kb.id}:${row.path}`
+            const checked = selectedCodePathIds.has(chipId)
+            return (
+              <div
+                className="flex h-8 items-center gap-1 rounded-md pr-2 text-xs hover:bg-accent"
+                style={{ paddingLeft: (trimmedSearch ? 8 : 24) + row.depth * 14 }}
+              >
+                <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 py-1">
+                  <Checkbox
+                    checked={checked}
+                    onCheckedChange={() => onToggleCodePath(row.path, false, `${kb.name}/${row.path}`)}
+                    aria-label={row.path}
+                  />
+                  <FileIcon fileName={row.name} className="size-4 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate" title={row.path}>
+                    {trimmedSearch ? row.path : row.name}
+                  </span>
+                </label>
+                {typeof row.lines === 'number' && row.lines > 0 && (
+                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+                    {row.lines}L
+                  </span>
+                )}
+              </div>
+            )
+          }}
+        />
+      )}
+    </ScopePanel>
+  )
+}
+
 export function KnowledgeScopeCards({
   selected,
   onChange,
@@ -568,6 +799,10 @@ export function KnowledgeScopeCards({
   )
   const selectedDocs = useMemo(
     () => new Set(selected.filter((c) => c.kind === 'doc').map((c) => c.id)),
+    [selected],
+  )
+  const selectedCodePaths = useMemo(
+    () => new Set(selected.filter((c) => c.kind === 'code_path').map((c) => c.id)),
     [selected],
   )
 
@@ -668,55 +903,89 @@ export function KnowledgeScopeCards({
             items={filteredKbs}
             itemKey={(kb) => kb.id}
             empty={kbSearch.trim() ? '没有匹配的知识库' : '暂无知识库'}
-            render={(kb) => (
-              <ScopeOption
-                checked={selectedKbs.has(kb.id)}
-                active={activeKb?.id === kb.id}
-                icon={<BookOpen className="size-3.5 shrink-0 text-primary/80" />}
-                label={kb.name}
-                count={`${kb.doc_count} 个文件`}
-                onToggle={() =>
-                  onChange(
-                    toggleScopeChip(selected, {
-                      kind: 'kb',
-                      id: kb.id,
-                      label: kb.name,
-                      sublabel: activeSpace.name,
-                    }),
-                  )
-                }
-                onExpand={
-                  kb.doc_count > 0
-                    ? () => setActiveKbId((cur) => (cur === kb.id ? null : kb.id))
-                    : undefined
-                }
-                expandLabel={`展开 ${kb.name} 的文件`}
-              />
-            )}
+            render={(kb) => {
+              const isCodeRepo = kb.kb_kind === 'code_repo'
+              const branchLabel = isCodeRepo && kb.code_repo?.branch ? `@${kb.code_repo.branch}` : ''
+              return (
+                <ScopeOption
+                  checked={selectedKbs.has(kb.id)}
+                  active={activeKb?.id === kb.id}
+                  icon={
+                    isCodeRepo ? (
+                      <Code2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <BookOpen className="size-3.5 shrink-0 text-primary/80" />
+                    )
+                  }
+                  label={kb.name}
+                  title={branchLabel ? `${kb.name} (${branchLabel})` : kb.name}
+                  count={isCodeRepo ? `${branchLabel || '代码'} · ${kb.doc_count}` : `${kb.doc_count} 个文件`}
+                  onToggle={() =>
+                    onChange(
+                      toggleScopeChip(selected, {
+                        kind: 'kb',
+                        id: kb.id,
+                        label: kb.name,
+                        sublabel: activeSpace.name,
+                        kbKind: kb.kb_kind,
+                      }),
+                    )
+                  }
+                  onExpand={
+                    kb.doc_count > 0
+                      ? () => setActiveKbId((cur) => (cur === kb.id ? null : kb.id))
+                      : undefined
+                  }
+                  expandLabel={`展开 ${kb.name} 的${isCodeRepo ? '代码目录' : '文件'}`}
+                />
+              )
+            }}
           />
         </ScopePanel>
       )}
 
-      {activeKb && (
-        <FilePanel
-          key={activeKb.id}
-          kb={activeKb}
-          selectedDocIds={selectedDocs}
-          onToggleDoc={(doc) =>
-            onChange(
-              toggleScopeChip(selected, {
-                kind: 'doc',
-                id: doc.id,
-                label: doc.file_name,
-                sublabel: activeKb.name,
-                fileExt: doc.file_ext,
-              }),
-            )
-          }
-          onPreviewDoc={onPreviewDoc}
-          onClose={() => setActiveKbId(null)}
-        />
-      )}
+      {activeKb &&
+        (activeKb.kb_kind === 'code_repo' ? (
+          <CodePathPanel
+            key={activeKb.id}
+            kb={activeKb}
+            selectedCodePathIds={selectedCodePaths}
+            onToggleCodePath={(path, isDir, label) =>
+              onChange(
+                toggleScopeChip(selected, {
+                  kind: 'code_path',
+                  id: `${activeKb.id}:${path}`,
+                  label,
+                  sublabel: activeKb.name,
+                  kbId: activeKb.id,
+                  kbKind: 'code_repo',
+                  path,
+                  isDir,
+                }),
+              )
+            }
+            onClose={() => setActiveKbId(null)}
+          />
+        ) : (
+          <FilePanel
+            key={activeKb.id}
+            kb={activeKb}
+            selectedDocIds={selectedDocs}
+            onToggleDoc={(doc) =>
+              onChange(
+                toggleScopeChip(selected, {
+                  kind: 'doc',
+                  id: doc.id,
+                  label: doc.file_name,
+                  sublabel: activeKb.name,
+                  fileExt: doc.file_ext,
+                }),
+              )
+            }
+            onPreviewDoc={onPreviewDoc}
+            onClose={() => setActiveKbId(null)}
+          />
+        ))}
     </div>
   )
 }
@@ -806,7 +1075,17 @@ export function KnowledgeScopeChips({
             {chip.kind === 'space' ? (
               <FolderKanban className="size-3.5 shrink-0 text-primary/80" />
             ) : chip.kind === 'kb' ? (
-              <BookOpen className="size-3.5 shrink-0 text-primary/80" />
+              chip.kbKind === 'code_repo' ? (
+                <Code2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <BookOpen className="size-3.5 shrink-0 text-primary/80" />
+              )
+            ) : chip.kind === 'code_path' ? (
+              chip.isDir ? (
+                <FolderIcon name={chip.path?.split('/').pop() || chip.label} className="size-3.5 shrink-0" />
+              ) : (
+                <FileIcon fileName={chip.path?.split('/').pop() || chip.label} className="size-3.5 shrink-0" />
+              )
             ) : (
               <FileIcon fileName={chip.label} fileExt={chip.fileExt} className="size-3.5 shrink-0" />
             )}

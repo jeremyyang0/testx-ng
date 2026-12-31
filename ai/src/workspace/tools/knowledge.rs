@@ -80,6 +80,29 @@ impl AgentTool for KnowledgeCatalogTool {
                 .get_base_view(&self.ctx.identity, kb_id)
                 .await
                 .map_err(|e| AgentError::Tool(e.to_string()))?;
+            if base.base.kb_kind.is_code_repo() {
+                let mut payload = json!({
+                    "kb": {
+                        "id": base.base.id,
+                        "name": base.base.name,
+                        "kb_kind": "code_repo",
+                        "space_id": base.base.space_id,
+                        "space_name": base.space_name,
+                        "description": clip_chars(&base.base.description, 160),
+                    },
+                    "code_repo": base.code_repo,
+                    "hint": "这是一个代码知识库：请直接调用 `code_enter(kb_id=...)` 获取静态索引概览与 AI 导览手册，并结合 `load_skill(slug=\"code-kb-strategy\")` 按需查码。",
+                });
+                let (text, _, _) = finalize_json_for_llm(
+                    None,
+                    "knowledge_catalog",
+                    &payload,
+                    DISCOVERY_TOOL_MAX_CHARS,
+                )
+                .await;
+                attach_provider_retention(&mut payload, "discovery", "knowledge_catalog", kb_id, 1);
+                return Ok(text_result(text, payload));
+            }
             let docs = self
                 .ctx
                 .knowledge

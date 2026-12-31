@@ -261,7 +261,16 @@ impl KnowledgeService {
             .await
             .map_err(KbError::from_store)?;
         for b in &bases {
-            if let Ok(docs) = self.store.list_documents(&b.id).await {
+            if b.kb_kind.is_code_repo() {
+                if let Some((_, tok)) = self.active_code_syncs.remove(&b.id) {
+                    tok.cancel();
+                }
+                if let Some((_, tok)) = self.active_guide_jobs.remove(&b.id) {
+                    tok.cancel();
+                }
+                let kb_idx_dir = self.repo_dir.join("kb_indexes").join(&b.id);
+                let _ = std::fs::remove_dir_all(&kb_idx_dir);
+            } else if let Ok(docs) = self.store.list_documents(&b.id).await {
                 for d in docs {
                     self.cancel_job(&d.id);
                     self.remove_document_files(&d);
@@ -335,6 +344,14 @@ impl KnowledgeService {
             .count_members_by_kb()
             .await
             .map_err(KbError::from_store)?;
+        let code_repos: HashMap<String, KbCodeRepoRecord> = self
+            .store
+            .list_code_repos()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.kb_id.clone(), r))
+            .collect();
         let (s_roles, b_roles) = if id.is_superuser {
             (HashMap::new(), HashMap::new())
         } else {
@@ -363,7 +380,12 @@ impl KnowledgeService {
             let Some(eff_role) = role else {
                 continue;
             };
-            let (doc_count, chunk_count) = doc_counts.get(&base.id).copied().unwrap_or((0, 0));
+            let code_repo = code_repos.get(&base.id).cloned();
+            let (doc_count, chunk_count) = if let Some(ref cr) = code_repo {
+                (cr.index_stats.files as i64, cr.index_stats.symbols as i64)
+            } else {
+                doc_counts.get(&base.id).copied().unwrap_or((0, 0))
+            };
             let member_count = member_counts.get(&base.id).copied().unwrap_or(0);
             let space_name = space_names.get(&base.space_id).cloned().unwrap_or_default();
             out.push(KbBaseView {
@@ -373,6 +395,7 @@ impl KnowledgeService {
                 doc_count,
                 chunk_count,
                 member_count,
+                code_repo,
             });
         }
         Ok(out)
@@ -395,7 +418,16 @@ impl KnowledgeService {
             .count_members_by_kb()
             .await
             .map_err(KbError::from_store)?;
-        let (doc_count, chunk_count) = doc_counts.get(&base.id).copied().unwrap_or((0, 0));
+        let code_repo = if base.kb_kind.is_code_repo() {
+            self.store.get_code_repo(&base.id).await.ok()
+        } else {
+            None
+        };
+        let (doc_count, chunk_count) = if let Some(ref cr) = code_repo {
+            (cr.index_stats.files as i64, cr.index_stats.symbols as i64)
+        } else {
+            doc_counts.get(&base.id).copied().unwrap_or((0, 0))
+        };
         let member_count = member_counts.get(&base.id).copied().unwrap_or(0);
         Ok(KbBaseView {
             base,
@@ -404,6 +436,7 @@ impl KnowledgeService {
             doc_count,
             chunk_count,
             member_count,
+            code_repo,
         })
     }
 
@@ -420,11 +453,13 @@ impl KnowledgeService {
                     space_id: b.base.space_id,
                     name: b.base.name,
                     description: b.base.description,
+                    kb_kind: b.base.kb_kind,
                     effective_role: b.effective_role,
                     embedding_model_id: b.base.embedding_model_id,
                     embedding_dim: b.base.embedding_dim,
                     doc_count: b.doc_count,
                     chunk_count: b.chunk_count,
+                    code_repo: b.code_repo,
                 });
         }
         Ok(spaces
@@ -453,6 +488,20 @@ impl KnowledgeService {
                 "知识库名称不能为空且不超过 150 字".to_string(),
             ));
         }
+        let kb_kind = input.kb_kind.unwrap_or(KbKind::Document);
+        let code_repo_input = if kb_kind.is_code_repo() {
+            let cr = input.code_repo.unwrap_or_default();
+            if cr.repo_url.trim().is_empty() {
+                return Err(KbError::BadRequest("代码知识库必须填写代码仓库地址".to_string()));
+            }
+            if cr.branch.trim().is_empty() {
+                return Err(KbError::BadRequest("代码知识库必须选择目标分支".to_string()));
+            }
+            Some(cr)
+        } else {
+            None
+        };
+
         let settings = self
             .store
             .get_settings()
@@ -463,17 +512,23 @@ impl KnowledgeService {
             .unwrap_or_else(|| KbBaseConfig::from_platform_default(&settings.default_config));
         cfg.sanitize();
 
-        let embedding_model_id = match input.embedding_model_id {
-            Some(v) => v.trim().to_string(),
-            None => settings.embedding_model_id.clone(),
-        };
-        let vlm_model_id = match input.vlm_model_id {
-            Some(v) => v.trim().to_string(),
-            None => settings.vlm_model_id.clone(),
-        };
-        let summary_model_id = match input.summary_model_id {
-            Some(v) => v.trim().to_string(),
-            None => settings.summary_model_id.clone(),
+        let (embedding_model_id, vlm_model_id, summary_model_id) = if kb_kind.is_code_repo() {
+            (String::new(), String::new(), String::new())
+        } else {
+            (
+                match input.embedding_model_id {
+                    Some(v) => v.trim().to_string(),
+                    None => settings.embedding_model_id.clone(),
+                },
+                match input.vlm_model_id {
+                    Some(v) => v.trim().to_string(),
+                    None => settings.vlm_model_id.clone(),
+                },
+                match input.summary_model_id {
+                    Some(v) => v.trim().to_string(),
+                    None => settings.summary_model_id.clone(),
+                },
+            )
         };
 
         let now = Utc::now();
@@ -482,6 +537,7 @@ impl KnowledgeService {
             space_id: space.id.clone(),
             name: name.to_string(),
             description: input.description.trim().to_string(),
+            kb_kind,
             embedding_model_id,
             embedding_dim: 0,
             vlm_model_id,
@@ -498,6 +554,47 @@ impl KnowledgeService {
             .await
             .map_err(KbError::from_store)?;
 
+        let created_code_repo = if let Some(cr) = code_repo_input {
+            let repo_url = cr.repo_url.trim().to_string();
+            let repo_key = compute_repo_key(&repo_url);
+            let subpath = normalize_subpath(&cr.subpath);
+            let exclude_globs = sanitize_exclude_globs(cr.exclude_globs);
+            let cr_rec = KbCodeRepoRecord {
+                kb_id: created.id.clone(),
+                repo_url,
+                repo_key,
+                branch: cr.branch.trim().to_string(),
+                subpath,
+                exclude_globs,
+                git_credential_id: cr.git_credential_id.trim().to_string(),
+                linked_project_id: cr.linked_project_id.trim().to_string(),
+                linked_project_name: cr.linked_project_name.trim().to_string(),
+                sync_status: "idle".to_string(),
+                sync_stage: String::new(),
+                sync_error: String::new(),
+                current_commit: String::new(),
+                indexed_commit: String::new(),
+                last_synced_at: None,
+                index_stats: KbCodeIndexStats::default(),
+                guide_status: "idle".to_string(),
+                guide_error: String::new(),
+                guide_commit: String::new(),
+                guide_model_id: String::new(),
+                guide_focus: String::new(),
+                guide_updated_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            Some(
+                self.store
+                    .upsert_code_repo(cr_rec)
+                    .await
+                    .map_err(KbError::from_store)?,
+            )
+        } else {
+            None
+        };
+
         Ok(KbBaseView {
             base: created,
             space_name: space.name,
@@ -505,6 +602,7 @@ impl KnowledgeService {
             doc_count: 0,
             chunk_count: 0,
             member_count: 0,
+            code_repo: created_code_repo,
         })
     }
 
@@ -556,6 +654,47 @@ impl KnowledgeService {
             cfg.sanitize();
             base.config = cfg;
         }
+        if base.kb_kind.is_code_repo() {
+            if let Some(cr_in) = input.code_repo {
+                if let Ok(mut existing_cr) = self.store.get_code_repo(kb_id).await {
+                    let prev_url = existing_cr.repo_url.clone();
+                    let prev_branch = existing_cr.branch.clone();
+                    let prev_subpath = existing_cr.subpath.clone();
+                    let prev_excludes = existing_cr.exclude_globs.clone();
+
+                    if !cr_in.repo_url.trim().is_empty() {
+                        existing_cr.repo_url = cr_in.repo_url.trim().to_string();
+                        existing_cr.repo_key = compute_repo_key(&existing_cr.repo_url);
+                    }
+                    if !cr_in.branch.trim().is_empty() {
+                        existing_cr.branch = cr_in.branch.trim().to_string();
+                    }
+                    existing_cr.subpath = normalize_subpath(&cr_in.subpath);
+                    existing_cr.exclude_globs = sanitize_exclude_globs(cr_in.exclude_globs);
+                    existing_cr.git_credential_id = cr_in.git_credential_id.trim().to_string();
+                    existing_cr.linked_project_id = cr_in.linked_project_id.trim().to_string();
+                    existing_cr.linked_project_name = cr_in.linked_project_name.trim().to_string();
+
+                    let repo_or_branch_changed =
+                        existing_cr.repo_url != prev_url || existing_cr.branch != prev_branch;
+                    let scope_changed = existing_cr.subpath != prev_subpath
+                        || existing_cr.exclude_globs != prev_excludes;
+                    if repo_or_branch_changed || scope_changed {
+                        existing_cr.indexed_commit.clear();
+                        if repo_or_branch_changed {
+                            existing_cr.current_commit.clear();
+                        }
+                        if existing_cr.sync_status != "syncing" {
+                            existing_cr.sync_status = "idle".to_string();
+                            existing_cr.sync_stage = "配置已变更，待重新同步".to_string();
+                            existing_cr.sync_error.clear();
+                        }
+                    }
+
+                    let _ = self.store.upsert_code_repo(existing_cr).await;
+                }
+            }
+        }
         self.store
             .update_base(base)
             .await
@@ -588,8 +727,17 @@ impl KnowledgeService {
     }
 
     pub async fn delete_base(&self, id: &RequestIdentity, kb_id: &str) -> KbResult<()> {
-        self.require_kb_role(id, kb_id, KbRole::Admin).await?;
-        if let Ok(docs) = self.store.list_documents(kb_id).await {
+        let (base, _) = self.require_kb_role(id, kb_id, KbRole::Admin).await?;
+        if base.kb_kind.is_code_repo() {
+            if let Some((_, tok)) = self.active_code_syncs.remove(kb_id) {
+                tok.cancel();
+            }
+            if let Some((_, tok)) = self.active_guide_jobs.remove(kb_id) {
+                tok.cancel();
+            }
+            let kb_idx_dir = self.repo_dir.join("kb_indexes").join(kb_id);
+            let _ = std::fs::remove_dir_all(&kb_idx_dir);
+        } else if let Ok(docs) = self.store.list_documents(kb_id).await {
             for d in docs {
                 self.cancel_job(&d.id);
                 self.remove_document_files(&d);

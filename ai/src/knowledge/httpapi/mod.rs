@@ -1,6 +1,7 @@
 //! 知识库 HTTP API 路由层（挂载在 `testx-ai` 上，经由 `NG/testx` `:18090` 反向代理对外提供服务）。
 
 mod chunks;
+mod code_repos;
 mod documents;
 mod spaces_bases;
 
@@ -17,6 +18,7 @@ use crate::knowledge::domain::KbSearchRequest;
 use crate::knowledge::{KbError, UpdateSettingsInput};
 
 use chunks::*;
+use code_repos::*;
 use documents::*;
 use spaces_bases::*;
 
@@ -136,6 +138,50 @@ pub fn knowledge_routes() -> Router<AppState> {
             "/api/v1/knowledge/chunks/{id}/revert",
             post(kb_revert_chunk),
         )
+        // --- 代码知识库（仓库同步、AI 引导、目录浏览、多维代码检索与版本 Diff） ---
+        .route("/api/v1/knowledge/code/branches", post(kb_code_branches))
+        .route("/api/v1/knowledge/code/projects", get(kb_code_projects))
+        .route(
+            "/api/v1/knowledge/code/git-credentials",
+            get(kb_code_git_credentials),
+        )
+        .route("/api/v1/knowledge/bases/{id}/code/sync", post(kb_code_sync))
+        .route(
+            "/api/v1/knowledge/bases/{id}/code/sync/cancel",
+            post(kb_code_sync_cancel),
+        )
+        .route(
+            "/api/v1/knowledge/bases/{id}/code/overview",
+            get(kb_code_overview),
+        )
+        .route(
+            "/api/v1/knowledge/bases/{id}/code/guides/{slug}",
+            get(kb_code_get_guide)
+                .put(kb_code_upsert_guide)
+                .delete(kb_code_delete_guide),
+        )
+        .route(
+            "/api/v1/knowledge/bases/{id}/code/guide/generate",
+            post(kb_code_guide_generate),
+        )
+        .route(
+            "/api/v1/knowledge/bases/{id}/code/guide/cancel",
+            post(kb_code_guide_cancel),
+        )
+        .route("/api/v1/knowledge/bases/{id}/code/tree", get(kb_code_tree))
+        .route(
+            "/api/v1/knowledge/bases/{id}/code/files",
+            get(kb_code_files),
+        )
+        .route(
+            "/api/v1/knowledge/bases/{id}/code/file",
+            get(kb_code_read_file),
+        )
+        .route(
+            "/api/v1/knowledge/bases/{id}/code/search",
+            post(kb_code_search),
+        )
+        .route("/api/v1/knowledge/bases/{id}/code/diff", post(kb_code_diff))
 }
 
 // ---------------- Admin Settings ----------------

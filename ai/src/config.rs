@@ -12,6 +12,7 @@ pub struct Config {
     pub attachment_ttl_hours: i64,
     pub kb_dir: String,
     pub kb_index_dir: String,
+    pub kb_repo_dir: String,
     pub doc_parser_url: String,
     pub doc_parser_token: String,
     pub gateway_base_url: String,
@@ -54,6 +55,7 @@ impl Config {
             .clamp(1, 24 * 30);
         let kb_dir = env_or("TESTX_AI_KB_DIR", "./data/kb_files");
         let kb_index_dir = env_or("TESTX_AI_KB_INDEX_DIR", "./data/kb_tantivy");
+        let kb_repo_dir = env_or("TESTX_AI_KB_REPO_DIR", "./data/kb_repos");
         let doc_parser_url = env_or("TESTX_AI_DOC_PARSER_URL", "")
             .trim_end_matches('/')
             .to_string();
@@ -73,6 +75,7 @@ impl Config {
             attachment_ttl_hours,
             kb_dir,
             kb_index_dir,
+            kb_repo_dir,
             doc_parser_url,
             doc_parser_token,
             gateway_base_url,

@@ -227,6 +227,83 @@ export function describeWorkspaceTool(name: string, rawArgs?: unknown): ToolSumm
         ...(idx !== undefined ? { target: `#${idx}` } : {}),
       }
     }
+    case 'code_enter': {
+      const kb = str('kb_id')
+      return {
+        icon: 'knowledge',
+        verb: '进入代码知识库',
+        ...(kb ? { target: kb.slice(0, 8), code: true } : {}),
+      }
+    }
+    case 'code_read_guide': {
+      const slug = str('slug')
+      return {
+        icon: 'read',
+        verb: '阅读代码模块导览',
+        ...(slug ? { target: slug, code: true } : {}),
+      }
+    }
+    case 'code_search': {
+      const q = str('query')
+      const mode = str('mode')
+      return {
+        icon: 'search',
+        verb: mode === 'grep' || mode === 'regex' ? '精准扫描源码' : '检索代码库',
+        ...(q ? { target: oneLine(q), full: q, code: true } : {}),
+        ...(mode ? { note: mode } : {}),
+      }
+    }
+    case 'code_symbol': {
+      const q = str('query')
+      const mode = str('mode')
+      const verbMap: Record<string, string> = {
+        hierarchy: '追踪类继承树',
+        callers: '追踪调用与信号槽',
+        api_links: '串联前后端接口',
+        definition: '定位代码符号',
+      }
+      return {
+        icon: 'find',
+        verb: (mode && verbMap[mode]) || '查询代码符号',
+        ...(q ? { target: oneLine(q), full: q, code: true } : {}),
+      }
+    }
+    case 'code_ui': {
+      const q = str('query') || str('owner')
+      const mode = str('mode')
+      const verbMap: Record<string, string> = {
+        i18n: '反查界面翻译',
+        entries: '定位功能入口',
+        widgets: '查询界面控件与边界',
+      }
+      return {
+        icon: 'find',
+        verb: (mode && verbMap[mode]) || '查询界面结构',
+        ...(q ? { target: oneLine(q), full: q } : {}),
+      }
+    }
+    case 'code_read': {
+      const p = str('path')
+      const ls = typeof args?.start_line === 'number' ? args.start_line : undefined
+      const le = typeof args?.end_line === 'number' ? args.end_line : undefined
+      const lineNote = ls ? (le && le > ls ? `L${ls}-L${le}` : `L${ls}`) : undefined
+      return {
+        icon: 'read',
+        verb: '精读源码片段',
+        ...(p ? { target: baseName(p), full: p, code: true } : {}),
+        ...(lineNote ? { note: lineNote } : {}),
+      }
+    }
+    case 'code_diff': {
+      const baseRef = str('base_ref')
+      const headRef = str('head_ref')
+      const target = baseRef ? (headRef ? `${baseRef}..${headRef}` : baseRef) : undefined
+      return {
+        icon: 'data',
+        verb: '对比代码版本变更',
+        ...(target ? { target: oneLine(target), code: true } : {}),
+      }
+    }
     case 'subagent': {
       const role = str('role')
       const task = str('task')

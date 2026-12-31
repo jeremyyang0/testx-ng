@@ -185,9 +185,14 @@ function markdownComponents(
           // 降级防幻觉：未在当前会话证据池中查到的引用不渲染为坏链接
           return <span className="text-muted-foreground">{children}</span>
         }
-        const tip = [ev.kb_name, ev.relative_path || ev.file_name, ev.heading_path, `分块 #${ev.chunk_index}`]
-          .filter(Boolean)
-          .join(' · ')
+        const isCodeEv = refId.startsWith('code:') || ev.doc_id.startsWith('code:')
+        const tip = isCodeEv
+          ? [ev.kb_name, ev.relative_path || ev.file_name, ev.heading_path || `L${ev.chunk_index}`]
+              .filter(Boolean)
+              .join(' · ')
+          : [ev.kb_name, ev.relative_path || ev.file_name, ev.heading_path, `分块 #${ev.chunk_index}`]
+              .filter(Boolean)
+              .join(' · ')
         return (
           <button
             type="button"

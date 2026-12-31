@@ -21,6 +21,7 @@ mod tests;
 pub mod tools;
 
 pub use hub::{PendingUiMap, SessionHub, StreamEvent};
+pub(crate) use prompt::{build_gateway_provider, build_rpi_model};
 pub use prompt::build_compaction_settings;
 
 use std::collections::HashMap;
@@ -56,18 +57,19 @@ use crate::testx_client::TestXCoreClient;
 use crate::workspace_skills::scan_workspace_skills;
 use crate::workspace::hub::{HubEmitter, ParentRunProfile};
 use crate::workspace::prompt::{
-    build_entry_projectors, build_gateway_provider, build_rpi_model, build_system_prompt,
-    parse_thinking_level,
+    build_entry_projectors, build_system_prompt, parse_thinking_level,
 };
 use crate::workspace::subagent_bridge::{
     build_subagent_custom_message, OrchestratorSubagentBridge,
 };
 use crate::workspace::tools::{
     AnalyticsMetaTool, AnalyticsQueryTool, AskUserTool, CapabilityDescribeTool,
-    CapabilityInvokeTool, CapabilitySearchTool, CreateDownloadableFileTool, GrepAttachmentTool,
-    KnowledgeCatalogTool, KnowledgeReadDocumentTool, KnowledgeReadImageTool, KnowledgeSearchTool,
-    ListAttachmentsTool, LoadSkillTool, QueryAttachmentJsonTool, ReadAttachmentTool,
-    SendMessageTool, SubagentMailboxBridge, SubagentTool, TimeoutAgentTool, ToolRuntimeContext,
+    CapabilityInvokeTool, CapabilitySearchTool, CodeDiffTool, CodeEnterTool, CodeReadGuideTool,
+    CodeReadTool, CodeSearchTool, CodeSymbolTool, CodeUiTool, CreateDownloadableFileTool,
+    GrepAttachmentTool, KnowledgeCatalogTool, KnowledgeReadDocumentTool, KnowledgeReadImageTool,
+    KnowledgeSearchTool, ListAttachmentsTool, LoadSkillTool, QueryAttachmentJsonTool,
+    ReadAttachmentTool, SendMessageTool, SubagentMailboxBridge, SubagentTool, TimeoutAgentTool,
+    ToolRuntimeContext,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -690,6 +692,20 @@ impl WorkspaceOrchestrator {
                 tool_ctx.clone(),
             ))))
             .with_replay(ToolReplay::Safe),
+            HarnessTool::new(timed(Arc::new(CodeEnterTool::new(tool_ctx.clone()))))
+                .with_replay(ToolReplay::Safe),
+            HarnessTool::new(timed(Arc::new(CodeReadGuideTool::new(tool_ctx.clone()))))
+                .with_replay(ToolReplay::Safe),
+            HarnessTool::new(timed(Arc::new(CodeSearchTool::new(tool_ctx.clone()))))
+                .with_replay(ToolReplay::Safe),
+            HarnessTool::new(timed(Arc::new(CodeSymbolTool::new(tool_ctx.clone()))))
+                .with_replay(ToolReplay::Safe),
+            HarnessTool::new(timed(Arc::new(CodeUiTool::new(tool_ctx.clone()))))
+                .with_replay(ToolReplay::Safe),
+            HarnessTool::new(timed(Arc::new(CodeReadTool::new(tool_ctx.clone()))))
+                .with_replay(ToolReplay::Safe),
+            HarnessTool::new(timed(Arc::new(CodeDiffTool::new(tool_ctx.clone()))))
+                .with_replay(ToolReplay::Safe),
             HarnessTool::new(timed(Arc::new(SubagentTool::new(tool_ctx.clone()))))
                 .with_replay(ToolReplay::Never),
             HarnessTool::new(timed(Arc::new(SendMessageTool::new(tool_ctx.clone()))))

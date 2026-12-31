@@ -140,12 +140,14 @@ services:
       TESTX_AI_ATTACHMENT_TTL_HOURS: "${TESTX_AI_ATTACHMENT_TTL_HOURS:-72}"
       TESTX_AI_KB_DIR: "/data/kb_files"
       TESTX_AI_KB_INDEX_DIR: "/data/kb_tantivy"
+      TESTX_AI_KB_REPO_DIR: "/data/kb_repos"
       TESTX_AI_DOC_PARSER_URL: "${TESTX_AI_DOC_PARSER_URL:-}"
       TESTX_AI_DOC_PARSER_TOKEN: "${TESTX_AI_DOC_PARSER_TOKEN:-}"
     volumes:
       - testx_ng_ai_attachments:/data/ai_attachments
       - testx_ng_kb_files:/data/kb_files
       - testx_ng_kb_tantivy:/data/kb_tantivy
+      - testx_ng_kb_repos:/data/kb_repos
 
 volumes:
   testx_ng_pgdata:
@@ -156,3 +158,4 @@ volumes:
   testx_ng_ai_attachments:
   testx_ng_kb_files:
   testx_ng_kb_tantivy:
+  testx_ng_kb_repos:

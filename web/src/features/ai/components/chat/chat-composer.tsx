@@ -18,6 +18,7 @@ import { FileIcon } from '@/features/knowledge/file-icon'
 import { cn } from '@/lib/utils'
 import type { KbScopeChip } from '@/features/knowledge/types'
 import type { DocumentViewerTarget } from '@/features/knowledge/viewer-dialog'
+import { makeCodeKbFileTarget, type FileViewerTarget } from '../../file-viewer-utils'
 import { authBlobUrl } from '../../api'
 import type { ThinkingLevelKey } from '../../thinking'
 import type {
@@ -109,6 +110,7 @@ export function ChatComposer({
   onRemoveQueued,
   onAbort,
   onOpenKnowledgePreview,
+  onOpenFile,
   onPreviewImg,
   onOpenEnvironment,
   onRefreshWorkspaceSkills,
@@ -176,6 +178,7 @@ export function ChatComposer({
   onRemoveQueued: (id: number) => void
   onAbort: () => Promise<void>
   onOpenKnowledgePreview: (next: Omit<DocumentViewerTarget, 'navigationSeq'>) => void
+  onOpenFile?: (target: Omit<FileViewerTarget, 'navigationSeq'>) => void
   onPreviewImg: (img: { url: string; title: string }) => void
   onOpenEnvironment: (tab: 'skills' | 'mcp') => void
   onRefreshWorkspaceSkills?: () => void
@@ -478,6 +481,20 @@ export function ChatComposer({
                 title: chip.label,
                 initialTab: 'preview',
               })
+            }
+            onPreviewCodeFile={
+              onOpenFile
+                ? (chip) => {
+                    if (!chip.kbId || !chip.path) return
+                    onOpenFile(
+                      makeCodeKbFileTarget({
+                        kbId: chip.kbId,
+                        kbName: chip.sublabel,
+                        path: chip.path,
+                      }),
+                    )
+                  }
+                : undefined
             }
           />
 

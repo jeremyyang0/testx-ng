@@ -358,6 +358,174 @@ impl KbBaseConfig {
     }
 }
 
+/// 知识库类型：`document`（文档知识库）| `code_repo`（代码知识库）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KbKind {
+    #[default]
+    Document,
+    CodeRepo,
+}
+
+impl KbKind {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "code_repo" | "code" | "repo" => Self::CodeRepo,
+            _ => Self::Document,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::CodeRepo => "code_repo",
+        }
+    }
+
+    pub fn is_code_repo(&self) -> bool {
+        matches!(self, Self::CodeRepo)
+    }
+}
+
+/// 代码知识库静态索引统计摘要。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KbCodeLangStat {
+    pub files: usize,
+    pub lines: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KbCodeIndexStats {
+    #[serde(default)]
+    pub files: usize,
+    #[serde(default)]
+    pub lines: usize,
+    #[serde(default)]
+    pub symbols: usize,
+    #[serde(default)]
+    pub call_edges: usize,
+    #[serde(default)]
+    pub ui_widgets: usize,
+    #[serde(default)]
+    pub translations: usize,
+    #[serde(default)]
+    pub entry_candidates: usize,
+    #[serde(default)]
+    pub api_routes: usize,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default)]
+    pub languages: std::collections::BTreeMap<String, KbCodeLangStat>,
+    #[serde(default)]
+    pub file_categories: std::collections::BTreeMap<String, usize>,
+    #[serde(default)]
+    pub top_dirs: std::collections::BTreeMap<String, usize>,
+}
+
+/// 代码知识库仓库配置与同步/引导状态记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbCodeRepoRecord {
+    pub kb_id: String,
+    #[serde(default)]
+    pub repo_url: String,
+    #[serde(default)]
+    pub repo_key: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub subpath: String,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+    #[serde(default)]
+    pub git_credential_id: String,
+    #[serde(default)]
+    pub linked_project_id: String,
+    #[serde(default)]
+    pub linked_project_name: String,
+    /// `idle` | `syncing` | `ready` | `failed`
+    #[serde(default = "def_idle_status")]
+    pub sync_status: String,
+    #[serde(default)]
+    pub sync_stage: String,
+    #[serde(default)]
+    pub sync_error: String,
+    #[serde(default)]
+    pub current_commit: String,
+    #[serde(default)]
+    pub indexed_commit: String,
+    #[serde(default)]
+    pub last_synced_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub index_stats: KbCodeIndexStats,
+    /// `idle` | `generating` | `ready` | `failed`
+    #[serde(default = "def_idle_status")]
+    pub guide_status: String,
+    #[serde(default)]
+    pub guide_error: String,
+    #[serde(default)]
+    pub guide_commit: String,
+    #[serde(default)]
+    pub guide_model_id: String,
+    #[serde(default)]
+    pub guide_focus: String,
+    #[serde(default)]
+    pub guide_updated_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn def_idle_status() -> String {
+    "idle".to_string()
+}
+
+/// 代码知识库渐进式 AI 引导文档（`slug = "overview"` 为总导览，其余为模块子导览）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbCodeGuideRecord {
+    pub id: String,
+    pub kb_id: String,
+    pub slug: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub scope_path: String,
+    #[serde(default)]
+    pub content: String,
+    /// `auto` | `manual`
+    #[serde(default = "def_guide_source")]
+    pub source: String,
+    #[serde(default)]
+    pub commit_sha: String,
+    #[serde(default)]
+    pub updated_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn def_guide_source() -> String {
+    "auto".to_string()
+}
+
+/// 创建/更新代码知识库时的仓库参数输入。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct KbCodeRepoConfigInput {
+    #[serde(default)]
+    pub repo_url: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub subpath: String,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+    #[serde(default)]
+    pub git_credential_id: String,
+    #[serde(default)]
+    pub linked_project_id: String,
+    #[serde(default)]
+    pub linked_project_name: String,
+}
+
 /// 知识库记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KbBaseRecord {
@@ -366,6 +534,8 @@ pub struct KbBaseRecord {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub kb_kind: KbKind,
     #[serde(default)]
     pub embedding_model_id: String,
     #[serde(default)]
@@ -405,6 +575,8 @@ pub struct KbBaseView {
     pub doc_count: i64,
     pub chunk_count: i64,
     pub member_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_repo: Option<KbCodeRepoRecord>,
 }
 
 /// 知识库目录树节点（左侧导航 & `@` 范围选择器）。
@@ -423,11 +595,14 @@ pub struct KbTreeBaseNode {
     pub space_id: String,
     pub name: String,
     pub description: String,
+    pub kb_kind: KbKind,
     pub effective_role: KbRole,
     pub embedding_model_id: String,
     pub embedding_dim: i32,
     pub doc_count: i64,
     pub chunk_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_repo: Option<KbCodeRepoRecord>,
 }
 
 /// 文档记录。
@@ -659,9 +834,63 @@ pub struct KbFolderSummary {
     pub folders: Vec<KbFolderNodeSummary>,
 }
 
+/// 规范化仓库地址并生成稳定 16 位十六进制仓库键（大小写/末尾 `.git`/末尾斜杠归一化）。
+pub fn compute_repo_key(repo_url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut normalized = repo_url.trim().trim_end_matches('/').to_string();
+    if normalized.to_ascii_lowercase().ends_with(".git") {
+        normalized.truncate(normalized.len() - 4);
+    }
+    let lower = normalized.to_lowercase();
+    let digest = Sha256::digest(lower.as_bytes());
+    hex::encode(&digest[..8])
+}
+
+/// 规范化代码知识库子目录路径（剔除前导 `/`、`./`、`..` 与反斜杠）。
+pub fn normalize_subpath(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// 清理自定义排除 glob 列表（去空、去重、最多保留 100 条）。
+pub fn sanitize_exclude_globs(globs: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for g in globs {
+        let cleaned = g.trim().replace('\\', "/");
+        if cleaned.is_empty() || cleaned.len() > 200 {
+            continue;
+        }
+        if seen.insert(cleaned.clone()) {
+            out.push(cleaned);
+            if out.len() >= 100 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// 生成稳定证据句柄 ID（与 `[文件名](#evidence:REF)` 协议严格一致）。
 pub fn make_evidence_ref(doc_id: &str, chunk_index: i32) -> String {
     format!("kb:{doc_id}:{chunk_index}")
+}
+
+/// 生成代码知识库行级源码证据句柄 ID（前端识别 `code:` 前缀并在右侧代码面板高亮对应行段）。
+pub fn make_code_evidence_ref(
+    kb_id: &str,
+    relative_path: &str,
+    line_start: usize,
+    line_end: usize,
+) -> String {
+    let norm = relative_path.replace('\\', "/").trim_start_matches('/').to_string();
+    let ls = line_start.max(1);
+    let le = line_end.max(ls);
+    format!("code:{kb_id}:{norm}#L{ls}-L{le}")
 }
 
 /// 规范化并防御目录穿越的相对路径（统一 `/` 分隔，剔除 `.`、`..`、首尾斜杠、控制字符）。

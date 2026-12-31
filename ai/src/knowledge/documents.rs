@@ -134,7 +134,12 @@ impl KnowledgeService {
         bytes: Vec<u8>,
         overwrite_duplicate: bool,
     ) -> KbResult<KbDocumentRecord> {
-        let (_base, _) = self.require_kb_role(id, kb_id, KbRole::Admin).await?;
+        let (base, _) = self.require_kb_role(id, kb_id, KbRole::Admin).await?;
+        if base.kb_kind.is_code_repo() {
+            return Err(KbError::BadRequest(
+                "代码知识库不支持手动上传文档，请通过「同步代码」从 Git 仓库拉取".to_string(),
+            ));
+        }
         if bytes.is_empty() || bytes.len() > MAX_KB_FILE_BYTES {
             return Err(KbError::BadRequest(format!(
                 "文件大小需在 1B..={}MiB 之间",
@@ -314,6 +319,11 @@ impl KnowledgeService {
         let (target_base, _) = self
             .require_kb_role(id, target_kb_id, KbRole::Admin)
             .await?;
+        if target_base.kb_kind.is_code_repo() {
+            return Err(KbError::BadRequest(
+                "不能将文档移动至代码知识库，请选择其他文档知识库".to_string(),
+            ));
+        }
         let mut valid_ids: Vec<String> = Vec::new();
         let mut needs_reindex = false;
         for doc_id in doc_ids {

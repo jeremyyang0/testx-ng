@@ -26,6 +26,8 @@ struct MemState {
     assets: HashMap<String, Vec<KbDocumentAsset>>,
     chunks: HashMap<String, KbChunkRecord>,
     revisions: HashMap<String, Vec<KbChunkRevision>>,
+    code_repos: HashMap<String, KbCodeRepoRecord>,
+    code_guides: HashMap<String, Vec<KbCodeGuideRecord>>,
 }
 
 pub struct MemoryKbStore {
@@ -162,6 +164,8 @@ impl KbStore for MemoryKbStore {
                 g.assets.remove(&did);
             }
             g.chunks.retain(|_, c| c.kb_id != kid);
+            g.code_repos.remove(&kid);
+            g.code_guides.remove(&kid);
         }
         Ok(())
     }
@@ -308,6 +312,8 @@ impl KbStore for MemoryKbStore {
             g.assets.remove(&did);
         }
         g.chunks.retain(|_, c| c.kb_id != id);
+        g.code_repos.remove(id);
+        g.code_guides.remove(id);
         Ok(())
     }
 
@@ -900,5 +906,114 @@ impl KbStore for MemoryKbStore {
             .iter()
             .map(|(k, v)| (k.clone(), v.len() as i64))
             .collect())
+    }
+
+    async fn get_code_repo(&self, kb_id: &str) -> StoreResult<KbCodeRepoRecord> {
+        self.inner
+            .read()
+            .unwrap()
+            .code_repos
+            .get(kb_id)
+            .cloned()
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn list_code_repos(&self) -> StoreResult<Vec<KbCodeRepoRecord>> {
+        let mut list: Vec<KbCodeRepoRecord> = self
+            .inner
+            .read()
+            .unwrap()
+            .code_repos
+            .values()
+            .cloned()
+            .collect();
+        list.sort_by_key(|r| r.created_at);
+        Ok(list)
+    }
+
+    async fn upsert_code_repo(&self, mut rec: KbCodeRepoRecord) -> StoreResult<KbCodeRepoRecord> {
+        rec.updated_at = Utc::now();
+        self.inner
+            .write()
+            .unwrap()
+            .code_repos
+            .insert(rec.kb_id.clone(), rec.clone());
+        Ok(rec)
+    }
+
+    async fn delete_code_repo(&self, kb_id: &str) -> StoreResult<()> {
+        let mut g = self.inner.write().unwrap();
+        g.code_repos.remove(kb_id);
+        g.code_guides.remove(kb_id);
+        Ok(())
+    }
+
+    async fn list_code_guides(&self, kb_id: &str) -> StoreResult<Vec<KbCodeGuideRecord>> {
+        let mut list = self
+            .inner
+            .read()
+            .unwrap()
+            .code_guides
+            .get(kb_id)
+            .cloned()
+            .unwrap_or_default();
+        list.sort_by(|a, b| {
+            let ao = if a.slug == "overview" { 0 } else { 1 };
+            let bo = if b.slug == "overview" { 0 } else { 1 };
+            ao.cmp(&bo).then_with(|| a.slug.cmp(&b.slug))
+        });
+        Ok(list)
+    }
+
+    async fn get_code_guide(&self, kb_id: &str, slug: &str) -> StoreResult<KbCodeGuideRecord> {
+        self.inner
+            .read()
+            .unwrap()
+            .code_guides
+            .get(kb_id)
+            .and_then(|v| v.iter().find(|g| g.slug == slug).cloned())
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn upsert_code_guide(
+        &self,
+        mut guide: KbCodeGuideRecord,
+    ) -> StoreResult<KbCodeGuideRecord> {
+        guide.updated_at = Utc::now();
+        let mut g = self.inner.write().unwrap();
+        let entry = g.code_guides.entry(guide.kb_id.clone()).or_default();
+        if let Some(existing) = entry.iter_mut().find(|item| item.slug == guide.slug) {
+            existing.title = guide.title;
+            existing.scope_path = guide.scope_path;
+            existing.content = guide.content;
+            existing.source = guide.source;
+            existing.commit_sha = guide.commit_sha;
+            existing.updated_by = guide.updated_by;
+            existing.updated_at = guide.updated_at;
+            return Ok(existing.clone());
+        }
+        entry.push(guide.clone());
+        Ok(guide)
+    }
+
+    async fn delete_code_guide(&self, kb_id: &str, slug: &str) -> StoreResult<()> {
+        let mut g = self.inner.write().unwrap();
+        let Some(list) = g.code_guides.get_mut(kb_id) else {
+            return Err(StoreError::NotFound);
+        };
+        let before = list.len();
+        list.retain(|item| item.slug != slug);
+        if list.len() == before {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn delete_auto_code_guides(&self, kb_id: &str) -> StoreResult<()> {
+        let mut g = self.inner.write().unwrap();
+        if let Some(list) = g.code_guides.get_mut(kb_id) {
+            list.retain(|item| item.source != "auto");
+        }
+        Ok(())
     }
 }

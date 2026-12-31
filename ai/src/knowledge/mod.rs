@@ -6,6 +6,7 @@
 
 pub mod bm25;
 pub mod chunker;
+pub mod code_repo;
 mod documents;
 pub mod domain;
 pub mod httpapi;
@@ -29,7 +30,8 @@ use crate::knowledge::bm25::TantivyBm25Index;
 use crate::knowledge::domain::*;
 use crate::knowledge::parser::{test_external_ocr_connection, OcrParserConfig};
 use crate::knowledge::store::KbStore;
-use crate::store::StoreError;
+use crate::store::{AiStore, StoreError};
+use crate::testx_client::TestXCoreClient;
 
 pub const MAX_KB_FILE_BYTES: usize = 100 * 1024 * 1024;
 const WORKER_CONCURRENCY: usize = 4;
@@ -137,6 +139,10 @@ pub struct CreateBaseInput {
     #[serde(default)]
     pub description: String,
     #[serde(default)]
+    pub kb_kind: Option<KbKind>,
+    #[serde(default)]
+    pub code_repo: Option<KbCodeRepoConfigInput>,
+    #[serde(default)]
     pub embedding_model_id: Option<String>,
     #[serde(default)]
     pub vlm_model_id: Option<String>,
@@ -152,6 +158,8 @@ pub struct UpdateBaseInput {
     pub name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub code_repo: Option<KbCodeRepoConfigInput>,
     #[serde(default)]
     pub embedding_model_id: Option<String>,
     #[serde(default)]
@@ -174,9 +182,16 @@ pub struct KnowledgeService {
     pub(in crate::knowledge) gateway: Arc<ModelGateway>,
     pub(in crate::knowledge) bm25: Arc<TantivyBm25Index>,
     pub(in crate::knowledge) file_dir: PathBuf,
+    pub(in crate::knowledge) repo_dir: PathBuf,
     pub(in crate::knowledge) secret_key: String,
+    pub(in crate::knowledge) core_client: Option<TestXCoreClient>,
+    pub(in crate::knowledge) internal_token: String,
+    pub(in crate::knowledge) ai_store: Option<Arc<dyn AiStore>>,
+    pub(in crate::knowledge) gateway_base_url: String,
     pub(in crate::knowledge) worker_sem: Arc<Semaphore>,
     pub(in crate::knowledge) active_jobs: DashMap<String, CancellationToken>,
+    pub(in crate::knowledge) active_code_syncs: DashMap<String, CancellationToken>,
+    pub(in crate::knowledge) active_guide_jobs: DashMap<String, CancellationToken>,
 }
 
 impl KnowledgeService {
@@ -188,16 +203,48 @@ impl KnowledgeService {
         secret_key: impl Into<String>,
     ) -> Self {
         let dir = file_dir.into();
+        let repo_dir = dir.join("code_repos");
         let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&repo_dir);
         Self {
             store,
             gateway,
             bm25,
             file_dir: dir,
+            repo_dir,
             secret_key: secret_key.into(),
+            core_client: None,
+            internal_token: String::new(),
+            ai_store: None,
+            gateway_base_url: String::new(),
             worker_sem: Arc::new(Semaphore::new(WORKER_CONCURRENCY)),
             active_jobs: DashMap::new(),
+            active_code_syncs: DashMap::new(),
+            active_guide_jobs: DashMap::new(),
         }
+    }
+
+    /// 配置代码知识库运行时依赖（仓库缓存目录、回调 `testx-ng` Git 凭据/分支接口、以及 AI 引导生成所需模型存储）。
+    pub fn with_code_repo_runtime(
+        mut self,
+        repo_dir: impl Into<PathBuf>,
+        core_client: TestXCoreClient,
+        internal_token: impl Into<String>,
+        ai_store: Arc<dyn AiStore>,
+        gateway_base_url: impl Into<String>,
+    ) -> Self {
+        let rdir = repo_dir.into();
+        let _ = std::fs::create_dir_all(&rdir);
+        self.repo_dir = rdir;
+        self.core_client = Some(core_client);
+        self.internal_token = internal_token.into();
+        self.ai_store = Some(ai_store);
+        self.gateway_base_url = gateway_base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn repo_dir(&self) -> &PathBuf {
+        &self.repo_dir
     }
 
     /// 启动自愈：若 Tantivy 目录为空且 PostgreSQL 中存在已启用的分块，自动后台全量重建 BM25 索引。

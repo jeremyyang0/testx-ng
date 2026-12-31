@@ -53,6 +53,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0008_session_target_machine.sql",
         include_str!("../../migrations/0008_session_target_machine.sql"),
     ),
+    (
+        "0009_code_knowledge_base.sql",
+        include_str!("../../migrations/0009_code_knowledge_base.sql"),
+    ),
 ];
 
 pub fn migration_checksum(sql: &str) -> String {

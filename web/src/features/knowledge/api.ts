@@ -1,16 +1,27 @@
 import { getAuthToken, request } from '@/lib/api'
 import type {
+  CodeFileSummary,
+  CodeGitCredentialCandidate,
+  CodeOverviewResponse,
+  CodeProjectCandidate,
+  CodeSourceReadResult,
+  CodeTreeEntry,
+  GitDiffResult,
   KbBaseConfig,
   KbBaseView,
   KbChunkPage,
   KbChunkRecord,
   KbChunkRevision,
+  KbCodeGuideRecord,
+  KbCodeRepoConfigInput,
+  KbCodeRepoRecord,
   KbContentSlice,
   KbDefaultConfig,
   KbDocumentDetailResponse,
   KbDocumentPage,
   KbDocumentRecord,
   KbFolderSummary,
+  KbKind,
   KbMemberRecord,
   KbPlatformSettings,
   KbRole,
@@ -134,6 +145,8 @@ export const knowledgeApi = {
     space_id: string
     name: string
     description?: string
+    kb_kind?: KbKind
+    code_repo?: KbCodeRepoConfigInput
     embedding_model_id?: string
     vlm_model_id?: string
     summary_model_id?: string
@@ -148,6 +161,7 @@ export const knowledgeApi = {
     body: {
       name?: string
       description?: string
+      code_repo?: KbCodeRepoConfigInput
       embedding_model_id?: string
       vlm_model_id?: string
       summary_model_id?: string
@@ -331,4 +345,119 @@ export const knowledgeApi = {
       method: 'POST',
       body: JSON.stringify({ revision_id: revisionId }),
     }).then((r) => r.item),
+
+  // Code Knowledge Base
+  codeQueryBranches: (body: { repo_url: string; git_credential_id?: string; project_id?: string }) =>
+    request<{ branches: string[]; default_branch?: string }>('/api/v1/knowledge/code/branches', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  codeListProjects: () =>
+    request<{ items: CodeProjectCandidate[] }>('/api/v1/knowledge/code/projects').then((r) => r.items || []),
+  codeListGitCredentials: () =>
+    request<{ items: CodeGitCredentialCandidate[] }>('/api/v1/knowledge/code/git-credentials').then(
+      (r) => r.items || [],
+    ),
+  codeSync: (kbId: string) =>
+    request<{ ok: boolean; repo: KbCodeRepoRecord }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/sync`,
+      { method: 'POST' },
+    ).then((r) => r.repo),
+  codeSyncCancel: (kbId: string) =>
+    request<{ ok: boolean }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/sync/cancel`,
+      { method: 'POST' },
+    ),
+  codeOverview: (kbId: string) =>
+    request<{ ok: boolean; overview: CodeOverviewResponse }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/overview`,
+    ).then((r) => r.overview),
+  codeGetGuide: (kbId: string, slug: string) =>
+    request<{ ok: boolean; item: KbCodeGuideRecord }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/guides/${encodeURIComponent(slug)}`,
+    ).then((r) => r.item),
+  codeUpsertGuide: (kbId: string, slug: string, body: { title: string; scope_path?: string; content: string }) =>
+    request<{ ok: boolean; item: KbCodeGuideRecord }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/guides/${encodeURIComponent(slug)}`,
+      { method: 'PUT', body: JSON.stringify(body) },
+    ).then((r) => r.item),
+  codeDeleteGuide: (kbId: string, slug: string) =>
+    request<{ ok: boolean }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/guides/${encodeURIComponent(slug)}`,
+      { method: 'DELETE' },
+    ),
+  codeGuideGenerate: (kbId: string, body?: { model_id?: string; focus?: string }) =>
+    request<{ ok: boolean; repo: KbCodeRepoRecord }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/guide/generate`,
+      { method: 'POST', body: JSON.stringify(body || {}) },
+    ).then((r) => r.repo),
+  codeGuideCancel: (kbId: string) =>
+    request<{ ok: boolean }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/guide/cancel`,
+      { method: 'POST' },
+    ),
+  codeTree: (kbId: string, dir = '') =>
+    request<{ ok: boolean; items: CodeTreeEntry[] }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/tree${dir ? `?dir=${encodeURIComponent(dir)}` : ''}`,
+    ).then((r) => r.items || []),
+  codeFiles: (kbId: string, opts?: { q?: string; lang?: string; scope?: string; limit?: number }) => {
+    const params = new URLSearchParams()
+    if (opts?.q?.trim()) params.set('q', opts.q.trim())
+    if (opts?.lang?.trim()) params.set('lang', opts.lang.trim())
+    if (opts?.scope?.trim()) params.set('scope', opts.scope.trim())
+    if (opts?.limit) params.set('limit', String(opts.limit))
+    const qs = params.toString()
+    return request<{ ok: boolean; total: number; items: CodeFileSummary[] }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/files${qs ? `?${qs}` : ''}`,
+    )
+  },
+  codeReadFile: (
+    kbId: string,
+    path: string,
+    opts?: { startLine?: number; endLine?: number; maxLines?: number },
+  ) => {
+    const params = new URLSearchParams()
+    params.set('path', path)
+    if (opts?.startLine) params.set('start_line', String(opts.startLine))
+    if (opts?.endLine) params.set('end_line', String(opts.endLine))
+    if (opts?.maxLines) params.set('max_lines', String(opts.maxLines))
+    return request<{ ok: boolean; file: CodeSourceReadResult }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/file?${params.toString()}`,
+    ).then((r) => r.file)
+  },
+  codeSearch: (
+    kbId: string,
+    body: {
+      mode: string
+      query?: string
+      scope?: string
+      lang?: string
+      kind?: string
+      category?: string
+      owner?: string
+      file_glob?: string
+      is_regex?: boolean
+      case_sensitive?: boolean
+      context_lines?: number
+      limit?: number
+    },
+  ) =>
+    request<{ ok: boolean; result: Record<string, unknown> }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/search`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ).then((r) => r.result),
+  codeDiff: (
+    kbId: string,
+    body: {
+      base_ref: string
+      head_ref?: string
+      paths?: string[]
+      include_patch?: boolean
+      max_patch_bytes?: number
+    },
+  ) =>
+    request<{ ok: boolean; diff: GitDiffResult }>(
+      `/api/v1/knowledge/bases/${encodeURIComponent(kbId)}/code/diff`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ).then((r) => r.diff),
 }

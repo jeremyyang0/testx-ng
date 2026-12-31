@@ -8,7 +8,8 @@ ARG RUNTIME_IMAGE=mirror.gcr.io/library/debian:bookworm-slim
 
 FROM ${RUST_BUILDER_IMAGE} AS rust-builder
 WORKDIR /src
-ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
+ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse \
+    CFLAGS="-D_DEFAULT_SOURCE -D_BSD_SOURCE"
 
 COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations
@@ -23,7 +24,7 @@ RUN --mount=type=cache,id=testx-ai-cargo-registry,target=/root/.cargo/registry \
 
 FROM ${RUNTIME_IMAGE}
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates tzdata curl && \
+    apt-get install -y --no-install-recommends ca-certificates tzdata curl git && \
     ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
     echo "Asia/Shanghai" > /etc/timezone && \
     rm -rf /var/lib/apt/lists/*
@@ -35,6 +36,7 @@ ENV TESTX_AI_ADDR=:8091 \
     TESTX_AI_ATTACHMENT_DIR=/data/ai_attachments \
     TESTX_AI_KB_DIR=/data/kb_files \
     TESTX_AI_KB_INDEX_DIR=/data/kb_tantivy \
+    TESTX_AI_KB_REPO_DIR=/data/kb_repos \
     TZ=Asia/Shanghai
 
 EXPOSE 8091

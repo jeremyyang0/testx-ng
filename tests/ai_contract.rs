@@ -287,3 +287,164 @@ fn command_refs_are_extracted_only_from_string_literals() {
     .map(|(line, r)| (line, r.to_string()));
     assert_eq!(refs, expected);
 }
+
+#[tokio::test]
+async fn internal_ai_git_bridge_enforces_token_and_returns_expected_schema() {
+    use std::process::Command;
+    use testx::domain::Project;
+    use testx::httpapi::{build_router, Dependencies};
+    use testx::service::AuthService;
+    use tokio::net::TcpListener;
+
+    // 1. 构造本地临时 Git 仓库供 /internal/ai/git/branches 真实探测
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("bridge-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "TestX"]);
+    run_git(&["config", "user.email", "testx@local"]);
+    fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+    run_git(&["checkout", "-b", "release/2.0"]);
+    run_git(&["checkout", "main"]);
+
+    // 2. 启动开启强制 JWT 鉴权的真实 testx-ng 路由器，验证 /internal/ai/git/* 仅受内部令牌保护且不被 JWT 拦截
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let tokens = Arc::new(TokenService::new(Arc::clone(&store)));
+    let bridge = Arc::new(BridgeService::new(Arc::clone(&store), Arc::clone(&tokens)));
+    let credentials = Arc::new(CredentialService::new(Arc::clone(&store), "bridge-secret"));
+    let rbac = Arc::new(RBACService::new(Arc::clone(&store)).await.unwrap());
+    let auth = Arc::new(AuthService::new(true, "admin", "admin123", "jwt-secret"));
+    auth.set_rbac(Arc::clone(&rbac));
+
+    let cred = credentials
+        .create(
+            "企业 GitLab",
+            "git.example.com",
+            "token",
+            "oauth2",
+            "glpat-super-secret",
+        )
+        .await
+        .unwrap();
+    let mut proj = Project::default();
+    proj.id = "proj-1".to_string();
+    proj.name = "仿真测试项目".to_string();
+    proj.repository = "https://git.example.com/team/sim-app.git".to_string();
+    proj.git_credential_id = cred.id.clone();
+    proj.framework_name = "markrunner".to_string();
+    store.create_project(proj).await.unwrap();
+
+    let internal_token = "internal-git-bridge-token".to_string();
+    let app = build_router(Dependencies {
+        bridge: Some(bridge),
+        tokens: Some(tokens),
+        auth: Some(auth),
+        rbac: Some(rbac),
+        credentials: Some(credentials),
+        ai_internal_token: internal_token.clone(),
+        ..Default::default()
+    })
+    .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 3. 无令牌 / 错误令牌必须返回 401
+    let no_tok = client
+        .get(format!("{base}/internal/ai/git/projects"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tok.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let bad_tok = client
+        .get(format!("{base}/internal/ai/git/credentials"))
+        .header("X-TestX-Internal-Token", "wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 4. 正确令牌返回完整项目与凭据元信息（且绝不泄露明文密钥或密文）
+    let projs: Value = client
+        .get(format!("{base}/internal/ai/git/projects"))
+        .header("X-TestX-Internal-Token", &internal_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(projs["items"][0]["id"].as_str(), Some("proj-1"));
+    assert_eq!(
+        projs["items"][0]["repository"].as_str(),
+        Some("https://git.example.com/team/sim-app.git")
+    );
+
+    let creds_val: Value = client
+        .get(format!("{base}/internal/ai/git/credentials"))
+        .header("X-TestX-Internal-Token", &internal_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(creds_val["items"][0]["host_pattern"].as_str(), Some("git.example.com"));
+    assert_eq!(creds_val["items"][0]["auth_type"].as_str(), Some("token"));
+    assert!(!creds_val.to_string().contains("glpat-super-secret"));
+
+    // 5. 按项目/仓库解析解密后的凭据
+    let resolved: Value = client
+        .post(format!("{base}/internal/ai/git/resolve-credential"))
+        .header("X-TestX-Internal-Token", &internal_token)
+        .json(&serde_json::json!({ "project_id": "proj-1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resolved["found"].as_bool(), Some(true));
+    assert_eq!(resolved["username"].as_str(), Some("oauth2"));
+    assert_eq!(resolved["secret"].as_str(), Some("glpat-super-secret"));
+
+    // 6. 真实探测本地仓库分支列表
+    let branches: Value = client
+        .post(format!("{base}/internal/ai/git/branches"))
+        .header("X-TestX-Internal-Token", &internal_token)
+        .json(&serde_json::json!({ "repo_url": repo_dir.to_string_lossy().to_string() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let list: Vec<&str> = branches["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(list.contains(&"main") && list.contains(&"release/2.0"));
+}

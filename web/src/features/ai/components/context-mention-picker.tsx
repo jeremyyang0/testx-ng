@@ -5,6 +5,7 @@ import {
   BookOpen,
   ChevronRight,
   Clock,
+  Code2,
   FileCode2,
   FolderKanban,
   Layers,
@@ -21,7 +22,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
-import { FileIcon } from '@/features/knowledge/file-icon'
+import { FileIcon, FolderIcon } from '@/features/knowledge/file-icon'
 import { computeCasePassRate, isTaskExecutionFailed } from '@/features/execution/pass-rate'
 import { KnowledgeScopeCards } from '@/features/knowledge/scope-picker'
 import type { KbDocumentRecord, KbScopeChip } from '@/features/knowledge/types'
@@ -124,6 +125,7 @@ const KB_PREFIX: Record<KbScopeChip['kind'], string> = {
   space: '空间',
   kb: '知识库',
   doc: '文件',
+  code_path: '代码',
 }
 
 interface EntityOptionRow {
@@ -798,12 +800,14 @@ export function ContextMentionChips({
   onRemoveKb,
   onRemoveMention,
   onPreviewDoc,
+  onPreviewCodeFile,
 }: {
   kbChips: KbScopeChip[]
   mentions: ContextMention[]
   onRemoveKb: (kind: KbScopeChip['kind'], id: string) => void
   onRemoveMention: (kind: ContextMentionKind, id: string) => void
   onPreviewDoc?: (chip: KbScopeChip) => void
+  onPreviewCodeFile?: (chip: KbScopeChip) => void
 }) {
   if (!kbChips.length && !mentions.length) return null
   return (
@@ -823,7 +827,17 @@ export function ContextMentionChips({
             {chip.kind === 'space' ? (
               <FolderKanban className="size-3.5 shrink-0 text-primary/80" />
             ) : chip.kind === 'kb' ? (
-              <BookOpen className="size-3.5 shrink-0 text-primary/80" />
+              chip.kbKind === 'code_repo' ? (
+                <Code2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <BookOpen className="size-3.5 shrink-0 text-primary/80" />
+              )
+            ) : chip.kind === 'code_path' ? (
+              chip.isDir ? (
+                <FolderIcon name={chip.path?.split('/').pop() || chip.label} className="size-3.5 shrink-0" />
+              ) : (
+                <FileIcon fileName={chip.path?.split('/').pop() || chip.label} className="size-3.5 shrink-0" />
+              )
             ) : (
               <FileIcon fileName={chip.label} fileExt={chip.fileExt} className="size-3.5 shrink-0" />
             )}
@@ -833,6 +847,15 @@ export function ContextMentionChips({
                 className="max-w-52 truncate text-left hover:text-primary hover:underline"
                 title={`点击预览 ${chip.label}`}
                 onClick={() => onPreviewDoc(chip)}
+              >
+                {displayText}
+              </button>
+            ) : chip.kind === 'code_path' && !chip.isDir && chip.kbId && chip.path && onPreviewCodeFile ? (
+              <button
+                type="button"
+                className="max-w-52 truncate text-left hover:text-primary hover:underline"
+                title={`点击预览源码 ${chip.path}`}
+                onClick={() => onPreviewCodeFile(chip)}
               >
                 {displayText}
               </button>

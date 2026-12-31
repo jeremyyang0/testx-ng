@@ -76,20 +76,33 @@ impl CredentialService {
 
     /// 按项目绑定 ID 或仓库域名匹配解析解密后的 Git 凭据（仅用于派发，不落日志）。
     pub async fn resolve_for_project(&self, proj: &domain::Project) -> Option<(String, String)> {
-        if !proj.git_credential_id.trim().is_empty() {
-            if let Ok(cred) = self.repo.get_git_credential(&proj.git_credential_id).await {
+        self.resolve_for_repository(&proj.repository, &proj.git_credential_id)
+            .await
+            .map(|(user, secret, _)| (user, secret))
+    }
+
+    /// 按显式凭据 ID 或仓库域名匹配解析解密后的 Git 凭据，返回 `(username, secret, credential_name)`。
+    pub async fn resolve_for_repository(
+        &self,
+        repository: &str,
+        git_credential_id: &str,
+    ) -> Option<(String, String, String)> {
+        let cred_id = git_credential_id.trim();
+        if !cred_id.is_empty() {
+            if let Ok(cred) = self.repo.get_git_credential(cred_id).await {
                 if let Ok(plain) = self
                     .cipher
                     .decrypt(&cred.secret_ciphertext, &cred.secret_nonce)
                 {
-                    return Some((cred.username, plain));
+                    return Some((cred.username, plain, cred.name));
                 }
             }
         }
-        if proj.repository.trim().is_empty() {
+        let repo_trimmed = repository.trim();
+        if repo_trimmed.is_empty() {
             return None;
         }
-        let parsed = Url::parse(proj.repository.trim()).ok()?;
+        let parsed = Url::parse(repo_trimmed).ok()?;
         let host = parsed.host_str()?;
         let repo_host = match parsed.port() {
             Some(p) => format!("{}:{}", host.to_ascii_lowercase(), p),
@@ -105,7 +118,7 @@ impl CredentialService {
                     .cipher
                     .decrypt(&cred.secret_ciphertext, &cred.secret_nonce)
                 {
-                    return Some((cred.username, plain));
+                    return Some((cred.username, plain, cred.name));
                 }
             }
         }

@@ -153,7 +153,7 @@ export function useMessageQueue({
         ...item.kbScopeChips.map((c) => ({
           kind: 'knowledge' as const,
           id: c.id,
-          label: `${c.kind === 'space' ? '空间' : c.kind === 'kb' ? '知识库' : '文件'}：${c.label}`,
+          label: `${c.kind === 'space' ? '空间' : c.kind === 'kb' ? '知识库' : c.kind === 'code_path' ? '代码' : '文件'}：${c.label}`,
         })),
         ...item.contextMentions.map((m) => ({
           kind: m.kind,

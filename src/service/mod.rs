@@ -45,7 +45,8 @@ pub use framework_service::{
 };
 pub use git_branches::{
     parse_ls_remote_commit_for_ref, parse_ls_remote_output, query_project_branches,
-    resolve_project_branch_commit, validate_repository_address, GitBranchQueryResult,
+    query_remote_branches_uncached, resolve_project_branch_commit, validate_repository_address,
+    GitBranchQueryResult,
 };
 pub use hci_service::{
     ClusterVMItem, CreateConsoleResult, HCIClusterUpsertInput, HCIService,

@@ -1,6 +1,252 @@
 export type KbRole = 'admin' | 'viewer'
 
+export type KbKind = 'document' | 'code_repo'
+
 export type KbChunkStrategy = 'auto' | 'heading' | 'heuristic' | 'legacy'
+
+export interface KbCodeLangStat {
+  files: number
+  lines: number
+}
+
+export interface KbCodeIndexStats {
+  files: number
+  lines: number
+  symbols: number
+  call_edges: number
+  ui_widgets: number
+  translations: number
+  entry_candidates: number
+  api_routes: number
+  elapsed_ms: number
+  engine?: string
+  languages: Record<string, KbCodeLangStat>
+  file_categories?: Record<string, number>
+  top_dirs: Record<string, number>
+}
+
+export interface KbCodeRepoRecord {
+  kb_id: string
+  repo_url: string
+  repo_key: string
+  branch: string
+  git_credential_id: string
+  linked_project_id: string
+  linked_project_name: string
+  subpath: string
+  exclude_globs: string[]
+  sync_status: 'idle' | 'syncing' | 'ready' | 'failed' | string
+  sync_stage: string
+  sync_error: string
+  current_commit: string
+  indexed_commit: string
+  index_stats: KbCodeIndexStats
+  last_synced_at?: string | null
+  guide_status: 'idle' | 'generating' | 'ready' | 'failed' | string
+  guide_error: string
+  guide_commit: string
+  guide_model_id: string
+  guide_focus: string
+  guide_updated_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface KbCodeRepoConfigInput {
+  repo_url: string
+  branch?: string
+  git_credential_id?: string
+  linked_project_id?: string
+  linked_project_name?: string
+  subpath?: string
+  exclude_globs?: string[]
+}
+
+export interface KbCodeGuideSummary {
+  id: string
+  slug: string
+  title: string
+  scope_path: string
+  source: 'auto' | 'manual' | string
+  commit_sha: string
+  updated_by: string
+  updated_at: string
+  line_count: number
+}
+
+export interface KbCodeGuideRecord {
+  id: string
+  kb_id: string
+  slug: string
+  title: string
+  scope_path: string
+  content: string
+  source: 'auto' | 'manual' | string
+  commit_sha: string
+  updated_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface CodeOverviewResponse {
+  kb_id: string
+  kb_name: string
+  space_id: string
+  space_name: string
+  description: string
+  repo: KbCodeRepoRecord
+  overview_guide: KbCodeGuideRecord | null
+  guides: KbCodeGuideSummary[]
+  builtin_stack_hint: string
+  drift_changed_files?: number | null
+}
+
+export interface CodeTreeEntry {
+  kind: 'dir' | 'file'
+  name: string
+  path: string
+  file_count: number
+  lang?: string
+  lines?: number
+  bytes?: number
+}
+
+export interface CodeFileSummary {
+  path: string
+  lang: string
+  lines: number
+  bytes: number
+  category: string
+}
+
+export interface CodeSymbolHit {
+  name: string
+  qualified_name: string
+  kind: string
+  parent: string
+  base_classes: string[]
+  signature: string
+  file: string
+  line_start: number
+  line_end: number
+}
+
+export interface CodeCallerHit {
+  file: string
+  caller: string
+  kind: string
+  callee: string
+  receiver: string
+  event: string
+  handler: string
+  str_literals: string[]
+  line_start: number
+  line_end: number
+}
+
+export interface CodeWidgetHit {
+  file: string
+  source_kind: string
+  owner_class: string
+  var_name: string
+  widget_type: string
+  label_raw: string
+  label_zh: string
+  properties: Record<string, unknown>
+  bindings: unknown[]
+  line_start: number
+  line_end: number
+}
+
+export interface CodeEntryHit {
+  file: string
+  origin: string
+  owner_class: string
+  category: string
+  display_text: string
+  target_hint: string
+  target_file: string
+  confidence: number
+  line_start: number
+  line_end: number
+  snippet: string
+}
+
+export interface CodeTranslationHit {
+  file: string
+  context: string
+  source_text: string
+  translated: string
+  locale: string
+  line: number
+}
+
+export interface CodeGrepMatch {
+  file: string
+  line: number
+  text: string
+  context_before?: string[]
+  context_after?: string[]
+}
+
+export interface CodeBm25Hit {
+  path: string
+  lang: string
+  category: string
+  score: number
+  snippet: string
+}
+
+export interface CodeSourceReadResult {
+  path: string
+  lang: string
+  encoding: string
+  total_lines: number
+  start_line: number
+  end_line: number
+  truncated: boolean
+  content: string
+  symbols: CodeSymbolHit[]
+}
+
+export interface GitFileChange {
+  status: string
+  path: string
+  old_path?: string
+  additions: number
+  deletions: number
+}
+
+export interface GitDiffResult {
+  base_ref: string
+  head_ref: string
+  base_commit: string
+  head_commit: string
+  total_files: number
+  total_additions: number
+  total_deletions: number
+  files: GitFileChange[]
+  patch: string
+  patch_truncated: boolean
+}
+
+export interface CodeProjectCandidate {
+  id: string
+  name: string
+  repository: string
+  default_branch?: string
+  git_credential_id: string
+  framework_name: string
+  description: string
+}
+
+export interface CodeGitCredentialCandidate {
+  id: string
+  name: string
+  host_pattern: string
+  username: string
+  auth_type: string
+}
 
 export interface KbDefaultConfig {
   chunk_strategy: KbChunkStrategy | string
@@ -73,6 +319,8 @@ export interface KbBaseView {
   space_name: string
   name: string
   description: string
+  kb_kind?: KbKind
+  code_repo?: KbCodeRepoRecord | null
   embedding_model_id: string
   embedding_dim: number
   vlm_model_id: string
@@ -93,6 +341,8 @@ export interface KbTreeBaseNode {
   space_id: string
   name: string
   description: string
+  kb_kind?: KbKind
+  code_repo?: KbCodeRepoRecord | null
   effective_role: KbRole
   embedding_model_id: string
   embedding_dim: number
@@ -296,9 +546,13 @@ export interface KbSearchResponse {
 }
 
 export interface KbScopeChip {
-  kind: 'space' | 'kb' | 'doc'
+  kind: 'space' | 'kb' | 'doc' | 'code_path'
   id: string
   label: string
   sublabel?: string
   fileExt?: string
+  kbId?: string
+  kbKind?: KbKind
+  path?: string
+  isDir?: boolean
 }

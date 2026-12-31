@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import type { KbEvidenceItem, KbScopeChip } from '@/features/knowledge/types'
+import { makeCodeKbFileTarget, parseCodeEvidenceRef } from '../file-viewer-utils'
 import { aiApi } from '../api'
 import { useWorkspaceShell } from '../dock-context'
 import {
@@ -361,6 +362,20 @@ export function ChatSurface({
 
   const handleOpenEvidence = useCallback(
     (ev: KbEvidenceItem, ctx?: { claimText?: string; messageHint?: string }) => {
+      const codeParsed = parseCodeEvidenceRef(ev.ref)
+      if (codeParsed || ev.doc_id.startsWith('code:')) {
+        split.openFile(
+          makeCodeKbFileTarget({
+            kbId: codeParsed?.kbId || ev.kb_id,
+            kbName: ev.kb_name,
+            path: codeParsed?.path || ev.relative_path || ev.file_name,
+            filename: ev.file_name,
+            lineStart: codeParsed?.lineStart ?? (ev.chunk_index > 0 ? ev.chunk_index : undefined),
+            lineEnd: codeParsed?.lineEnd ?? (ev.page_no && ev.page_no > 0 ? ev.page_no : undefined),
+          }),
+        )
+        return
+      }
       split.openKnowledgePreview({
         docId: ev.doc_id,
         chunkIndex: ev.chunk_index,
@@ -499,6 +514,7 @@ export function ChatSurface({
           onRemoveQueued={mq.removeQueued}
           onAbort={mq.handleAbort}
           onOpenKnowledgePreview={split.openKnowledgePreview}
+          onOpenFile={split.openFile}
           onPreviewImg={setPreviewImg}
           onOpenEnvironment={(tab) => {
             if (tab === 'skills') setSkillsInitialFilter('all')

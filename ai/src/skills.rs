@@ -7,6 +7,11 @@ use std::sync::Arc;
 use zip::ZipArchive;
 
 use crate::domain::SkillRecord;
+use crate::skills_code_kb::{
+    BUILTIN_CODE_KB_REF_AUTOMATION, BUILTIN_CODE_KB_REF_CHANGE_IMPACT,
+    BUILTIN_CODE_KB_REF_CODE_QA, BUILTIN_CODE_KB_REF_MANUAL_TESTCASE,
+    BUILTIN_CODE_KB_REF_REQUIREMENT, BUILTIN_CODE_KB_REF_TECH_STACK, BUILTIN_CODE_KB_SKILL_MD,
+};
 use crate::store::AiStore;
 
 const MAX_ZIP_BYTES: usize = 5 * 1024 * 1024;
@@ -94,6 +99,55 @@ pub async fn ensure_builtin_skills(store: &Arc<dyn AiStore>) {
             updated_at: Utc::now(),
         };
         let _ = store.upsert_global_skill(rec_dbg).await;
+    }
+
+    // 3) 内置代码知识库意图检索与回复策略技能：code-kb-strategy
+    let prev_code = existing.iter().find(|s| s.slug == "code-kb-strategy");
+    if prev_code.is_none_or(|s| s.is_builtin) {
+        let mut code_files = BTreeMap::new();
+        code_files.insert(
+            "references/manual-testcase.md".to_string(),
+            BUILTIN_CODE_KB_REF_MANUAL_TESTCASE.to_string(),
+        );
+        code_files.insert(
+            "references/requirement-spec.md".to_string(),
+            BUILTIN_CODE_KB_REF_REQUIREMENT.to_string(),
+        );
+        code_files.insert(
+            "references/code-qa-and-troubleshooting.md".to_string(),
+            BUILTIN_CODE_KB_REF_CODE_QA.to_string(),
+        );
+        code_files.insert(
+            "references/automation-scripting.md".to_string(),
+            BUILTIN_CODE_KB_REF_AUTOMATION.to_string(),
+        );
+        code_files.insert(
+            "references/change-impact-analysis.md".to_string(),
+            BUILTIN_CODE_KB_REF_CHANGE_IMPACT.to_string(),
+        );
+        code_files.insert(
+            "references/tech-stack-navigation.md".to_string(),
+            BUILTIN_CODE_KB_REF_TECH_STACK.to_string(),
+        );
+
+        let rec_code = SkillRecord {
+            id: prev_code
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| "builtin-code-kb-strategy".to_string()),
+            user_id: None,
+            slug: "code-kb-strategy".to_string(),
+            name: "代码知识库检索重点与意图回复策略".to_string(),
+            description: "操作代码知识库（code_enter/code_search/code_symbol/code_ui/code_read/code_diff）时必载的意图路由规范：按用户意图加载不同的查码路径与表达视角——手工用例编写与需求整理严禁带代码描述与源码链接，100% 使用真实用户/测试视角；代码问答、问题排查与自动化脚本则从代码与架构角度深入解释并附行级源码证据。".to_string(),
+            content: BUILTIN_CODE_KB_SKILL_MD.to_string(),
+            files: code_files,
+            is_builtin: true,
+            is_enabled: prev_code.map(|s| s.is_enabled).unwrap_or(true),
+            scope: "global".to_string(),
+            workspace: None,
+            created_at: prev_code.map(|s| s.created_at).unwrap_or_else(Utc::now),
+            updated_at: Utc::now(),
+        };
+        let _ = store.upsert_global_skill(rec_code).await;
     }
 }
 
@@ -373,6 +427,7 @@ const BUILTIN_SKILL_MD: &str = r#"# TestX NG 业务流程与排障导航
 | 场景 | 加载指令 |
 |---|---|
 | 失败用例现场恢复、断点单步与临时 debug 打印排障（强烈推荐） | `load_skill(slug="case-live-debugging")` |
+| 代码知识库按意图查码与回复视角策略（手工用例/需求/排障/自动化/变更评估） | `load_skill(slug="code-kb-strategy")` |
 | 测试机实时排障（目录浏览、读日志、截屏、修改配置、远程 Shell） | `load_skill(slug="testx-business-workflow", file="references/machine-diagnostics.md")` |
 | 发起/重跑/取消任务、分布式调度排查、失败归因闭环 | `load_skill(slug="testx-business-workflow", file="references/execution-and-triage.md")` |
 | 语义统计分析报表与单卡/批量/组合审批规范 | `load_skill(slug="testx-business-workflow", file="references/analytics-and-approvals.md")` |
@@ -825,6 +880,30 @@ mod tests {
 
         let idx = render_skills_index(&skills);
         assert!(idx.contains("case-live-debugging"));
+        assert!(idx.contains("code-kb-strategy"));
+
+        let code_kb = skills
+            .iter()
+            .find(|s| s.slug == "code-kb-strategy")
+            .unwrap();
+        assert!(code_kb.is_builtin);
+        assert!(code_kb.is_enabled);
+        assert!(code_kb.files.contains_key("references/manual-testcase.md"));
+        assert!(code_kb.files.contains_key("references/requirement-spec.md"));
+        assert!(code_kb
+            .files
+            .contains_key("references/code-qa-and-troubleshooting.md"));
+        assert!(code_kb
+            .files
+            .contains_key("references/automation-scripting.md"));
+        assert!(code_kb
+            .files
+            .contains_key("references/change-impact-analysis.md"));
+        assert!(code_kb
+            .files
+            .contains_key("references/tech-stack-navigation.md"));
+        assert!(code_kb.files["references/manual-testcase.md"].contains("严禁出现"));
+        assert!(code_kb.files["references/code-qa-and-troubleshooting.md"].contains("#evidence:code:"));
     }
 
     #[test]

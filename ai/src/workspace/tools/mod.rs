@@ -9,6 +9,7 @@
 mod analytics;
 mod attachments;
 mod capabilities;
+mod code_knowledge;
 mod interaction;
 mod knowledge;
 mod subagent;
@@ -21,6 +22,10 @@ pub use attachments::{
     ReadAttachmentTool,
 };
 pub use capabilities::{CapabilityDescribeTool, CapabilityInvokeTool, CapabilitySearchTool};
+pub use code_knowledge::{
+    CodeDiffTool, CodeEnterTool, CodeReadGuideTool, CodeReadTool, CodeSearchTool, CodeSymbolTool,
+    CodeUiTool,
+};
 pub use interaction::{AskUserTool, LoadSkillTool};
 pub use knowledge::{
     KnowledgeCatalogTool, KnowledgeReadDocumentTool, KnowledgeReadImageTool, KnowledgeSearchTool,
