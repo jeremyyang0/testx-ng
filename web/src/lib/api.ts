@@ -1,3 +1,8 @@
+import {
+  uploadMachineFileWithProgress,
+  type MachineUploadResult,
+  type UploadMachineFileOptions,
+} from '@/features/machines/machine-file-upload'
 import type {
   AgentFileList,
   AgentFileRoots,
@@ -486,16 +491,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ ids }),
     }),
-  uploadMachineFile: (code: string, dir: string, file: File) => {
-    const fd = new FormData()
-    fd.append('dir', dir)
-    fd.append('filename', file.name)
-    fd.append('file', file)
-    return request<{ ok: boolean; path: string; size: number }>(
-      `/api/v1/machines/${encodeURIComponent(code)}/files/upload`,
-      { method: 'POST', body: fd },
-    )
-  },
+  uploadMachineFile: (
+    code: string,
+    dir: string,
+    file: File,
+    options?: Omit<UploadMachineFileOptions, 'authToken' | 'onUnauthorized'>,
+  ): Promise<MachineUploadResult> =>
+    uploadMachineFileWithProgress(code, dir, file, {
+      ...options,
+      authToken: getAuthToken(),
+      onUnauthorized: () => {
+        setAuthToken('')
+        if (window.location.pathname !== '/login' && !window.location.pathname.startsWith('/share/')) {
+          window.location.href = '/login'
+        }
+      },
+    }),
   readMachineFile: (
     code: string,
     params: {

@@ -978,3 +978,160 @@ async fn test_project_branches_endpoint_and_guest_read() {
     let branches: Vec<String> = serde_json::from_value(body_refresh["branches"].clone()).unwrap();
     assert!(branches.contains(&"feat/new-branch".to_string()));
 }
+
+#[tokio::test]
+async fn test_machine_chunked_upload_proxy_and_content_length_passthrough() {
+    use axum::{
+        body::Bytes,
+        extract::Path as AxPath,
+        http::HeaderMap,
+        routing::{delete, post},
+        Json, Router,
+    };
+    use std::sync::Mutex;
+
+    // 1. 启动 Mock PZAgent HTTP 控制面，记录收到的分片字节、Content-Length 头与取消请求
+    let received_chunks: Arc<Mutex<Vec<(String, Option<String>, Vec<u8>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let aborted_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let chunks_c = Arc::clone(&received_chunks);
+    let aborted_c = Arc::clone(&aborted_ids);
+
+    let mock_agent = Router::new()
+        .route(
+            "/api/v1/agent/files/upload/init",
+            post(|| async {
+                Json(json!({
+                    "ok": true,
+                    "upload_id": "up-proxy-1",
+                    "chunk_size": 16 * 1024 * 1024,
+                    "max_upload_bytes": 8u64 * 1024 * 1024 * 1024
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/agent/files/upload/{upload_id}/chunk",
+            post(
+                move |AxPath(uid): AxPath<String>, headers: HeaderMap, body: Bytes| {
+                    let store = Arc::clone(&chunks_c);
+                    async move {
+                        let cl = headers
+                            .get(axum::http::header::CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let len = body.len() as u64;
+                        store.lock().unwrap().push((uid.clone(), cl, body.to_vec()));
+                        Json(json!({
+                            "ok": true,
+                            "upload_id": uid,
+                            "received_bytes": len,
+                            "total_size": len
+                        }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/agent/files/upload/{upload_id}/complete",
+            post(|AxPath(_uid): AxPath<String>| async {
+                Json(json!({
+                    "ok": true,
+                    "path": "/workspace/big.bin",
+                    "size": 12
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/agent/files/upload/{upload_id}",
+            delete(move |AxPath(uid): AxPath<String>| {
+                let aborted = Arc::clone(&aborted_c);
+                async move {
+                    aborted.lock().unwrap().push(uid);
+                    Json(json!({ "ok": true }))
+                }
+            }),
+        );
+
+    let agent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_port = agent_listener.local_addr().unwrap().port() as i32;
+    tokio::spawn(async move {
+        let _ = axum::serve(agent_listener, mock_agent).await;
+    });
+
+    // 2. 启动 TestX 核心并注册指向该 Mock Agent 的测试机
+    let store = Arc::new(MemoryStore::new());
+    let tokens = Arc::new(TokenService::new(store.clone()));
+    let bridge = Arc::new(BridgeService::new(store.clone(), tokens));
+    bridge
+        .register_machine(domain::Machine {
+            machine_code: "m-chunk-1".to_string(),
+            hostname: "host-chunk".to_string(),
+            advertise_host: "127.0.0.1".to_string(),
+            api_port: agent_port,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let router = build_router(Dependencies {
+        bridge: Some(Arc::clone(&bridge)),
+        ..Default::default()
+    })
+    .await;
+    let ts = common::TestServer::spawn(router).await;
+
+    // 3. 验证 init -> chunk（带 Content-Length）-> complete -> delete 完整代理透传
+    let init_resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/machines/m-chunk-1/files/upload/init",
+            None,
+            Some(&json!({ "dir": "", "filename": "big.bin", "total_size": 12, "overwrite": true })),
+        )
+        .await;
+    assert_eq!(init_resp.status().as_u16(), 200);
+    let init_json: Value = init_resp.json().await.unwrap();
+    assert_eq!(init_json["upload_id"], json!("up-proxy-1"));
+
+    let chunk_resp = ts
+        .client
+        .post(format!(
+            "{}/api/v1/machines/m-chunk-1/files/upload/up-proxy-1/chunk?offset=0",
+            ts.base_url
+        ))
+        .header("content-type", "application/octet-stream")
+        .body(b"chunk-12byte".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chunk_resp.status().as_u16(), 200);
+
+    let comp_resp = ts
+        .req(
+            Method::POST,
+            "/api/v1/machines/m-chunk-1/files/upload/up-proxy-1/complete",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(comp_resp.status().as_u16(), 200);
+    let comp_json: Value = comp_resp.json().await.unwrap();
+    assert_eq!(comp_json["size"], json!(12));
+
+    let del_resp = ts
+        .req(
+            Method::DELETE,
+            "/api/v1/machines/m-chunk-1/files/upload/up-proxy-1",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(del_resp.status().as_u16(), 200);
+
+    let rec = received_chunks.lock().unwrap();
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].0, "up-proxy-1");
+    assert_eq!(rec[0].1.as_deref(), Some("12"));
+    assert_eq!(rec[0].2, b"chunk-12byte");
+    assert_eq!(aborted_ids.lock().unwrap().as_slice(), &["up-proxy-1"]);
+}

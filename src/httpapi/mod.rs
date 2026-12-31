@@ -481,6 +481,8 @@ pub async fn build_router(deps: Dependencies) -> Router {
         .unwrap_or_else(|_| reqwest::Client::new());
     let stream_client = reqwest::Client::builder()
         .no_proxy()
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -678,6 +680,7 @@ fn is_streaming_or_passthrough_path(path: &str) -> bool {
     path.starts_with("/api/v1/ai/")
         || path.ends_with("/stream")
         || path.ends_with("/download")
+        || path.contains("/files/upload")
         || path.ends_with("/screenshot")
         || path.contains("/console-proxy/")
         || path.contains("/debug/commands")

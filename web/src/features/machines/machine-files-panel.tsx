@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   ArrowUp,
@@ -7,11 +7,13 @@ import {
   Folder,
   FolderPlus,
   HardDrive,
+  LoaderCircle,
   Pencil,
   RefreshCw,
   Shield,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, formatBytes } from '@/lib/api'
@@ -19,10 +21,17 @@ import { useAuth } from '@/app/auth'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { Progress } from '@/components/ui/progress'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { FileViewerDialog } from '@/features/ai/components/file-viewer-pane'
 import { makeRemoteFileTarget, type FileViewerTarget } from '@/features/ai/file-viewer-utils'
 import { FileIcon } from '@/features/knowledge/file-icon'
+import {
+  formatUploadEta,
+  formatUploadSpeed,
+  isUploadAbortError,
+  type MachineUploadProgress,
+} from './machine-file-upload'
 
 export function MachineFilesPanel({
   machineCode,
@@ -48,7 +57,83 @@ export function MachineFilesPanel({
   const [renaming, setRenaming] = useState<{ path: string; name: string } | null>(null)
   const [renameTo, setRenameTo] = useState('')
   const [localPreview, setLocalPreview] = useState<FileViewerTarget | null>(null)
+  const [dragOver, setDragOver] = useState(false)
+  const [uploadTask, setUploadTask] = useState<{
+    fileName: string
+    fileSize: number
+    index: number
+    totalCount: number
+    progress: MachineUploadProgress
+  } | null>(null)
   const uploadInputRef = useRef<HTMLInputElement | null>(null)
+  const uploadAbortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    return () => {
+      uploadAbortRef.current?.abort()
+    }
+  }, [])
+
+  const startUploadFiles = async (rawFiles: FileList | File[]) => {
+    const files = Array.from(rawFiles)
+    if (!files.length) return
+    if (uploadAbortRef.current) {
+      toast.warning('当前已有文件正在上传，请等待完成或先取消')
+      return
+    }
+    const dir = fileList?.path && fileList.path !== '__computer__' ? fileList.path : ''
+    const ctrl = new AbortController()
+    uploadAbortRef.current = ctrl
+    let uploadedCount = 0
+    try {
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i]
+        if (ctrl.signal.aborted) break
+        setUploadTask({
+          fileName: file.name,
+          fileSize: file.size,
+          index: i + 1,
+          totalCount: files.length,
+          progress: {
+            loaded: 0,
+            total: file.size,
+            percent: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            phase: 'uploading',
+          },
+        })
+        await api.uploadMachineFile(machineCode, dir, file, {
+          signal: ctrl.signal,
+          onProgress: (progress) => {
+            setUploadTask((prev) =>
+              prev && prev.fileName === file.name && prev.index === i + 1
+                ? { ...prev, progress }
+                : prev,
+            )
+          },
+        })
+        uploadedCount += 1
+        toast.success(`已上传 ${file.name}（${formatBytes(file.size)}）`)
+        void refetch()
+      }
+    } catch (err) {
+      if (isUploadAbortError(err)) {
+        toast.info(
+          uploadedCount > 0
+            ? `已取消剩余上传（已完成 ${uploadedCount} / ${files.length} 个文件）`
+            : '已取消上传',
+        )
+      } else {
+        toast.error(err instanceof Error ? err.message : '上传失败')
+      }
+    } finally {
+      if (uploadAbortRef.current === ctrl) {
+        uploadAbortRef.current = null
+      }
+      setUploadTask(null)
+    }
+  }
 
   const handleOpenPreview = (path: string, name: string, size?: number) => {
     if (onPreviewFile) {
@@ -180,31 +265,121 @@ export function MachineFilesPanel({
             <input
               ref={uploadInputRef}
               type="file"
+              multiple
               className="hidden"
-              onChange={async (e) => {
-                const file = e.target.files?.[0]
-                if (!file) return
-                const dir = fileList?.path && fileList.path !== '__computer__' ? fileList.path : ''
-                try {
-                  await api.uploadMachineFile(machineCode, dir, file)
-                  toast.success(`已上传 ${file.name}`)
-                  void refetch()
-                } catch (err) {
-                  toast.error(err instanceof Error ? err.message : '上传失败')
-                } finally {
-                  e.target.value = ''
+              onChange={(e) => {
+                const selected = e.target.files ? Array.from(e.target.files) : []
+                e.target.value = ''
+                if (selected.length > 0) {
+                  void startUploadFiles(selected)
                 }
               }}
             />
-            <Button size="sm" className="h-8 px-2.5 text-xs" onClick={() => uploadInputRef.current?.click()}>
-              <Upload className="mr-1 size-3.5" /> 上传
+            <Button
+              size="sm"
+              className="h-8 px-2.5 text-xs"
+              disabled={Boolean(uploadTask)}
+              onClick={() => uploadInputRef.current?.click()}
+            >
+              {uploadTask ? (
+                <>
+                  <LoaderCircle className="mr-1 size-3.5 animate-spin" />
+                  {uploadTask.progress.phase === 'finalizing'
+                    ? '落盘中'
+                    : `${Math.round(uploadTask.progress.percent)}%`}
+                </>
+              ) : (
+                <>
+                  <Upload className="mr-1 size-3.5" /> 上传
+                </>
+              )}
             </Button>
           </>
         )}
       </div>
 
-      {/* 目录列表 */}
-      <div className="flex-1 overflow-auto rounded-lg border">
+      {/* 上传进度条（支持实时速率、剩余时间、落盘状态与一键取消） */}
+      {uploadTask && (
+        <div
+          data-testid="machine-file-upload-progress"
+          className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-muted/40 px-3 py-2 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <LoaderCircle className="size-3.5 shrink-0 animate-spin text-primary" />
+              <span className="truncate font-mono font-medium" title={uploadTask.fileName}>
+                {uploadTask.fileName}
+              </span>
+              {uploadTask.totalCount > 1 && (
+                <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+                  {uploadTask.index}/{uploadTask.totalCount}
+                </span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="font-mono font-semibold tabular-nums">
+                {uploadTask.progress.phase === 'finalizing'
+                  ? '100%'
+                  : `${uploadTask.progress.percent.toFixed(1)}%`}
+              </span>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="size-6 text-muted-foreground hover:text-destructive"
+                title="取消上传"
+                aria-label="取消上传"
+                onClick={() => uploadAbortRef.current?.abort()}
+              >
+                <X className="size-3.5" />
+              </Button>
+            </div>
+          </div>
+          <Progress value={uploadTask.progress.percent} className="h-1.5" />
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
+            <span>
+              {formatBytes(uploadTask.progress.loaded)} / {formatBytes(uploadTask.fileSize)}
+            </span>
+            <span>
+              {uploadTask.progress.phase === 'finalizing'
+                ? '正在远端刷盘并落位...'
+                : [
+                    formatUploadSpeed(uploadTask.progress.speedBytesPerSec),
+                    formatUploadEta(uploadTask.progress.etaSeconds),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* 目录列表（支持拖拽上传） */}
+      <div
+        className={`flex-1 overflow-auto rounded-lg border transition-colors ${
+          dragOver && canWrite ? 'border-primary bg-primary/5 ring-1 ring-primary/40' : ''
+        }`}
+        onDragOver={(e) => {
+          if (!canWrite || uploadTask) return
+          if (e.dataTransfer.types.includes('Files')) {
+            e.preventDefault()
+            setDragOver(true)
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragOver(false)
+          }
+        }}
+        onDrop={(e) => {
+          if (!canWrite) return
+          e.preventDefault()
+          setDragOver(false)
+          if (e.dataTransfer.files?.length) {
+            void startUploadFiles(e.dataTransfer.files)
+          }
+        }}
+      >
         <Table>
           <TableHeader>
             <TableRow>

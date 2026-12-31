@@ -100,7 +100,9 @@ pub async fn auth_middleware(
                     }
                 };
                 if !is_self_auth_api && !is_command_bus_api && !is_ai_api {
-                    match rbac.enforce_api(&user, req.method().as_str(), &p).await {
+                    let (eff_method, eff_path) =
+                        canonical_rbac_target(req.method().as_str(), &p);
+                    match rbac.enforce_api(&user, eff_method, eff_path.as_ref()).await {
                         Ok(true) => {}
                         Ok(false) => {
                             return ApiError::forbidden(format!(
@@ -1138,5 +1140,46 @@ fn map_rbac_error(err: ServiceError) -> ApiError {
             ApiError::forbidden(err.to_string())
         }
         other => ApiError::internal(other.to_string()),
+    }
+}
+
+/// 将机器大文件分片上传子路由（init / chunk / complete / delete）统一映射回
+/// `POST /api/v1/machines/{machine_code}/files/upload` 权限码，避免已有角色需重新授权。
+fn canonical_rbac_target<'a>(method: &'a str, path: &'a str) -> (&'a str, std::borrow::Cow<'a, str>) {
+    if path.starts_with("/api/v1/machines/") {
+        if let Some(idx) = path.find("/files/upload/") {
+            let base = format!("{}/files/upload", &path[..idx]);
+            return ("POST", std::borrow::Cow::Owned(base));
+        }
+    }
+    (method, std::borrow::Cow::Borrowed(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_rbac_target;
+
+    #[test]
+    fn canonical_rbac_target_maps_chunked_upload_subroutes_to_base_upload_permission() {
+        assert_eq!(
+            canonical_rbac_target("POST", "/api/v1/machines/m1/files/upload/init"),
+            ("POST", "/api/v1/machines/m1/files/upload".into())
+        );
+        assert_eq!(
+            canonical_rbac_target("POST", "/api/v1/machines/m1/files/upload/abc123/chunk"),
+            ("POST", "/api/v1/machines/m1/files/upload".into())
+        );
+        assert_eq!(
+            canonical_rbac_target("POST", "/api/v1/machines/m1/files/upload/abc123/complete"),
+            ("POST", "/api/v1/machines/m1/files/upload".into())
+        );
+        assert_eq!(
+            canonical_rbac_target("DELETE", "/api/v1/machines/m1/files/upload/abc123"),
+            ("POST", "/api/v1/machines/m1/files/upload".into())
+        );
+        assert_eq!(
+            canonical_rbac_target("DELETE", "/api/v1/machines/m1/files"),
+            ("DELETE", "/api/v1/machines/m1/files".into())
+        );
     }
 }

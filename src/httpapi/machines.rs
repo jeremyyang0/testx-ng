@@ -579,6 +579,11 @@ async fn proxy_to_agent(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let content_length = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
     let client = if use_stream_client {
         &state.stream_client
     } else {
@@ -588,6 +593,9 @@ async fn proxy_to_agent(
     let mut out_req = client.request(method, &target_url);
     if let Some(ct) = content_type {
         out_req = out_req.header(header::CONTENT_TYPE, ct);
+    }
+    if let Some(cl) = content_length {
+        out_req = out_req.header(header::CONTENT_LENGTH, cl);
     }
     out_req = out_req.body(reqwest::Body::wrap_stream(
         req.into_body().into_data_stream(),
@@ -770,6 +778,48 @@ pub fn raw_ops_proxy_routes() -> Router<AppState> {
             post(
                 |State(state): State<AppState>, Path(code): Path<String>, req: Request| async move {
                     proxy_to_agent(&state, &code, "/api/v1/agent/files/upload", true, req).await
+                },
+            ),
+        )
+        .route(
+            "/api/v1/machines/{machine_code}/files/upload/init",
+            post(
+                |State(state): State<AppState>, Path(code): Path<String>, req: Request| async move {
+                    proxy_to_agent(&state, &code, "/api/v1/agent/files/upload/init", false, req)
+                        .await
+                },
+            ),
+        )
+        .route(
+            "/api/v1/machines/{machine_code}/files/upload/{upload_id}/chunk",
+            post(
+                |State(state): State<AppState>,
+                 Path((code, upload_id)): Path<(String, String)>,
+                 req: Request| async move {
+                    let target = format!("/api/v1/agent/files/upload/{upload_id}/chunk");
+                    proxy_to_agent(&state, &code, &target, true, req).await
+                },
+            ),
+        )
+        .route(
+            "/api/v1/machines/{machine_code}/files/upload/{upload_id}/complete",
+            post(
+                |State(state): State<AppState>,
+                 Path((code, upload_id)): Path<(String, String)>,
+                 req: Request| async move {
+                    let target = format!("/api/v1/agent/files/upload/{upload_id}/complete");
+                    proxy_to_agent(&state, &code, &target, false, req).await
+                },
+            ),
+        )
+        .route(
+            "/api/v1/machines/{machine_code}/files/upload/{upload_id}",
+            delete(
+                |State(state): State<AppState>,
+                 Path((code, upload_id)): Path<(String, String)>,
+                 req: Request| async move {
+                    let target = format!("/api/v1/agent/files/upload/{upload_id}");
+                    proxy_to_agent(&state, &code, &target, false, req).await
                 },
             ),
         )
